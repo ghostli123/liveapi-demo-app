@@ -737,6 +737,42 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
 }
 
 /**
+ * Calls `console[method](...args)` on a best-effort basis without letting a
+ * missing, non-object, or throwing `console` / method abort callers or teardown.
+ * @param {"log" | "warn" | "error"} method
+ * @param {...unknown} args
+ */
+function callApiConsoleQuietly(method, ...args) {
+    try {
+        const consoleObj = console;
+        if (!consoleObj || (typeof consoleObj !== "object" && typeof consoleObj !== "function")) {
+            return;
+        }
+        const fn = consoleObj[method];
+        if (typeof fn === "function") {
+            suppressApiNativePromiseRejection(fn.apply(consoleObj, args));
+        }
+    } catch {
+        // Best effort; ignore missing or throwing console methods.
+    }
+}
+
+/** @param {...unknown} args */
+function logApiQuietly(...args) {
+    callApiConsoleQuietly("log", ...args);
+}
+
+/** @param {...unknown} args */
+function warnApiQuietly(...args) {
+    callApiConsoleQuietly("warn", ...args);
+}
+
+/** @param {...unknown} args */
+function errorApiQuietly(...args) {
+    callApiConsoleQuietly("error", ...args);
+}
+
+/**
  * Reads and calls a user-provided callback property on `receiver`, ignoring
  * non-function overrides and catching throwing getters, synchronous throws, or
  * rejected promises so callback failures cannot break cleanup or emit unhandled
@@ -769,11 +805,7 @@ function invokeApiCallbackIf(receiver, propertyName, canInvoke, ...args) {
             if (!invoked && typeof canInvoke === "function" && !canInvoke()) {
                 return;
             }
-            try {
-                console.error(`Error in ${propertyName} callback:`, error);
-            } catch {
-                // Best effort; ignore throwing console.error.
-            }
+            errorApiQuietly(`Error in ${propertyName} callback:`, error);
         },
         canInvoke
     );
@@ -803,11 +835,7 @@ function abortControllerSafely(controller, isStillOwned = null) {
             }
         }
         if (logError) {
-            try {
-                console.warn("Error aborting prepare controller:", error);
-            } catch {
-                // Best effort; ignore throwing console.warn.
-            }
+            warnApiQuietly("Error aborting prepare controller:", error);
         }
     }
 }
@@ -1781,10 +1809,10 @@ class GeminiLiveAPI {
 
         // Callbacks (Publicly overridable)
         this.onReceiveResponse = (message) => {
-            console.log("Default message received callback", message);
+            logApiQuietly("Default message received callback", message);
         };
         this.onConnectionStarted = () => {
-            console.log("Default onConnectionStarted");
+            logApiQuietly("Default onConnectionStarted");
         };
         this.onErrorMessage = (message) => {
             alert(message);
@@ -1876,7 +1904,7 @@ class GeminiLiveAPI {
         this.onReconnectNeeded = () => {};
         // Called after falling back from WebRTC to WebSocket media.
         this.onTransportFallback = () => {};
-        console.log("Created Gemini Live API object: ", this);
+        logApiQuietly("Created Gemini Live API object: ", this);
     }
 
     /**
@@ -1953,7 +1981,7 @@ class GeminiLiveAPI {
             case "prod":
             default:
                 if (normalizedEnv !== "prod") {
-                    console.error(
+                    errorApiQuietly(
                         `Unknown environment: ${normalizedEnv}. Using production API host.`
                     );
                 }
@@ -1972,7 +2000,7 @@ class GeminiLiveAPI {
     setTranscript(input, output) {
         this.enableInputTranscript = Boolean(input);
         this.enableOutputTranscript = Boolean(output);
-        console.log(
+        logApiQuietly(
             "input transcript: ",
             this.enableInputTranscript,
             "output transcript: ",
@@ -2101,7 +2129,7 @@ class GeminiLiveAPI {
     setS2ST(enable, language) {
         this.enableS2ST = Boolean(enable);
         this.s2stTargetLanguage = normalizeTrimmedString(language);
-        console.log(
+        logApiQuietly(
             `Setting S2ST to: ${this.enableS2ST}, Target Language: ${this.s2stTargetLanguage}`
         );
     }
@@ -2234,7 +2262,7 @@ class GeminiLiveAPI {
             } else {
                 abortNextController();
             }
-            console.log("prepare(): Initializing backend service...");
+            logApiQuietly("prepare(): Initializing backend service...");
             if (isCancelledByCounter()) {
                 abortNextController();
                 return false;
@@ -2291,7 +2319,7 @@ class GeminiLiveAPI {
                 return false;
             }
 
-            console.log("prepare(): Setting up function declarations...");
+            logApiQuietly("prepare(): Setting up function declarations...");
             if (isCancelledByCounter()) {
                 abortNextController();
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
@@ -2383,11 +2411,7 @@ class GeminiLiveAPI {
         /** @param {unknown} error */
         const warnReleaseFailure = (error) => {
             if (isSuperseded()) return;
-            try {
-                console.warn("Could not release session:", sessionId, error);
-            } catch {
-                // Best effort; ignore throwing console.warn.
-            }
+            warnApiQuietly("Could not release session:", sessionId, error);
         };
         try {
             const controlUrl = this.controlUrl;
@@ -2483,11 +2507,7 @@ class GeminiLiveAPI {
                 cancelClose();
             } catch (error) {
                 if (!isSuperseded()) {
-                    try {
-                        console.warn("Error cancelling resume close:", error);
-                    } catch {
-                        // Best effort; ignore throwing console.warn.
-                    }
+                    warnApiQuietly("Error cancelling resume close:", error);
                 }
             }
         }
@@ -2548,11 +2568,7 @@ class GeminiLiveAPI {
             }
         } catch (error) {
             if (!isSuperseded()) {
-                try {
-                    console.error("Error closing WebRTC manager:", error);
-                } catch {
-                    // Best effort; ignore throwing console.error.
-                }
+                errorApiQuietly("Error closing WebRTC manager:", error);
             }
         }
     }
@@ -3104,7 +3120,7 @@ class GeminiLiveAPI {
             }
             const cancelBeforeLog = getApiCounter(cancelPrepareCounts, this);
             const teardownBeforeLog = getApiCounter(sessionTeardownCounts, this);
-            console.error("connect(): Connection sequence failed.", error);
+            errorApiQuietly("connect(): Connection sequence failed.", error);
             if (
                 isPrePrepareSuperseded() ||
                 getApiCounter(cancelPrepareCounts, this) !== cancelBeforeLog ||
@@ -3231,7 +3247,7 @@ class GeminiLiveAPI {
                     getApiCounter(prepareAttemptCounts, this) === prepareAtEntry + 1 &&
                     getApiCounter(setupWsAttemptCounts, this) === setupWsAtEntry
                 ) {
-                    console.error("connect(): Connection sequence failed.", error);
+                    errorApiQuietly("connect(): Connection sequence failed.", error);
                 }
                 return;
             }
@@ -3245,7 +3261,7 @@ class GeminiLiveAPI {
                 return;
             }
             const prepareBeforeLog = getApiCounter(prepareAttemptCounts, this);
-            console.error("connect(): Connection sequence failed.", error);
+            errorApiQuietly("connect(): Connection sequence failed.", error);
             if (
                 createdByProto &&
                 getApiCounter(abandonSessionCounts, this) === abandonBeforePrepare
@@ -3321,7 +3337,7 @@ class GeminiLiveAPI {
             }
             return true;
         };
-        console.log("connect(): Preparation successful. Starting WebSocket connection...");
+        logApiQuietly("connect(): Preparation successful. Starting WebSocket connection...");
         if (isOpenSuperseded(false)) {
             if (shouldAbandonOnOpenSuperseded()) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
@@ -3352,7 +3368,7 @@ class GeminiLiveAPI {
                     getApiCounter(prepareAttemptCounts, this) === prepareBeforeOpen &&
                     getApiCounter(setupWsAttemptCounts, this) <= setupWsBeforeOpen + 1
                 ) {
-                    console.error("connect(): Connection sequence failed.", error);
+                    errorApiQuietly("connect(): Connection sequence failed.", error);
                 }
                 return;
             }
@@ -3363,7 +3379,7 @@ class GeminiLiveAPI {
                 return;
             }
             const setupWsBeforeLog = getApiCounter(setupWsAttemptCounts, this);
-            console.error("connect(): Connection sequence failed.", error);
+            errorApiQuietly("connect(): Connection sequence failed.", error);
             if (
                 isOpenSuperseded(invokingOpen) ||
                 getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeLog
@@ -3442,7 +3458,7 @@ class GeminiLiveAPI {
                     getApiCounter(setupWsAttemptCounts, this) === setupWsBeforeIdle &&
                     getApiCounter(idleTimerStartCounts, this) <= idleStartBeforeIdle + 1
                 ) {
-                    console.error("connect(): Connection sequence failed.", error);
+                    errorApiQuietly("connect(): Connection sequence failed.", error);
                 }
                 return;
             }
@@ -3451,7 +3467,7 @@ class GeminiLiveAPI {
             }
             const idleStartBeforeLog = getApiCounter(idleTimerStartCounts, this);
             const idleClearBeforeLog = getApiCounter(idleTimerClearCounts, this);
-            console.error("connect(): Connection sequence failed.", error);
+            errorApiQuietly("connect(): Connection sequence failed.", error);
             if (
                 isIdleSuperseded(invokingIdle) ||
                 getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeLog ||
@@ -4492,7 +4508,7 @@ class GeminiLiveAPI {
                     // Treat throwing isCurrent as superseded.
                 }
                 if (current && !isSignalAborted(signal) && !isLifecycleSuperseded()) {
-                    console.error("Error in initBackendService:", error);
+                    errorApiQuietly("Error in initBackendService:", error);
                 }
             }
             const wrapped = new Error(`Could not start the session: ${formatErrorReason(error)}`, { cause: error });
@@ -4574,7 +4590,7 @@ class GeminiLiveAPI {
                 !isSignalAborted(signal) &&
                 !isLifecycleSuperseded()
             ) {
-                console.error("Error in setupFuncDeclarationToService:", error);
+                errorApiQuietly("Error in setupFuncDeclarationToService:", error);
             }
             const wrapped = new Error(`Could not set up function declarations: ${formatErrorReason(error)}`, {
                 cause: error,
@@ -4992,7 +5008,7 @@ class GeminiLiveAPI {
                 ) {
                     return;
                 }
-                console.error("Idle timer check failed:", error);
+                errorApiQuietly("Idle timer check failed:", error);
                 if (
                     isSuperseded() ||
                     (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)
@@ -5089,13 +5105,13 @@ class GeminiLiveAPI {
             }
         } catch (error) {
             if (!isSuperseded()) {
-                console.error("sendMessage(): Failed to check WebSocket state:", error);
+                errorApiQuietly("sendMessage(): Failed to check WebSocket state:", error);
             }
             return false;
         }
         if (isSuperseded()) return false;
         if (!webSocket || !isOpen) {
-            console.warn("sendMessage(): WebSocket is not open. Cannot send message:", message);
+            warnApiQuietly("sendMessage(): WebSocket is not open. Cannot send message:", message);
             return false;
         }
         let payload;
@@ -5103,27 +5119,27 @@ class GeminiLiveAPI {
             payload = JSON.stringify(message);
         } catch (error) {
             if (!isSuperseded()) {
-                console.error("sendMessage(): Failed to serialize message:", error);
+                errorApiQuietly("sendMessage(): Failed to serialize message:", error);
             }
             return false;
         }
         if (isSuperseded()) return false;
         if (typeof payload !== "string") {
-            console.warn("sendMessage(): Message is not JSON-serializable:", message);
+            warnApiQuietly("sendMessage(): Message is not JSON-serializable:", message);
             return false;
         }
         try {
             const send = webSocket.send;
             if (isSuperseded()) return false;
             if (typeof send !== "function") {
-                console.warn("sendMessage(): WebSocket.send is not a function.");
+                warnApiQuietly("sendMessage(): WebSocket.send is not a function.");
                 return false;
             }
             send.call(webSocket, payload);
             return true;
         } catch (error) {
             if (!isSuperseded()) {
-                console.error("sendMessage(): Failed to send message:", error);
+                errorApiQuietly("sendMessage(): Failed to send message:", error);
             }
             return false;
         }
@@ -5135,7 +5151,7 @@ class GeminiLiveAPI {
      */
     onReceiveMessage(messageEvent) {
         if (!messageEvent || typeof messageEvent !== "object") {
-            console.warn("Received invalid WebSocket message event, ignoring:", messageEvent);
+            warnApiQuietly("Received invalid WebSocket message event, ignoring:", messageEvent);
             return;
         }
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
@@ -5162,7 +5178,7 @@ class GeminiLiveAPI {
             data = messageEvent.data;
         } catch (error) {
             if (!isLifecycleSuperseded()) {
-                console.warn("Received unreadable WebSocket message event, ignoring:", error);
+                warnApiQuietly("Received unreadable WebSocket message event, ignoring:", error);
             }
             return;
         }
@@ -5184,7 +5200,7 @@ class GeminiLiveAPI {
         if (isLifecycleSuperseded()) return;
 
         if (typeof data !== "string") {
-            console.warn("Received binary message, ignoring: ", data);
+            warnApiQuietly("Received binary message, ignoring: ", data);
             return;
         }
 
@@ -5193,7 +5209,7 @@ class GeminiLiveAPI {
             events = GeminiLiveResponseMessage.parseAll(JSON.parse(data));
         } catch (error) {
             if (!isLifecycleSuperseded()) {
-                console.error("Failed to parse incoming WebSocket message as JSON:", error);
+                errorApiQuietly("Failed to parse incoming WebSocket message as JSON:", error);
             }
             return;
         }
@@ -5239,7 +5255,7 @@ class GeminiLiveAPI {
                     this.isSetupComplete = true;
                 } catch (error) {
                     if (!isCurrent()) return;
-                    console.error("Error recording setup completion:", error);
+                    errorApiQuietly("Error recording setup completion:", error);
                     if (!isCurrent()) return;
                     runGeminiErrorTeardownAndReport(
                         this,
@@ -5266,7 +5282,7 @@ class GeminiLiveAPI {
                         },
                         (error) => {
                             if (!isCurrent()) return;
-                            console.error("Error switching media to the WebSocket:", error);
+                            errorApiQuietly("Error switching media to the WebSocket:", error);
                             if (!isCurrent()) return;
                             // Skip closing again if fallBackToWebSocketMedia() already closed WebRTC.
                             const closedWebRtc = getWebRtcCloseCount(this) !== closeCountBefore;
@@ -5360,7 +5376,7 @@ class GeminiLiveAPI {
                         if (typeof completeSession !== "function") {
                             throw new TypeError("completeSession is not a function");
                         }
-                        console.log(
+                        logApiQuietly(
                             "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
                         );
                         if (!isWebRtcManagerStillOwned()) return undefined;
@@ -5368,7 +5384,7 @@ class GeminiLiveAPI {
                     },
                     (err) => {
                         if (!isWebRtcManagerStillOwned()) return;
-                        console.error(
+                        errorApiQuietly(
                             "[WebRTC] Failed to complete session with answerSdp:",
                             err
                         );
@@ -5393,7 +5409,7 @@ class GeminiLiveAPI {
                 },
                 (error) => {
                     if (!isCurrent()) return;
-                    console.error(`Error handling ${message.type} event:`, error);
+                    errorApiQuietly(`Error handling ${message.type} event:`, error);
                 },
                 isCurrent
             );
@@ -5412,7 +5428,7 @@ class GeminiLiveAPI {
                     },
                     (error) => {
                         if (!isCurrent()) return;
-                        console.error("Error starting the connection:", error);
+                        errorApiQuietly("Error starting the connection:", error);
                         if (!isCurrent()) return;
                         runGeminiErrorTeardownAndReport(
                             this,
@@ -5449,7 +5465,7 @@ class GeminiLiveAPI {
             getApiCounter(prepareAttemptCounts, this) !== prepareBefore;
         const shouldCloseWebRtc = () =>
             !isFallbackSuperseded() && getWebRtcCloseCount(this) === closeCountBefore;
-        console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
+        warnApiQuietly("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
         if (isFallbackSuperseded()) return undefined;
         try {
             this.transportMode = "websocket";
@@ -5468,7 +5484,7 @@ class GeminiLiveAPI {
             }
         } catch (error) {
             if (!isFallbackSuperseded()) {
-                console.warn("Could not start bandwidth usage updates:", error);
+                warnApiQuietly("Could not start bandwidth usage updates:", error);
             }
         }
         if (isFallbackSuperseded()) return undefined;
@@ -5531,7 +5547,7 @@ class GeminiLiveAPI {
 
         const proxyUrl = this.proxyUrl;
         if (isSetupSuperseded()) return;
-        console.log("connecting: ", proxyUrl);
+        logApiQuietly("connecting: ", proxyUrl);
         if (isSetupSuperseded()) return;
 
         const sessionId = this.sessionId;
@@ -5703,7 +5719,7 @@ class GeminiLiveAPI {
                 if (!isCloseWebSocketOwned()) {
                     return; // Superseded while reading close reason.
                 }
-                console.log("websocket closed: ", code, reason);
+                logApiQuietly("websocket closed: ", code, reason);
                 if (!isCloseWebSocketOwned()) {
                     return; // Superseded by disconnect() or resume().
                 }
@@ -5866,7 +5882,7 @@ class GeminiLiveAPI {
                             if (isReconnectErrorSuperseded()) {
                                 return;
                             }
-                            console.error("Error resuming the session:", error);
+                            errorApiQuietly("Error resuming the session:", error);
                             if (isReconnectErrorSuperseded()) {
                                 return;
                             }
@@ -5931,7 +5947,7 @@ class GeminiLiveAPI {
                 ) {
                     return; // Superseded by disconnect() or resume().
                 }
-                console.warn("websocket error: ", event);
+                warnApiQuietly("websocket error: ", event);
             };
 
             webSocket.onopen = async () => {
@@ -5943,7 +5959,7 @@ class GeminiLiveAPI {
                     return; // Superseded by disconnect() or resume().
                 }
                 opened = true;
-                console.log("websocket open");
+                logApiQuietly("websocket open");
                 if (
                     isSetupSuperseded() ||
                     readErrorProp(this, "webSocket") !== webSocket ||
@@ -5973,7 +5989,7 @@ class GeminiLiveAPI {
                     ) {
                         return; // Cancelled meanwhile.
                     }
-                    console.error("Failed during initial setup:", err);
+                    errorApiQuietly("Failed during initial setup:", err);
                     if (
                         isSetupSuperseded() ||
                         readErrorProp(this, "webSocket") !== webSocket ||
@@ -6058,7 +6074,7 @@ class GeminiLiveAPI {
                     }
                 } catch (error) {
                     if (!isSetupSuperseded()) {
-                        console.warn("Could not start bandwidth usage updates:", error);
+                        warnApiQuietly("Could not start bandwidth usage updates:", error);
                     }
                 }
                 if (isSetupSuperseded()) {
@@ -6122,11 +6138,7 @@ class GeminiLiveAPI {
             ) {
                 return;
             }
-            try {
-                console.warn(`Could not update #${id}:`, error);
-            } catch {
-                // Best effort; ignore throwing console.warn.
-            }
+            warnApiQuietly(`Could not update #${id}:`, error);
         } finally {
             if (activeBandwidthTextById.get(id) === gen) {
                 activeBandwidthTextById.delete(id);
@@ -6289,7 +6301,7 @@ class GeminiLiveAPI {
                 }, intervalMs);
             } catch (error) {
                 if (!isSuperseded()) {
-                    console.warn("Could not start bandwidth usage updates:", error);
+                    warnApiQuietly("Could not start bandwidth usage updates:", error);
                 }
                 return;
             }
@@ -6438,7 +6450,7 @@ class GeminiLiveAPI {
             webSocket = this.webSocket;
             if (isSetupSuperseded()) return;
         }
-        console.log("start setting up");
+        logApiQuietly("start setting up");
         if (isSetupSuperseded()) return;
 
         let endPoint = normalizeEnvironment(this.endPoint);
@@ -6529,7 +6541,7 @@ class GeminiLiveAPI {
                     isSafeArray(responseModalities) &&
                     safeArrayItems(responseModalities).includes("VIDEO");
                 if (isSetupSuperseded()) return;
-                console.log(
+                logApiQuietly(
                     `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
                 );
                 if (isSetupSuperseded()) return;
@@ -6608,7 +6620,7 @@ class GeminiLiveAPI {
         }
         if (isWebSocketSuperseded()) return;
         if (logFailed) {
-            console.warn("Could not log setup message:", logError);
+            warnApiQuietly("Could not log setup message:", logError);
             if (isWebSocketSuperseded()) return;
         }
         const sendMessage = this.sendMessage;
@@ -7404,7 +7416,7 @@ class GeminiLiveAPI {
                         "a proxy or captive portal may be in the way"
                 );
             }
-            console.log("Received data:", receivedData);
+            logApiQuietly("Received data:", receivedData);
             if (isSignalAborted(signal)) {
                 throw abortSentinel;
             }
@@ -7563,7 +7575,7 @@ class GeminiLiveAPI {
                 if (!checkCurrent() || isSignalAborted(signal)) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
-                console.warn(`POST ${urlText} failed (${reason}); retrying...`);
+                warnApiQuietly(`POST ${urlText} failed (${reason}); retrying...`);
                 if (!checkCurrent() || isSignalAborted(signal)) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
@@ -7685,4 +7697,4 @@ class GeminiLiveAPI {
     }
 }
 
-console.log("loaded gemini-live-api.js");
+logApiQuietly("loaded gemini-live-api.js");

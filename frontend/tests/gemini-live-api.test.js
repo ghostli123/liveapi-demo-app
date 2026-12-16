@@ -35005,3 +35005,573 @@ test("runWithErrorHandler() and abandonSession() suppress shadowed non-delegatin
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("GeminiLiveAPI error-teardown, lifecycle, retry, and setup paths isolate throwing console loggers", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        class FakeWS {
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWS.OPEN;
+                this.sent = [];
+                this.closed = false;
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+            }
+        }
+        FakeWS.OPEN = 1;
+
+        const makeThrowingConsole = (counts) => ({
+            log() {
+                counts.log++;
+                throw new Error("console.log boom");
+            },
+            warn() {
+                counts.warn++;
+                throw new Error("console.warn boom");
+            },
+            error() {
+                counts.error++;
+                throw new Error("console.error boom");
+            },
+        });
+
+        // 1. startIdleTimer() check() & webSocket.onopen catch: throwing console.error still tears down and reports.
+        {
+            const counts = { log: 0, warn: 0, error: 0 };
+            const timers = [];
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout(fn) {
+                    timers.push(fn);
+                    return timers.length;
+                },
+                clearTimeout() {},
+                performance: { now: () => 1000 },
+                WebSocket: FakeWS,
+                console: makeThrowingConsole(counts),
+            });
+
+            const api1 = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api1.idleTimeoutMs = 5000;
+            const idleErrors = [];
+            api1.onErrorMessage = (msg) => idleErrors.push(msg);
+            api1.startIdleTimer();
+            Object.defineProperty(api1, "lastActivityAt", {
+                configurable: true,
+                get() {
+                    throw new Error("lastActivity boom");
+                },
+            });
+            assert.doesNotThrow(() => timers[0](), "startIdleTimer check() isolates throwing console.error");
+            assert.equal(idleErrors.length, 1, "startIdleTimer check() still reported error");
+            assert.match(idleErrors[0], /lastActivity boom/);
+
+            const api2 = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const openErrors = [];
+            let setupCalls = 0;
+            api2.onErrorMessage = (msg) => openErrors.push(msg);
+            api2.sendInitialSetupMessages = async () => {
+                setupCalls++;
+                throw new Error("setup boom");
+            };
+            api2.setupWebSocketToService();
+            const ws2 = api2.webSocket;
+            await ws2.onopen();
+            assert.equal(setupCalls, 1, "onopen called sendInitialSetupMessages");
+            assert.equal(ws2.closed, true, "onopen closed WebSocket after throwing console.error");
+            assert.equal(openErrors.length, 1, "onopen still reported setup failure");
+            assert.match(openErrors[0], /setup boom/);
+            assert.ok(counts.error >= 2, "throwing console.error was attempted in idle check and onopen");
+            assert.ok(counts.log >= 2, "throwing console.log was attempted in setup and onopen");
+        }
+
+        // 2. onReceiveMessage() SETUP COMPLETE catches & webSocket.onclose 1001 reconnect catch.
+        {
+            const counts = { log: 0, warn: 0, error: 0 };
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: () => 1,
+                clearTimeout() {},
+                performance: { now: () => 1000 },
+                WebSocket: FakeWS,
+                console: makeThrowingConsole(counts),
+            });
+
+            // 2a. isSetupComplete setter throw
+            const apiSet = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const setErrors = [];
+            apiSet.onErrorMessage = (m) => setErrors.push(m);
+            apiSet.setupWebSocketToService();
+            const wsSet = apiSet.webSocket;
+            Object.defineProperty(apiSet, "isSetupComplete", {
+                configurable: true,
+                get: () => false,
+                set() {
+                    throw new Error("setupComplete setter boom");
+                },
+            });
+            assert.doesNotThrow(() => apiSet.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }));
+            assert.equal(wsSet.closed, true, "isSetupComplete catch closed WebSocket");
+            assert.equal(setErrors.length, 1, "isSetupComplete catch reported error");
+
+            // 2b. fallBackToWebSocketMedia throw
+            const apiFb = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const fbErrors = [];
+            apiFb.transportMode = "webrtc";
+            apiFb.onErrorMessage = (m) => fbErrors.push(m);
+            apiFb.fallBackToWebSocketMedia = () => {
+                throw new Error("fallback boom");
+            };
+            apiFb.setupWebSocketToService();
+            const wsFb = apiFb.webSocket;
+            assert.doesNotThrow(() => apiFb.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }));
+            assert.equal(wsFb.closed, true, "fallback catch closed WebSocket");
+            assert.equal(fbErrors.length, 1, "fallback catch reported error");
+
+            // 2c. completeSession rejection with answerSdp
+            const apiSdp = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const sdpErrors = [];
+            apiSdp.transportMode = "webrtc";
+            apiSdp.webRtcManager = {
+                async completeSession() {
+                    throw new Error("sdp boom");
+                },
+                close() {},
+            };
+            apiSdp.onErrorMessage = (m) => sdpErrors.push(m);
+            apiSdp.setupWebSocketToService();
+            const wsSdp = apiSdp.webSocket;
+            apiSdp.onReceiveMessage({
+                data: JSON.stringify({ setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } } }),
+            });
+            await settle();
+            assert.equal(wsSdp.closed, true, "answerSdp catch closed WebSocket");
+            assert.equal(sdpErrors.length, 1, "answerSdp catch reported error");
+
+            // 2d. onReceiveResponse throw + onConnectionStarted throw
+            const apiStart = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const startErrors = [];
+            let recvCalls = 0;
+            let startCalls = 0;
+            apiStart.onErrorMessage = (m) => startErrors.push(m);
+            apiStart.onReceiveResponse = () => {
+                recvCalls++;
+                throw new Error("recv boom");
+            };
+            apiStart.onConnectionStarted = () => {
+                startCalls++;
+                throw new Error("start boom");
+            };
+            apiStart.setupWebSocketToService();
+            const wsStart = apiStart.webSocket;
+            assert.doesNotThrow(() => apiStart.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }));
+            assert.equal(recvCalls, 1, "onReceiveResponse ran");
+            assert.equal(startCalls, 1, "onConnectionStarted ran after throwing onReceiveResponse + console.error");
+            assert.equal(wsStart.closed, true, "onConnectionStarted catch closed WebSocket");
+            assert.equal(startErrors.length, 1, "onConnectionStarted catch reported error");
+
+            // 2e. webSocket.onclose 1001 onReconnectNeeded throw
+            const apiClose = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const closeErrors = [];
+            const rtcCloseOpts = [];
+            let reconnectCalls = 0;
+            apiClose.onErrorMessage = (m) => closeErrors.push(m);
+            apiClose.transportMode = "webrtc";
+            apiClose.webRtcManager = { close: (opts) => rtcCloseOpts.push(opts) };
+            apiClose.enableSessionResumption = true;
+            apiClose.latestResumptionHandle = "h1";
+            apiClose.idleTimeoutMs = 5000;
+            apiClose.startIdleTimer();
+            apiClose.onReconnectNeeded = () => {
+                reconnectCalls++;
+                throw new Error("resume boom");
+            };
+            apiClose.setupWebSocketToService();
+            apiClose.isSetupComplete = true;
+            assert.doesNotThrow(() => apiClose.webSocket.onclose({ code: 1001, reason: "restart" }));
+            assert.equal(reconnectCalls, 1, "onReconnectNeeded ran");
+            assert.equal(closeErrors.length, 1, "1001 catch reported error");
+            assert.equal(apiClose.idleTimer, null, "1001 catch cleared idleTimer");
+            assert.equal(
+                rtcCloseOpts.some((o) => !o || !o.keepLocalMedia),
+                true,
+                "1001 catch released local WebRTC media"
+            );
+            assert.ok(counts.error >= 6, "throwing console.error was attempted across all 6 error catches");
+        }
+
+        // 3. connect() (822-F5c + pre-prepare/prepare/open/idle catches), prepare(),
+        //    postWithRetry() (822-F5c), initBackendService(), setupFuncDeclarationToService(),
+        //    fetchJson(), and sendInitialSetupMessages().
+        {
+            const counts = { log: 0, warn: 0, error: 0 };
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn, ms) => {
+                    if (ms < 5000) setImmediate(fn);
+                    return 1;
+                },
+                clearTimeout() {},
+                performance: { now: () => 1000 },
+                WebSocket: FakeWS,
+                fetch: async () => ({
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "p1", idle_timeout_s: 0 }),
+                }),
+                console: makeThrowingConsole(counts),
+            });
+
+            // 3a. connect() full happy path with throwing console.log in prepare() / connect() / fetchJson() / setupWebSocketToService()
+            const apiOk = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            apiOk.transportMode = "websocket";
+            apiOk.setFunctionCall([{ name: "fn_a" }]);
+            const okErrors = [];
+            apiOk.onErrorMessage = (m) => okErrors.push(m);
+            await apiOk.connect();
+            assert.equal(okErrors.length, 0, "connect() succeeded despite throwing console.log");
+            assert.ok(apiOk.webSocket instanceof FakeWS, "connect() opened WebSocket");
+
+            // 3b. connect() where throwing console.log("Preparation successful") also disconnects -> abandons session cleanly
+            let logDisconnectDone = false;
+            const abandonedOnLogDisconnect = [];
+            let apiDisc;
+            const ctxLogDisc = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: () => 1,
+                clearTimeout() {},
+                WebSocket: FakeWS,
+                console: {
+                    log(msg) {
+                        if (typeof msg === "string" && msg.includes("Preparation successful")) {
+                            logDisconnectDone = true;
+                            apiDisc.disconnect();
+                            throw new Error("f5c-connect-log-boom");
+                        }
+                    },
+                    warn() {},
+                    error() {},
+                },
+            });
+            apiDisc = new ctxLogDisc.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            let expectedSessionId = null;
+            apiDisc.prepare = async () => {
+                expectedSessionId = apiDisc.sessionId;
+                return true;
+            };
+            apiDisc.abandonSession = (id) => abandonedOnLogDisconnect.push(id);
+            await apiDisc.connect();
+            assert.equal(logDisconnectDone, true, "Preparation successful console.log ran");
+            assert.deepEqual(
+                abandonedOnLogDisconnect,
+                [expectedSessionId],
+                "session abandoned when console.log disconnects and throws"
+            );
+
+            // 3c. connect() pre-prepare, prepare, open, and idle-timer catches with throwing console.error
+            for (const phase of ["pre-prepare", "prepare", "open", "idle"]) {
+                const apiErr = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+                const reported = [];
+                const abandoned = [];
+                apiErr.onErrorMessage = (m) => reported.push(m);
+                apiErr.abandonSession = (id) => abandoned.push(id);
+                if (phase === "pre-prepare") {
+                    Object.defineProperty(apiErr, "autoResumeTimes", {
+                        configurable: true,
+                        get: () => [],
+                        set() {
+                            throw new Error("pre-prepare boom");
+                        },
+                    });
+                } else if (phase === "prepare") {
+                    apiErr.prepare = async () => {
+                        throw new Error("prepare boom");
+                    };
+                } else if (phase === "open") {
+                    apiErr.prepare = async () => "sess-open-err";
+                    apiErr.openPreparedWebSocket = () => {
+                        throw new Error("open boom");
+                    };
+                } else if (phase === "idle") {
+                    apiErr.prepare = async () => "sess-idle-err";
+                    apiErr.openPreparedWebSocket = () => {};
+                    apiErr._startIdleTimerForSession = () => {
+                        throw new Error("idle boom");
+                    };
+                }
+                await apiErr.connect();
+                assert.equal(reported.length, 1, `connect() ${phase} catch still reported error`);
+                if (phase === "open" || phase === "idle") {
+                    assert.equal(abandoned.length, 1, `connect() ${phase} catch still abandoned session`);
+                }
+            }
+
+            // 3d. postWithRetry() throwing console.warn preserves retry and error.timeouts so initBackendService() abandons session
+            const apiRetry = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const abandonedTimeout = [];
+            let postAttempts = 0;
+            apiRetry.abandonSession = (id) => abandonedTimeout.push(id);
+            apiRetry.sendPostRequest = async () => {
+                postAttempts++;
+                throw Object.assign(new Error("timed out"), { timeout: true });
+            };
+            await assert.rejects(
+                () => apiRetry.initBackendService("sess-timeout-1"),
+                /Could not start the session: timed out/
+            );
+            assert.equal(postAttempts, 2, "postWithRetry() retried timeout despite throwing console.warn");
+            assert.deepEqual(
+                abandonedTimeout,
+                ["sess-timeout-1"],
+                "initBackendService() abandoned session using preserved error.timeouts"
+            );
+
+            // 3e. setupFuncDeclarationToService() catch with throwing console.error still wraps original error
+            const apiFc = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            apiFc.setFunctionCall([{ name: "fn_b" }]);
+            apiFc.sendPostRequest = async () => {
+                throw new Error("fc boom");
+            };
+            await assert.rejects(
+                () => apiFc.setupFuncDeclarationToService("sess-fc-1"),
+                /Could not set up function declarations: fc boom/
+            );
+
+            // 3f. sendInitialSetupMessages() with throwing console.log and console.warn still sends setup message
+            const apiSetup = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            apiSetup.transportMode = "webrtc";
+            apiSetup.model = "m";
+            apiSetup.responseModalities = ["VIDEO"];
+            apiSetup.webRtcManager = { initiateSession: async () => "v=0\r\n" };
+            const wsSetup = new FakeWS("ws://x/ws");
+            apiSetup.webSocket = wsSetup;
+            await apiSetup.sendInitialSetupMessages(wsSetup);
+            assert.equal(wsSetup.sent.length, 1, "sendInitialSetupMessages() sent setup despite throwing console.*");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("GeminiLiveAPI telemetry, sendMessage, onReceiveMessage, config setters, and missing/async console isolate failures", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        class FakeWS {
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWS.OPEN;
+                this.sent = [];
+                this.closed = false;
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+            }
+        }
+        FakeWS.OPEN = 1;
+
+        // 1. Telemetry catches (updateBandwidthUsage, setupWebSocketToService, fallBackToWebSocketMedia)
+        {
+            let warnCalls = 0;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval() {
+                    throw new Error("setInterval boom");
+                },
+                clearInterval() {},
+                WebSocket: FakeWS,
+                console: {
+                    log() {
+                        throw new Error("log boom");
+                    },
+                    warn() {
+                        warnCalls++;
+                        throw new Error("warn boom");
+                    },
+                    error() {
+                        throw new Error("error boom");
+                    },
+                },
+            });
+
+            const api1 = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            assert.doesNotThrow(() => api1.updateBandwidthUsage(), "updateBandwidthUsage isolates throwing console.warn");
+
+            const api2 = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api2.transportMode = "websocket";
+            let bwCalls = 0;
+            api2.updateBandwidthUsage = () => {
+                bwCalls++;
+                throw new Error("bw boom");
+            };
+            assert.doesNotThrow(() => api2.setupWebSocketToService(), "setupWebSocketToService isolates throwing console.warn");
+            assert.equal(bwCalls, 1, "updateBandwidthUsage ran");
+            assert.ok(api2.webSocket instanceof FakeWS, "throwing telemetry console.warn did not roll back WebSocket");
+            assert.doesNotThrow(() => api2.webSocket.onerror({ type: "error" }), "onerror isolates throwing console.warn");
+
+            const api3 = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api3.transportMode = "webrtc";
+            let fbBwCalls = 0;
+            let fbCbCalls = 0;
+            api3.updateBandwidthUsage = () => {
+                fbBwCalls++;
+                throw new Error("fb bw boom");
+            };
+            api3.onTransportFallback = () => {
+                fbCbCalls++;
+            };
+            assert.doesNotThrow(() => api3.fallBackToWebSocketMedia(), "fallBackToWebSocketMedia isolates throwing console.warn");
+            assert.equal(fbBwCalls, 1, "fallback called updateBandwidthUsage");
+            assert.equal(fbCbCalls, 1, "fallback still invoked onTransportFallback");
+            assert.ok(warnCalls >= 5, "throwing console.warn was attempted across telemetry, onerror, and fallback");
+        }
+
+        // 2. sendMessage() (all 6 log/warn/error paths) & onReceiveMessage() (all 4 malformed-frame paths)
+        {
+            const counts = { warn: 0, error: 0 };
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: {
+                    log() {
+                        throw new Error("log boom");
+                    },
+                    warn() {
+                        counts.warn++;
+                        throw new Error("warn boom");
+                    },
+                    error() {
+                        counts.error++;
+                        throw new Error("error boom");
+                    },
+                },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+
+            // Not open
+            assert.equal(api.sendMessage({ a: 1 }), false);
+            // State check throws
+            api.webSocket = {
+                get readyState() {
+                    throw new Error("readyState boom");
+                },
+            };
+            assert.equal(api.sendMessage({ a: 1 }), false);
+            // Serialize throws (circular)
+            const ws = new FakeWS("ws://x/ws");
+            api.webSocket = ws;
+            const circ = {};
+            circ.self = circ;
+            assert.equal(api.sendMessage(circ), false);
+            // Non-JSON-serializable (undefined)
+            assert.equal(api.sendMessage(undefined), false);
+            // webSocket.send is not a function
+            ws.send = null;
+            assert.equal(api.sendMessage({ a: 1 }), false);
+            // webSocket.send throws
+            ws.send = () => {
+                throw new Error("send boom");
+            };
+            assert.equal(api.sendMessage({ a: 1 }), false);
+
+            // onReceiveMessage malformed frames
+            assert.doesNotThrow(() => api.onReceiveMessage(null));
+            assert.doesNotThrow(() =>
+                api.onReceiveMessage({
+                    get data() {
+                        throw new Error("data boom");
+                    },
+                })
+            );
+            assert.doesNotThrow(() => api.onReceiveMessage({ data: new Uint8Array([1, 2]) }));
+            assert.doesNotThrow(() => api.onReceiveMessage({ data: "{bad json" }));
+
+            // Config setters & default callbacks
+            assert.equal(api.setApiHost("unknown-env"), "aiplatform.googleapis.com");
+            assert.doesNotThrow(() => api.setTranscript(true, false));
+            assert.doesNotThrow(() => api.setS2ST(true, "es-ES"));
+            assert.doesNotThrow(() => api.onReceiveResponse({ type: "TEXT" }));
+            assert.doesNotThrow(() => api.onConnectionStarted());
+            assert.equal(counts.warn, 6, "all 6 warning paths ran");
+            assert.equal(counts.error, 5, "all 5 error paths ran");
+        }
+
+        // 3. Missing console, async-rejecting console, and normal console receiver binding
+        {
+            const ctxMissing = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: undefined,
+            });
+            const apiMissing = new ctxMissing.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            assert.equal(apiMissing.sendMessage({ a: 1 }), false);
+
+            let asyncWarnCalls = 0;
+            const ctxAsync = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: {
+                    async log() {
+                        throw new Error("async log boom");
+                    },
+                    async warn() {
+                        asyncWarnCalls++;
+                        throw new Error("async warn boom");
+                    },
+                    async error() {
+                        throw new Error("async error boom");
+                    },
+                },
+            });
+            const apiAsync = new ctxAsync.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            assert.equal(apiAsync.sendMessage({ a: 1 }), false);
+            assert.equal(asyncWarnCalls, 1, "async rejecting console.warn ran");
+
+            // Normal non-throwing console preserves receiver `this === console` and arguments.
+            const received = [];
+            const boundConsole = {
+                tag: "ok",
+                log(...args) {
+                    assert.equal(this, boundConsole);
+                    received.push(["log", ...args]);
+                },
+                warn(...args) {
+                    assert.equal(this, boundConsole);
+                    received.push(["warn", ...args]);
+                },
+                error(...args) {
+                    assert.equal(this, boundConsole);
+                    received.push(["error", ...args]);
+                },
+            };
+            const ctxOk = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: boundConsole,
+            });
+            const apiOk = new ctxOk.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            apiOk.setApiHost("weird-env");
+            apiOk.sendMessage({ a: 1 });
+            assert.ok(received.some(([m, a]) => m === "log" && String(a).includes("loaded gemini-live-api.js")));
+            assert.ok(received.some(([m, a]) => m === "error" && String(a).includes("Unknown environment")));
+            assert.ok(received.some(([m, a]) => m === "warn" && String(a).includes("WebSocket is not open")));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
