@@ -1127,8 +1127,16 @@ class LiveAudioOutputManager {
                     runAudioOutputMethod(this, "reportFailure");
                 }
             );
+            if (isFailureSuperseded()) {
+                suppressNativePromiseRejection(chained);
+                return;
+            }
             if (chained && (typeof chained === "object" || typeof chained === "function")) {
                 const catchFn = /** @type {{ catch?: unknown }} */ (chained).catch;
+                if (isFailureSuperseded()) {
+                    suppressNativePromiseRejection(chained);
+                    return;
+                }
                 if (typeof catchFn === "function") {
                     catchFn.call(chained, (error) => {
                         if (isPlaybackSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) {
@@ -4424,6 +4432,7 @@ class MicLevelMeter {
             }
             if ((micLevelMeterStartCounts.get(this) || 0) !== startCount) {
                 if (!closedMicLevelContexts.has(context)) {
+                    if (isWeakKey(context)) closedMicLevelContexts.add(context);
                     closeAudioContext(context);
                 }
                 return;
@@ -4438,6 +4447,7 @@ class MicLevelMeter {
                     });
                 }
                 if (!closedMicLevelContexts.has(context)) {
+                    if (isWeakKey(context)) closedMicLevelContexts.add(context);
                     closeAudioContext(context);
                 }
                 return;
@@ -5042,11 +5052,17 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
                     sameStreamOwner() && (frameSourceDetachCounts.get(source) || 0) === beforeDetachCount;
                 const detached = runFrameSourceDetach(source, outcome, canStillCleanup);
                 if (!detached && canStillCleanup()) {
+                    const timerArmBeforeInterval = frameSourceTimerArmCounts.get(source) || 0;
                     const interval = readTeardownField(() => /** @type {unknown} */ (source.interval));
-                    if (canStillCleanup()) {
+                    const isIntervalStillOwned = () =>
+                        canStillCleanup() &&
+                        (frameSourceTimerArmCounts.get(source) || 0) === timerArmBeforeInterval;
+                    if (isIntervalStillOwned()) {
                         writeTeardownField(() => {
                             source.interval = null;
                         });
+                    }
+                    if (isIntervalStillOwned()) {
                         clearIntervalQuietly(interval);
                     }
                     if (canStillCleanup()) {
@@ -8845,7 +8861,13 @@ class G3RtcWebRtcManager {
                             this,
                             sendVideoSender,
                             WEBRTC_MAX_VIDEO_FRAMERATE,
-                            () => isSuperseded() || isVideoChanged()
+                            () =>
+                                isSuperseded() ||
+                                isVideoChanged() ||
+                                readTeardownField(() => this.pc) !== pc ||
+                                readTeardownField(() => this.videoSender) !== sendVideoSender ||
+                                isSuperseded() ||
+                                isVideoChanged()
                         );
                         ensureOpen();
                     }
@@ -9674,7 +9696,12 @@ class G3RtcWebRtcManager {
                                 if (desc && "value" in desc) {
                                     return desc.value === pc && !isTimerSuperseded();
                                 }
-                                if (desc && pcDescBeforeWarn && desc.get === pcDescBeforeWarn.get) {
+                                if (
+                                    desc &&
+                                    pcDescBeforeWarn &&
+                                    typeof desc.get === "function" &&
+                                    desc.get === pcDescBeforeWarn.get
+                                ) {
                                     return !isTimerSuperseded();
                                 }
                             } catch {
@@ -10244,14 +10271,24 @@ class G3RtcWebRtcManager {
         try {
             const encodings = params.encodings;
             if (isAborted()) return;
-            if (!Array.isArray(encodings) || encodings.length === 0) {
+            if (!Array.isArray(encodings)) {
                 params.encodings = [{ maxFramerate }];
             } else {
-                for (const encoding of encodings) {
-                    if (isAborted()) return;
-                    if (encoding && typeof encoding === "object") {
-                        encoding.maxFramerate = maxFramerate;
+                let updatedAny = false;
+                const length = encodings.length;
+                if (isAborted()) return;
+                if (length > 0) {
+                    for (const encoding of encodings) {
+                        if (isAborted()) return;
+                        if (encoding && typeof encoding === "object") {
+                            encoding.maxFramerate = maxFramerate;
+                            updatedAny = true;
+                        }
                     }
+                    if (isAborted()) return;
+                }
+                if (!updatedAny) {
+                    params.encodings = [{ maxFramerate }];
                 }
             }
         } catch {
@@ -10476,11 +10513,18 @@ class G3RtcWebRtcManager {
         }
         /** @type {RTCRtpSender | null} */
         let videoSender;
+        /** @type {PropertyDescriptor | null} */
+        let videoSenderDescBefore = null;
         let closeCountBeforeSender = 0;
         let initiateCountBeforeSender = 0;
         try {
             closeCountBeforeSender = g3RtcCloseCounts.get(this) || 0;
             initiateCountBeforeSender = g3RtcInitiateCounts.get(this) || 0;
+            try {
+                videoSenderDescBefore = Object.getOwnPropertyDescriptor(this, "videoSender") || null;
+            } catch {
+                videoSenderDescBefore = null;
+            }
             videoSender = this.videoSender;
             if (isDetached() || isSupersededByNewerAttach()) {
                 releaseIfStillOwned();
@@ -10579,12 +10623,36 @@ class G3RtcWebRtcManager {
                 clearOwnedVideoSender();
                 return;
             }
-            if (!isDetached() && isVideoSenderStillOwned()) {
+            const isVideoSenderUnchanged = () => {
+                try {
+                    const desc = Object.getOwnPropertyDescriptor(this, "videoSender");
+                    if (desc && "value" in desc) {
+                        return desc.value === videoSender;
+                    }
+                    if (
+                        desc &&
+                        videoSenderDescBefore &&
+                        typeof desc.get === "function" &&
+                        desc.get === videoSenderDescBefore.get
+                    ) {
+                        return true;
+                    }
+                } catch {
+                    return false;
+                }
+                return readTeardownField(() => this.videoSender) === videoSender;
+            };
+            if (!isDetached() && isVideoSenderStillOwned() && isVideoSenderUnchanged()) {
                 await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
                     this,
                     videoSender,
                     WEBRTC_MAX_VIDEO_FRAMERATE,
-                    () => isDetached() || !isVideoSenderStillOwned()
+                    () =>
+                        isDetached() ||
+                        !isVideoSenderStillOwned() ||
+                        !isVideoSenderUnchanged() ||
+                        isDetached() ||
+                        !isVideoSenderStillOwned()
                 );
             }
         }

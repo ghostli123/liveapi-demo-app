@@ -61697,3 +61697,514 @@ test("LiveVideoOutputManager.appendNextChunk() refreshes queuedBytes across re-e
         assert.equal(backingQueuedBytes, 500, "accessor queuedBytes refreshed via version tracking");
     }
 });
+
+test("G3RtcWebRtcManager.completeSession() connect timeout rejects plain-data to setter-only pc redefinition inside console.warn", async () => {
+    // 1. Plain-data this.pc redefined into setter-only accessor inside console.warn must NOT call _failConnection().
+    {
+        let timeoutFn = null;
+        let warnCalls = 0;
+        let failCalls = 0;
+        let mgr;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn) {
+                timeoutFn = fn;
+                return 7;
+            },
+            clearTimeout() {},
+            setInterval: () => 8,
+            clearInterval() {},
+            document: { getElementById: () => null },
+            console: {
+                log() {},
+                warn(msg) {
+                    if (String(msg).includes("Not connected after")) {
+                        warnCalls++;
+                        Object.defineProperty(mgr, "pc", {
+                            set() {},
+                            configurable: true,
+                        });
+                    }
+                },
+                error() {},
+            },
+        });
+        mgr = new ctx.G3RtcWebRtcManager(null);
+        mgr.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            getStats: async () => new Map(),
+            close() {},
+        };
+        mgr._failConnection = () => {
+            failCalls++;
+        };
+        await mgr.completeSession("v=0\r\n");
+        assert.ok(timeoutFn, "connect timeout armed");
+        timeoutFn();
+        assert.equal(warnCalls, 1, "console.warn ran once");
+        assert.equal(mgr.pc, undefined, "this.pc became undefined via setter-only descriptor");
+        assert.equal(failCalls, 0, "_failConnection skipped after setter-only pc redefinition");
+    }
+
+    // 2. Unchanged accessor getter on this.pc still calls _failConnection() without re-invoking the getter.
+    {
+        let timeoutFn = null;
+        let warnCalls = 0;
+        let failCalls = 0;
+        let pcReads = 0;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn) {
+                timeoutFn = fn;
+                return 9;
+            },
+            clearTimeout() {},
+            setInterval: () => 10,
+            clearInterval() {},
+            document: { getElementById: () => null },
+            console: {
+                log() {},
+                warn(msg) {
+                    if (String(msg).includes("Not connected after")) {
+                        warnCalls++;
+                    }
+                },
+                error() {},
+            },
+        });
+        const mgr = new ctx.G3RtcWebRtcManager(null);
+        const pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            getStats: async () => new Map(),
+            close() {},
+        };
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                pcReads++;
+                return pc;
+            },
+            set() {},
+        });
+        mgr._failConnection = () => {
+            failCalls++;
+        };
+        await mgr.completeSession("v=0\r\n");
+        const readsBeforeTimeout = pcReads;
+        assert.ok(timeoutFn, "connect timeout armed");
+        timeoutFn();
+        assert.equal(warnCalls, 1);
+        assert.equal(failCalls, 1, "_failConnection still ran for unchanged accessor getter");
+        assert.equal(pcReads, readsBeforeTimeout + 1, "unchanged getter was not re-read after console.warn");
+    }
+});
+
+test("G3RtcWebRtcManager _applyVideoSenderMaxFramerate guards pc/videoSender swaps, non-object encodings, and aborting Proxy encodings.length", async () => {
+    // 1. attachVideoStream() aborts setParameters() when this.videoSender is swapped inside getParameters().
+    {
+        let getParamsCalls = 0;
+        let setParamsCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new ctx.G3RtcWebRtcManager(null);
+        const replacementSender = {
+            replaceTrack: async () => {},
+            getParameters: () => ({ encodings: [{}] }),
+            setParameters: async () => {},
+        };
+        const oldSender = {
+            replaceTrack: async () => {},
+            getParameters() {
+                getParamsCalls++;
+                mgr.videoSender = replacementSender;
+                return { encodings: [{ active: true }] };
+            },
+            setParameters() {
+                setParamsCalls++;
+                return Promise.resolve();
+            },
+        };
+        mgr.videoSender = oldSender;
+        const track = fakeTrack();
+        await mgr.attachVideoStream({ getVideoTracks: () => [track] });
+        assert.equal(getParamsCalls, 1, "getParameters ran once");
+        assert.equal(setParamsCalls, 0, "setParameters skipped after this.videoSender swap");
+    }
+
+    // 2. initiateSession() aborts setParameters() when this.videoSender or this.pc is swapped inside getParameters().
+    for (const swapField of ["videoSender", "pc"]) {
+        let getParamsCalls = 0;
+        let setParamsCalls = 0;
+        let mgr;
+        class FakeMediaStream {
+            constructor() {
+                this.id = "recv-group";
+                this.tracks = [];
+            }
+            addTrack(t) {
+                this.tracks.push(t);
+            }
+        }
+        class FakePc {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\nm=audio 9\r\na=mid:0\r\nm=video 9\r\na=mid:1\r\n" };
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind, init) {
+                const sender =
+                    kind === "video" && init.direction === "sendonly"
+                        ? {
+                              replaceTrack: async () => {},
+                              getParameters() {
+                                  getParamsCalls++;
+                                  if (swapField === "videoSender") {
+                                      mgr.videoSender = { replaceTrack: async () => {} };
+                                  } else {
+                                      mgr.pc = { close() {} };
+                                  }
+                                  return { encodings: [{ active: true }] };
+                              },
+                              setParameters() {
+                                  setParamsCalls++;
+                                  return Promise.resolve();
+                              },
+                          }
+                        : { replaceTrack: async () => {} };
+                return {
+                    mid: kind === "audio" ? "0" : "1",
+                    sender,
+                    receiver: { track: { kind } },
+                };
+            }
+            setLocalDescription() {
+                return Promise.resolve();
+            }
+            close() {}
+        }
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePc,
+            MediaStream: FakeMediaStream,
+            randomId: () => "send-group",
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        mgr = new ctx.G3RtcWebRtcManager(null);
+        mgr.videoTrack = fakeTrack();
+        if (swapField === "pc") {
+            await assert.rejects(() => mgr.initiateSession({ wantsVideo: true }), /closed/);
+        } else {
+            await mgr.initiateSession({ wantsVideo: true });
+        }
+        assert.equal(getParamsCalls, 1, `${swapField}: getParameters ran once`);
+        assert.equal(setParamsCalls, 0, `${swapField}: setParameters skipped after ${swapField} swap`);
+    }
+
+    // 3. _applyVideoSenderMaxFramerate() handles [null] encodings, mixed encodings, and aborting Proxy encodings.length.
+    {
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new ctx.G3RtcWebRtcManager(null);
+
+        let capturedNull = null;
+        await mgr._applyVideoSenderMaxFramerate(
+            {
+                getParameters: () => ({ encodings: [null] }),
+                setParameters: async (p) => {
+                    capturedNull = p;
+                },
+            },
+            1
+        );
+        assert.deepEqual(
+            JSON.parse(JSON.stringify(capturedNull.encodings)),
+            [{ maxFramerate: 1 }],
+            "[null] encodings falls back to [{ maxFramerate: 1 }]"
+        );
+
+        let capturedMixed = null;
+        await mgr._applyVideoSenderMaxFramerate(
+            {
+                getParameters: () => ({ encodings: [null, { active: true }] }),
+                setParameters: async (p) => {
+                    capturedMixed = p;
+                },
+            },
+            1
+        );
+        assert.deepEqual(
+            JSON.parse(JSON.stringify(capturedMixed.encodings)),
+            [null, { active: true, maxFramerate: 1 }],
+            "mixed encodings updates object entry without clobbering array"
+        );
+
+        let lengthReads = 0;
+        let encodingsWritten = false;
+        let setParamsCalls = 0;
+        let aborted = false;
+        const proxyEncodings = new Proxy([], {
+            get(target, prop, recv) {
+                if (prop === "length") {
+                    lengthReads++;
+                    aborted = true;
+                    return 0;
+                }
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        const paramsObj = {};
+        Object.defineProperty(paramsObj, "encodings", {
+            get: () => proxyEncodings,
+            set: () => {
+                encodingsWritten = true;
+            },
+        });
+        await mgr._applyVideoSenderMaxFramerate(
+            {
+                getParameters: () => paramsObj,
+                setParameters: async () => {
+                    setParamsCalls++;
+                },
+            },
+            1,
+            () => aborted
+        );
+        assert.equal(lengthReads, 1, "Proxy encodings.length getter ran");
+        assert.equal(encodingsWritten, false, "params.encodings not written after aborting length getter");
+        assert.equal(setParamsCalls, 0, "setParameters not called after aborting length getter");
+    }
+});
+
+test("MicLevelMeter.start() records closedMicLevelContexts on early-abort closes", () => {
+    // 1. startCount replaced inside resume() without stop() closing ctx1; re-entrant stop() from close() must not double-close.
+    {
+        let ctxId = 0;
+        let closeCalls = 0;
+        let meter;
+        const ctx = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame() {},
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "suspended";
+                    this.id = ++ctxId;
+                }
+                resume() {
+                    if (this.id === 1) {
+                        const origStop = meter.stop;
+                        meter.stop = () => {};
+                        meter.start({ getAudioTracks: () => [fakeTrack()] });
+                        meter.stop = origStop;
+                    }
+                    return Promise.resolve();
+                }
+                close() {
+                    if (this.id === 1) {
+                        closeCalls++;
+                        if (closeCalls === 1) {
+                            const saved = meter.context;
+                            meter.context = this;
+                            meter.stop();
+                            meter.context = saved;
+                        }
+                    }
+                    return Promise.resolve();
+                }
+                createAnalyser() {
+                    return { fftSize: 512, getFloatTimeDomainData() {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+            },
+        });
+        meter = new ctx.MicLevelMeter();
+        meter.start({ getAudioTracks: () => [fakeTrack()] });
+        assert.equal(closeCalls, 1, "startCount-mismatch early-abort closed ctx1 only once");
+    }
+
+    // 2. this.context swapped inside resume() without bumping startCount; re-entrant stop() from close() must not double-close.
+    {
+        let closeCalls = 0;
+        let meter;
+        const replacementCtx = { state: "running", close: () => Promise.resolve() };
+        const ctx = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame() {},
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "suspended";
+                }
+                resume() {
+                    meter.context = replacementCtx;
+                    return Promise.resolve();
+                }
+                close() {
+                    closeCalls++;
+                    if (closeCalls === 1) {
+                        const saved = meter.context;
+                        meter.context = this;
+                        meter.stop();
+                        meter.context = saved;
+                    }
+                    return Promise.resolve();
+                }
+                createAnalyser() {
+                    return { fftSize: 512, getFloatTimeDomainData() {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+            },
+        });
+        meter = new ctx.MicLevelMeter();
+        meter.start({ getAudioTracks: () => [fakeTrack()] });
+        assert.equal(closeCalls, 1, "context-swap early-abort closed ctx1 only once");
+    }
+});
+
+test("LiveAudioOutputManager.playAudioChunk() guards chained.catch supersession and runFrameSourceAttach() preserves newly armed intervals", async () => {
+    const flush = () => new Promise((r) => setImmediate(r));
+    // 1. chained.catch getter calling mgr.close() must not invoke catchFn and must suppress native Promise rejections.
+    {
+        let thenCalled = 0;
+        let catchGetterCalled = 0;
+        let catchCalled = 0;
+        const unhandled = [];
+        const onUnhandled = (reason) => unhandled.push(reason);
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                atob,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr.audioContext = { state: "running", close: () => Promise.resolve() };
+            const chained = ctx.Promise.reject(new Error("chained rejected during catch getter"));
+            Object.defineProperty(chained, "catch", {
+                get() {
+                    catchGetterCalled++;
+                    mgr.close();
+                    return function () {
+                        catchCalled++;
+                    };
+                },
+            });
+            mgr.ready = {
+                then() {
+                    thenCalled++;
+                    return chained;
+                },
+            };
+            mgr.playAudioChunk(Buffer.alloc(4).toString("base64"));
+            await flush();
+            await flush();
+            assert.equal(thenCalled, 1, "ready.then ran");
+            assert.equal(catchGetterCalled, 1, "chained.catch getter ran");
+            assert.equal(catchCalled, 0, "catchFn was not invoked after getter closed manager");
+            assert.equal(unhandled.length, 0, "rejected native chained Promise was suppressed after getter close");
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+        }
+    }
+
+    // 2. ready.then closing mgr and returning a rejected native Promise suppresses unhandled rejection without reading chained.catch.
+    {
+        let thenCalled = 0;
+        let catchGetterCalled = 0;
+        const unhandled = [];
+        const onUnhandled = (reason) => unhandled.push(reason);
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                atob,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr.audioContext = { state: "running", close: () => Promise.resolve() };
+            mgr.ready = {
+                then() {
+                    thenCalled++;
+                    mgr.close();
+                    const p = ctx.Promise.reject(new Error("chained rejected after close"));
+                    Object.defineProperty(p, "catch", {
+                        get() {
+                            catchGetterCalled++;
+                            return () => {};
+                        },
+                    });
+                    return p;
+                },
+            };
+            mgr.playAudioChunk(Buffer.alloc(4).toString("base64"));
+            await flush();
+            await flush();
+            assert.equal(thenCalled, 1, "ready.then ran");
+            assert.equal(catchGetterCalled, 0, "chained.catch getter was not read after close");
+            assert.equal(unhandled.length, 0, "rejected native chained Promise was suppressed");
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+        }
+    }
+
+    // 3. runFrameSourceAttach() fallback preserves a newly armed interval when source.interval getter calls startSendingFrames().
+    {
+        const cleared = [];
+        let intervalCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval() {
+                intervalCalls++;
+                return 999;
+            },
+            clearInterval: (id) => cleared.push(id),
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeTrack()], getVideoTracks: () => [fakeTrack()] }),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cam = new ctx.LiveVideoManager(null, null);
+        cam._attach = function (s) {
+            this.stream = s;
+            throw new Error("attach override boom");
+        };
+        cam._detach = function () {
+            throw new Error("detach override boom");
+        };
+        const baseProto = Object.getPrototypeOf(Object.getPrototypeOf(cam));
+        const origProtoDetach = baseProto._detach;
+        baseProto._detach = () => {
+            throw new Error("proto detach boom");
+        };
+        let realInterval = null;
+        let armedInsideGetter = false;
+        Object.defineProperty(cam, "interval", {
+            configurable: true,
+            get() {
+                if (!armedInsideGetter) {
+                    armedInsideGetter = true;
+                    cam.startSendingFrames();
+                }
+                return realInterval;
+            },
+            set(v) {
+                realInterval = v;
+            },
+        });
+        try {
+            await assert.rejects(() => cam.startWebcam(), /attach override boom/);
+        } finally {
+            baseProto._detach = origProtoDetach;
+        }
+        assert.equal(intervalCalls, 1, "startSendingFrames armed interval 999");
+        assert.equal(realInterval, 999, "newly armed interval was preserved on source.interval");
+        assert.deepEqual(cleared, [], "stale fallback did not clear newly armed interval 999");
+    }
+});
