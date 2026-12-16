@@ -10042,7 +10042,7 @@ class G3RtcWebRtcManager {
                             return;
                         }
                         const replaceTrack = this._replaceTrack;
-                        if (isStopped() || isSupersededByNewerStart()) {
+                        if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
                             releaseIfStillOwned();
                             stopStreamOnce();
                             return;
@@ -10057,7 +10057,7 @@ class G3RtcWebRtcManager {
                             this,
                             audioSender,
                             audioTrack,
-                            () => isStopped() || isSupersededByNewerStart()
+                            () => isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()
                         );
                     }
                 } catch (error) {
@@ -10201,12 +10201,8 @@ class G3RtcWebRtcManager {
                 suppressPromiseRejection(pending);
                 return;
             }
-            try {
-                await Promise.race([pending, dropped]);
-            } catch (error) {
-                suppressNativePromiseRejection(pending);
-                throw error;
-            }
+            suppressNativePromiseRejection(pending);
+            await Promise.race([pending, dropped]);
         } finally {
             if (registeredSendersDropped) {
                 try {
@@ -10335,11 +10331,8 @@ class G3RtcWebRtcManager {
                 suppressPromiseRejection(pending);
                 return;
             }
-            try {
-                await Promise.race([pending, dropped]);
-            } catch {
-                suppressNativePromiseRejection(pending);
-            }
+            suppressNativePromiseRejection(pending);
+            await Promise.race([pending, dropped]);
         } catch {
             // Best effort; never break video streaming if a browser rejects maxFramerate.
         } finally {
@@ -10459,6 +10452,17 @@ class G3RtcWebRtcManager {
             }
             return isDetached() || isSupersededByNewerAttach();
         };
+        const isDataVideoGenerationChanged = () => {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "videoGeneration");
+                if (desc && "value" in desc) {
+                    return desc.value !== generation;
+                }
+            } catch {
+                // Ignore descriptor lookup errors; explicit generation reads still guard below.
+            }
+            return false;
+        };
         if (isDetached() || isSupersededByNewerAttach()) {
             return;
         }
@@ -10572,7 +10576,7 @@ class G3RtcWebRtcManager {
                     return;
                 }
                 const replaceTrack = this._replaceTrack;
-                if (isDetached() || isSupersededByNewerAttach()) {
+                if (isDetached() || isSupersededByNewerAttach() || isDataVideoGenerationChanged()) {
                     releaseIfStillOwned();
                     return;
                 }
@@ -10586,7 +10590,7 @@ class G3RtcWebRtcManager {
                     this,
                     videoSender,
                     track,
-                    () => isDetached() || isSupersededByNewerAttach()
+                    () => isDetached() || isSupersededByNewerAttach() || isDataVideoGenerationChanged()
                 );
             }
         } catch (error) {

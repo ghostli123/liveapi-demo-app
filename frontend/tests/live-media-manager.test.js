@@ -62678,3 +62678,272 @@ test("G3RtcWebRtcManager.startMicrophone() guards direct micGeneration bumps acr
         }
     }
 });
+
+test("G3RtcWebRtcManager startMicrophone/attachVideoStream guard _replaceTrack generation bumps and _replaceTrack/_applyVideoSenderMaxFramerate suppress non-function .then Promise rejections", async () => {
+    // 1. startMicrophone(): direct micGeneration bump inside _replaceTrack getter,
+    //    onSendersDropped.add, or audioSender.replaceTrack getter never sends stale track.
+    for (const mode of ["replaceTrack-getter", "onSendersDropped-add", "sender-replaceTrack-getter", "owned"]) {
+        let stoppedTracks = 0;
+        const track = {
+            readyState: "live",
+            addEventListener() {},
+            removeEventListener() {},
+            stop() {
+                stoppedTracks++;
+                this.readyState = "ended";
+            },
+        };
+        const stream = {
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        const sentTracks = [];
+        const sender = {
+            replaceTrack: async (nextTrack) => {
+                sentTracks.push(nextTrack);
+            },
+        };
+        rtc.audioSender = sender;
+        let triggered = false;
+        let replaceMethodCalls = 0;
+        if (mode === "replaceTrack-getter") {
+            const origReplace = G3RtcWebRtcManager.prototype._replaceTrack;
+            Object.defineProperty(rtc, "_replaceTrack", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.micGeneration++;
+                    }
+                    return function (...args) {
+                        replaceMethodCalls++;
+                        return origReplace.apply(this, args);
+                    };
+                },
+            });
+        } else if (mode === "onSendersDropped-add") {
+            const origAdd = rtc.onSendersDropped.add.bind(rtc.onSendersDropped);
+            rtc.onSendersDropped.add = (fn) => {
+                if (!triggered) {
+                    triggered = true;
+                    rtc.micGeneration++;
+                }
+                return origAdd(fn);
+            };
+        } else if (mode === "sender-replaceTrack-getter") {
+            const origSenderReplace = sender.replaceTrack;
+            let reads = 0;
+            Object.defineProperty(sender, "replaceTrack", {
+                configurable: true,
+                get() {
+                    reads++;
+                    // Read 1 is entry stopMicrophone() clearing null; read 2 is _replaceTrack() sending audioTrack.
+                    if (reads === 2 && !triggered) {
+                        triggered = true;
+                        rtc.micGeneration++;
+                    }
+                    return origSenderReplace;
+                },
+            });
+        }
+
+        await assert.doesNotReject(() => rtc.startMicrophone(), `startMicrophone/${mode}`);
+
+        if (mode === "owned") {
+            assert.deepEqual(sentTracks, [null, track], "startMicrophone/owned: sent audioTrack");
+            assert.equal(rtc.micStream, stream, "startMicrophone/owned: retained micStream");
+            assert.equal(stoppedTracks, 0, "startMicrophone/owned: kept track live");
+        } else {
+            assert.equal(triggered, true, `startMicrophone/${mode}: bump triggered`);
+            assert.equal(replaceMethodCalls, 0, `startMicrophone/${mode}: skipped invoking _replaceTrack`);
+            assert.equal(sentTracks.includes(track), false, `startMicrophone/${mode}: never sent stale track`);
+            assert.equal(rtc.micStream, null, `startMicrophone/${mode}: cleared micStream`);
+            assert.equal(stoppedTracks, 1, `startMicrophone/${mode}: stopped stale track once`);
+        }
+    }
+
+    // 2. attachVideoStream(): direct videoGeneration bump inside _replaceTrack getter,
+    //    onSendersDropped.add, or videoSender.replaceTrack getter never sends stale track.
+    for (const mode of ["replaceTrack-getter", "onSendersDropped-add", "sender-replaceTrack-getter", "owned"]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const track = { readyState: "live", stop() {} };
+        const rtc = new G3RtcWebRtcManager();
+        const sentTracks = [];
+        const sender = {
+            replaceTrack: async (nextTrack) => {
+                sentTracks.push(nextTrack);
+            },
+        };
+        rtc.videoSender = sender;
+        let triggered = false;
+        let replaceMethodCalls = 0;
+        if (mode === "replaceTrack-getter") {
+            const origReplace = G3RtcWebRtcManager.prototype._replaceTrack;
+            Object.defineProperty(rtc, "_replaceTrack", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.videoGeneration++;
+                    }
+                    return function (...args) {
+                        replaceMethodCalls++;
+                        return origReplace.apply(this, args);
+                    };
+                },
+            });
+        } else if (mode === "onSendersDropped-add") {
+            const origAdd = rtc.onSendersDropped.add.bind(rtc.onSendersDropped);
+            rtc.onSendersDropped.add = (fn) => {
+                if (!triggered) {
+                    triggered = true;
+                    rtc.videoGeneration++;
+                }
+                return origAdd(fn);
+            };
+        } else if (mode === "sender-replaceTrack-getter") {
+            const origSenderReplace = sender.replaceTrack;
+            Object.defineProperty(sender, "replaceTrack", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.videoGeneration++;
+                    }
+                    return origSenderReplace;
+                },
+            });
+        }
+
+        await assert.doesNotReject(
+            () => rtc.attachVideoStream({ getVideoTracks: () => [track] }),
+            `attachVideoStream/${mode}`
+        );
+
+        if (mode === "owned") {
+            assert.deepEqual(sentTracks, [track], "attachVideoStream/owned: sent videoTrack");
+            assert.equal(rtc.videoTrack, track, "attachVideoStream/owned: retained videoTrack");
+        } else {
+            assert.equal(triggered, true, `attachVideoStream/${mode}: bump triggered`);
+            assert.equal(replaceMethodCalls, 0, `attachVideoStream/${mode}: skipped invoking _replaceTrack`);
+            assert.equal(sentTracks.includes(track), false, `attachVideoStream/${mode}: never sent stale track`);
+            assert.equal(rtc.videoTrack, null, `attachVideoStream/${mode}: cleared videoTrack`);
+        }
+    }
+
+    // 3. _replaceTrack() & _applyVideoSenderMaxFramerate(): rejected native Promises whose
+    //    .then is shadowed with null or a hanging function never emit unhandledRejection,
+    //    while normal rejections still propagate out of _replaceTrack() and are caught in
+    //    _applyVideoSenderMaxFramerate().
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        const mkShadowedReject = (msg, thenVal) => {
+            const p = Promise.reject(new Error(msg));
+            Object.defineProperty(p, "then", { value: thenVal, configurable: true });
+            return p;
+        };
+
+        let replaceNullCalls = 0;
+        await assert.doesNotReject(() =>
+            rtc._replaceTrack(
+                {
+                    replaceTrack() {
+                        replaceNullCalls++;
+                        return mkShadowedReject("replace null-then boom", null);
+                    },
+                },
+                null
+            )
+        );
+        assert.equal(replaceNullCalls, 1, "_replaceTrack: invoked null-then replaceTrack");
+
+        let setParamsNullCalls = 0;
+        await assert.doesNotReject(() =>
+            rtc._applyVideoSenderMaxFramerate(
+                {
+                    getParameters: () => ({ encodings: [{}] }),
+                    setParameters() {
+                        setParamsNullCalls++;
+                        return mkShadowedReject("setParams null-then boom", null);
+                    },
+                },
+                1
+            )
+        );
+        assert.equal(setParamsNullCalls, 1, "_applyVideoSenderMaxFramerate: invoked null-then setParameters");
+
+        // Hanging custom .then on a rejected native Promise: close() resolves dropped,
+        // and native rejection is suppressed immediately without waiting for close().
+        const rtcHang = new G3RtcWebRtcManager();
+        let hangReplaceCalls = 0;
+        const hangReplacePromise = rtcHang._replaceTrack(
+            {
+                replaceTrack() {
+                    hangReplaceCalls++;
+                    return mkShadowedReject("replace hang-then boom", () => {});
+                },
+            },
+            null
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(hangReplaceCalls, 1, "_replaceTrack: invoked hang-then replaceTrack");
+        assert.deepEqual(unhandled, [], "_replaceTrack: suppressed hang-then native rejection before close()");
+        rtcHang.close();
+        await assert.doesNotReject(() => hangReplacePromise);
+
+        // Control: normal rejected native Promise still rejects _replaceTrack() and is
+        // swallowed by _applyVideoSenderMaxFramerate().
+        let normalReplaceCalls = 0;
+        await assert.rejects(
+            () =>
+                rtc._replaceTrack(
+                    {
+                        replaceTrack() {
+                            normalReplaceCalls++;
+                            return Promise.reject(new Error("normal replace boom"));
+                        },
+                    },
+                    null
+                ),
+            /normal replace boom/
+        );
+        assert.equal(normalReplaceCalls, 1, "_replaceTrack: invoked normal rejecting replaceTrack");
+
+        let normalSetParamsCalls = 0;
+        await assert.doesNotReject(() =>
+            rtc._applyVideoSenderMaxFramerate(
+                {
+                    getParameters: () => ({ encodings: [{}] }),
+                    setParameters() {
+                        normalSetParamsCalls++;
+                        return Promise.reject(new Error("normal setParams boom"));
+                    },
+                },
+                1
+            )
+        );
+        assert.equal(normalSetParamsCalls, 1, "_applyVideoSenderMaxFramerate: invoked normal rejecting setParameters");
+
+        await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(unhandled, [], "no unhandledRejection emitted across all cases");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

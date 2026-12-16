@@ -5237,37 +5237,69 @@ class GeminiLiveAPI {
                 }
             }
             if (message.type === "SETUP COMPLETE" && message.answerSdp) {
+                let isWebRtcManagerStillOwned = isCurrent;
                 const ok = runWithErrorHandler(
                     () => {
                         if (this.transportMode !== "webrtc" || !isCurrent()) return undefined;
+                        /** @type {PropertyDescriptor | null} */
+                        let webRtcManagerDescBefore = null;
+                        try {
+                            webRtcManagerDescBefore =
+                                Object.getOwnPropertyDescriptor(this, "webRtcManager") || null;
+                        } catch {
+                            webRtcManagerDescBefore = null;
+                        }
                         const webRtcManager = this.webRtcManager;
                         if (!webRtcManager || !isCurrent()) return undefined;
+                        isWebRtcManagerStillOwned = () => {
+                            if (!isCurrent()) return false;
+                            try {
+                                const desc = Object.getOwnPropertyDescriptor(this, "webRtcManager");
+                                if (desc && "value" in desc) {
+                                    return desc.value === webRtcManager && isCurrent();
+                                }
+                                if (
+                                    desc &&
+                                    webRtcManagerDescBefore &&
+                                    typeof desc.get === "function" &&
+                                    desc.get === webRtcManagerDescBefore.get
+                                ) {
+                                    return isCurrent();
+                                }
+                            } catch {
+                                return false;
+                            }
+                            return (
+                                readErrorProp(this, "webRtcManager") === webRtcManager &&
+                                isCurrent()
+                            );
+                        };
                         const completeSession = webRtcManager.completeSession;
-                        if (!isCurrent()) return undefined;
+                        if (!isWebRtcManagerStillOwned()) return undefined;
                         if (typeof completeSession !== "function") {
                             throw new TypeError("completeSession is not a function");
                         }
                         console.log(
                             "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
                         );
-                        if (!isCurrent()) return undefined;
+                        if (!isWebRtcManagerStillOwned()) return undefined;
                         return completeSession.call(webRtcManager, message.answerSdp);
                     },
                     (err) => {
-                        if (!isCurrent()) return;
+                        if (!isWebRtcManagerStillOwned()) return;
                         console.error(
                             "[WebRTC] Failed to complete session with answerSdp:",
                             err
                         );
-                        if (!isCurrent()) return;
+                        if (!isWebRtcManagerStillOwned()) return;
                         runGeminiErrorTeardownAndReport(
                             this,
                             () => `WebRTC answer negotiation failed: ${formatErrorReason(err)}`
                         );
                     },
-                    isCurrent
+                    () => isWebRtcManagerStillOwned()
                 );
-                if (!ok || !isCurrent()) return;
+                if (!ok || !isWebRtcManagerStillOwned()) return;
             }
             runWithErrorHandler(
                 () => {

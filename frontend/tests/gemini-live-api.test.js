@@ -34193,3 +34193,159 @@ test("sendInitialSetupMessages() guards throwing webSocket getters and direct sw
         }
     }
 });
+
+test("onReceiveMessage() SETUP COMPLETE answerSdp guards direct webRtcManager swaps and redefinitions", async () => {
+    const modes = [
+        "completeSession-getter-swap",
+        "completeSession-getter-swap-null-fn",
+        "completeSession-getter-swap-throw",
+        "console-log-swap",
+        "console-log-setter-only",
+        "console-log-throwing-getter",
+        "console-log-delete",
+        "async-reject-after-swap",
+        "owned-success",
+        "owned-async-reject",
+    ];
+
+    for (const mode of modes) {
+        let api;
+        let staleCompleteCalls = 0;
+        let replacementCompleteCalls = 0;
+        let responses = 0;
+        let started = 0;
+        const errors = [];
+        const consoleErrors = [];
+        const consoleLogs = [];
+        let rejectComplete = null;
+
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: {
+                log(msg) {
+                    consoleLogs.push(String(msg));
+                    if (!String(msg).includes("Received answerSdp")) return;
+                    if (mode === "console-log-swap") {
+                        api.webRtcManager = replacementMgr;
+                    } else if (mode === "console-log-setter-only") {
+                        Object.defineProperty(api, "webRtcManager", {
+                            configurable: true,
+                            set() {},
+                        });
+                    } else if (mode === "console-log-throwing-getter") {
+                        Object.defineProperty(api, "webRtcManager", {
+                            configurable: true,
+                            get() {
+                                throw new Error("rtc getter boom");
+                            },
+                        });
+                    } else if (mode === "console-log-delete") {
+                        delete api.webRtcManager;
+                    }
+                },
+                warn() {},
+                error(...args) {
+                    consoleErrors.push(args);
+                },
+            },
+        });
+
+        const replacementMgr = {
+            completeSession() {
+                replacementCompleteCalls++;
+            },
+            close() {},
+        };
+        api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const ws = { readyState: 1, send() {}, close() {} };
+        api.webSocket = ws;
+        api.onReceiveResponse = () => {
+            responses++;
+        };
+        api.onConnectionStarted = () => {
+            started++;
+        };
+        api.onErrorMessage = (msg) => {
+            errors.push(msg);
+        };
+
+        const staleMgr = {
+            close() {},
+        };
+        if (mode.startsWith("completeSession-getter-")) {
+            Object.defineProperty(staleMgr, "completeSession", {
+                configurable: true,
+                get() {
+                    api.webRtcManager = replacementMgr;
+                    if (mode === "completeSession-getter-swap-null-fn") return null;
+                    if (mode === "completeSession-getter-swap-throw") {
+                        throw new Error("stale getter boom");
+                    }
+                    return () => {
+                        staleCompleteCalls++;
+                    };
+                },
+            });
+        } else if (mode === "async-reject-after-swap" || mode === "owned-async-reject") {
+            staleMgr.completeSession = () => {
+                staleCompleteCalls++;
+                return new Promise((_, reject) => {
+                    rejectComplete = reject;
+                });
+            };
+        } else {
+            staleMgr.completeSession = () => {
+                staleCompleteCalls++;
+            };
+        }
+        api.webRtcManager = staleMgr;
+
+        const frame = {
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+            }),
+        };
+        assert.doesNotThrow(() => api.onReceiveMessage(frame, ws), `${mode}: onReceiveMessage does not throw`);
+
+        if (mode === "async-reject-after-swap") {
+            assert.equal(staleCompleteCalls, 1, "async-reject-after-swap: completeSession started");
+            api.webRtcManager = replacementMgr;
+            rejectComplete(new Error("stale sdp failure"));
+            await new Promise((r) => setTimeout(r, 10));
+            assert.deepEqual(errors, [], "async-reject-after-swap: suppressed stale error report");
+            assert.deepEqual(consoleErrors, [], "async-reject-after-swap: suppressed stale console.error");
+            assert.equal(api.webSocket, ws, "async-reject-after-swap: preserved active webSocket");
+            assert.equal(api.webRtcManager, replacementMgr, "async-reject-after-swap: preserved replacement manager");
+        } else if (mode === "owned-async-reject") {
+            assert.equal(staleCompleteCalls, 1, "owned-async-reject: completeSession started");
+            rejectComplete(new Error("owned sdp failure"));
+            await new Promise((r) => setTimeout(r, 10));
+            assert.equal(errors.length, 1, "owned-async-reject: reported owned error");
+            assert.match(errors[0], /WebRTC answer negotiation failed: owned sdp failure/);
+            assert.equal(consoleErrors.length, 1, "owned-async-reject: logged owned console.error");
+        } else if (mode === "owned-success") {
+            assert.equal(staleCompleteCalls, 1, "owned-success: invoked completeSession once");
+            assert.equal(responses, 1, "owned-success: invoked onReceiveResponse");
+            assert.equal(started, 1, "owned-success: invoked onConnectionStarted");
+            assert.deepEqual(errors, [], "owned-success: no errors");
+        } else {
+            assert.equal(staleCompleteCalls, 0, `${mode}: never invoked stale completeSession`);
+            assert.equal(replacementCompleteCalls, 0, `${mode}: never invoked replacement completeSession`);
+            assert.equal(responses, 0, `${mode}: skipped onReceiveResponse`);
+            assert.equal(started, 0, `${mode}: skipped onConnectionStarted`);
+            assert.deepEqual(errors, [], `${mode}: suppressed stale error report`);
+            assert.deepEqual(consoleErrors, [], `${mode}: suppressed stale console.error`);
+            assert.equal(api.webSocket, ws, `${mode}: preserved active webSocket`);
+            if (mode.startsWith("completeSession-getter-") || mode === "console-log-swap") {
+                assert.equal(api.webRtcManager, replacementMgr, `${mode}: preserved replacement manager`);
+            }
+            if (mode.startsWith("completeSession-getter-")) {
+                assert.equal(
+                    consoleLogs.some((line) => line.includes("Received answerSdp")),
+                    false,
+                    `${mode}: skipped stale answerSdp console.log`
+                );
+            }
+        }
+    }
+});
