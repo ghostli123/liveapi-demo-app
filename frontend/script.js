@@ -4408,7 +4408,8 @@ async function handleSessionResumptionReconnect() {
         return;
     }
     try {
-        await resumeFn.call(api, resumptionHandle);
+        const resumePromise = /** @type {unknown} */ (resumeFn.call(api, resumptionHandle));
+        await awaitOwnedValue(resumePromise, isSessionUnended);
     } catch (error) {
         // resume() normally reports the error and ends the session via
         // onErrorMessage(); if it rejected without ending the session (e.g.
@@ -5776,7 +5777,8 @@ async function startAudioInput() {
             if (typeof startMicrophone !== "function") {
                 throw new Error("Microphone input is not available");
             }
-            await startMicrophone.call(webRtcManager, deviceId);
+            const startMicPromise = /** @type {unknown} */ (startMicrophone.call(webRtcManager, deviceId));
+            await awaitOwnedValue(startMicPromise, () => !isStale());
         } else {
             const currentAudioInput = AppState.liveAudioInputManager;
             if (isStale()) return false;
@@ -5810,7 +5812,10 @@ async function startAudioInput() {
             if (isStale()) return false;
             const audioInterval = AppUI.getValue("audioInterval");
             if (isStale()) return false;
-            await updateAudioInterval.call(currentAudioInput, audioInterval);
+            const updateIntervalPromise = /** @type {unknown} */ (
+                updateAudioInterval.call(currentAudioInput, audioInterval)
+            );
+            await awaitOwnedValue(updateIntervalPromise, () => !isStale());
         }
         if (isStale()) return false;
         if (!isMicOn()) {
@@ -8391,7 +8396,11 @@ function connectBtnClick() {
         const modalOpenAtStart = modalOpenAttemptCount;
         const dialogGenAtStart = showModalGeneration;
         const isCurrentFailure = () => isCurrentConnect() && resumeAttempt === resumeAtStart;
-        console.error("Failed to start session:", error);
+        try {
+            console.error("Failed to start session:", error);
+        } catch {
+            // Best effort; ignore throwing console.error.
+        }
         if (!isCurrentFailure()) return;
         const message = `Could not start the session: ${errorReason(error)}`;
         if (!isCurrentFailure()) return;
@@ -8443,7 +8452,11 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         setAppStatus("connecting");
         if (!isCurrentConnect()) return;
-        console.log("Connecting...");
+        try {
+            console.log("Connecting...");
+        } catch {
+            // Best effort; ignore throwing console.log.
+        }
         if (!isCurrentConnect()) return;
         const api = AppState.geminiLiveApi;
         if (!isCurrentConnect()) return;
@@ -8513,7 +8526,11 @@ function connectBtnClick() {
                     transportSelect.value = "websocket";
                 } catch (error) {
                     if (!isCurrentConnect()) return;
-                    console.error("Failed to update transport mode control:", error);
+                    try {
+                        console.error("Failed to update transport mode control:", error);
+                    } catch {
+                        // Best effort; ignore throwing console.error.
+                    }
                 }
                 if (!isCurrentConnect()) return;
             }
@@ -8659,7 +8676,11 @@ function connectBtnClick() {
                 }
             } catch (error) {
                 if (isCurrentConnect()) {
-                    console.error("Failed to normalize location input:", error);
+                    try {
+                        console.error("Failed to normalize location input:", error);
+                    } catch {
+                        // Best effort; ignore throwing console.error.
+                    }
                 }
             }
             if (!isCurrentConnect()) return;
@@ -8687,38 +8708,11 @@ function connectBtnClick() {
         };
         if (!isCurrentConnect()) return;
         const connectResult = /** @type {unknown} */ (connect.call(api));
-        if (connectResult && (typeof connectResult === "object" || typeof connectResult === "function")) {
-            const suppressNativePromiseRejection = () => {
-                try {
-                    Promise.prototype.then.call(connectResult, undefined, () => {});
-                } catch {
-                    // Non-Promise thenable or hostile constructor: skip stale invocation.
-                }
-            };
-            if (!isCurrentConnect()) {
-                suppressNativePromiseRejection();
-                return;
+        attachOwnedRejectionHandler(connectResult, isCurrentConnect, (error) => {
+            if (isCurrentConnect()) {
+                reportConnectFailure(error);
             }
-            try {
-                const then = /** @type {{then?: unknown}} */ (connectResult).then;
-                if (!isCurrentConnect()) {
-                    suppressNativePromiseRejection();
-                    return;
-                }
-                if (typeof then === "function") {
-                    then.call(connectResult, undefined, (/** @type {unknown} */ error) => {
-                        if (isCurrentConnect()) {
-                            reportConnectFailure(error);
-                        }
-                    });
-                } else {
-                    suppressNativePromiseRejection();
-                }
-            } catch (error) {
-                suppressNativePromiseRejection();
-                throw error;
-            }
-        }
+        });
     } catch (error) {
         if (isCurrentConnect()) {
             reportConnectFailure(error);
@@ -9486,7 +9480,26 @@ async function handleRecordClick() {
             if (typeof getUserMedia !== "function") {
                 throw new TypeError("navigator.mediaDevices.getUserMedia is not a function");
             }
-            stream = await getUserMedia.call(mediaDevices, { audio: true });
+            const isTakeOwned = () => !isTakeSuperseded();
+            const streamPromise = /** @type {unknown} */ (getUserMedia.call(mediaDevices, { audio: true }));
+            if (isTakeSuperseded()) {
+                if (streamPromise && (typeof streamPromise === "object" || typeof streamPromise === "function")) {
+                    try {
+                        Promise.prototype.then.call(
+                            streamPromise,
+                            (lateStream) => {
+                                stopStreamTracks(lateStream, "voice recording", () => false);
+                            },
+                            () => {}
+                        );
+                    } catch {
+                        // Non-Promise thenable or hostile constructor: skip stale invocation.
+                    }
+                }
+                return;
+            }
+            const streamResult = await awaitOwnedValue(streamPromise, isTakeOwned);
+            stream = /** @type {MediaStream | null} */ (streamResult.value ?? null);
             if (isAttemptStale("recordingAttempt", attempt, attemptCount)) {
                 // The dialog was closed, or Record clicked again, meanwhile.
                 stopStreamTracks(stream, "voice recording", () => false);
@@ -9495,6 +9508,13 @@ async function handleRecordClick() {
             if (recordingAbandonCount !== abandonCountAtStart || (modalWasOpen && !isModalOpen())) {
                 stopStreamTracks(stream, "voice recording", () => false);
                 return;
+            }
+            if (cancelled) {
+                stopStreamTracks(stream, "voice recording", () => false);
+                return;
+            }
+            if (!stream || typeof stream !== "object") {
+                throw new Error("Microphone stream is not available");
             }
             // Let the browser choose the format (Safari records audio/mp4,
             // not WAV or WebM); toVoiceSample() decodes whatever it is.

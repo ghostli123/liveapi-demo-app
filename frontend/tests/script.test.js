@@ -56564,3 +56564,410 @@ test("toVoiceSample() and handleRecordClick() onstop guard hostile and supersede
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("connectBtnClick() guards throwing console loggers in connect/reportConnectFailure and suppresses chained connectResult.then() rejections", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+    };
+    const makeConnectApp = (extraGlobals = {}) =>
+        loadSession({
+            location: { protocol: "https:", host: "example.com" },
+            getAvatarVideoElement: () => null,
+            ...extraGlobals,
+        });
+    const makeProxyApi = (overrides = {}) =>
+        new Proxy(overrides, {
+            get(target, key) {
+                return key in target ? target[key] : () => {};
+            },
+        });
+    try {
+        // 1a. Async api.connect() rejection + throwing console.error in reportConnectFailure()
+        //     still runs endSession(), resets UI to disconnected, shows error modal, and emits 0 unhandledRejections.
+        {
+            let connectCalls = 0;
+            let disconnectCalls = 0;
+            let consoleErrCalls = 0;
+            const app = makeConnectApp({
+                console: {
+                    log() {},
+                    warn() {},
+                    error() {
+                        consoleErrCalls++;
+                        throw new Error("reportConnectFailure console.error boom");
+                    },
+                },
+            });
+            const dialogs = recordDialogs(app.context);
+            app.context.AppState.geminiLiveApi = makeProxyApi({
+                connect() {
+                    connectCalls++;
+                    return Promise.reject(new Error("connect failed"));
+                },
+                disconnect() {
+                    disconnectCalls++;
+                },
+            });
+            app.context.connectBtnClick();
+            await settle();
+            assert.equal(connectCalls, 1);
+            assert.ok(consoleErrCalls >= 1);
+            assert.equal(disconnectCalls, 1, "endSession() must run even when console.error throws");
+            assert.equal(app.element("connecting").hidden, true);
+            assert.equal(app.element("disconnected").hidden, false);
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /Could not start the session: connect failed/);
+            assert.deepEqual(unhandled, []);
+        }
+
+        // 1b. Throwing console.log("Connecting..."), transport-mode catch console.error, and
+        //     location-normalization catch console.error do not abort connectBtnClick().
+        {
+            let connectCalls = 0;
+            let logCalls = 0;
+            const errMessages = [];
+            const app = makeConnectApp({
+                console: {
+                    log() {
+                        logCalls++;
+                        throw new Error("connect console.log boom");
+                    },
+                    warn() {},
+                    error(msg) {
+                        errMessages.push(String(msg));
+                        throw new Error("connect console.error boom");
+                    },
+                },
+            });
+            const dialogs = recordDialogs(app.context);
+            app.element("envApiHost").value = "prod";
+            const transportEl = app.element("transportMode");
+            Object.defineProperty(transportEl, "value", {
+                configurable: true,
+                get() {
+                    return "webrtc";
+                },
+                set() {
+                    throw new Error("transport setter boom");
+                },
+            });
+            const locationEl = app.element("location");
+            Object.defineProperty(locationEl, "value", {
+                configurable: true,
+                get() {
+                    return "US-CENTRAL1";
+                },
+                set() {
+                    throw new Error("location setter boom");
+                },
+            });
+            app.context.AppState.geminiLiveApi = makeProxyApi({
+                connect() {
+                    connectCalls++;
+                    return undefined;
+                },
+            });
+            app.context.connectBtnClick();
+            await settle();
+            assert.equal(logCalls, 1);
+            assert.ok(
+                errMessages.some((m) => m.includes("Failed to update transport mode control:")),
+                `expected transport catch log, got ${JSON.stringify(errMessages)}`
+            );
+            assert.ok(
+                errMessages.some((m) => m.includes("Failed to normalize location input:")),
+                `expected location catch log, got ${JSON.stringify(errMessages)}`
+            );
+            assert.equal(connectCalls, 1, "connect() must still run when console loggers throw");
+            assert.equal(app.element("connecting").hidden, false);
+            assert.deepEqual(dialogs, []);
+            assert.deepEqual(unhandled, []);
+        }
+
+        // 1c. Custom connectResult.then() returning a rejected native Promise (host and VM realm)
+        //     suppresses the chained rejection cleanly.
+        for (const realm of ["host", "vm"]) {
+            let connectCalls = 0;
+            let customThenCalls = 0;
+            const app = makeConnectApp();
+            const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+            app.context.AppState.geminiLiveApi = makeProxyApi({
+                connect() {
+                    connectCalls++;
+                    return {
+                        then() {
+                            customThenCalls++;
+                            return PromiseCtor.reject(new Error(`connect chained ${realm}`));
+                        },
+                    };
+                },
+            });
+            app.context.connectBtnClick();
+            await settle();
+            assert.equal(connectCalls, 1);
+            assert.equal(customThenCalls, 1);
+            assert.deepEqual(unhandled, [], `connectResult.then chained rejection (${realm})`);
+        }
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("handleRecordClick(), startAudioInput(), and handleSessionResumptionReconnect() guard hostile and superseded Promises via awaitOwnedValue()", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+    };
+    const makeNullThenReject = (PromiseCtor, msg) => {
+        const p = PromiseCtor.reject(new Error(msg));
+        p.then = null;
+        return p;
+    };
+    const makeChainedRejectThenable = (PromiseCtor, msg, resolvedValue) => {
+        let thenCalls = 0;
+        return {
+            getThenCalls: () => thenCalls,
+            thenable: {
+                then(onFulfilled) {
+                    thenCalls++;
+                    if (typeof onFulfilled === "function") {
+                        onFulfilled(resolvedValue);
+                    }
+                    return PromiseCtor.reject(new Error(msg));
+                },
+            },
+        };
+    };
+    const makeCustomThenable = () => {
+        let thenReads = 0;
+        let thenCalls = 0;
+        const thenable = {};
+        Object.defineProperty(thenable, "then", {
+            configurable: true,
+            get() {
+                thenReads++;
+                return (onFulfilled) => {
+                    thenCalls++;
+                    if (typeof onFulfilled === "function") onFulfilled({ getTracks: () => [] });
+                };
+            },
+        });
+        return { thenable, getThenReads: () => thenReads, getThenCalls: () => thenCalls };
+    };
+    try {
+        // 1. handleRecordClick() getUserMedia():
+        //    1a. Rejected native Promise with null .then (host & VM realm) does not enter recording or leak unhandledRejection.
+        for (const realm of ["host", "vm"]) {
+            let gumCalls = 0;
+            let app;
+            app = loadApp({
+                setTimeout: () => 1,
+                clearTimeout() {},
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            gumCalls++;
+                            const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                            return makeNullThenReject(PromiseCtor, `record-gum-null-then-${realm}`);
+                        },
+                    },
+                },
+                MediaRecorder: class {
+                    constructor() {
+                        this.state = "inactive";
+                    }
+                    start() {}
+                    stop() {}
+                },
+            });
+            const dialogs = recordDialogs(app.context);
+            app.context.openModal();
+            app.element("newVoiceName").value = "HostileVoice";
+            await app.context.handleRecordClick();
+            await settle();
+            assert.equal(gumCalls, 1);
+            assert.equal(app.context.AppState.isRecording, false, `must not enter recording on null-.then (${realm})`);
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /Could not start recording: Microphone stream is not available/);
+            assert.deepEqual(unhandled, [], `record getUserMedia null-.then (${realm})`);
+        }
+
+        //    1b. Custom thenable whose .then() returns a rejected native Promise suppresses the chained rejection.
+        {
+            let gumCalls = 0;
+            const chained = makeChainedRejectThenable(Promise, "record-gum-chained", { getTracks: () => [] });
+            const app = loadApp({
+                setTimeout: () => 1,
+                clearTimeout() {},
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            gumCalls++;
+                            return chained.thenable;
+                        },
+                    },
+                },
+                MediaRecorder: class {
+                    constructor() {
+                        this.state = "inactive";
+                    }
+                    start() {}
+                    stop() {}
+                },
+            });
+            app.context.openModal();
+            app.element("newVoiceName").value = "ChainedVoice";
+            await app.context.handleRecordClick();
+            await settle();
+            assert.equal(gumCalls, 1);
+            assert.equal(chained.getThenCalls(), 1);
+            assert.deepEqual(unhandled, []);
+            app.context.abandonActiveRecording();
+        }
+
+        //    1c. Synchronous abandonment inside getUserMedia(): skips custom .then, stops late native stream tracks,
+        //        and suppresses native rejections.
+        for (const kind of ["custom-thenable", "native-resolve", "native-reject"]) {
+            let gumCalls = 0;
+            const custom = makeCustomThenable();
+            const lateTrack = { stopped: false, stop() { this.stopped = true; } };
+            let resolveLate;
+            let app;
+            app = loadApp({
+                setTimeout: () => 1,
+                clearTimeout() {},
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            gumCalls++;
+                            app.context.abandonActiveRecording();
+                            if (kind === "custom-thenable") return custom.thenable;
+                            if (kind === "native-resolve") {
+                                return new Promise((resolve) => {
+                                    resolveLate = resolve;
+                                });
+                            }
+                            return Promise.reject(new Error("abandoned gum reject"));
+                        },
+                    },
+                },
+                MediaRecorder: class {
+                    constructor() {
+                        this.state = "inactive";
+                    }
+                    start() {}
+                    stop() {}
+                },
+            });
+            const dialogs = recordDialogs(app.context);
+            app.context.openModal();
+            app.element("newVoiceName").value = "AbandonedVoice";
+            await app.context.handleRecordClick();
+            if (kind === "native-resolve") {
+                resolveLate({ getTracks: () => [lateTrack] });
+            }
+            await settle();
+            assert.equal(gumCalls, 1);
+            assert.equal(app.context.AppState.isRecording, false);
+            assert.deepEqual(dialogs, []);
+            assert.deepEqual(unhandled, [], `abandoned getUserMedia (${kind})`);
+            if (kind === "custom-thenable") {
+                assert.equal(custom.getThenReads(), 0, "abandoned getUserMedia must not read custom .then");
+                assert.equal(custom.getThenCalls(), 0);
+            } else if (kind === "native-resolve") {
+                assert.equal(lateTrack.stopped, true, "abandoned native getUserMedia stream must stop late tracks");
+            }
+        }
+
+        // 2. startAudioInput() (WebSocket updateAudioInterval & WebRTC startMicrophone):
+        //    null-.then rejected native Promises, chained rejections, and superseded custom thenables.
+        for (const transport of ["websocket", "webrtc"]) {
+            for (const mode of ["null-then-host", "null-then-vm", "chained-reject", "superseded-custom"]) {
+                let methodCalls = 0;
+                const custom = makeCustomThenable();
+                const chained = makeChainedRejectThenable(Promise, `start-audio-chained-${transport}`, undefined);
+                const app = loadApp();
+                app.element("micBtn").hidden = false;
+                app.element("micOffBtn").hidden = true;
+                const stubMethod = () => {
+                    methodCalls++;
+                    if (mode === "superseded-custom") {
+                        app.context.stopAudioInput();
+                        return custom.thenable;
+                    }
+                    if (mode === "chained-reject") {
+                        return chained.thenable;
+                    }
+                    const PromiseCtor = mode === "null-then-vm" ? app.context.globalThis.Promise : Promise;
+                    return makeNullThenReject(PromiseCtor, `start-audio-${transport}-${mode}`);
+                };
+                if (transport === "webrtc") {
+                    app.context.AppState.geminiLiveApi.transportMode = "webrtc";
+                    app.context.AppState.geminiLiveApi.webRtcManager = {
+                        pc: { connectionState: "connected" },
+                        startMicrophone: stubMethod,
+                        stopMicrophone() {},
+                    };
+                } else {
+                    app.context.AppState.geminiLiveApi.transportMode = "websocket";
+                    app.context.AppState.liveAudioInputManager.updateAudioInterval = stubMethod;
+                }
+                const started = await app.context.startAudioInput();
+                await settle();
+                assert.equal(methodCalls, 1, `startAudioInput ${transport}/${mode} ran`);
+                if (mode === "superseded-custom") {
+                    assert.equal(started, false);
+                    assert.equal(custom.getThenReads(), 0, `startAudioInput ${transport} skipped stale .then`);
+                    assert.equal(custom.getThenCalls(), 0);
+                } else if (mode === "chained-reject") {
+                    assert.equal(chained.getThenCalls(), 1);
+                }
+                assert.deepEqual(unhandled, [], `startAudioInput ${transport}/${mode} unhandled`);
+            }
+        }
+
+        // 3. handleSessionResumptionReconnect() api.resume():
+        //    null-.then rejected native Promises, chained rejections, and superseded custom thenables.
+        for (const mode of ["null-then-host", "null-then-vm", "chained-reject", "superseded-custom"]) {
+            let resumeCalls = 0;
+            const custom = makeCustomThenable();
+            const chained = makeChainedRejectThenable(Promise, "resume-chained", undefined);
+            const app = loadApp();
+            const api = app.context.AppState.geminiLiveApi;
+            api.latestResumptionHandle = "h-822";
+            api.resume = () => {
+                resumeCalls++;
+                if (mode === "superseded-custom") {
+                    app.context.endSession();
+                    return custom.thenable;
+                }
+                if (mode === "chained-reject") {
+                    return chained.thenable;
+                }
+                const PromiseCtor = mode === "null-then-vm" ? app.context.globalThis.Promise : Promise;
+                return makeNullThenReject(PromiseCtor, `resume-${mode}`);
+            };
+            await app.context.handleSessionResumptionReconnect();
+            await settle();
+            assert.equal(resumeCalls, 1, `handleSessionResumptionReconnect ${mode} ran`);
+            if (mode === "superseded-custom") {
+                assert.equal(custom.getThenReads(), 0, "superseded resume skipped stale .then");
+                assert.equal(custom.getThenCalls(), 0);
+            } else if (mode === "chained-reject") {
+                assert.equal(chained.getThenCalls(), 1);
+            }
+            assert.deepEqual(unhandled, [], `handleSessionResumptionReconnect ${mode} unhandled`);
+        }
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
