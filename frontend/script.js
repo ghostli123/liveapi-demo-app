@@ -2961,7 +2961,7 @@ async function handleAudioFileInputChange(event) {
             addBrandedVoiceGeneration === addGenBeforeReason &&
             modalOpenAttemptCount === modalOpenBeforeReason &&
             showModalGeneration === dialogGenBeforeReason;
-        console.error("Could not read voice sample:", error);
+        errorScriptQuietly("Could not read voice sample:", error);
         if (!hasCatchReasonScalars() || isCatchSuperseded() || !hasCatchReasonScalars()) return;
         const reason = errorReason(error);
         if (!hasCatchReasonScalars() || isCatchSuperseded() || !hasCatchReasonScalars()) {
@@ -8883,7 +8883,7 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
             cleaned = true;
         } catch (error) {
             if (isSameTake()) {
-                console.error("Failed to clean up voice recording:", error);
+                errorScriptQuietly("Failed to clean up voice recording:", error);
             }
         }
     }
@@ -8986,7 +8986,7 @@ function abandonActiveRecording() {
             cancel();
         } catch (error) {
             if (isSameTake()) {
-                console.error("Failed to cancel voice recording:", error);
+                errorScriptQuietly("Failed to cancel voice recording:", error);
             }
             const recorder = /** @type {MediaRecorder | null | undefined} */ (recorderReadBeforeCancel.value);
             const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeCancel.value);
@@ -9028,7 +9028,7 @@ function abandonActiveRecording() {
                     }
                 } catch (error) {
                     if (isSameTake()) {
-                        console.error("Could not stop voice recording during cancel:", error);
+                        errorScriptQuietly("Could not stop voice recording during cancel:", error);
                     }
                 } finally {
                     if (recorderObj) {
@@ -9067,7 +9067,7 @@ function setModalOpen(open) {
         style = modal.style;
     } catch (error) {
         if (modalStateChangeCount === modalGenAtStart) {
-            console.error("Failed to read modal style:", error);
+            errorScriptQuietly("Failed to read modal style:", error);
         }
         return false;
     }
@@ -9086,7 +9086,7 @@ function setModalOpen(open) {
             style.display = "flex";
         } catch (error) {
             if (isCurrentModalState()) {
-                console.error("Failed to update modal display:", error);
+                errorScriptQuietly("Failed to update modal display:", error);
             }
             return false;
         }
@@ -9095,7 +9095,7 @@ function setModalOpen(open) {
             if (style.display !== "flex") return false;
         } catch (error) {
             if (isCurrentModalState()) {
-                console.error("Failed to verify modal display:", error);
+                errorScriptQuietly("Failed to verify modal display:", error);
             }
             return false;
         }
@@ -9123,7 +9123,7 @@ function setModalOpen(open) {
             style.display = "none";
         } catch (error) {
             if (!isCurrentModalState()) return false;
-            console.error("Failed to update modal display:", error);
+            errorScriptQuietly("Failed to update modal display:", error);
         }
         if (!isCurrentModalState()) return false;
     }
@@ -9136,7 +9136,7 @@ function setModalOpen(open) {
             element.inert = open;
         } catch (error) {
             if (!isCurrentModalState()) return false;
-            console.error(`Failed to update inert state for "${id}":`, error);
+            errorScriptQuietly(`Failed to update inert state for "${id}":`, error);
         }
         if (!isCurrentModalState()) return false;
     }
@@ -9205,7 +9205,7 @@ function openModal() {
             nameInput.value = "";
         } catch (error) {
             if (!isStillCurrentOpen()) return;
-            console.error("Failed to clear voice name input:", error);
+            errorScriptQuietly("Failed to clear voice name input:", error);
         }
         if (!isStillCurrentOpen()) return;
         const modalOpen = isModalOpen();
@@ -9631,7 +9631,7 @@ async function handleRecordClick() {
                     stop.call(activeRecorder);
                 } catch (error) {
                     if (isCancelOwned()) {
-                        console.error("Could not stop voice recording during cancel:", error);
+                        errorScriptQuietly("Could not stop voice recording during cancel:", error);
                     }
                     if (!cleanedUp && cleanupTake) cleanupTake(isCancelOwned);
                     chunks.length = 0;
@@ -9839,7 +9839,7 @@ async function handleRecordClick() {
                         showModalGeneration === dialogGenBeforeReset;
                     const isErrorUiSuperseded = () =>
                         !hasErrorUiScalars() || abandoned() || !hasErrorUiScalars();
-                    console.error("Could not process the recording:", error);
+                    errorScriptQuietly("Could not process the recording:", error);
                     if (isErrorUiSuperseded()) return;
                     resetRecordButton();
                     if (isErrorUiSuperseded()) return;
@@ -10018,7 +10018,7 @@ async function handleRecordClick() {
                 );
             }
             if (superseded || isCatchUiSuperseded()) return;
-            console.error("Could not start the reference voice recording:", error);
+            errorScriptQuietly("Could not start the reference voice recording:", error);
             if (isCatchUiSuperseded()) return;
             if (recorderStarted) {
                 resetRecordButton();
@@ -10172,7 +10172,7 @@ function stopRecording() {
     const shouldReport = hasStopError || hadActiveTake;
     const error = hasStopError ? stopError : new Error("recorder is unavailable.");
     if (shouldReport) {
-        console.error("Could not stop the reference voice recording:", error);
+        errorScriptQuietly("Could not stop the reference voice recording:", error);
         if (isRecorderReplacedOrSuperseded(isSameTake)) {
             if (recorder && hasStopError) {
                 cleanupActiveRecording(recorder, cleanup, {

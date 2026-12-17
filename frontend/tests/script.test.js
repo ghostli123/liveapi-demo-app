@@ -57698,3 +57698,393 @@ test("handleReceiveResponse(), addBrandedVoice(), startConnectionTimer(), and qu
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("script.js guards throwing console.error in recording teardown, cancel, onstop, start, and stopRecording", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingConsole = (logged) => ({
+        log() {},
+        warn() {},
+        error(...args) {
+            logged.push(String(args[0]));
+            throw new Error("console.error boom");
+        },
+    });
+
+    try {
+        // 1. cleanupActiveRecording(): throwing cleanup() + throwing console.error still stops stream tracks and clears state.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            let tracksStopped = 0;
+            const rec = { stream: { getTracks: () => [{ stop: () => tracksStopped++ }] } };
+            context.AppState.mediaRecorder = rec;
+            context.AppState.cancelRecording = () => {};
+            assert.doesNotThrow(() =>
+                context.cleanupActiveRecording(rec, () => {
+                    throw new Error("cleanup boom");
+                })
+            );
+            assert.equal(tracksStopped, 1, "cleanupActiveRecording still stops recording stream tracks");
+            assert.equal(context.AppState.mediaRecorder, null);
+            assert.equal(context.AppState.cancelRecording, null);
+            assert.ok(logged.some((m) => m.includes("Failed to clean up voice recording:")));
+        }
+
+        // 2a. abandonActiveRecording() with throwing cancel() + throwing console.error still cleans up and stops tracks.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            let tracksStopped = 0;
+            const rec = { stream: { getTracks: () => [{ stop: () => tracksStopped++ }] } };
+            context.AppState.mediaRecorder = rec;
+            context.AppState.cancelRecording = () => {
+                throw new Error("cancel boom");
+            };
+            assert.doesNotThrow(() => context.abandonActiveRecording());
+            assert.equal(tracksStopped, 1, "abandonActiveRecording cancel catch still stops recording stream tracks");
+            assert.equal(context.AppState.mediaRecorder, null);
+            assert.equal(context.AppState.cancelRecording, null);
+            assert.ok(logged.some((m) => m.includes("Failed to cancel voice recording:")));
+        }
+
+        // 2b. abandonActiveRecording() without cancel and with throwing recorder.stop() + throwing console.error still cleans up.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            let tracksStopped = 0;
+            const rec = {
+                stream: { getTracks: () => [{ stop: () => tracksStopped++ }] },
+                stop() {
+                    throw new Error("stop boom");
+                },
+            };
+            context.AppState.mediaRecorder = rec;
+            context.AppState.cancelRecording = null;
+            assert.doesNotThrow(() => context.abandonActiveRecording());
+            assert.equal(tracksStopped, 1, "abandonActiveRecording stop catch still stops recording stream tracks");
+            assert.equal(context.AppState.mediaRecorder, null);
+            assert.ok(logged.some((m) => m.includes("Could not stop voice recording during cancel:")));
+        }
+
+        // 3a. handleRecordClick() cancelTake: throwing recorder.stop() + throwing console.error still cleans up take.
+        {
+            const logged = [];
+            let trackStopped = 0;
+            let stopCalls = 0;
+            class ThrowStopRecorder {
+                constructor(stream) {
+                    this.stream = stream;
+                    this.mimeType = "audio/webm";
+                }
+                start() {}
+                stop() {
+                    stopCalls++;
+                    throw new Error("rec stop boom");
+                }
+            }
+            const { context, element } = loadApp({
+                console: makeThrowingConsole(logged),
+                setTimeout: () => 1,
+                clearTimeout() {},
+                MediaRecorder: ThrowStopRecorder,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({
+                            getTracks: () => [
+                                {
+                                    stop: () => trackStopped++,
+                                    addEventListener() {},
+                                    removeEventListener() {},
+                                },
+                            ],
+                        }),
+                    },
+                },
+            });
+            element("brandedVoiceModal").style.display = "flex";
+            element("newVoiceName").value = "Voice Take";
+            await context.handleRecordClick();
+            assert.equal(typeof context.AppState.cancelRecording, "function");
+            assert.doesNotThrow(() => context.AppState.cancelRecording());
+            assert.equal(stopCalls, 1);
+            assert.equal(trackStopped, 1, "handleRecordClick cancelTake still stops mic tracks");
+            assert.equal(context.AppState.mediaRecorder, null);
+            assert.equal(context.AppState.cancelRecording, null);
+            assert.equal(context.AppState.cleanupRecording, null);
+            assert.ok(logged.some((m) => m.includes("Could not stop voice recording during cancel:")));
+        }
+
+        // 3b. handleRecordClick() recorder.onstop catch: failing blob read + throwing console.error resets UI and shows modal.
+        {
+            const logged = [];
+            let recRef = null;
+            let dialogShown = 0;
+            class OnStopRecorder {
+                constructor(stream) {
+                    this.stream = stream;
+                    this.mimeType = "audio/webm";
+                    recRef = this;
+                }
+                start() {}
+                stop() {
+                    this.onstop();
+                }
+            }
+            class RejectingBlob {
+                arrayBuffer() {
+                    return Promise.reject(new Error("blob read boom"));
+                }
+            }
+            const { context, element } = loadApp({
+                console: makeThrowingConsole(logged),
+                setTimeout: () => 1,
+                clearTimeout() {},
+                Blob: RejectingBlob,
+                MediaRecorder: OnStopRecorder,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({
+                            getTracks: () => [{ stop() {}, addEventListener() {}, removeEventListener() {} }],
+                        }),
+                    },
+                },
+            });
+            element("dialog").show = () => {
+                dialogShown++;
+            };
+            element("brandedVoiceModal").style.display = "flex";
+            element("newVoiceName").value = "Voice Take";
+            await context.handleRecordClick();
+            recRef.stop();
+            await settle();
+            await settle();
+            assert.equal(dialogShown, 1, "onstop catch still shows error modal");
+            assert.equal(element("recordButton").disabled, false, "onstop catch still resets record button");
+            assert.ok(logged.some((m) => m.includes("Could not process the recording:")));
+        }
+
+        // 3c. handleRecordClick() main catch: failing getUserMedia + throwing console.error still shows error modal.
+        {
+            const logged = [];
+            let dialogShown = 0;
+            const { context, element } = loadApp({
+                console: makeThrowingConsole(logged),
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            throw new Error("gum boom");
+                        },
+                    },
+                },
+            });
+            element("dialog").show = () => {
+                dialogShown++;
+            };
+            element("brandedVoiceModal").style.display = "flex";
+            element("newVoiceName").value = "Voice Take";
+            await assert.doesNotReject(() => context.handleRecordClick());
+            assert.equal(dialogShown, 1, "main catch still shows error modal");
+            assert.ok(logged.some((m) => m.includes("Could not start the reference voice recording:")));
+        }
+
+        // 4. stopRecording(): throwing recorder.stop() + throwing console.error still bumps attempt, stops tracks, resets UI, and shows modal.
+        {
+            const logged = [];
+            let tracksStopped = 0;
+            let dialogShown = 0;
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            element("dialog").show = () => {
+                dialogShown++;
+            };
+            const attemptBefore = context.AppState.recordingAttempt;
+            context.AppState.isRecording = true;
+            context.AppState.mediaRecorder = {
+                stream: { getTracks: () => [{ stop: () => tracksStopped++ }] },
+                stop() {
+                    throw new Error("stopRecording boom");
+                },
+            };
+            assert.doesNotThrow(() => context.stopRecording());
+            assert.equal(context.AppState.recordingAttempt, attemptBefore + 1, "stopRecording still bumps attempt");
+            assert.equal(tracksStopped, 1, "stopRecording still stops recording stream tracks");
+            assert.equal(context.AppState.mediaRecorder, null);
+            assert.equal(dialogShown, 1, "stopRecording still shows error modal");
+            assert.ok(logged.some((m) => m.includes("Could not stop the reference voice recording:")));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("script.js guards throwing console.error in handleAudioFileInputChange, setModalOpen, and openModal", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingConsole = (logged) => ({
+        log() {},
+        warn() {},
+        error(...args) {
+            logged.push(String(args[0]));
+            throw new Error("console.error boom");
+        },
+    });
+
+    try {
+        // 1. handleAudioFileInputChange(): failing arrayBuffer() + throwing console.error still shows error modal.
+        {
+            const logged = [];
+            let dialogShown = 0;
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            element("dialog").show = () => {
+                dialogShown++;
+            };
+            await assert.doesNotReject(() =>
+                context.handleAudioFileInputChange({
+                    target: {
+                        value: "sample.wav",
+                        files: [
+                            {
+                                name: "sample.wav",
+                                size: 16,
+                                arrayBuffer: () => Promise.reject(new Error("read boom")),
+                            },
+                        ],
+                    },
+                })
+            );
+            assert.equal(dialogShown, 1, "handleAudioFileInputChange catch still shows error modal");
+            assert.ok(logged.some((m) => m.includes("Could not read voice sample:")));
+        }
+
+        // 2a. setModalOpen(): throwing modal.style getter + throwing console.error returns false quietly.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            Object.defineProperty(element("brandedVoiceModal"), "style", {
+                configurable: true,
+                get() {
+                    throw new Error("style getter boom");
+                },
+            });
+            assert.equal(context.setModalOpen(true), false);
+            assert.ok(logged.some((m) => m.includes("Failed to read modal style:")));
+        }
+
+        // 2b. setModalOpen(true): throwing style.display setter + throwing console.error returns false quietly.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            Object.defineProperty(element("brandedVoiceModal").style, "display", {
+                configurable: true,
+                get: () => "none",
+                set() {
+                    throw new Error("display set boom");
+                },
+            });
+            assert.equal(context.setModalOpen(true), false);
+            assert.ok(logged.some((m) => m.includes("Failed to update modal display:")));
+        }
+
+        // 2c. setModalOpen(true): throwing style.display verification getter + throwing console.error returns false quietly.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            let reads = 0;
+            Object.defineProperty(element("brandedVoiceModal").style, "display", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1) return "none";
+                    throw new Error("display verify boom");
+                },
+                set() {},
+            });
+            assert.equal(context.setModalOpen(true), false);
+            assert.ok(logged.some((m) => m.includes("Failed to verify modal display:")));
+        }
+
+        // 2d. setModalOpen(false): throwing style.display setter + throwing console.error still clears inert and focuses opener.
+        {
+            const logged = [];
+            let openerFocused = 0;
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            element("brandedVoiceModal").style.display = "flex";
+            element("appHeader").inert = true;
+            element("appContainer").inert = true;
+            context.AppState.modalOpener = { focus: () => openerFocused++ };
+            Object.defineProperty(element("brandedVoiceModal").style, "display", {
+                configurable: true,
+                get: () => "flex",
+                set() {
+                    throw new Error("close display boom");
+                },
+            });
+            assert.equal(context.setModalOpen(false), true);
+            assert.equal(element("appHeader").inert, false);
+            assert.equal(element("appContainer").inert, false);
+            assert.equal(openerFocused, 1, "setModalOpen(false) still restores opener focus");
+            assert.ok(logged.some((m) => m.includes("Failed to update modal display:")));
+        }
+
+        // 2e. setModalOpen(true/false): throwing inert setter on #appHeader + throwing console.error still updates #appContainer and opener focus.
+        {
+            const logged = [];
+            let openerFocused = 0;
+            const opener = { focus: () => openerFocused++ };
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            Object.defineProperty(element("appHeader"), "inert", {
+                configurable: true,
+                set() {
+                    throw new Error("inert boom");
+                },
+            });
+            assert.equal(context.setModalOpen(true), true);
+            assert.equal(element("appContainer").inert, true, "open continues inert loop after throwing #appHeader.inert");
+            context.AppState.modalOpener = opener;
+            assert.equal(context.setModalOpen(false), true);
+            assert.equal(element("appContainer").inert, false, "close continues inert loop after throwing #appHeader.inert");
+            assert.equal(openerFocused, 1, "close still restores opener focus after throwing #appHeader.inert");
+            assert.equal(
+                logged.filter((m) => m.includes('Failed to update inert state for "appHeader":')).length,
+                2
+            );
+        }
+
+        // 3. openModal(): throwing newVoiceName.value setter + throwing console.error still focuses input and resets record button.
+        {
+            const logged = [];
+            let focused = 0;
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            element("newVoiceName").focus = () => {
+                focused++;
+            };
+            Object.defineProperty(element("newVoiceName"), "value", {
+                configurable: true,
+                get: () => "",
+                set() {
+                    throw new Error("clear boom");
+                },
+            });
+            element("recordButton").disabled = true;
+            assert.doesNotThrow(() => context.openModal());
+            assert.equal(element("brandedVoiceModal").style.display, "flex");
+            assert.equal(focused, 1, "openModal still focuses #newVoiceName");
+            assert.equal(element("recordButton").disabled, false, "openModal still resets record button");
+            assert.ok(logged.some((m) => m.includes("Failed to clear voice name input:")));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
