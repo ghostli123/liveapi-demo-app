@@ -35575,3 +35575,547 @@ test("GeminiLiveAPI telemetry, sendMessage, onReceiveMessage, config setters, an
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("GeminiLiveAPI closes Cycle 834 audit findings (post-fetch TypeError retries, per-session abandon isolation, onReceiveMessage entry snapshot, sendInitialSetupMessages ownership/log, and onConnectionFailed ownership)", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    class FakeWS {
+        constructor(url) {
+            this.url = url;
+            this.readyState = FakeWS.OPEN;
+            this.sent = [];
+            this.closed = false;
+            this.onopen = null;
+            this.onmessage = null;
+            this.onclose = null;
+            this.onerror = null;
+        }
+        send(data) {
+            this.sent.push(data);
+        }
+        close() {
+            this.closed = true;
+            this.readyState = FakeWS.CLOSED;
+        }
+    }
+    FakeWS.CONNECTING = 0;
+    FakeWS.OPEN = 1;
+    FakeWS.CLOSED = 3;
+
+    try {
+        // 1. 834-F1: postWithRetry() never retries post-fetch TypeErrors (null response or throwing .ok),
+        //    while continuing to retry pre-fetch network TypeErrors and HTTP 503.
+        {
+            let nextTimerId = 1;
+            const timers = new Map();
+            const fireNextTimer = () => {
+                const entry = timers.entries().next().value;
+                if (!entry) return false;
+                timers.delete(entry[0]);
+                entry[1]();
+                return true;
+            };
+            const makeRetryEnv = (fetchImpl) =>
+                loadScript("gemini-live-api.js", ["GeminiLiveAPI", "TypeError"], {
+                    WebSocket: FakeWS,
+                    AbortController,
+                    fetch: fetchImpl,
+                    setTimeout: (fn) => {
+                        const id = nextTimerId++;
+                        timers.set(id, fn);
+                        return id;
+                    },
+                    clearTimeout: (id) => {
+                        timers.delete(id);
+                    },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+
+            // 1a. null response
+            let nullFetchCalls = 0;
+            const ctxNull = makeRetryEnv(async () => {
+                nullFetchCalls++;
+                return null;
+            });
+            const apiNull = new ctxNull.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            await assert.rejects(
+                () => apiNull.postWithRetry("/api/control", { command: "connect", session_id: "s1" }),
+                (err) => err instanceof ctxNull.TypeError
+            );
+            assert.equal(nullFetchCalls, 1, "834-F1a: null response is not retried");
+
+            // 1b. Response with throwing .ok TypeError getter
+            let okFetchCalls = 0;
+            let ctxOk;
+            ctxOk = makeRetryEnv(async () => {
+                okFetchCalls++;
+                return {
+                    json: async () => ({ project_id: "p" }),
+                    get ok() {
+                        throw new ctxOk.TypeError("broken ok getter");
+                    },
+                };
+            });
+            const apiOk = new ctxOk.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            await assert.rejects(
+                () => apiOk.postWithRetry("/api/control", { command: "connect", session_id: "s2" }),
+                /broken ok getter/
+            );
+            assert.equal(okFetchCalls, 1, "834-F1b: post-fetch .ok TypeError is not retried");
+
+            // 1c. Pre-fetch network TypeError still retries all 4 attempts.
+            let netFetchCalls = 0;
+            let ctxNet;
+            ctxNet = makeRetryEnv(async () => {
+                netFetchCalls++;
+                throw new ctxNet.TypeError("Failed to fetch");
+            });
+            const apiNet = new ctxNet.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const netErrP = apiNet
+                .postWithRetry("/api/control", { command: "connect", session_id: "s3" })
+                .then(() => null, (e) => e);
+            for (let i = 0; i < 6; i++) {
+                await settle();
+                fireNextTimer();
+            }
+            const netErr = await netErrP;
+            assert.ok(netErr instanceof ctxNet.TypeError);
+            assert.equal(netFetchCalls, 4, "834-F1c: pre-fetch network TypeError still retries 4 times");
+        }
+
+        // 2. 834-F2: connect() prepare and open catches isolate per-session abandonment so
+        //    s1's post-log abandonSession(s1) never poisons a replacement connect() s2 started in console.error.
+        for (const phase of ["prepare", "open"]) {
+            const posts = [];
+            let s1 = null;
+            let s2 = null;
+            let s2Connect = null;
+            let api;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                AbortController,
+                fetch: async (url, init) => {
+                    const body = JSON.parse(init.body);
+                    posts.push(body);
+                    if (body.command === "connect") {
+                        if (!s1) s1 = body.session_id;
+                        else if (!s2) s2 = body.session_id;
+                    }
+                    return {
+                        ok: true,
+                        status: 200,
+                        headers: { get: () => "application/json" },
+                        json: async () => ({ project_id: "p", idle_timeout_s: 0 }),
+                    };
+                },
+                console: {
+                    log() {},
+                    warn() {},
+                    error(msg) {
+                        if (!s2Connect && String(msg).includes("connect(): Connection sequence failed.")) {
+                            api.disconnect();
+                            s2Connect = api.connect();
+                        }
+                    },
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api.setTransportMode("websocket");
+            const origPrepare = ctx.GeminiLiveAPI.prototype.prepare;
+            let prepareCalls = 0;
+            api.prepare = async function (attempt) {
+                prepareCalls++;
+                const ready = await origPrepare.call(this, attempt);
+                if (phase === "prepare" && prepareCalls === 1) {
+                    throw new Error("custom prepare boom");
+                }
+                if (ready && s2 && this.sessionId === s2) {
+                    this.disconnect();
+                }
+                return ready;
+            };
+            if (phase === "open") {
+                api.openPreparedWebSocket = () => {
+                    throw new Error("custom open boom");
+                };
+            }
+
+            await api.connect();
+            await s2Connect;
+            await settle();
+
+            assert.ok(s1 && s2 && s1 !== s2, `834-F2/${phase}: distinct s1 and s2 created`);
+            assert.equal(
+                posts.filter((p) => p.command === "disconnect" && p.session_id === s1).length,
+                1,
+                `834-F2/${phase}: s1 abandoned once`
+            );
+            assert.equal(
+                posts.filter((p) => p.command === "disconnect" && p.session_id === s2).length,
+                1,
+                `834-F2/${phase}: s2 also abandoned once (not poisoned by s1)`
+            );
+        }
+
+        // 3. 834-F3: onReceiveMessage() snapshots own-descriptor webSocket/connectAttempt at entry
+        //    so direct swaps inside messageEvent.data or calculateByteSize drop stale bytesIn/events/warnings.
+        {
+            const warns = [];
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api.setTransportMode("websocket");
+            api.sessionId = "s1";
+            api.setupWebSocketToService();
+            const ws1 = api.webSocket;
+            const ws2 = new FakeWS("ws://x/ws?session_id=s2");
+            const responses = [];
+            let started = 0;
+            api.onReceiveResponse = (m) => responses.push(m.type);
+            api.onConnectionStarted = () => {
+                started++;
+            };
+            api.bytesIn = 0;
+
+            // 3a. Direct this.webSocket swap inside messageEvent.data getter
+            ws1.onmessage({
+                get data() {
+                    api.webSocket = ws2;
+                    api.bytesIn = 0;
+                    return JSON.stringify({
+                        setupComplete: {},
+                        sessionResumptionUpdate: { newHandle: "stale-ws1-handle" },
+                    });
+                },
+            });
+            assert.equal(api.bytesIn, 0, "834-F3a: stale ws1 bytes not added to ws2");
+            assert.equal(api.isSetupComplete, false, "834-F3a: isSetupComplete not set on ws2");
+            assert.equal(api.latestResumptionHandle, "", "834-F3a: stale handle not stored");
+            assert.deepEqual(responses, [], "834-F3a: no stale events delivered");
+            assert.equal(started, 0, "834-F3a: onConnectionStarted not called");
+
+            // 3b. Direct connectAttempt bump inside calculateByteSize
+            api.calculateByteSize = () => {
+                api.connectAttempt++;
+                return 99;
+            };
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    serverContent: { modelTurn: { parts: [{ text: "stale" }] } },
+                }),
+            });
+            assert.equal(api.bytesIn, 0, "834-F3b: bytesIn not updated after connectAttempt bump");
+            assert.deepEqual(responses, [], "834-F3b: no events delivered after connectAttempt bump");
+
+            // 3c. Direct webSocket swap + throw inside messageEvent.data suppresses stale warning
+            const ws3 = new FakeWS("ws://x/ws?session_id=s3");
+            api.onReceiveMessage({
+                get data() {
+                    api.webSocket = ws3;
+                    throw new Error("unreadable data after swap");
+                },
+            });
+            assert.deepEqual(warns, [], "834-F3c: stale unreadable-event warning suppressed");
+            api.disconnect();
+        }
+
+        // 4 & 5. 834-F4 & 834-F5: sendInitialSetupMessages() guards webSocket & own-descriptor
+        //        webRtcManager swaps across logs, initiateSession, and builders, plus async/missing console.log.
+        {
+            // 4a-i: Direct webRtcManager swap during SDP offer log skips initiateSession()
+            let staleInitCalls = 0;
+            let apiRef = null;
+            const replacementMgr = {
+                async initiateSession() {
+                    return "v=0\r\nfresh\r\n";
+                },
+                close() {},
+            };
+            const ctx4a = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: {
+                    log(m) {
+                        if (apiRef && String(m).includes("Generating SDP offer")) {
+                            apiRef.webRtcManager = replacementMgr;
+                        }
+                    },
+                    warn() {},
+                    error() {},
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            const api4a = new ctx4a.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            apiRef = api4a;
+            api4a.setTransportMode("webrtc");
+            api4a.webRtcManager = {
+                async initiateSession() {
+                    staleInitCalls++;
+                    return "v=0\r\nstale\r\n";
+                },
+                close() {},
+            };
+            api4a.setupWebSocketToService();
+            const ws4a = api4a.webSocket;
+            await api4a.sendInitialSetupMessages(ws4a);
+            assert.equal(staleInitCalls, 0, "834-F4a-i: stale initiateSession skipped after log swap");
+            assert.equal(ws4a.sent.length, 0, "834-F4a-i: no setup sent after log swap");
+            api4a.disconnect();
+
+            // 4a-ii: Direct webRtcManager swap while initiateSession() is pending suppresses stale rejection
+            const ctx4a2 = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            const api4a2 = new ctx4a2.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const errors4a2 = [];
+            api4a2.onErrorMessage = (m) => errors4a2.push(m);
+            api4a2.setTransportMode("webrtc");
+            let rejectInit;
+            api4a2.webRtcManager = {
+                initiateSession() {
+                    return new Promise((_, reject) => {
+                        rejectInit = reject;
+                    });
+                },
+                close() {},
+            };
+            api4a2.setupWebSocketToService();
+            const ws4a2 = api4a2.webSocket;
+            const openP = ws4a2.onopen();
+            await settle();
+            api4a2.webRtcManager = replacementMgr;
+            rejectInit(new Error("stale ICE failure"));
+            await openP;
+            assert.equal(api4a2.webSocket, ws4a2, "834-F4a-ii: active ws kept after stale manager rejection");
+            assert.deepEqual(errors4a2, [], "834-F4a-ii: stale rejection did not report error");
+            api4a2.disconnect();
+
+            // 4a-iii: Direct webRtcManager swap during post-ICE builder suppresses sending stale offer
+            const ctx4a3 = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            const api4a3 = new ctx4a3.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api4a3.setTransportMode("webrtc");
+            api4a3.webRtcManager = {
+                async initiateSession() {
+                    return "v=0\r\nstale\r\n";
+                },
+                close() {},
+            };
+            api4a3._buildToolsConfig = function () {
+                this.webRtcManager = replacementMgr;
+                return null;
+            };
+            api4a3.setupWebSocketToService();
+            const ws4a3 = api4a3.webSocket;
+            await api4a3.sendInitialSetupMessages(ws4a3);
+            assert.equal(ws4a3.sent.length, 0, "834-F4a-iii: stale offer not sent after post-ICE swap");
+            api4a3.disconnect();
+
+            // 4b: Direct webSocket swap inside "start setting up" log preserves resolvedModel and skips initiateSession()
+            let initCalls4b = 0;
+            let api4bRef = null;
+            const ws4bReplacement = new FakeWS("ws://x/ws?session_id=s-rep");
+            const ctx4b = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: {
+                    log(m) {
+                        if (api4bRef && String(m).includes("start setting up")) {
+                            api4bRef.webSocket = ws4bReplacement;
+                        }
+                    },
+                    warn() {},
+                    error() {},
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            const api4b = new ctx4b.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api4bRef = api4b;
+            api4b.setTransportMode("webrtc");
+            api4b.setModel("stale-model");
+            api4b.resolvedModel = "keep-model";
+            api4b.webRtcManager = {
+                async initiateSession() {
+                    initCalls4b++;
+                    return "v=0";
+                },
+                close() {},
+            };
+            api4b.setupWebSocketToService();
+            const ws4b = api4b.webSocket;
+            await api4b.sendInitialSetupMessages(ws4b);
+            assert.equal(api4b.resolvedModel, "keep-model", "834-F4b: resolvedModel not overwritten");
+            assert.equal(initCalls4b, 0, "834-F4b: initiateSession skipped after webSocket swap");
+            assert.equal(ws4b.sent.length, 0, "834-F4b: no setup sent on ws1");
+            assert.equal(ws4bReplacement.sent.length, 0, "834-F4b: no setup sent on ws2");
+            api4b.disconnect();
+
+            // 5a: Async-rejecting console.log on "setup message: " leaks 0 unhandled rejections
+            let asyncSetupLogCalls = 0;
+            const ctx5a = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: {
+                    async log(m) {
+                        if (String(m).includes("setup message:")) {
+                            asyncSetupLogCalls++;
+                            throw new Error("async setup log boom");
+                        }
+                    },
+                    warn() {},
+                    error() {},
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            const api5a = new ctx5a.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api5a.setTransportMode("websocket");
+            api5a.setupWebSocketToService();
+            await api5a.sendInitialSetupMessages(api5a.webSocket);
+            assert.equal(asyncSetupLogCalls, 1, "834-F5a: async setup console.log ran");
+            assert.equal(api5a.webSocket.sent.length, 1, "834-F5a: setup still sent");
+            api5a.disconnect();
+
+            // 5b: Missing/null console.log sends setup without spurious warning
+            const warns5b = [];
+            const ctx5b = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                console: {
+                    log: null,
+                    warn: (...a) => warns5b.push(a.join(" ")),
+                    error() {},
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            const api5b = new ctx5b.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api5b.setTransportMode("websocket");
+            api5b.setupWebSocketToService();
+            await api5b.sendInitialSetupMessages(api5b.webSocket);
+            assert.equal(api5b.webSocket.sent.length, 1, "834-F5b: setup sent with console.log=null");
+            assert.equal(
+                warns5b.filter((w) => w.includes("Could not log setup message:")).length,
+                0,
+                "834-F5b: no spurious setup log warning"
+            );
+            api5b.disconnect();
+        }
+
+        // 6. 834-F6: constructor webRtcManager.onConnectionFailed checks this.webRtcManager ownership
+        {
+            const rtcInstances = [];
+            class FakeRtcManager {
+                constructor() {
+                    this.onConnectionFailed = null;
+                    this.closed = 0;
+                    rtcInstances.push(this);
+                }
+                close() {
+                    this.closed++;
+                }
+            }
+            const ctx6 = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                G3RtcWebRtcManager: FakeRtcManager,
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+
+            // 6a. Replaced webRtcManager ignores late originalMgr.onConnectionFailed()
+            const api6a = new ctx6.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const originalMgr = api6a.webRtcManager;
+            const errors6a = [];
+            api6a.onErrorMessage = (m) => errors6a.push(m);
+            api6a.webRtcManager = { close() {} };
+            api6a.setupWebSocketToService();
+            const activeWs = api6a.webSocket;
+            originalMgr.onConnectionFailed();
+            assert.equal(api6a.webSocket, activeWs, "834-F6a: replacement session kept open");
+            assert.deepEqual(errors6a, [], "834-F6a: stale error suppressed");
+            api6a.disconnect();
+
+            // 6b. Replacing webRtcManager inside disconnect() override suppresses fallback and _reportError()
+            const api6b = new ctx6.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const originalMgrB = api6b.webRtcManager;
+            const errors6b = [];
+            api6b.onErrorMessage = (m) => errors6b.push(m);
+            api6b.setupWebSocketToService();
+            const activeWsB = api6b.webSocket;
+            api6b.disconnect = function () {
+                this.webRtcManager = { close() {} };
+                throw new Error("disconnect swapped manager");
+            };
+            originalMgrB.onConnectionFailed();
+            assert.equal(api6b.webSocket, activeWsB, "834-F6b: fallback disconnect skipped after swap");
+            assert.deepEqual(errors6b, [], "834-F6b: _reportError skipped after swap");
+
+            // 6c. Owned originalMgr.onConnectionFailed() still tears down and reports
+            const api6c = new ctx6.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            const errors6c = [];
+            api6c.onErrorMessage = (m) => errors6c.push(m);
+            api6c.setupWebSocketToService();
+            api6c.webRtcManager.onConnectionFailed();
+            assert.equal(api6c.webSocket, null, "834-F6c: owned failure tears down ws");
+            assert.equal(errors6c.length, 1, "834-F6c: owned failure reports error");
+            assert.match(errors6c[0], /WebRTC connection failed/);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
