@@ -45,7 +45,14 @@ class PCMProcessor extends AudioWorkletProcessor {
         this.offset = 0; // Read position in this.queue[0].
 
         this.port.onmessage = (e) => {
-            if (e.data === "clear") {
+            let data;
+            try {
+                data = e ? e.data : undefined;
+            } catch (error) {
+                warnPcmQuietly("pcm-processor: ignoring unreadable message:", error);
+                return;
+            }
+            if (data === "clear") {
                 this.queue = [];
                 this.offset = 0;
                 return;
@@ -53,11 +60,17 @@ class PCMProcessor extends AudioWorkletProcessor {
             // Anything else would throw in process() on every render
             // quantum, or never be shifted off the queue, so playback
             // would stop for good.
-            if (!(e.data instanceof Float32Array) || e.data.length === 0) {
-                warnPcmQuietly("pcm-processor: ignoring a message that isn't Float32 PCM:", e.data);
+            let isNonEmptyFloat32 = false;
+            try {
+                isNonEmptyFloat32 = data instanceof Float32Array && data.length > 0;
+            } catch {
+                // Leave false if instanceof or length throws.
+            }
+            if (!isNonEmptyFloat32) {
+                warnPcmQuietly("pcm-processor: ignoring a message that isn't Float32 PCM:", data);
                 return;
             }
-            this.queue.push(e.data);
+            this.queue.push(/** @type {Float32Array} */ (data));
         };
     }
 
@@ -71,11 +84,18 @@ class PCMProcessor extends AudioWorkletProcessor {
         let written = 0;
         while (written < channelData.length && this.queue.length > 0) {
             const chunk = this.queue[0];
-            const count = Math.min(channelData.length - written, chunk.length - this.offset);
-            channelData.set(chunk.subarray(this.offset, this.offset + count), written);
+            const chunkLength = chunk.length;
+            const offset = this.offset > 0 ? this.offset : 0;
+            if (!(chunkLength > offset)) {
+                this.queue.shift();
+                this.offset = 0;
+                continue;
+            }
+            const count = Math.min(channelData.length - written, chunkLength - offset);
+            channelData.set(chunk.subarray(offset, offset + count), written);
             written += count;
-            this.offset += count;
-            if (this.offset >= chunk.length) {
+            this.offset = offset + count;
+            if (this.offset >= chunkLength) {
                 this.queue.shift();
                 this.offset = 0;
             }

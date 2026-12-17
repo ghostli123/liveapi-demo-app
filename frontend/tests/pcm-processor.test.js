@@ -314,3 +314,172 @@ test("warnPcmQuietly passes no-op onFulfilled so resolved revoked Proxies and on
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("port.onmessage reads e.data once and isolates null/throwing events, hostile Float32Array subclasses, and detached chunks", () => {
+    const warnings = [];
+    let cls = null;
+    loadScript("pcm-processor.js", [], {
+        Float32Array,
+        AudioWorkletProcessor: class {
+            constructor() {
+                this.port = {};
+            }
+        },
+        registerProcessor: (_name, c) => {
+            cls = c;
+        },
+        console: {
+            warn: (...args) => warnings.push(String(args[0])),
+        },
+    });
+    const processor = new cls();
+
+    // 1. Stateful e.data getter changing after first read is read only once (no TOCTOU).
+    let validReads = 0;
+    const valid = new Float32Array([0.25, -0.25]);
+    processor.port.onmessage({
+        get data() {
+            validReads++;
+            return validReads === 1 ? valid : { notAFloat32Array: true };
+        },
+    });
+    assert.equal(validReads, 1, "valid Float32Array message reads e.data once");
+    assert.equal(processor.queue.length, 1);
+    assert.equal(processor.queue[0], valid);
+
+    // 2. "clear" reads e.data once.
+    let clearReads = 0;
+    processor.port.onmessage({
+        get data() {
+            clearReads++;
+            return clearReads === 1 ? "clear" : new Float32Array([9]);
+        },
+    });
+    assert.equal(clearReads, 1, "clear message reads e.data once");
+    assert.equal(processor.queue.length, 0);
+
+    // 3. Invalid message reads e.data once and warns quietly.
+    let invalidReads = 0;
+    processor.port.onmessage({
+        get data() {
+            invalidReads++;
+            return invalidReads === 1 ? "noise" : new Float32Array([9]);
+        },
+    });
+    assert.equal(invalidReads, 1, "invalid message reads e.data once");
+    assert.equal(processor.queue.length, 0);
+
+    // 4. Null/undefined event, throwing e.data getter, throwing Proxy prototype, throwing length getter, and detached Float32Array.
+    assert.doesNotThrow(() => processor.port.onmessage(null));
+    assert.doesNotThrow(() => processor.port.onmessage(undefined));
+    assert.doesNotThrow(() =>
+        processor.port.onmessage({
+            get data() {
+                throw new Error("event.data boom");
+            },
+        })
+    );
+    const throwingProtoProxy = new Proxy(
+        {},
+        {
+            getPrototypeOf() {
+                throw new Error("proto boom");
+            },
+        }
+    );
+    assert.doesNotThrow(() => processor.port.onmessage({ data: throwingProtoProxy }));
+
+    class ThrowingLengthFloat32 extends Float32Array {
+        get length() {
+            throw new Error("length boom");
+        }
+    }
+    assert.doesNotThrow(() => processor.port.onmessage({ data: new ThrowingLengthFloat32(4) }));
+
+    const detached = new Float32Array([1, 2, 3, 4]);
+    detached.buffer.transfer();
+    assert.doesNotThrow(() => processor.port.onmessage({ data: detached }));
+    assert.equal(processor.queue.length, 0, "all invalid/detached inputs rejected");
+    assert.ok(warnings.length >= 6, "invalid inputs logged warnings");
+
+    // Subsequent valid audio still plays normally.
+    processor.port.onmessage({ data: new Float32Array([0.5, -0.5]) });
+    assert.deepEqual(render(processor, 2), [0.5, -0.5]);
+});
+
+test("process() safely skips shrunk ResizableArrayBuffer and detached queued Float32Arrays without negative written or throws", () => {
+    const processor = new registered.cls();
+
+    // 1. ResizableArrayBuffer shrunk below this.offset after partial playback (offset === 2 -> length === 0).
+    {
+        const resizable = new ArrayBuffer(16, { maxByteLength: 32 });
+        const chunk1 = new Float32Array(resizable);
+        chunk1.set([1, 2, 3, 4]);
+        const chunk2 = new Float32Array([5, 6, 7, 8]);
+        processor.port.onmessage({ data: chunk1 });
+        processor.port.onmessage({ data: chunk2 });
+        assert.deepEqual(render(processor, 2), [1, 2]);
+        assert.equal(processor.offset, 2);
+
+        resizable.resize(0);
+        assert.equal(chunk1.length, 0);
+        assert.deepEqual(render(processor, 4), [5, 6, 7, 8]);
+        assert.equal(processor.queue.length, 0);
+        assert.equal(processor.offset, 0);
+    }
+
+    // 2. ResizableArrayBuffer shrunk partially (length 4 -> 3 while offset === 2) plays remaining valid sample then next chunk.
+    {
+        const resizable = new ArrayBuffer(16, { maxByteLength: 32 });
+        const chunk1 = new Float32Array(resizable);
+        chunk1.set([10, 20, 30, 40]);
+        const chunk2 = new Float32Array([50, 60]);
+        processor.port.onmessage({ data: chunk1 });
+        processor.port.onmessage({ data: chunk2 });
+        assert.deepEqual(render(processor, 2), [10, 20]);
+
+        resizable.resize(12); // 3 float32 samples remain
+        assert.equal(chunk1.length, 3);
+        assert.deepEqual(render(processor, 4), [30, 50, 60, 0]);
+        assert.equal(processor.queue.length, 0);
+    }
+
+    // 3. Fixed-length view on a ResizableArrayBuffer shrunk out-of-bounds is skipped cleanly.
+    {
+        const resizable = new ArrayBuffer(16, { maxByteLength: 32 });
+        const fixedChunk = new Float32Array(resizable, 0, 4);
+        fixedChunk.set([1, 2, 3, 4]);
+        processor.port.onmessage({ data: fixedChunk });
+        processor.port.onmessage({ data: new Float32Array([9, 10]) });
+        resizable.resize(8); // makes fixedChunk out-of-bounds (length 0)
+        assert.equal(fixedChunk.length, 0);
+        assert.deepEqual(render(processor, 4), [9, 10, 0, 0]);
+    }
+
+    // 4. Queued Float32Array whose buffer is detached both before first read (offset 0) and mid-chunk (offset 2).
+    {
+        const detAtZero = new Float32Array([1, 2, 3, 4]);
+        const detMid = new Float32Array([11, 12, 13, 14]);
+        const tail = new Float32Array([21, 22]);
+        processor.port.onmessage({ data: detAtZero });
+        processor.port.onmessage({ data: detMid });
+        processor.port.onmessage({ data: tail });
+
+        detAtZero.buffer.transfer();
+        assert.deepEqual(render(processor, 2), [11, 12], "skips detached chunk at offset 0 without calling subarray");
+        assert.equal(processor.offset, 2);
+
+        detMid.buffer.transfer();
+        assert.deepEqual(render(processor, 4), [21, 22, 0, 0], "skips detached chunk mid-playback and plays tail");
+        assert.equal(processor.queue.length, 0);
+    }
+
+    // 5. Externally corrupted negative or NaN offset recovers cleanly.
+    for (const badOffset of [-3, Number.NaN]) {
+        processor.port.onmessage({ data: new Float32Array([3, 4]) });
+        processor.offset = badOffset;
+        assert.deepEqual(render(processor, 2), [3, 4]);
+        assert.equal(processor.queue.length, 0);
+        assert.equal(processor.offset, 0);
+    }
+});

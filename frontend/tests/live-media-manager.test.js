@@ -70222,3 +70222,103 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager.convertPCM16LEToFloat32() and playAudioChunk() decode complete samples from odd-byte PCM16 payloads without RangeError (852-F4)", async () => {
+    const errors = [];
+    const posted = [];
+    let audioContextInits = 0;
+    const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "ArrayBuffer", "Uint8Array"], {
+        atob,
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args.join(" ")),
+        },
+        AudioContext: class {
+            constructor() {
+                audioContextInits++;
+                this.state = "running";
+                this.destination = {};
+                this.audioWorklet = { addModule: async () => {} };
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        },
+        AudioWorkletNode: class {
+            constructor() {
+                this.port = { postMessage: (d) => posted.push(Array.from(d)) };
+            }
+            connect() {}
+            disconnect() {}
+        },
+    });
+    const { LiveAudioOutputManager } = ctx;
+
+    // 1. Direct convertPCM16LEToFloat32() on 0-byte, 1-byte, 3-byte, and 5-byte ArrayBuffers (host and VM realms).
+    assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(new ArrayBuffer(0))), []);
+    assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(new ArrayBuffer(1))), []);
+
+    const host3 = new Uint8Array([0x00, 0x40, 0xff]).buffer; // 0x4000 = 16384 => 0.5; trailing 0xff ignored
+    assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(host3)), [0.5]);
+
+    const vm3 = new ctx.Uint8Array([0x00, 0x80, 0x7f]).buffer; // -32768 => -1; trailing 0x7f ignored
+    assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(vm3)), [-1]);
+
+    const host5 = new Uint8Array([0x00, 0x80, 0xff, 0x7f, 0x42]).buffer; // -32768, 32767; trailing 0x42 ignored
+    const out5 = Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(host5));
+    assert.equal(out5.length, 2);
+    assert.equal(out5[0], -1);
+    assert.ok(Math.abs(out5[1] - 32767 / 32768) < 1e-6);
+
+    // 2. Detached ArrayBuffer, odd-byte ResizableArrayBuffer, and odd-byte SharedArrayBuffer.
+    const detached = new ArrayBuffer(4);
+    detached.transfer();
+    assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(detached)), []);
+
+    const resizable = new ArrayBuffer(3, { maxByteLength: 8 });
+    new Uint8Array(resizable).set([0x00, 0x40, 0xaa]);
+    assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(resizable)), [0.5]);
+
+    if (typeof SharedArrayBuffer === "function") {
+        const sab = new SharedArrayBuffer(3);
+        new Uint8Array(sab).set([0x00, 0xc0, 0x55]); // -16384 => -0.5
+        assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(sab)), [-0.5]);
+    }
+
+    // 3. Non-ArrayBuffer callers (Int16Array, plain array) keep existing conversion behavior;
+    //    hostile Symbol.toStringTag getter is never invoked by buffer detection.
+    assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(new Int16Array([16384, -32768]))), [
+        0.5,
+        -1,
+    ]);
+    assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32([16384, -16384])), [0.5, -0.5]);
+    let tagReads = 0;
+    const hostileIterable = [16384];
+    Object.defineProperty(hostileIterable, Symbol.toStringTag, {
+        get() {
+            tagReads++;
+            throw new Error("toStringTag boom");
+        },
+    });
+    assert.deepEqual(Array.from(LiveAudioOutputManager.convertPCM16LEToFloat32(hostileIterable)), [0.5]);
+    assert.equal(tagReads, 0, "buffer detection uses ArrayBuffer.prototype.byteLength brand check, not toStringTag");
+
+    // 4. Through playAudioChunk(): 1-byte base64 ("AA==") returns silently without initializing AudioContext or logging;
+    //    3-byte ("AED/" => [0x00, 0x40, 0xff] and "AAAA" => [0, 0, 0]) and 5-byte payloads post complete samples cleanly.
+    const out = new LiveAudioOutputManager();
+    out.playAudioChunk("AA==");
+    await settle();
+    assert.equal(audioContextInits, 0, "1-byte truncated PCM chunk does not initialize AudioContext");
+    assert.deepEqual(errors, [], "1-byte truncated PCM chunk logs no decode error");
+    assert.deepEqual(posted, [], "1-byte truncated PCM chunk posts nothing");
+
+    await out.initializeAudioContext();
+    out.playAudioChunk("AED/"); // 3 bytes: 0x00, 0x40, 0xff -> [0.5]
+    out.playAudioChunk("AAAA"); // 3 bytes: 0x00, 0x00, 0x00 -> [0]
+    out.playAudioChunk(btoa("\x00\x80\x00\x40\x99")); // 5 bytes -> [-1, 0.5]
+    await settle();
+    assert.deepEqual(errors, [], "odd-byte PCM16 chunks log no decode error");
+    assert.deepEqual(posted, [[0.5], [0], [-1, 0.5]], "playAudioChunk posts every complete sample from odd-byte chunks");
+});

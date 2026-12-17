@@ -8,6 +8,39 @@
 // new problem: the wait before rebuilding starts over at 1 s.
 const PLAYER_CRASH_RESET_MS = 60000;
 
+const arrayBufferByteLengthGetter =
+    Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get ?? null;
+const sharedArrayBufferByteLengthGetter =
+    typeof SharedArrayBuffer === "function"
+        ? (Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get ?? null)
+        : null;
+
+/**
+ * Returns the byteLength of an ArrayBuffer or SharedArrayBuffer (including
+ * cross-realm buffers) without invoking user getters or Symbol.toStringTag,
+ * or `null` for non-buffer values.
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+function readArrayBufferByteLength(value) {
+    if (!value || typeof value !== "object") return null;
+    if (arrayBufferByteLengthGetter) {
+        try {
+            return arrayBufferByteLengthGetter.call(value);
+        } catch {
+            // Not an ArrayBuffer.
+        }
+    }
+    if (sharedArrayBufferByteLengthGetter) {
+        try {
+            return sharedArrayBufferByteLengthGetter.call(value);
+        } catch {
+            // Not a SharedArrayBuffer.
+        }
+    }
+    return null;
+}
+
 /**
  * Safely resolves a base64 codec (`atob` or `btoa`), preferring `window` when
  * available and falling back to `globalThis` if `window` is absent, lacks the
@@ -3171,7 +3204,18 @@ class LiveAudioOutputManager {
     }
 
     static convertPCM16LEToFloat32(pcmData) {
-        const inputArray = new Int16Array(pcmData);
+        const byteLength = readArrayBufferByteLength(pcmData);
+        /** @type {Int16Array} */
+        let inputArray;
+        if (byteLength !== null) {
+            const sampleCount = Math.floor(byteLength / 2);
+            if (sampleCount <= 0) {
+                return new Float32Array(0);
+            }
+            inputArray = new Int16Array(/** @type {ArrayBufferLike} */ (pcmData), 0, sampleCount);
+        } else {
+            inputArray = new Int16Array(pcmData);
+        }
         const float32Array = new Float32Array(inputArray.length);
         for (let i = 0; i < inputArray.length; i++) {
             float32Array[i] = inputArray[i] / 32768;
