@@ -70322,3 +70322,326 @@ test("LiveAudioOutputManager.convertPCM16LEToFloat32() and playAudioChunk() deco
     assert.deepEqual(errors, [], "odd-byte PCM16 chunks log no decode error");
     assert.deepEqual(posted, [[0.5], [0], [-1, 0.5]], "playAudioChunk posts every complete sample from odd-byte chunks");
 });
+
+test("G3RtcWebRtcManager.waitForIceGathering() detects delete this.pc and setter-only redefinition in isPcSwapped()", async () => {
+    const mutatePc = (mgr, mode) => {
+        if (mode === "delete") {
+            delete mgr.pc;
+        } else {
+            Object.defineProperty(mgr, "pc", { configurable: true, set() {} });
+        }
+    };
+
+    // 1. Setup sites: deleting this.pc or redefining it setter-only settles immediately
+    //    without leaving timers, listeners, or sender-dropped callbacks armed.
+    for (const mode of ["delete", "setterOnly"]) {
+        for (const site of [
+            "initialState",
+            "addEventListenerGetter",
+            "addEventListenerCall",
+            "setTimeout",
+            "onSendersDroppedGetter",
+            "onSendersDroppedAdd",
+        ]) {
+            const timers = [];
+            const warnings = [];
+            let addGetterReads = 0;
+            let addCalls = 0;
+            let removeCalls = 0;
+            let mgr;
+            const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout(fn, ms) {
+                    const entry = { id: timers.length + 1, fn, ms, cleared: false };
+                    timers.push(entry);
+                    if (site === "setTimeout") mutatePc(mgr, mode);
+                    return entry.id;
+                },
+                clearTimeout(id) {
+                    const entry = timers.find((t) => t.id === id);
+                    if (entry) entry.cleared = true;
+                },
+                console: { log() {}, error() {}, warn: (...a) => warnings.push(a.join(" ")) },
+            });
+            mgr = new ctx.G3RtcWebRtcManager(null);
+            let stateReads = 0;
+            const pc = {
+                get iceGatheringState() {
+                    stateReads++;
+                    if (site === "initialState" && stateReads === 1) {
+                        mutatePc(mgr, mode);
+                    }
+                    return "gathering";
+                },
+                get addEventListener() {
+                    addGetterReads++;
+                    if (site === "addEventListenerGetter") {
+                        mutatePc(mgr, mode);
+                    }
+                    return () => {
+                        addCalls++;
+                        if (site === "addEventListenerCall") {
+                            mutatePc(mgr, mode);
+                        }
+                    };
+                },
+                removeEventListener() {
+                    removeCalls++;
+                },
+            };
+            mgr.pc = pc;
+            const backing = new Set();
+            if (site === "onSendersDroppedGetter") {
+                Object.defineProperty(mgr, "onSendersDropped", {
+                    configurable: true,
+                    get() {
+                        mutatePc(mgr, mode);
+                        return backing;
+                    },
+                });
+            } else if (site === "onSendersDroppedAdd") {
+                mgr.onSendersDropped = {
+                    add(fn) {
+                        backing.add(fn);
+                        mutatePc(mgr, mode);
+                    },
+                    delete(fn) {
+                        return backing.delete(fn);
+                    },
+                    get size() {
+                        return backing.size;
+                    },
+                };
+            } else {
+                mgr.onSendersDropped = backing;
+            }
+
+            let resolved = false;
+            const waiting = mgr.waitForIceGathering(5000).then(() => {
+                resolved = true;
+            });
+            await new Promise((r) => setImmediate(r));
+            assert.equal(resolved, true, `${mode}/${site}: waitForIceGathering resolves immediately`);
+            assert.equal(
+                timers.filter((t) => !t.cleared).length,
+                0,
+                `${mode}/${site}: no active timeout timer left behind`
+            );
+            assert.equal(removeCalls, addCalls, `${mode}/${site}: every added listener removed`);
+            if (site === "initialState") {
+                assert.equal(addGetterReads, 0, `${mode}/${site}: addEventListener getter skipped after initialState swap`);
+            }
+            if (site === "addEventListenerGetter") {
+                assert.equal(addCalls, 0, `${mode}/${site}: addEventListener not invoked after getter swap`);
+            }
+            assert.equal(backing.size, 0, `${mode}/${site}: no leaked onSendersDropped callback`);
+            assert.deepEqual(warnings, [], `${mode}/${site}: no stale warnings`);
+            await waiting;
+        }
+    }
+
+    // 2. finish() suppresses stale delete/removeEventListener warnings when this.pc is
+    //    deleted or redefined setter-only inside finish() cleanup getters/calls.
+    for (const mode of ["delete", "setterOnly"]) {
+        for (const site of ["sendersDroppedDelete", "removeEventListener"]) {
+            const timers = [];
+            const warnings = [];
+            let mgr;
+            const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout(fn, ms) {
+                    const entry = { id: timers.length + 1, fn, ms, cleared: false };
+                    timers.push(entry);
+                    return entry.id;
+                },
+                clearTimeout(id) {
+                    const entry = timers.find((t) => t.id === id);
+                    if (entry) entry.cleared = true;
+                },
+                console: { log() {}, error() {}, warn: (...a) => warnings.push(a.join(" ")) },
+            });
+            mgr = new ctx.G3RtcWebRtcManager(null);
+            mgr.onSendersDropped = {
+                add() {},
+                delete() {
+                    if (site === "sendersDroppedDelete") {
+                        mutatePc(mgr, mode);
+                        throw new Error(`delete boom (${mode})`);
+                    }
+                    return true;
+                },
+            };
+            mgr.pc = {
+                iceGatheringState: "gathering",
+                addEventListener() {},
+                get removeEventListener() {
+                    if (site === "removeEventListener") {
+                        mutatePc(mgr, mode);
+                        throw new Error(`removeEventListener boom (${mode})`);
+                    }
+                    return () => {};
+                },
+            };
+            const p = mgr.waitForIceGathering(5000);
+            assert.equal(timers.length, 1, `finish/${mode}/${site}: timeout scheduled`);
+            timers[0].fn();
+            await p;
+            assert.deepEqual(warnings, [], `finish/${mode}/${site}: stale cleanup warning suppressed`);
+        }
+    }
+
+    // 3. checkState() settles immediately if pc.iceGatheringState deletes or redefines
+    //    this.pc setter-only while returning "gathering".
+    for (const mode of ["delete", "setterOnly"]) {
+        const timers = [];
+        const warnings = [];
+        let listener = null;
+        let removeCalls = 0;
+        let mgr;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn, ms) {
+                const entry = { id: timers.length + 1, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout(id) {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            console: { log() {}, error() {}, warn: (...a) => warnings.push(a.join(" ")) },
+        });
+        mgr = new ctx.G3RtcWebRtcManager(null);
+        let inCheckState = false;
+        mgr.pc = {
+            get iceGatheringState() {
+                if (inCheckState) mutatePc(mgr, mode);
+                return "gathering";
+            },
+            addEventListener(_type, fn) {
+                listener = fn;
+            },
+            removeEventListener() {
+                removeCalls++;
+            },
+        };
+        let resolved = false;
+        const waiting = mgr.waitForIceGathering(5000).then(() => {
+            resolved = true;
+        });
+        assert.equal(typeof listener, "function", `checkState/${mode}: listener registered`);
+        inCheckState = true;
+        listener();
+        await new Promise((r) => setImmediate(r));
+        assert.equal(resolved, true, `checkState/${mode}: resolves immediately on pc mutation in iceGatheringState`);
+        assert.equal(timers[0].cleared, true, `checkState/${mode}: clears timeout timer`);
+        assert.equal(removeCalls, 1, `checkState/${mode}: removes listener`);
+        assert.deepEqual(warnings, [], `checkState/${mode}: no warnings`);
+        await waiting;
+    }
+
+    // 4. Preservation: one-shot custom getter (0 extra reads), inherited prototype pc
+    //    (not falsely treated as deleted), memoizing getter (detects subsequent delete),
+    //    and Proxy with throwing getOwnPropertyDescriptor trap (treated as swapped).
+    {
+        // 4a. One-shot accessor getter: 1 read total, waits normally, still catches setter-only redefinition.
+        const timers = [];
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn, ms) {
+                const entry = { id: timers.length + 1, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout(id) {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            console: { log() {}, error() {}, warn() {} },
+        });
+        const mgr = new ctx.G3RtcWebRtcManager(null);
+        const pc = { iceGatheringState: "gathering", addEventListener() {}, removeEventListener() {} };
+        let getterReads = 0;
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                getterReads++;
+                return getterReads === 1 ? pc : null;
+            },
+            set() {},
+        });
+        let resolved = false;
+        const p = mgr.waitForIceGathering(5000).then(() => {
+            resolved = true;
+        });
+        await new Promise((r) => setImmediate(r));
+        assert.equal(getterReads, 1, "one-shot pc getter invoked once");
+        assert.equal(resolved, false, "one-shot pc getter still waits until timeout");
+        assert.equal(timers.length, 1, "one-shot pc getter arms timer");
+        timers[0].fn();
+        await p;
+        assert.equal(resolved, true);
+        assert.equal(getterReads, 1, "finish() does not re-read one-shot pc getter");
+
+        // 4b. Inherited prototype pc (pcHadOwnData === false): waits normally, detects own setter-only redefinition.
+        const proto = Object.create(ctx.G3RtcWebRtcManager.prototype);
+        proto.pc = pc;
+        const inherited = Object.create(proto);
+        inherited.onSendersDropped = new Set();
+        let inheritedResolved = false;
+        const pInherited = inherited.waitForIceGathering(5000).then(() => {
+            inheritedResolved = true;
+        });
+        await new Promise((r) => setImmediate(r));
+        assert.equal(inheritedResolved, false, "inherited prototype pc is not falsely treated as deleted");
+        assert.equal(timers.length, 2);
+        timers[1].fn();
+        await pInherited;
+
+        // 4c. Memoizing pc getter turning this.pc into an own data property: subsequent delete is detected.
+        const memo = new ctx.G3RtcWebRtcManager(null);
+        const memoPc = {
+            iceGatheringState: "gathering",
+            addEventListener() {
+                delete memo.pc;
+            },
+            removeEventListener() {},
+        };
+        Object.defineProperty(memo, "pc", {
+            configurable: true,
+            get() {
+                Object.defineProperty(memo, "pc", { value: memoPc, writable: true, configurable: true });
+                return memoPc;
+            },
+        });
+        let memoResolved = false;
+        const pMemo = memo.waitForIceGathering(5000).then(() => {
+            memoResolved = true;
+        });
+        await new Promise((r) => setImmediate(r));
+        assert.equal(memoResolved, true, "memoizing pc getter tracks own data property and catches subsequent delete");
+        assert.equal(timers.length, 2, "memoizing pc delete before setTimeout does not arm timer");
+        await pMemo;
+
+        // 4d. Proxy whose getOwnPropertyDescriptor throws treats isPcSwapped() as true without leaking.
+        const target = new ctx.G3RtcWebRtcManager(null);
+        let proxyAddCalls = 0;
+        target.pc = {
+            iceGatheringState: "gathering",
+            addEventListener() {
+                proxyAddCalls++;
+            },
+            removeEventListener() {},
+        };
+        const proxied = new Proxy(target, {
+            getOwnPropertyDescriptor() {
+                throw new Error("descriptor trap boom");
+            },
+        });
+        let proxyResolved = false;
+        const pProxy = ctx.G3RtcWebRtcManager.prototype.waitForIceGathering.call(proxied, 5000).then(() => {
+            proxyResolved = true;
+        });
+        await new Promise((r) => setImmediate(r));
+        assert.equal(proxyResolved, true, "throwing getOwnPropertyDescriptor trap resolves immediately");
+        assert.equal(proxyAddCalls, 0, "throwing getOwnPropertyDescriptor trap skips addEventListener");
+        assert.equal(timers.length, 2, "throwing getOwnPropertyDescriptor trap arms no timer");
+        await pProxy;
+    }
+});

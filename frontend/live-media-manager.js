@@ -318,9 +318,10 @@ function hasOwnDataProperty(target, fieldName) {
  * @param {string} fieldName
  * @param {unknown} expectedValue
  * @param {boolean} hadOwnData
+ * @param {boolean} [onError]
  * @returns {boolean}
  */
-function isOwnDataFieldChanged(target, fieldName, expectedValue, hadOwnData) {
+function isOwnDataFieldChanged(target, fieldName, expectedValue, hadOwnData, onError = false) {
     try {
         const desc = Object.getOwnPropertyDescriptor(target, fieldName);
         if (desc) {
@@ -334,8 +335,8 @@ function isOwnDataFieldChanged(target, fieldName, expectedValue, hadOwnData) {
         }
         return hadOwnData && expectedValue !== undefined;
     } catch {
-        // Ignore descriptor lookup errors; explicit checks still guard below.
-        return false;
+        // Ignore descriptor lookup errors unless the caller treats them as changed.
+        return onError;
     }
 }
 
@@ -9994,17 +9995,23 @@ class G3RtcWebRtcManager {
         const isClosed = () =>
             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
             (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
+        const pcHadOwnDataBefore = hasOwnDataProperty(this, "pc");
         const pc = this.pc;
         if (!pc || isClosed()) {
             return Promise.resolve();
         }
+        const pcHadOwnData = pcHadOwnDataBefore || hasOwnDataProperty(this, "pc");
+        const isPcSwapped = () =>
+            // Check a plain own data property without re-invoking a one-shot
+            // this.pc getter during setup.
+            isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData, true);
         let initialState;
         try {
             initialState = pc.iceGatheringState;
         } catch {
             return Promise.resolve();
         }
-        if (initialState === "complete" || isClosed()) {
+        if (initialState === "complete" || isClosed() || isPcSwapped()) {
             return Promise.resolve();
         }
         const effectiveTimeoutMs =
@@ -10017,16 +10024,6 @@ class G3RtcWebRtcManager {
             let timer = null;
             /** @type {Set<() => void> | null} */
             let registeredSendersDropped = null;
-            const isPcSwapped = () => {
-                // Check a plain own data property without re-invoking a one-shot
-                // this.pc getter during setup.
-                try {
-                    const desc = Object.getOwnPropertyDescriptor(this, "pc");
-                    return Boolean(desc && "value" in desc && desc.value !== pc);
-                } catch {
-                    return true;
-                }
-            };
             const isClosedOrCompleted = () => {
                 if (settled || isClosed() || isPcSwapped()) return true;
                 let state;
@@ -10049,7 +10046,7 @@ class G3RtcWebRtcManager {
                     finish();
                     return;
                 }
-                if (state === "complete" || isClosed()) {
+                if (state === "complete" || isClosed() || isPcSwapped()) {
                     finish();
                 }
             };
