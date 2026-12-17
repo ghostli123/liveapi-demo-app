@@ -4818,6 +4818,8 @@ class GeminiLiveAPI {
             endpoint,
             location,
         };
+        let abortedDuringPost = false;
+        let supersededDuringPost = false;
         try {
             const controlUrl = this.controlUrl;
             if (isSuperseded()) {
@@ -4831,16 +4833,71 @@ class GeminiLiveAPI {
                 isCurrent: () => !isLifecycleSuperseded() && checkCurrent(),
                 signal,
             });
-            return /** @type {Object} */ (
-                (
-                    await awaitOwnedApiValue(postPromise, () => !isSuperseded(), {
-                        fallbackNativePromise: true,
-                        settleSupersededNativePromise: true,
-                    })
-                ).value
+            const ownedResult = await awaitOwnedApiValue(
+                postPromise,
+                () => {
+                    if (isSignalAborted(signal)) {
+                        abortedDuringPost = true;
+                        return false;
+                    }
+                    if (isLifecycleSuperseded()) {
+                        supersededDuringPost = true;
+                        return false;
+                    }
+                    let current = false;
+                    try {
+                        current = Boolean(checkCurrent());
+                    } catch {
+                        // Treat throwing isCurrent as superseded.
+                    }
+                    if (isSignalAborted(signal)) {
+                        abortedDuringPost = true;
+                        return false;
+                    }
+                    if (!current || isLifecycleSuperseded()) {
+                        supersededDuringPost = true;
+                        return false;
+                    }
+                    return true;
+                },
+                {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                }
             );
+            if (abortedDuringPost || isSignalAborted(signal)) {
+                throw Object.assign(new Error("cancelled"), {
+                    cancelled: true,
+                    abortedInFlight: true,
+                    timeouts: 0,
+                });
+            }
+            if (ownedResult.superseded || supersededDuringPost || isLifecycleSuperseded()) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts: 0 });
+            }
+            let stillCurrent = false;
+            try {
+                stillCurrent = Boolean(checkCurrent());
+            } catch {
+                // Treat throwing isCurrent as superseded.
+            }
+            if (isSignalAborted(signal)) {
+                throw Object.assign(new Error("cancelled"), {
+                    cancelled: true,
+                    abortedInFlight: true,
+                    timeouts: 0,
+                });
+            }
+            if (!stillCurrent || isLifecycleSuperseded()) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts: 0 });
+            }
+            return /** @type {Object} */ (ownedResult.value);
         } catch (error) {
-            const abortedBeforeErrorCheck = isSignalAborted(signal) || isLifecycleSuperseded();
+            const abortedBeforeErrorCheck =
+                abortedDuringPost ||
+                supersededDuringPost ||
+                isSignalAborted(signal) ||
+                isLifecycleSuperseded();
             const errorCancelled = Boolean(readErrorProp(error, "cancelled"));
             if (readErrorProp(error, "timeouts") > 0 || readErrorProp(error, "abortedInFlight")) {
                 // The server may still create the record for an attempt we
@@ -4922,6 +4979,8 @@ class GeminiLiveAPI {
             session_id: effectiveSessionId,
             functionDefinition: declarations,
         };
+        let abortedDuringSend = false;
+        let supersededDuringSend = false;
         try {
             const frUrl = this.frUrl;
             if (isSuperseded()) {
@@ -4935,12 +4994,33 @@ class GeminiLiveAPI {
                 signal,
                 timeoutMs: CONTROL_TIMEOUT_MS,
             });
-            await awaitOwnedApiValue(sendPromise, () => !isSuperseded(), {
-                fallbackNativePromise: true,
-                settleSupersededNativePromise: true,
-            });
+            const ownedResult = await awaitOwnedApiValue(
+                sendPromise,
+                () => {
+                    if (isSignalAborted(signal)) {
+                        abortedDuringSend = true;
+                        return false;
+                    }
+                    if (isLifecycleSuperseded()) {
+                        supersededDuringSend = true;
+                        return false;
+                    }
+                    return true;
+                },
+                {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                }
+            );
+            if (ownedResult.superseded || abortedDuringSend || supersededDuringSend || isSuperseded()) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true });
+            }
         } catch (error) {
-            const abortedBeforeErrorCheck = isSignalAborted(signal) || isLifecycleSuperseded();
+            const abortedBeforeErrorCheck =
+                abortedDuringSend ||
+                supersededDuringSend ||
+                isSignalAborted(signal) ||
+                isLifecycleSuperseded();
             const errorCancelled = Boolean(readErrorProp(error, "cancelled"));
             if (
                 !errorCancelled &&

@@ -37024,7 +37024,12 @@ test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises
                         },
                     };
                 };
-                await apiSup.initBackendService("s-sup", () => current);
+                await assert.rejects(
+                    () => apiSup.initBackendService("s-sup", () => current),
+                    (err) =>
+                        /Could not start the session: cancelled/.test(err && err.message) && err.cancelled === true,
+                    `initBackend/postWithRetry/${realm}/sup: rejects cancelled`
+                );
                 assert.equal(thenReads, 0, `initBackend/postWithRetry/${realm}/sup: .then never read`);
                 assert.equal(thenCalls, 0, `initBackend/postWithRetry/${realm}/sup: .then never called`);
 
@@ -37077,7 +37082,13 @@ test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises
                         },
                     };
                 };
-                await apiSup.setupFuncDeclarationToService("s2", ac.signal);
+                await assert.rejects(
+                    () => apiSup.setupFuncDeclarationToService("s2", ac.signal),
+                    (err) =>
+                        /Could not set up function declarations: cancelled/.test(err && err.message) &&
+                        err.cancelled === true,
+                    `setupFc/sendPost/${realm}/sup: rejects cancelled`
+                );
                 assert.equal(thenReads, 0, `setupFc/sendPost/${realm}/sup: .then never read`);
                 assert.equal(thenCalls, 0, `setupFc/sendPost/${realm}/sup: .then never called`);
             }
@@ -38633,6 +38644,471 @@ test("runWithErrorHandler(), invokeApiCallbackIf(), and abandonSession() handle 
             }
         }
 
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("initBackendService() and setupFuncDeclarationToService() re-check supersession, signal abort, and throwing isCurrent after awaitOwnedApiValue()", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    try {
+        const errors = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+            AbortController,
+            DOMException,
+            setTimeout,
+            clearTimeout,
+        });
+
+        for (const realm of ["host", "vm"]) {
+            const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+            const ErrorCtor = realm === "host" ? Error : ctx.Error;
+
+            // 1a. initBackendService(): signal aborts inside postWithRetry() across custom thenable,
+            //     .then getter, native Promise, and plain non-thenable returns -> rejects cancelled + abandons.
+            for (const mode of ["custom-thenable", "then-getter", "native-async", "plain"]) {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const ac = new AbortController();
+                const abandoned = [];
+                let thenReads = 0;
+                let thenCalls = 0;
+                api.abandonSession = (id) => abandoned.push(id);
+                api.postWithRetry = () => {
+                    if (mode === "custom-thenable") {
+                        ac.abort(new ErrorCtor("abort-custom"));
+                        return {
+                            get then() {
+                                thenReads++;
+                                return (onF) => {
+                                    thenCalls++;
+                                    onF({ project_id: "stale" });
+                                };
+                            },
+                        };
+                    }
+                    if (mode === "then-getter") {
+                        return {
+                            get then() {
+                                thenReads++;
+                                ac.abort(new ErrorCtor("abort-getter"));
+                                return (onF) => {
+                                    thenCalls++;
+                                    onF({ project_id: "stale" });
+                                };
+                            },
+                        };
+                    }
+                    if (mode === "native-async") {
+                        return new PromiseCtor((resolve) => {
+                            setImmediate(() => {
+                                ac.abort(new ErrorCtor("abort-async"));
+                                resolve({ project_id: "stale" });
+                            });
+                        });
+                    }
+                    ac.abort(new ErrorCtor("abort-plain"));
+                    return { project_id: "stale" };
+                };
+                await assert.rejects(
+                    () => api.initBackendService(`s-ab-${mode}`, () => true, ac.signal),
+                    (err) =>
+                        /Could not start the session: cancelled/.test(err && err.message) &&
+                        err.cancelled === true &&
+                        Boolean(err.cause && err.cause.abortedInFlight === true),
+                    `initBackend/abort/${mode}/${realm}`
+                );
+                assert.deepEqual(abandoned, [`s-ab-${mode}`], `initBackend/abort/${mode}/${realm}: abandoned`);
+                if (mode === "custom-thenable") {
+                    assert.equal(thenReads, 0, `initBackend/abort/${mode}/${realm}: .then not read`);
+                }
+                assert.equal(thenCalls, 0, `initBackend/abort/${mode}/${realm}: .then not called`);
+            }
+
+            // 1b. initBackendService(): disconnect(), isCurrent=false, or throwing isCurrent across
+            //     postWithRetry(), .then getter, native async resolution, and plain returns -> rejects cancelled, no abandon.
+            for (const trigger of ["disconnect", "not-current", "throw-current"]) {
+                for (const mode of ["custom-thenable", "then-getter", "native-async", "plain"]) {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const abandoned = [];
+                    let current = true;
+                    let throwNow = false;
+                    let thenReads = 0;
+                    let thenCalls = 0;
+                    api.abandonSession = (id) => abandoned.push(id);
+                    const fire = () => {
+                        if (trigger === "disconnect") api.disconnect();
+                        else if (trigger === "not-current") current = false;
+                        else throwNow = true;
+                    };
+                    api.postWithRetry = () => {
+                        if (mode === "custom-thenable") {
+                            fire();
+                            return {
+                                get then() {
+                                    thenReads++;
+                                    return (onF) => {
+                                        thenCalls++;
+                                        onF({ project_id: "stale" });
+                                    };
+                                },
+                            };
+                        }
+                        if (mode === "then-getter") {
+                            return {
+                                get then() {
+                                    thenReads++;
+                                    fire();
+                                    return (onF) => {
+                                        thenCalls++;
+                                        onF({ project_id: "stale" });
+                                    };
+                                },
+                            };
+                        }
+                        if (mode === "native-async") {
+                            return new PromiseCtor((resolve) => {
+                                setImmediate(() => {
+                                    fire();
+                                    resolve({ project_id: "stale" });
+                                });
+                            });
+                        }
+                        fire();
+                        return { project_id: "stale" };
+                    };
+                    await assert.rejects(
+                        () =>
+                            api.initBackendService(`s-sup-${trigger}-${mode}`, () => {
+                                if (throwNow) throw new ErrorCtor("isCurrent boom");
+                                return current;
+                            }),
+                        (err) =>
+                            /Could not start the session: cancelled/.test(err && err.message) &&
+                            err.cancelled === true &&
+                            !err.cause?.abortedInFlight,
+                        `initBackend/${trigger}/${mode}/${realm}`
+                    );
+                    assert.deepEqual(abandoned, [], `initBackend/${trigger}/${mode}/${realm}: no abandon`);
+                    if (mode === "custom-thenable") {
+                        assert.equal(thenReads, 0, `initBackend/${trigger}/${mode}/${realm}: .then not read`);
+                    }
+                    assert.equal(thenCalls, 0, `initBackend/${trigger}/${mode}/${realm}: .then not called`);
+                }
+            }
+
+            // 1c. initBackendService(): isCurrent() aborting signal while returning true, false, or throwing
+            //     (both inside isOwned() and post-await) rejects cancelled and abandons the session.
+            for (const when of ["in-isOwned", "post-await"]) {
+                for (const outcome of ["true", "false", "throw"]) {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const ac = new AbortController();
+                    const abandoned = [];
+                    let postCalls = 0;
+                    let postCurrentCalls = 0;
+                    let thenReads = 0;
+                    let thenCalls = 0;
+                    api.abandonSession = (id) => abandoned.push(id);
+                    api.postWithRetry = () => {
+                        postCalls++;
+                        return when === "in-isOwned"
+                            ? {
+                                  get then() {
+                                      thenReads++;
+                                      return (onF) => {
+                                          thenCalls++;
+                                          onF({ project_id: "stale" });
+                                      };
+                                  },
+                              }
+                            : PromiseCtor.resolve({ project_id: "stale" });
+                    };
+                    await assert.rejects(
+                        () =>
+                            api.initBackendService(
+                                `s-cur-ab-${when}-${outcome}`,
+                                () => {
+                                    if (postCalls > 0) {
+                                        postCurrentCalls++;
+                                        // Call 1 after postWithRetry is inside isOwned() before reading .then;
+                                        // call 2 is inside isOwned() after reading .then;
+                                        // call 3 is post-await stillCurrent for native Promises.
+                                        const target = when === "in-isOwned" ? 1 : 3;
+                                        if (postCurrentCalls === target) {
+                                            ac.abort(new ErrorCtor("isCurrent-aborted"));
+                                            if (outcome === "throw") throw new ErrorCtor("isCurrent-aborted-throw");
+                                            return outcome === "true";
+                                        }
+                                    }
+                                    return true;
+                                },
+                                ac.signal
+                            ),
+                        (err) =>
+                            /Could not start the session: cancelled/.test(err && err.message) &&
+                            err.cancelled === true &&
+                            Boolean(err.cause && err.cause.abortedInFlight === true),
+                        `initBackend/isCurrent-aborts/${when}/${outcome}/${realm}`
+                    );
+                    assert.equal(postCalls, 1, `initBackend/isCurrent-aborts/${when}/${outcome}/${realm}: post called`);
+                    assert.deepEqual(
+                        abandoned,
+                        [`s-cur-ab-${when}-${outcome}`],
+                        `initBackend/isCurrent-aborts/${when}/${outcome}/${realm}: abandoned`
+                    );
+                    assert.equal(thenReads, 0, `initBackend/isCurrent-aborts/${when}/${outcome}/${realm}: .then unread`);
+                    assert.equal(thenCalls, 0, `initBackend/isCurrent-aborts/${when}/${outcome}/${realm}: .then uncalled`);
+                }
+            }
+
+            // 1d. initBackendService(): one-shot signal.aborted / one-shot isCurrent flipping during isOwned()
+            //     for both fulfilled and rejected native Promises.
+            {
+                // One-shot signal.aborted on fulfilled native Promise -> rejects cancelled + abandons.
+                const apiSigFul = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const abandonedFul = [];
+                apiSigFul.abandonSession = (id) => abandonedFul.push(id);
+                let postFulCalls = 0;
+                let postSigReads = 0;
+                const oneShotSig = {
+                    get aborted() {
+                        if (postFulCalls > 0) {
+                            postSigReads++;
+                            return postSigReads === 1;
+                        }
+                        return false;
+                    },
+                };
+                apiSigFul.postWithRetry = () => {
+                    postFulCalls++;
+                    return PromiseCtor.resolve({ project_id: "stale" });
+                };
+                await assert.rejects(
+                    () => apiSigFul.initBackendService("s-oneshot-sig-ful", () => true, oneShotSig),
+                    (err) =>
+                        /Could not start the session: cancelled/.test(err && err.message) &&
+                        err.cancelled === true &&
+                        Boolean(err.cause && err.cause.abortedInFlight === true),
+                    `initBackend/oneshot-sig-ful/${realm}`
+                );
+                assert.equal(postFulCalls, 1, `initBackend/oneshot-sig-ful/${realm}: post called`);
+                assert.deepEqual(abandonedFul, ["s-oneshot-sig-ful"], `initBackend/oneshot-sig-ful/${realm}: abandoned`);
+
+                // One-shot signal.aborted on rejected native Promise -> rejects cancelled, 0 logs, no spurious abandon.
+                const apiSigRej = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const abandonedRej = [];
+                apiSigRej.abandonSession = (id) => abandonedRej.push(id);
+                let postRejCalls = 0;
+                let postSigRejReads = 0;
+                const oneShotSigRej = {
+                    get aborted() {
+                        if (postRejCalls > 0) {
+                            postSigRejReads++;
+                            return postSigRejReads === 1;
+                        }
+                        return false;
+                    },
+                };
+                apiSigRej.postWithRetry = () => {
+                    postRejCalls++;
+                    return PromiseCtor.reject(new ErrorCtor("transient-net"));
+                };
+                await assert.rejects(
+                    () => apiSigRej.initBackendService("s-oneshot-sig-rej", () => true, oneShotSigRej),
+                    (err) =>
+                        /Could not start the session: transient-net/.test(err && err.message) &&
+                        err.cancelled === true,
+                    `initBackend/oneshot-sig-rej/${realm}`
+                );
+                assert.equal(postRejCalls, 1, `initBackend/oneshot-sig-rej/${realm}: post called`);
+                assert.deepEqual(abandonedRej, [], `initBackend/oneshot-sig-rej/${realm}: no spurious abandon`);
+
+                // One-shot isCurrent=false or throwing during isOwned() on fulfilled native Promise -> rejects cancelled.
+                for (const kind of ["false", "throw"]) {
+                    const apiCurFul = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let postCurFulCalls = 0;
+                    let curFulReads = 0;
+                    apiCurFul.postWithRetry = () => {
+                        postCurFulCalls++;
+                        return PromiseCtor.resolve({ project_id: "stale" });
+                    };
+                    await assert.rejects(
+                        () =>
+                            apiCurFul.initBackendService(`s-oneshot-cur-ful-${kind}`, () => {
+                                if (postCurFulCalls > 0) {
+                                    curFulReads++;
+                                    if (curFulReads === 1) {
+                                        if (kind === "throw") throw new ErrorCtor("oneshot-cur-boom");
+                                        return false;
+                                    }
+                                }
+                                return true;
+                            }),
+                        (err) =>
+                            /Could not start the session: cancelled/.test(err && err.message) &&
+                            err.cancelled === true &&
+                            !err.cause?.abortedInFlight,
+                        `initBackend/oneshot-cur-ful-${kind}/${realm}`
+                    );
+                    assert.equal(postCurFulCalls, 1, `initBackend/oneshot-cur-ful-${kind}/${realm}: post called`);
+                }
+
+                // One-shot isCurrent=false during isOwned() on rejected native Promise -> rejects cancelled, 0 logs.
+                const apiCurRej = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let postCurRejCalls = 0;
+                let curReads = 0;
+                apiCurRej.postWithRetry = () => {
+                    postCurRejCalls++;
+                    return PromiseCtor.reject(new ErrorCtor("transient-cur"));
+                };
+                await assert.rejects(
+                    () =>
+                        apiCurRej.initBackendService("s-oneshot-cur-rej", () => {
+                            if (postCurRejCalls > 0) {
+                                curReads++;
+                                return curReads !== 1;
+                            }
+                            return true;
+                        }),
+                    (err) =>
+                        /Could not start the session: transient-cur/.test(err && err.message) &&
+                        err.cancelled === true,
+                    `initBackend/oneshot-cur-rej/${realm}`
+                );
+                assert.equal(postCurRejCalls, 1, `initBackend/oneshot-cur-rej/${realm}: post called`);
+            }
+
+            // 1e. Positive control: owned initBackendService() returns control reply.
+            {
+                const apiOk = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const abandonedOk = [];
+                apiOk.abandonSession = (id) => abandonedOk.push(id);
+                apiOk.postWithRetry = () => PromiseCtor.resolve({ project_id: "proj-ok", idle_timeout_s: 0 });
+                const reply = await apiOk.initBackendService("s-ok", () => true);
+                assert.deepEqual(
+                    plain(reply),
+                    { project_id: "proj-ok", idle_timeout_s: 0 },
+                    `initBackend/control/${realm}`
+                );
+                assert.deepEqual(abandonedOk, [], `initBackend/control/${realm}: no abandon`);
+            }
+
+            // 2a. setupFuncDeclarationToService(): signal abort or disconnect() across custom thenable,
+            //     .then getter, native async resolution, and plain non-thenable returns -> rejects cancelled.
+            for (const trigger of ["abort", "disconnect"]) {
+                for (const mode of ["custom-thenable", "then-getter", "native-async", "plain"]) {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    api.setFunctionCall([{ name: "fn1", description: "d" }]);
+                    const ac = new AbortController();
+                    let thenReads = 0;
+                    let thenCalls = 0;
+                    const fire = () => {
+                        if (trigger === "abort") ac.abort(new ErrorCtor("fc-abort"));
+                        else api.disconnect();
+                    };
+                    api.sendPostRequest = () => {
+                        if (mode === "custom-thenable") {
+                            fire();
+                            return {
+                                get then() {
+                                    thenReads++;
+                                    return (onF) => {
+                                        thenCalls++;
+                                        onF({});
+                                    };
+                                },
+                            };
+                        }
+                        if (mode === "then-getter") {
+                            return {
+                                get then() {
+                                    thenReads++;
+                                    fire();
+                                    return (onF) => {
+                                        thenCalls++;
+                                        onF({});
+                                    };
+                                },
+                            };
+                        }
+                        if (mode === "native-async") {
+                            return new PromiseCtor((resolve) => {
+                                setImmediate(() => {
+                                    fire();
+                                    resolve({});
+                                });
+                            });
+                        }
+                        fire();
+                        return {};
+                    };
+                    await assert.rejects(
+                        () => api.setupFuncDeclarationToService(`s-fc-${trigger}-${mode}`, ac.signal),
+                        (err) =>
+                            /Could not set up function declarations: cancelled/.test(err && err.message) &&
+                            err.cancelled === true,
+                        `setupFc/${trigger}/${mode}/${realm}`
+                    );
+                    if (mode === "custom-thenable") {
+                        assert.equal(thenReads, 0, `setupFc/${trigger}/${mode}/${realm}: .then not read`);
+                    }
+                    assert.equal(thenCalls, 0, `setupFc/${trigger}/${mode}/${realm}: .then not called`);
+                }
+            }
+
+            // 2b. setupFuncDeclarationToService(): one-shot signal.aborted flipping during isOwned()
+            //     for both fulfilled and rejected native Promises.
+            for (const kind of ["resolve", "reject"]) {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                api.setFunctionCall([{ name: "fn1", description: "d" }]);
+                let postCalls = 0;
+                let postSigReads = 0;
+                const oneShotSig = {
+                    get aborted() {
+                        if (postCalls > 0) {
+                            postSigReads++;
+                            return postSigReads === 1;
+                        }
+                        return false;
+                    },
+                };
+                api.sendPostRequest = () => {
+                    postCalls++;
+                    return kind === "resolve"
+                        ? PromiseCtor.resolve({})
+                        : PromiseCtor.reject(new ErrorCtor("fc-transient"));
+                };
+                await assert.rejects(
+                    () => api.setupFuncDeclarationToService(`s-fc-oneshot-${kind}`, oneShotSig),
+                    (err) =>
+                        new RegExp(
+                            kind === "resolve"
+                                ? "Could not set up function declarations: cancelled"
+                                : "Could not set up function declarations: fc-transient"
+                        ).test(err && err.message) && err.cancelled === true,
+                    `setupFc/oneshot-sig-${kind}/${realm}`
+                );
+                assert.equal(postCalls, 1, `setupFc/oneshot-sig-${kind}/${realm}: post called`);
+            }
+
+            // 2c. Positive control: owned setupFuncDeclarationToService() resolves cleanly.
+            {
+                const apiOk = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiOk.setFunctionCall([{ name: "fn1", description: "d" }]);
+                apiOk.sendPostRequest = () => PromiseCtor.resolve({});
+                await apiOk.setupFuncDeclarationToService("s-fc-ok");
+            }
+        }
+
+        assert.deepEqual(errors, [], "no stale Error in initBackendService / setupFuncDeclarationToService logs");
         await settle();
         await settle();
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
