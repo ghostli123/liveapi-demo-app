@@ -70645,3 +70645,391 @@ test("G3RtcWebRtcManager.waitForIceGathering() detects delete this.pc and setter
         await pProxy;
     }
 });
+
+test("LiveAudioOutputManager.playAudioChunk() invokes ready handlers via Promise.prototype.then when ready.then is non-function", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => {
+        unhandled.push(err && err.message ? err.message : String(err));
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 25));
+    const AUDIO_CHUNK = Buffer.alloc(4).toString("base64");
+
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const errors = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "globalThis"], {
+            atob,
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+        });
+
+        for (const [realm, PromiseCtor, TypeErrorCtor] of [
+            ["host", Promise, TypeError],
+            ["vm", ctx.globalThis.Promise, ctx.globalThis.TypeError],
+        ]) {
+            // 1a. Fulfilled native Promise with non-function ready.then posts decoded chunk with 0 errors.
+            for (const badThen of [null, 42]) {
+                errors.length = 0;
+                const posted = [];
+                const out = new ctx.LiveAudioOutputManager();
+                const ready = PromiseCtor.resolve({
+                    port: {
+                        postMessage(data, transfer) {
+                            posted.push({ len: data.length, transferLen: transfer.length });
+                        },
+                    },
+                });
+                Object.defineProperty(ready, "then", { configurable: true, value: badThen });
+                let initCalls = 0;
+                out._initializeAudioContext = () => {
+                    initCalls++;
+                    return { ready, audioContext: { state: "running" } };
+                };
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(initCalls, 1, `ready.then=${String(badThen)} (${realm}): init ran`);
+                assert.equal(posted.length, 1, `ready.then=${String(badThen)} (${realm}): posted chunk`);
+                assert.equal(posted[0].len, 2, `ready.then=${String(badThen)} (${realm}): 2 float samples`);
+                assert.equal(posted[0].transferLen, 1, `ready.then=${String(badThen)} (${realm}): transferred buffer`);
+                assert.deepEqual(errors, [], `ready.then=${String(badThen)} (${realm}): no spurious errors`);
+            }
+
+            // 1b. Rejected native Promise with non-function ready.then invokes reportFailure() with 0 errors.
+            {
+                errors.length = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                let reportCalls = 0;
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                const ready = PromiseCtor.reject(new Error(`ready-null-then-reject-${realm}`));
+                Object.defineProperty(ready, "then", { configurable: true, value: null });
+                out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(reportCalls, 1, `rejected ready.then=null (${realm}): called reportFailure once`);
+                assert.deepEqual(errors, [], `rejected ready.then=null (${realm}): no spurious TypeError log`);
+            }
+
+            // 1c. Superseded fulfilled/rejected native Promise with ready.then=null skips postMessage and reportFailure.
+            {
+                errors.length = 0;
+                let resolveReady;
+                const readyFulfill = new PromiseCtor((res) => {
+                    resolveReady = res;
+                });
+                Object.defineProperty(readyFulfill, "then", { configurable: true, value: null });
+                let posted = 0;
+                const out1 = new ctx.LiveAudioOutputManager();
+                out1._initializeAudioContext = () => ({ ready: readyFulfill, audioContext: { state: "running" } });
+                out1.playAudioChunk(AUDIO_CHUNK);
+                out1.close();
+                resolveReady({ port: { postMessage() { posted++; } } });
+
+                let rejectReady;
+                const readyReject = new PromiseCtor((_, rej) => {
+                    rejectReady = rej;
+                });
+                Object.defineProperty(readyReject, "then", { configurable: true, value: null });
+                let reportCalls = 0;
+                const out2 = new ctx.LiveAudioOutputManager();
+                out2.reportFailure = () => {
+                    reportCalls++;
+                };
+                out2._initializeAudioContext = () => ({ ready: readyReject, audioContext: { state: "running" } });
+                out2.playAudioChunk(AUDIO_CHUNK);
+                out2.close();
+                rejectReady(new Error(`superseded-ready-null-then-${realm}`));
+
+                await settle();
+                assert.equal(posted, 0, `superseded fulfilled ready.then=null (${realm}): skipped postMessage`);
+                assert.equal(reportCalls, 0, `superseded rejected ready.then=null (${realm}): skipped reportFailure`);
+                assert.deepEqual(errors, [], `superseded ready.then=null (${realm}): 0 errors`);
+            }
+
+            // 1d. Rejected native Promise with ready.then=null (and normal .then) + one-shot throwing .constructor
+            //     suppresses ready rejection without leaking unhandledRejection.
+            for (const [label, overwriteThen, ctorError, supersedeInCtor] of [
+                ["null-then-Error", true, new Error(`ctor-err-${realm}`), false],
+                ["null-then-TypeError", true, new TypeErrorCtor(`ctor-typeerr-${realm}`), false],
+                ["null-then-supersede", true, new TypeErrorCtor(`ctor-sup-${realm}`), true],
+                ["native-then-Error", false, new Error(`native-ctor-err-${realm}`), false],
+            ]) {
+                errors.length = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                let reportCalls = 0;
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                const ready = PromiseCtor.reject(new Error(`ready-${label}-${realm}`));
+                if (overwriteThen) {
+                    Object.defineProperty(ready, "then", { configurable: true, value: null });
+                }
+                let ctorReads = 0;
+                Object.defineProperty(ready, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        if (ctorReads === 1) {
+                            if (supersedeInCtor) out.close();
+                            throw ctorError;
+                        }
+                        return PromiseCtor;
+                    },
+                });
+                out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(ctorReads, 2, `${label} (${realm}): constructor read twice (attach + suppress)`);
+                if (supersedeInCtor) {
+                    assert.deepEqual(errors, [], `${label} (${realm}): superseded ctor throw skips error log`);
+                    assert.equal(reportCalls, 0, `${label} (${realm}): superseded ctor throw skips reportFailure`);
+                } else {
+                    assert.equal(errors.length, 1, `${label} (${realm}): logged ctor error once`);
+                    assert.match(errors[0], new RegExp(ctorError.message), `${label} (${realm}): preserved ctor error`);
+                    assert.equal(reportCalls, 1, `${label} (${realm}): called reportFailure once`);
+                }
+            }
+
+            // 1e. Combined: ready.then=null with species subclass returning chained.catch=null logs postMessage throw.
+            {
+                errors.length = 0;
+                class NullCatchPromise extends PromiseCtor {
+                    constructor(executor) {
+                        super(executor);
+                        Object.defineProperty(this, "catch", { configurable: true, value: null });
+                    }
+                }
+                const ready = NullCatchPromise.resolve({
+                    port: {
+                        postMessage() {
+                            throw new Error(`combined-post-boom-${realm}`);
+                        },
+                    },
+                });
+                Object.defineProperty(ready, "then", { configurable: true, value: null });
+                const out = new ctx.LiveAudioOutputManager();
+                out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(errors.length, 1, `combined ready.then=null + chained.catch=null (${realm}): logged error`);
+                assert.match(errors[0], new RegExp(`combined-post-boom-${realm}`));
+            }
+        }
+
+        // 1f. Plain non-Promise ready objects still log "Audio player ready value is not thenable" and reportFailure().
+        for (const badReady of [{}, { then: null }, { then: 123 }]) {
+            errors.length = 0;
+            const out = new ctx.LiveAudioOutputManager();
+            let reportCalls = 0;
+            out.reportFailure = () => {
+                reportCalls++;
+            };
+            out._initializeAudioContext = () => ({ ready: badReady, audioContext: { state: "running" } });
+            out.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.equal(errors.length, 1, "plain non-Promise ready logs TypeError");
+            assert.match(errors[0], /Audio player ready value is not thenable/);
+            assert.equal(reportCalls, 1, "plain non-Promise ready calls reportFailure");
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandledRejection leaked across ready.then=null tests");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveAudioOutputManager.playAudioChunk() invokes chunk-error logger via Promise.prototype.then when chained.catch is non-function", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => {
+        unhandled.push(err && err.message ? err.message : String(err));
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 25));
+    const AUDIO_CHUNK = Buffer.alloc(4).toString("base64");
+
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const errors = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "globalThis"], {
+            atob,
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+        });
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 2a. Rejected native Promise chained with non-function .catch invokes logChunkError via Promise.prototype.then.
+            for (const badCatch of [null, 42]) {
+                errors.length = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                let thenCalls = 0;
+                out._initializeAudioContext = () => ({
+                    audioContext: { state: "running" },
+                    ready: {
+                        then(onFulfilled) {
+                            thenCalls++;
+                            const p = PromiseCtor.resolve().then(() =>
+                                onFulfilled({
+                                    port: {
+                                        postMessage() {
+                                            throw new Error(`port-post-boom-${realm}-${String(badCatch)}`);
+                                        },
+                                    },
+                                })
+                            );
+                            Object.defineProperty(p, "catch", { configurable: true, value: badCatch });
+                            return p;
+                        },
+                    },
+                });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(thenCalls, 1, `chained.catch=${String(badCatch)} (${realm}): ready.then ran`);
+                assert.equal(errors.length, 1, `chained.catch=${String(badCatch)} (${realm}): logged chunk error`);
+                assert.match(errors[0], new RegExp(`Error playing audio chunk: Error: port-post-boom-${realm}`));
+            }
+
+            // 2b. Superseded (close, generation bump, closed audioContext) native chained with catch=null logs 0 errors.
+            for (const supersedeMode of ["close", "generation", "closedContext"]) {
+                errors.length = 0;
+                const audioContext = { state: "running" };
+                const out = new ctx.LiveAudioOutputManager();
+                let rejectChained;
+                const p = new PromiseCtor((_, rej) => {
+                    rejectChained = rej;
+                });
+                Object.defineProperty(p, "catch", { configurable: true, value: null });
+                out._initializeAudioContext = () => ({
+                    audioContext,
+                    ready: {
+                        then() {
+                            return p;
+                        },
+                    },
+                });
+                out.playAudioChunk(AUDIO_CHUNK);
+                if (supersedeMode === "close") out.close();
+                else if (supersedeMode === "generation") out.generation++;
+                else audioContext.state = "closed";
+                rejectChained(new Error(`superseded-chained-${supersedeMode}-${realm}`));
+                await settle();
+                assert.deepEqual(errors, [], `superseded (${supersedeMode}, ${realm}): no stale chunk error logged`);
+            }
+
+            // 2c. Fulfilled native chained with catch=null passes () => {} as onFulfilled so a one-shot .then
+            //     fulfillment payload is not re-read on catchResult.
+            {
+                errors.length = 0;
+                let thenReads = 0;
+                const payload = {};
+                Object.defineProperty(payload, "then", {
+                    configurable: true,
+                    get() {
+                        thenReads++;
+                        if (thenReads > 1) throw new Error(`unexpected-second-then-read-${realm}`);
+                        return undefined;
+                    },
+                });
+                const p = PromiseCtor.resolve(payload);
+                Object.defineProperty(p, "catch", { configurable: true, value: null });
+                const out = new ctx.LiveAudioOutputManager();
+                out._initializeAudioContext = () => ({
+                    audioContext: { state: "running" },
+                    ready: { then: () => p },
+                });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(thenReads, 1, `one-shot .then fulfillment (${realm}): () => {} avoids second .then read`);
+                assert.deepEqual(errors, [], `one-shot .then fulfillment (${realm}): 0 errors`);
+            }
+
+            // 2d. Custom species returning a rejected native Promise suppresses catchResult while logging chunk error.
+            {
+                errors.length = 0;
+                let speciesCalls = 0;
+                class RejectingSpeciesPromise extends PromiseCtor {
+                    static get [Symbol.species]() {
+                        return PromiseCtor;
+                    }
+                    constructor(executor) {
+                        super((res, rej) => {
+                            executor(res, rej);
+                            rej(new Error(`species-catch-result-${realm}`));
+                        });
+                    }
+                }
+                const p = PromiseCtor.reject(new Error(`species-chained-boom-${realm}`));
+                Object.defineProperty(p, "catch", { configurable: true, value: null });
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    get() {
+                        speciesCalls++;
+                        return { [Symbol.species]: RejectingSpeciesPromise };
+                    },
+                });
+                const out = new ctx.LiveAudioOutputManager();
+                out._initializeAudioContext = () => ({
+                    audioContext: { state: "running" },
+                    ready: { then: () => p },
+                });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(speciesCalls, 1, `species catchResult (${realm}): used custom species once`);
+                assert.equal(errors.length, 1, `species catchResult (${realm}): still logged chunk error`);
+                assert.match(errors[0], new RegExp(`species-chained-boom-${realm}`));
+            }
+
+            // 2e. Rejected native chained with catch=null and one-shot throwing .constructor falls back to suppression.
+            {
+                errors.length = 0;
+                let ctorReads = 0;
+                const p = PromiseCtor.reject(new Error(`hostile-chained-ctor-${realm}`));
+                Object.defineProperty(p, "catch", { configurable: true, value: null });
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        if (ctorReads === 1) throw new Error(`chained-ctor-boom-${realm}`);
+                        return PromiseCtor;
+                    },
+                });
+                const out = new ctx.LiveAudioOutputManager();
+                let reportCalls = 0;
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                out._initializeAudioContext = () => ({
+                    audioContext: { state: "running" },
+                    ready: { then: () => p },
+                });
+                assert.doesNotThrow(() => out.playAudioChunk(AUDIO_CHUNK));
+                await settle();
+                assert.equal(ctorReads, 2, `hostile chained.constructor (${realm}): read twice (attach + suppress)`);
+                assert.deepEqual(errors, [], `hostile chained.constructor (${realm}): does not enter outer catch`);
+                assert.equal(reportCalls, 0, `hostile chained.constructor (${realm}): does not call reportFailure`);
+            }
+        }
+
+        // 2f. Plain non-Promise chained object with catch=null does not throw or report failure.
+        {
+            errors.length = 0;
+            const out = new ctx.LiveAudioOutputManager();
+            let reportCalls = 0;
+            out.reportFailure = () => {
+                reportCalls++;
+            };
+            out._initializeAudioContext = () => ({
+                audioContext: { state: "running" },
+                ready: { then: () => ({ catch: null }) },
+            });
+            assert.doesNotThrow(() => out.playAudioChunk(AUDIO_CHUNK));
+            await settle();
+            assert.deepEqual(errors, [], "plain non-Promise chained logs 0 errors");
+            assert.equal(reportCalls, 0, "plain non-Promise chained skips reportFailure");
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandledRejection leaked across chained.catch=null tests");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

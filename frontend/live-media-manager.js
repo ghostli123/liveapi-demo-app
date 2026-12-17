@@ -1634,6 +1634,8 @@ class LiveAudioOutputManager {
         let thenFn = null;
         let thenRead = false;
         let thenInvoked = false;
+        let thenReturned = false;
+        let readySuppressed = false;
         /** @type {unknown} */
         let chained = null;
         let initCalled = false;
@@ -1676,53 +1678,68 @@ class LiveAudioOutputManager {
                 suppressNativePromiseRejection(ready);
                 return;
             }
-            if (typeof thenFn !== "function") {
-                throw new TypeError("Audio player ready value is not thenable");
-            }
             generation = this.generation;
             if (isFailureSuperseded()) {
                 suppressNativePromiseRejection(ready);
                 return;
             }
+            /** @param {AudioWorkletNode} workletNode */
+            const onReadyFulfilled = (workletNode) => {
+                const isStalePlayback = () =>
+                    isPlaybackSuperseded() ||
+                    this.generation !== generation ||
+                    isPlaybackSuperseded() ||
+                    readAudioContextState(audioContext) === "closed" ||
+                    isPlaybackSuperseded();
+                if (isStalePlayback()) return;
+                const port = workletNode.port;
+                if (isStalePlayback()) return;
+                const postMessage =
+                    /** @type {(message: Float32Array, transfer: ArrayBufferLike[]) => void} */ (
+                        /** @type {unknown} */ (port.postMessage)
+                    );
+                if (isStalePlayback()) return;
+                postMessage.call(port, float32Data, [float32Data.buffer]);
+            };
+            // Logged once per attempt by initializeAudioContext(); the
+            // chunk is dropped. Reported here rather than there because
+            // WebRTC sessions also start this player (on Connect) but
+            // get their audio from the peer connection.
+            const onReadyRejected = () => {
+                const isReportStillOwned = () => {
+                    if (isFailureSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) {
+                        return false;
+                    }
+                    let currentGeneration;
+                    try {
+                        currentGeneration = this.generation;
+                    } catch {
+                        return false;
+                    }
+                    return !isFailureSuperseded() && currentGeneration === generation;
+                };
+                runAudioOutputMethodIf(this, "reportFailure", isReportStillOwned);
+            };
             thenInvoked = true;
-            chained = thenFn.call(
-                ready,
-                (workletNode) => {
-                    const isStalePlayback = () =>
-                        isPlaybackSuperseded() ||
-                        this.generation !== generation ||
-                        isPlaybackSuperseded() ||
-                        readAudioContextState(audioContext) === "closed" ||
-                        isPlaybackSuperseded();
-                    if (isStalePlayback()) return;
-                    const port = workletNode.port;
-                    if (isStalePlayback()) return;
-                    const postMessage = port.postMessage;
-                    if (isStalePlayback()) return;
-                    postMessage.call(port, float32Data, [float32Data.buffer]);
-                },
-                // Logged once per attempt by initializeAudioContext(); the
-                // chunk is dropped. Reported here rather than there because
-                // WebRTC sessions also start this player (on Connect) but
-                // get their audio from the peer connection.
-                () => {
-                    const isReportStillOwned = () => {
-                        if (isFailureSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) {
-                            return false;
-                        }
-                        let currentGeneration;
-                        try {
-                            currentGeneration = this.generation;
-                        } catch {
-                            return false;
-                        }
-                        return !isFailureSuperseded() && currentGeneration === generation;
-                    };
-                    runAudioOutputMethodIf(this, "reportFailure", isReportStillOwned);
+            if (typeof thenFn === "function") {
+                chained = thenFn.call(ready, onReadyFulfilled, onReadyRejected);
+                thenReturned = true;
+                if (thenFn !== Promise.prototype.then) {
+                    suppressNativePromiseRejection(ready);
                 }
-            );
-            if (thenFn !== Promise.prototype.then) {
-                suppressNativePromiseRejection(ready);
+            } else {
+                try {
+                    chained = Promise.prototype.then.call(ready, onReadyFulfilled, onReadyRejected);
+                    thenReturned = true;
+                } catch (attachError) {
+                    if (attachError instanceof TypeError && !isFailureSuperseded()) {
+                        readySuppressed = true;
+                        if (!suppressNativePromiseRejection(ready)) {
+                            throw new TypeError("Audio player ready value is not thenable", { cause: attachError });
+                        }
+                    }
+                    throw attachError;
+                }
             }
             if (isFailureSuperseded()) {
                 suppressNativePromiseRejection(chained);
@@ -1734,31 +1751,39 @@ class LiveAudioOutputManager {
                     suppressNativePromiseRejection(chained);
                     return;
                 }
+                /** @param {unknown} error */
+                const logChunkError = (error) => {
+                    if (isPlaybackSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) {
+                        return;
+                    }
+                    let currentGeneration = generation;
+                    try {
+                        currentGeneration = this.generation;
+                    } catch {
+                        // Unreadable generation; fall back to WeakMap ownership checks below.
+                    }
+                    if (
+                        isPlaybackSuperseded() ||
+                        currentGeneration !== generation ||
+                        readAudioContextState(audioContext) === "closed" ||
+                        isPlaybackSuperseded()
+                    ) {
+                        return;
+                    }
+                    errorMediaQuietly("Error playing audio chunk:", error);
+                };
                 if (typeof catchFn === "function") {
-                    const catchResult = catchFn.call(chained, (error) => {
-                        if (isPlaybackSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) {
-                            return;
-                        }
-                        let currentGeneration = generation;
-                        try {
-                            currentGeneration = this.generation;
-                        } catch {
-                            // Unreadable generation; fall back to WeakMap ownership checks below.
-                        }
-                        if (
-                            isPlaybackSuperseded() ||
-                            currentGeneration !== generation ||
-                            readAudioContextState(audioContext) === "closed" ||
-                            isPlaybackSuperseded()
-                        ) {
-                            return;
-                        }
-                        errorMediaQuietly("Error playing audio chunk:", error);
-                    });
+                    const catchResult = catchFn.call(chained, logChunkError);
                     suppressNativePromiseRejection(chained);
                     suppressNativePromiseRejection(catchResult);
                 } else {
-                    suppressNativePromiseRejection(chained);
+                    try {
+                        const catchResult = Promise.prototype.then.call(chained, () => {}, logChunkError);
+                        suppressNativePromiseRejection(catchResult);
+                    } catch {
+                        // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                        suppressNativePromiseRejection(chained);
+                    }
                 }
             }
         } catch (error) {
@@ -1771,7 +1796,10 @@ class LiveAudioOutputManager {
                     suppressReadyRejection(ready, thenFn, thenRead, isCatchSuperseded);
                 }
             } else {
-                if (thenFn !== Promise.prototype.then) {
+                if (
+                    !readySuppressed &&
+                    (!thenReturned || (typeof thenFn === "function" && thenFn !== Promise.prototype.then))
+                ) {
                     suppressNativePromiseRejection(ready);
                 }
                 suppressNativePromiseRejection(chained);
