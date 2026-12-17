@@ -61389,3 +61389,595 @@ test("attachOwnedRejectionHandler() passes no-op onFulfilled so fulfilled payloa
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedValue() invokes onSupersededValue and watchAbandonedNative() across custom thenables and native Promises", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+
+    try {
+        const app = loadApp();
+        for (const [realm, PromiseCtor, ErrorCtor] of [
+            ["vm", app.context.globalThis.Promise, app.context.globalThis.Error],
+            ["outer", Promise, Error],
+        ]) {
+            // 1. Custom thenable resolving to a non-Promise object after supersession invokes onSupersededValue
+            //    without reading .then on the resolved object.
+            {
+                let owned = true;
+                let resolveOuter;
+                let innerThenReads = 0;
+                const liveObj = { tag: `custom-${realm}` };
+                Object.defineProperty(liveObj, "then", {
+                    configurable: true,
+                    get() {
+                        innerThenReads++;
+                        return undefined;
+                    },
+                });
+                const cleaned = [];
+                const outer = {
+                    then(onFulfilled) {
+                        resolveOuter = onFulfilled;
+                    },
+                };
+                const pending = app.context.awaitOwnedValue(outer, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                owned = false;
+                resolveOuter(liveObj);
+                const result = await pending;
+                await settle();
+                assert.equal(result.value, undefined, `${realm}: superseded custom thenable yields undefined`);
+                assert.deepEqual(cleaned, [liveObj], `${realm}: onSupersededValue receives resolved object`);
+                assert.equal(innerThenReads, 0, `${realm}: inner .then not read after supersession`);
+            }
+
+            // 2. Custom thenable resolving to a nested native Promise after supersession invokes onSupersededValue
+            //    on fulfillment and suppresses rejection.
+            {
+                let owned = true;
+                let resolveOuter;
+                const cleaned = [];
+                const innerVal = { tag: `nested-native-${realm}` };
+                const pending = app.context.awaitOwnedValue(
+                    {
+                        then(onFulfilled) {
+                            resolveOuter = onFulfilled;
+                        },
+                    },
+                    () => owned,
+                    {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    }
+                );
+                owned = false;
+                resolveOuter(PromiseCtor.resolve(innerVal));
+                const result = await pending;
+                await settle();
+                assert.equal(result.value, undefined);
+                assert.deepEqual(cleaned, [innerVal], `${realm}: nested native fulfillment runs onSupersededValue`);
+
+                let ownedRej = true;
+                let resolveOuterRej;
+                const pendingRej = app.context.awaitOwnedValue(
+                    {
+                        then(onFulfilled) {
+                            resolveOuterRej = onFulfilled;
+                        },
+                    },
+                    () => ownedRej,
+                    {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    }
+                );
+                ownedRej = false;
+                resolveOuterRej(PromiseCtor.reject(new ErrorCtor(`nested-rej-${realm}`)));
+                assert.equal((await pendingRej).value, undefined);
+                await settle();
+            }
+
+            // 3. Native Promise whose .then getter supersedes or throws invokes onSupersededValue on late resolution.
+            {
+                let owned = true;
+                const lateVal1 = { tag: `getter-supersede-${realm}` };
+                const p1 = PromiseCtor.resolve(lateVal1);
+                Object.defineProperty(p1, "then", {
+                    configurable: true,
+                    get() {
+                        owned = false;
+                        return PromiseCtor.prototype.then;
+                    },
+                });
+                const cleaned = [];
+                const res1 = await app.context.awaitOwnedValue(p1, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                await settle();
+                assert.equal(res1.value, undefined);
+                assert.deepEqual(cleaned, [lateVal1], `${realm}: .then getter superseding triggers onSupersededValue`);
+
+                const lateVal2 = { tag: `getter-throw-${realm}` };
+                const p2 = PromiseCtor.resolve(lateVal2);
+                Object.defineProperty(p2, "then", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor(`then-getter-boom-${realm}`);
+                    },
+                });
+                await assert.rejects(
+                    () =>
+                        app.context.awaitOwnedValue(p2, () => true, {
+                            fallbackNativePromise: true,
+                            onSupersededValue: (v) => cleaned.push(v),
+                        }),
+                    new RegExp(`then-getter-boom-${realm}`)
+                );
+                await settle();
+                assert.deepEqual(
+                    cleaned,
+                    [lateVal1, lateVal2],
+                    `${realm}: throwing .then getter still cleans up late native resolution`
+                );
+            }
+
+            // 4. Native Promise with shadowed .then: delegating spy preserves active value;
+            //    rejecting, throwing, different-value, or hanging-then-superseded shadowed .then runs onSupersededValue.
+            {
+                const activeVal = { tag: `active-spy-${realm}` };
+                const pSpy = PromiseCtor.resolve(activeVal);
+                Object.defineProperty(pSpy, "then", {
+                    configurable: true,
+                    value(onFulfilled, onRejected) {
+                        return PromiseCtor.prototype.then.call(this, onFulfilled, onRejected);
+                    },
+                });
+                const spyCleaned = [];
+                const spyRes = await app.context.awaitOwnedValue(pSpy, () => true, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => spyCleaned.push(v),
+                });
+                await settle();
+                assert.equal(spyRes.value, activeVal, `${realm}: delegating shadowed .then returns active value`);
+                assert.deepEqual(spyCleaned, [], `${realm}: delegating shadowed .then does not prematurely clean up`);
+
+                for (const mode of ["reject", "throw", "different-value", "hang-superseded"]) {
+                    let owned = true;
+                    const nativeVal = { tag: `shadowed-${mode}-${realm}` };
+                    const p = PromiseCtor.resolve(nativeVal);
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        value(onFulfilled, onRejected) {
+                            if (mode === "reject") {
+                                onRejected(new ErrorCtor(`shadowed-rej-${realm}`));
+                                return;
+                            }
+                            if (mode === "throw") {
+                                throw new ErrorCtor(`shadowed-throw-${realm}`);
+                            }
+                            if (mode === "different-value") {
+                                onFulfilled({ tag: "other" });
+                                return;
+                            }
+                            owned = false;
+                        },
+                    });
+                    const cleaned = [];
+                    const pending = app.context.awaitOwnedValue(p, () => owned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    if (mode === "reject" || mode === "throw") {
+                        await assert.rejects(() => pending, new RegExp(`shadowed-(rej|throw)-${realm}`));
+                    } else if (mode === "different-value") {
+                        assert.deepEqual((await pending).value, { tag: "other" });
+                    }
+                    await settle();
+                    assert.deepEqual(
+                        cleaned,
+                        [nativeVal],
+                        `${realm}: shadowed .then (${mode}) cleans up abandoned native resolution`
+                    );
+                }
+            }
+
+            // 5. settleSupersededNativePromise: true awaits native Promise when superseded without reading .then,
+            //    while skipping custom thenable .then.
+            {
+                let resolveNative;
+                let nativeThenReads = 0;
+                const pNative = new PromiseCtor((res) => {
+                    resolveNative = res;
+                });
+                Object.defineProperty(pNative, "then", {
+                    configurable: true,
+                    get() {
+                        nativeThenReads++;
+                        return PromiseCtor.prototype.then;
+                    },
+                });
+                const awaited = app.context.awaitOwnedValue(pNative, () => false, {
+                    settleSupersededNativePromise: true,
+                });
+                let done = false;
+                awaited.then(() => {
+                    done = true;
+                });
+                await settle();
+                assert.equal(done, false, `${realm}: settleSupersededNativePromise waits for native settlement`);
+                resolveNative("settled-ok");
+                assert.equal((await awaited).value, "settled-ok");
+                assert.equal(nativeThenReads, 0, `${realm}: settleSupersededNativePromise does not read .then`);
+            }
+        }
+
+        // 6. Plain non-Promise object whose .then getter returns undefined and supersedes invokes onSupersededValue,
+        //    whereas a custom thenable whose .then getter returns a function and supersedes does not.
+        {
+            let owned = true;
+            const plainStream = { tag: "plain-non-thenable" };
+            Object.defineProperty(plainStream, "then", {
+                configurable: true,
+                get() {
+                    owned = false;
+                    return undefined;
+                },
+            });
+            const cleaned = [];
+            const res = await app.context.awaitOwnedValue(plainStream, () => owned, {
+                onSupersededValue: (v) => cleaned.push(v),
+            });
+            assert.equal(res.value, undefined);
+            assert.deepEqual(cleaned, [plainStream], "non-thenable plain object superseded in .then getter is cleaned");
+
+            let owned2 = true;
+            let customCalls = 0;
+            const customThenable = {};
+            Object.defineProperty(customThenable, "then", {
+                configurable: true,
+                get() {
+                    owned2 = false;
+                    return () => {
+                        customCalls++;
+                    };
+                },
+            });
+            const cleaned2 = [];
+            const res2 = await app.context.awaitOwnedValue(customThenable, () => owned2, {
+                onSupersededValue: (v) => cleaned2.push(v),
+            });
+            assert.equal(res2.value, undefined);
+            assert.equal(customCalls, 0, "superseded custom thenable .then is not called");
+            assert.deepEqual(cleaned2, [], "pending custom thenable is not passed to onSupersededValue");
+        }
+
+        // 7. Throwing onSupersededValue is isolated without unhandled rejections.
+        {
+            const p = Promise.resolve({ tag: "throw-cleanup" });
+            await app.context.awaitOwnedValue(p, () => false, {
+                onSupersededValue() {
+                    throw new Error("cleanup boom");
+                },
+            });
+            await settle();
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("handleRecordClick() and startScreenCapture() clean up superseded custom thenables, synchronous streams, and late native Promises (846-F2)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+
+    function makeTrackStream() {
+        let stopCount = 0;
+        let thenReads = 0;
+        const stream = {
+            getTracks() {
+                return [
+                    {
+                        kind: "audio",
+                        readyState: "live",
+                        stop() {
+                            stopCount++;
+                        },
+                    },
+                ];
+            },
+        };
+        Object.defineProperty(stream, "then", {
+            configurable: true,
+            get() {
+                thenReads++;
+                return undefined;
+            },
+        });
+        return { stream, getStopCount: () => stopCount, getThenReads: () => thenReads };
+    }
+
+    try {
+        // 1. 846-F2 subcase 1: pending custom thenable from getUserMedia() resolving to a live MediaStream
+        //    after closeModal() stops live tracks without reading stream.then.
+        {
+            let resolveThenable;
+            const tracked = makeTrackStream();
+            const app = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => ({
+                            then(onFulfilled) {
+                                resolveThenable = onFulfilled;
+                            },
+                        }),
+                    },
+                },
+            });
+            app.context.openModal();
+            app.element("newVoiceName").value = "Custom Thenable Voice";
+            const pending = app.context.handleRecordClick();
+            await settle();
+            assert.equal(typeof resolveThenable, "function", "custom thenable .then was invoked");
+            app.context.closeModal();
+            resolveThenable(tracked.stream);
+            await pending;
+            await settle();
+            assert.equal(tracked.getStopCount(), 1, "846-F2: superseded custom-thenable MediaStream tracks stopped");
+            assert.equal(tracked.getThenReads(), 0, "846-F2: superseded MediaStream.then was never read");
+        }
+
+        // 2. 846-F2 subcase 2: synchronous supersession inside getUserMedia() returning a plain MediaStream
+        //    stops live tracks without reading stream.then.
+        {
+            const tracked = makeTrackStream();
+            let app;
+            app = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => {
+                            app.context.closeModal();
+                            return tracked.stream;
+                        },
+                    },
+                },
+            });
+            app.context.openModal();
+            app.element("newVoiceName").value = "Sync Plain Stream Voice";
+            await app.context.handleRecordClick();
+            await settle();
+            assert.equal(tracked.getStopCount(), 1, "846-F2: synchronous plain MediaStream tracks stopped");
+            assert.equal(tracked.getThenReads(), 0, "846-F2: synchronous plain MediaStream.then was never read");
+        }
+
+        // 3. Synchronous supersession inside getUserMedia() returning a native Promise with throwing stopStreamTracks
+        //    suppresses the chained Promise rejection cleanly.
+        {
+            const tracked = makeTrackStream();
+            let app;
+            app = loadApp({
+                stopStreamTracks() {
+                    throw new Error("stopStreamTracks boom on sync supersede");
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => {
+                            app.context.closeModal();
+                            return Promise.resolve(tracked.stream);
+                        },
+                    },
+                },
+            });
+            app.context.openModal();
+            app.element("newVoiceName").value = "Sync Native Throwing Stop";
+            await assert.doesNotReject(() => app.context.handleRecordClick());
+            await settle();
+        }
+
+        // 4. handleRecordClick(): native streamPromise whose .then getter supersedes or throws stops late mic tracks
+        //    (both host and VM realms), while a delegating shadowed .then preserves an active recording stream.
+        for (const realm of ["vm", "outer"]) {
+            for (const mode of ["getter-supersede", "getter-throw", "shadowed-reject", "shadowed-spy"]) {
+                const tracked = makeTrackStream();
+                let recorderStarted = 0;
+                let app;
+                app = loadApp({
+                    console: { log() {}, warn() {}, error() {} },
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    MediaRecorder: class {
+                        constructor(s) {
+                            this.stream = s;
+                            this.state = "inactive";
+                        }
+                        start() {
+                            this.state = "recording";
+                            recorderStarted++;
+                        }
+                        stop() {
+                            this.state = "inactive";
+                            if (typeof this.onstop === "function") this.onstop();
+                        }
+                    },
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => {
+                                const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+                                const ErrorCtor = realm === "outer" ? Error : app.context.globalThis.Error;
+                                const p = PromiseCtor.resolve(tracked.stream);
+                                if (mode === "getter-supersede") {
+                                    Object.defineProperty(p, "then", {
+                                        configurable: true,
+                                        get() {
+                                            app.context.abandonActiveRecording();
+                                            return PromiseCtor.prototype.then;
+                                        },
+                                    });
+                                } else if (mode === "getter-throw") {
+                                    Object.defineProperty(p, "then", {
+                                        configurable: true,
+                                        get() {
+                                            throw new ErrorCtor(`gum-then-boom-${realm}`);
+                                        },
+                                    });
+                                } else if (mode === "shadowed-reject") {
+                                    Object.defineProperty(p, "then", {
+                                        configurable: true,
+                                        value(_onFulfilled, onRejected) {
+                                            onRejected(new ErrorCtor(`gum-shadowed-reject-${realm}`));
+                                        },
+                                    });
+                                } else {
+                                    Object.defineProperty(p, "then", {
+                                        configurable: true,
+                                        value(onFulfilled, onRejected) {
+                                            return PromiseCtor.prototype.then.call(this, onFulfilled, onRejected);
+                                        },
+                                    });
+                                }
+                                return p;
+                            },
+                        },
+                    },
+                });
+                app.context.openModal();
+                app.element("newVoiceName").value = `Voice ${realm} ${mode}`;
+                await app.context.handleRecordClick();
+                await settle();
+                if (mode === "shadowed-spy") {
+                    assert.equal(recorderStarted, 1, `handleRecordClick (${realm}/${mode}): recording started`);
+                    assert.equal(tracked.getStopCount(), 0, `handleRecordClick (${realm}/${mode}): active stream kept`);
+                    app.context.closeModal();
+                    await settle();
+                    assert.equal(tracked.getStopCount(), 1, `handleRecordClick (${realm}/${mode}): stopped on close`);
+                } else {
+                    assert.equal(recorderStarted, 0, `handleRecordClick (${realm}/${mode}): recording did not start`);
+                    assert.equal(
+                        tracked.getStopCount(),
+                        1,
+                        `handleRecordClick (${realm}/${mode}): late mic tracks stopped`
+                    );
+                }
+            }
+        }
+
+        // 5. startScreenCapture(): native startPromise whose .then getter supersedes (via videoAttempt++ or
+        //    endSession()) or throws, or custom thenable resolving to nested Promise.resolve(true) after
+        //    supersession, calls stopCapture(); resolving false or superseding via a newer startScreenCapture()
+        //    does not stop the replacement; delegating shadowed .then preserves active screen share.
+        for (const mode of [
+            "getter-videoAttempt-true",
+            "getter-videoAttempt-false",
+            "getter-throw-true",
+            "getter-newer-screen",
+            "nested-custom-true",
+            "shadowed-spy-true",
+            "shadowed-reject-true",
+        ]) {
+            const { context } = loadSession();
+            let stopCalls = 0;
+            let frameStarts = 0;
+            let resolveOuter;
+            let callIndex = 0;
+            context.AppState.liveVideoManager = { stopWebcam() {} };
+            context.AppState.liveScreenManager = {
+                startCapture() {
+                    callIndex++;
+                    if (callIndex > 1) {
+                        return Promise.resolve(true);
+                    }
+                    if (mode === "nested-custom-true") {
+                        return {
+                            then(onFulfilled) {
+                                resolveOuter = onFulfilled;
+                            },
+                        };
+                    }
+                    const resolvedVal = mode === "getter-videoAttempt-false" ? false : true;
+                    const p = Promise.resolve(resolvedVal);
+                    if (mode === "getter-videoAttempt-true" || mode === "getter-videoAttempt-false") {
+                        Object.defineProperty(p, "then", {
+                            configurable: true,
+                            get() {
+                                context.AppState.videoAttempt += 1;
+                                return Promise.prototype.then;
+                            },
+                        });
+                    } else if (mode === "getter-throw-true") {
+                        Object.defineProperty(p, "then", {
+                            configurable: true,
+                            get() {
+                                throw new Error("screen-then-boom");
+                            },
+                        });
+                    } else if (mode === "getter-newer-screen") {
+                        Object.defineProperty(p, "then", {
+                            configurable: true,
+                            get() {
+                                void context.startScreenCapture();
+                                return Promise.prototype.then;
+                            },
+                        });
+                    } else if (mode === "shadowed-spy-true") {
+                        Object.defineProperty(p, "then", {
+                            configurable: true,
+                            value(onFulfilled, onRejected) {
+                                return Promise.prototype.then.call(this, onFulfilled, onRejected);
+                            },
+                        });
+                    } else if (mode === "shadowed-reject-true") {
+                        Object.defineProperty(p, "then", {
+                            configurable: true,
+                            value(_onFulfilled, onRejected) {
+                                onRejected(new Error("screen-shadowed-reject"));
+                            },
+                        });
+                    }
+                    return p;
+                },
+                stopCapture() {
+                    stopCalls++;
+                },
+                startSendingFrames() {
+                    frameStarts++;
+                },
+            };
+            const pending = context.startScreenCapture();
+            if (mode === "nested-custom-true") {
+                await settle();
+                context.AppState.videoAttempt += 1;
+                resolveOuter(Promise.resolve(true));
+            }
+            await pending;
+            await settle();
+            if (mode === "getter-videoAttempt-false") {
+                assert.equal(stopCalls, 0, `${mode}: false late resolution does not call stopCapture`);
+            } else if (mode === "getter-newer-screen") {
+                assert.equal(stopCalls, 0, `${mode}: superseded capture does not stop newer startScreenCapture`);
+                assert.equal(frameStarts, 1, `${mode}: newer screen capture stays active`);
+            } else if (mode === "shadowed-spy-true") {
+                assert.equal(stopCalls, 0, `${mode}: delegating shadowed .then keeps active screen share`);
+                assert.equal(frameStarts, 1, `${mode}: active screen share sends frames`);
+            } else {
+                assert.equal(stopCalls, 1, `${mode}: stale/abandoned screen capture stopped once`);
+                assert.equal(frameStarts, 0, `${mode}: stale screen capture does not start sending frames`);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});

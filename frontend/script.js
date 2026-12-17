@@ -3376,15 +3376,37 @@ function errorScriptQuietly(...args) {
  * When `options.fallbackNativePromise` is true and a native Promise's own
  * `.then` is not callable, awaits its real settlement via
  * `Promise.prototype.then` instead of resolving to `{ value: undefined }`.
+ * When `options.settleSupersededNativePromise` is true and the value is
+ * superseded, native Promises still settle via `Promise.prototype.then` so
+ * callers can await late cleanup without reading `.then`.
+ * When `options.onSupersededValue` is provided and an abandoned or superseded
+ * native Promise or custom thenable resolves to a value, invokes it on a
+ * best-effort basis so callers can clean up late resources (e.g. MediaStreams
+ * or screen captures).
  * @param {unknown} value
  * @param {() => boolean} isOwned
- * @param {{fallbackNativePromise?: boolean}} [options]
+ * @param {{fallbackNativePromise?: boolean, settleSupersededNativePromise?: boolean, onSupersededValue?: ((resolved: unknown) => void) | null}} [options]
  * @returns {Promise<{value: unknown}>}
  */
 function awaitOwnedValue(value, isOwned, options) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
         return Promise.resolve({ value });
     }
+    const onSupersededValue =
+        options && typeof options.onSupersededValue === "function" ? options.onSupersededValue : null;
+    /**
+     * Best-effort invocation of `onSupersededValue` for an abandoned non-Promise
+     * value resolved from a custom thenable or native Promise.
+     * @param {unknown} resolved
+     */
+    const cleanupNonNativeResolved = (resolved) => {
+        if (!onSupersededValue) return;
+        try {
+            onSupersededValue(resolved);
+        } catch {
+            // Best effort cleanup for abandoned resolved value.
+        }
+    };
     /**
      * Awaits a native Promise directly via `Promise.prototype.then` without
      * reading own or prototype `.then` getters. Returns `null` for non-Promise
@@ -3415,11 +3437,53 @@ function awaitOwnedValue(value, isOwned, options) {
         }
     };
     /**
+     * Suppresses rejections on a native Promise without reading `.then`, and
+     * forwards any late resolution to `onSupersededValue` when provided.
+     * @param {unknown} target
+     * @returns {boolean}
+     */
+    const cleanupAbandonedNative = (target) => {
+        if (onSupersededValue) {
+            try {
+                const chained = Promise.prototype.then.call(
+                    target,
+                    (resolved) => {
+                        cleanupNonNativeResolved(resolved);
+                    },
+                    () => {}
+                );
+                suppressScriptNativePromiseRejection(chained);
+                return true;
+            } catch {
+                // Non-Promise thenable or hostile constructor: fall through.
+            }
+        }
+        return suppressScriptNativePromiseRejection(target);
+    };
+    /**
      * @param {unknown} current
-     * @param {Set<unknown> | null} seen
+     * @param {boolean} cleanupNonNative
      * @returns {Promise<{value: unknown}>}
      */
-    const awaitValue = (current, seen) => {
+    const settleSuperseded = (current, cleanupNonNative) => {
+        if (options && options.settleSupersededNativePromise) {
+            const nativePromise = awaitNativePromise(current);
+            if (nativePromise) {
+                return nativePromise;
+            }
+        }
+        if (!cleanupAbandonedNative(current) && cleanupNonNative) {
+            cleanupNonNativeResolved(current);
+        }
+        return Promise.resolve({ value: undefined });
+    };
+    /**
+     * @param {unknown} current
+     * @param {Set<unknown> | null} seen
+     * @param {boolean} fromFinish
+     * @returns {Promise<{value: unknown}>}
+     */
+    const awaitValue = (current, seen, fromFinish) => {
         if (!current || (typeof current !== "object" && typeof current !== "function")) {
             return Promise.resolve({ value: current });
         }
@@ -3427,29 +3491,31 @@ function awaitOwnedValue(value, isOwned, options) {
         try {
             owned = isOwned();
         } catch (error) {
-            suppressScriptNativePromiseRejection(current);
+            if (!cleanupAbandonedNative(current) && fromFinish) {
+                cleanupNonNativeResolved(current);
+            }
             return Promise.reject(error);
         }
         if (!owned) {
-            suppressScriptNativePromiseRejection(current);
-            return Promise.resolve({ value: undefined });
+            return settleSuperseded(current, fromFinish);
         }
         let then;
         try {
             then = /** @type {{then?: unknown}} */ (current).then;
         } catch (error) {
-            suppressScriptNativePromiseRejection(current);
+            cleanupAbandonedNative(current);
             return Promise.reject(error);
         }
         try {
             owned = isOwned();
         } catch (error) {
-            suppressScriptNativePromiseRejection(current);
+            if (!cleanupAbandonedNative(current) && typeof then !== "function") {
+                cleanupNonNativeResolved(current);
+            }
             return Promise.reject(error);
         }
         if (!owned) {
-            suppressScriptNativePromiseRejection(current);
-            return Promise.resolve({ value: undefined });
+            return settleSuperseded(current, typeof then !== "function");
         }
         if (typeof then !== "function") {
             if (options && options.fallbackNativePromise) {
@@ -3458,54 +3524,118 @@ function awaitOwnedValue(value, isOwned, options) {
                     return nativePromise;
                 }
             }
-            const isNativePromise = suppressScriptNativePromiseRejection(current);
+            const isNativePromise = cleanupAbandonedNative(current);
             return Promise.resolve({ value: isNativePromise ? undefined : current });
         }
         return new Promise((resolve, reject) => {
             let settled = false;
+            let failed = false;
+            let handedToCaller = false;
+            /** @type {unknown} */
+            let handedValue;
             let isNativeReceiver = then === Promise.prototype.then;
+            /**
+             * Watches a native Promise whose own `.then` was shadowed so late
+             * native fulfillment still runs `onSupersededValue` whenever the
+             * shadowed `.then` rejected, resolved to a different value, or was
+             * superseded, while leaving active values from delegating spies
+             * untouched.
+             * @param {unknown} target
+             * @returns {boolean}
+             */
+            const watchAbandonedNative = (target) => {
+                if (!onSupersededValue) {
+                    return suppressScriptNativePromiseRejection(target);
+                }
+                try {
+                    const chained = Promise.prototype.then.call(
+                        target,
+                        (nativeResolved) => {
+                            let shouldCleanup = failed;
+                            if (!shouldCleanup) {
+                                if (settled) {
+                                    shouldCleanup = !handedToCaller || handedValue !== nativeResolved;
+                                } else {
+                                    try {
+                                        shouldCleanup = !isOwned();
+                                    } catch {
+                                        shouldCleanup = true;
+                                    }
+                                }
+                            }
+                            if (shouldCleanup) {
+                                cleanupNonNativeResolved(nativeResolved);
+                            }
+                        },
+                        () => {}
+                    );
+                    suppressScriptNativePromiseRejection(chained);
+                    return true;
+                } catch {
+                    // Non-Promise thenable or hostile constructor: fall through.
+                    return suppressScriptNativePromiseRejection(target);
+                }
+            };
             /** @param {unknown} resolved */
             const finish = (resolved) => {
                 if (settled) return;
                 settled = true;
                 if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
                     if (resolved === current || (seen && seen.has(resolved))) {
+                        failed = true;
                         reject(new TypeError("Chaining cycle detected for thenable"));
                         return;
                     }
                     const nextSeen = seen ? new Set(seen) : new Set([current]);
                     nextSeen.add(resolved);
                     try {
-                        const nested = awaitValue(resolved, nextSeen);
-                        const chainedNested = Promise.prototype.then.call(nested, resolve, reject);
+                        const nested = awaitValue(resolved, nextSeen, true);
+                        const chainedNested = Promise.prototype.then.call(
+                            nested,
+                            (wrapped) => {
+                                handedToCaller = true;
+                                handedValue = wrapped && typeof wrapped === "object" ? wrapped.value : undefined;
+                                resolve(wrapped);
+                            },
+                            (error) => {
+                                failed = true;
+                                reject(error);
+                            }
+                        );
                         suppressScriptNativePromiseRejection(chainedNested);
                     } catch (error) {
-                        suppressScriptNativePromiseRejection(resolved);
+                        failed = true;
+                        if (!cleanupAbandonedNative(resolved)) {
+                            cleanupNonNativeResolved(resolved);
+                        }
                         reject(error);
                     }
                     return;
                 }
+                handedToCaller = true;
+                handedValue = resolved;
                 resolve({ value: resolved });
             };
             /** @param {unknown} error */
             const fail = (error) => {
                 if (settled) return;
                 settled = true;
+                failed = true;
                 reject(error);
             };
             try {
                 const chained = then.call(current, finish, fail);
                 if (!isNativeReceiver) {
-                    isNativeReceiver = suppressScriptNativePromiseRejection(current);
+                    isNativeReceiver = watchAbandonedNative(current);
                 }
                 suppressScriptNativePromiseRejection(chained);
             } catch (error) {
-                suppressScriptNativePromiseRejection(current);
+                cleanupAbandonedNative(current);
                 fail(error);
             }
         });
     };
-    return awaitValue(value, null);
+    return awaitValue(value, null, false);
 }
 
 /**
@@ -7165,7 +7295,12 @@ async function startScreenCapture() {
             return;
         }
         const started = (
-            await awaitOwnedValue(startPromise, isPrePickerOwned, { fallbackNativePromise: true })
+            await awaitOwnedValue(startPromise, isPrePickerOwned, {
+                fallbackNativePromise: true,
+                onSupersededValue: (lateStarted) => {
+                    if (lateStarted) stopStaleScreenCapture();
+                },
+            })
         ).value;
         if (!started) return;
         if (isPrePickerStale()) {
@@ -9648,24 +9783,47 @@ async function handleRecordClick() {
                 throw new TypeError("navigator.mediaDevices.getUserMedia is not a function");
             }
             const isTakeOwned = () => !isTakeSuperseded();
+            /** @param {unknown} lateStream */
+            const stopSupersededStream = (lateStream) => {
+                if (!lateStream) return;
+                runCleanupStep(
+                    "stop voice recording stream",
+                    () =>
+                        stopStreamTracks(
+                            /** @type {MediaStream | null | undefined} */ (lateStream),
+                            "voice recording",
+                            () => false
+                        ),
+                    () => false
+                );
+            };
             const streamPromise = /** @type {unknown} */ (getUserMedia.call(mediaDevices, { audio: true }));
             if (isTakeSuperseded()) {
                 if (streamPromise && (typeof streamPromise === "object" || typeof streamPromise === "function")) {
+                    let isNative = false;
                     try {
-                        Promise.prototype.then.call(
+                        const chained = Promise.prototype.then.call(
                             streamPromise,
                             (lateStream) => {
-                                stopStreamTracks(lateStream, "voice recording", () => false);
+                                stopSupersededStream(lateStream);
                             },
                             () => {}
                         );
+                        suppressScriptNativePromiseRejection(chained);
+                        isNative = true;
                     } catch {
-                        // Non-Promise thenable or hostile constructor: skip stale invocation.
+                        // Non-Promise thenable or hostile constructor: fall through to plain-stream cleanup.
+                    }
+                    if (!isNative) {
+                        stopSupersededStream(streamPromise);
                     }
                 }
                 return;
             }
-            const streamResult = await awaitOwnedValue(streamPromise, isTakeOwned, { fallbackNativePromise: true });
+            const streamResult = await awaitOwnedValue(streamPromise, isTakeOwned, {
+                fallbackNativePromise: true,
+                onSupersededValue: stopSupersededStream,
+            });
             stream = /** @type {MediaStream | null} */ (streamResult.value ?? null);
             if (isAttemptStale("recordingAttempt", attempt, attemptCount)) {
                 // The dialog was closed, or Record clicked again, meanwhile.
