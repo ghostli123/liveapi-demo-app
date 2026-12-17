@@ -62988,3 +62988,218 @@ test("awaitOwnedValue() unwraps shadowed-.then native Promises without breaking 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedValue() cleans up plain non-Promise streams on entry supersession and throwing .then getters (852-F1)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+
+    try {
+        const app = loadApp();
+        for (const [realm, PromiseCtor, ErrorCtor] of [
+            ["vm", app.context.globalThis.Promise, app.context.globalThis.Error],
+            ["host", Promise, Error],
+        ]) {
+            // 1. Entry supersession & throwing isOwned(): cleans up non-thenable plain objects
+            //    (no .then, data then: null, setter-only then), skips pending custom thenables,
+            //    deep prototype chains, and hostile/revoked Proxies without invoking .then getters.
+            {
+                const plain = { tag: `script-plain-${realm}` };
+                const nullThen = { tag: `script-null-then-${realm}`, then: null };
+                const setterOnly = { tag: `script-setter-only-${realm}` };
+                Object.defineProperty(setterOnly, "then", {
+                    configurable: true,
+                    set() {},
+                });
+                const cleaned = [];
+                for (const target of [plain, nullThen, setterOnly]) {
+                    const res = await app.context.awaitOwnedValue(target, () => false, {
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    assert.equal(res.value, undefined, `${realm}: superseded entry resolves undefined`);
+                }
+                assert.deepEqual(
+                    cleaned,
+                    [plain, nullThen, setterOnly],
+                    `${realm}: entry supersession cleans up non-thenable plain objects`
+                );
+
+                const cleanedThrow = [];
+                await assert.rejects(
+                    () =>
+                        app.context.awaitOwnedValue(
+                            plain,
+                            () => {
+                                throw new ErrorCtor(`script-entry-owned-boom-${realm}`);
+                            },
+                            { onSupersededValue: (v) => cleanedThrow.push(v) }
+                        ),
+                    new RegExp(`script-entry-owned-boom-${realm}`)
+                );
+                assert.deepEqual(
+                    cleanedThrow,
+                    [plain],
+                    `${realm}: throwing entry isOwned cleans up plain non-thenable object`
+                );
+
+                let getterReads = 0;
+                const fnThenable = { then() {} };
+                const getterThenable = {};
+                Object.defineProperty(getterThenable, "then", {
+                    configurable: true,
+                    get() {
+                        getterReads++;
+                        return () => {};
+                    },
+                });
+                const revoked = Proxy.revocable({}, {});
+                revoked.revoke();
+                const hostileProxy = new Proxy(
+                    {},
+                    {
+                        getOwnPropertyDescriptor() {
+                            throw new ErrorCtor(`script-desc-boom-${realm}`);
+                        },
+                    }
+                );
+                let deep = {};
+                for (let i = 0; i < 18; i += 1) {
+                    deep = Object.create(deep);
+                }
+                const skippedCleaned = [];
+                for (const target of [fnThenable, getterThenable, revoked.proxy, hostileProxy, deep]) {
+                    const res = await app.context.awaitOwnedValue(target, () => false, {
+                        onSupersededValue: (v) => skippedCleaned.push(v),
+                    });
+                    assert.equal(res.value, undefined);
+                }
+                assert.equal(getterReads, 0, `${realm}: entry supersession never invokes .then getter`);
+                assert.deepEqual(
+                    skippedCleaned,
+                    [],
+                    `${realm}: entry supersession skips pending custom thenables, deep chains, and hostile Proxies`
+                );
+            }
+
+            // 2. Throwing .then getter on non-Promise object invokes onSupersededValue(current)
+            //    both at entry and from custom thenable finish(), while native Promise cleans up resolved value.
+            {
+                const throwingDirect = { tag: `script-throwing-direct-${realm}` };
+                Object.defineProperty(throwingDirect, "then", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor(`script-direct-then-boom-${realm}`);
+                    },
+                });
+                const cleanedDirect = [];
+                await assert.rejects(
+                    () =>
+                        app.context.awaitOwnedValue(throwingDirect, () => true, {
+                            onSupersededValue: (v) => cleanedDirect.push(v),
+                        }),
+                    new RegExp(`script-direct-then-boom-${realm}`)
+                );
+                assert.deepEqual(
+                    cleanedDirect,
+                    [throwingDirect],
+                    `${realm}: throwing .then getter at entry cleans up non-Promise value`
+                );
+
+                const throwingResolved = { tag: `script-throwing-resolved-${realm}` };
+                Object.defineProperty(throwingResolved, "then", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor(`script-resolved-then-boom-${realm}`);
+                    },
+                });
+                const cleanedResolved = [];
+                await assert.rejects(
+                    () =>
+                        app.context.awaitOwnedValue({ then(res) { res(throwingResolved); } }, () => true, {
+                            onSupersededValue: (v) => cleanedResolved.push(v),
+                        }),
+                    new RegExp(`script-resolved-then-boom-${realm}`)
+                );
+                assert.deepEqual(
+                    cleanedResolved,
+                    [throwingResolved],
+                    `${realm}: throwing .then getter from custom thenable cleans up resolved value`
+                );
+
+                const lateVal = { tag: `script-native-throwing-then-${realm}` };
+                const nativeP = PromiseCtor.resolve(lateVal);
+                Object.defineProperty(nativeP, "then", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor(`script-native-then-boom-${realm}`);
+                    },
+                });
+                const cleanedNative = [];
+                await assert.rejects(
+                    () =>
+                        app.context.awaitOwnedValue(nativeP, () => true, {
+                            onSupersededValue: (v) => cleanedNative.push(v),
+                        }),
+                    new RegExp(`script-native-then-boom-${realm}`)
+                );
+                await settle();
+                assert.deepEqual(
+                    cleanedNative,
+                    [lateVal],
+                    `${realm}: native Promise with throwing .then cleans up resolved value, not the Promise`
+                );
+            }
+        }
+
+        // 3. End-to-end handleRecordClick(): MediaStream with throwing .then getter (direct and via custom thenable)
+        //    stops its tracks and shows the error dialog without leaking rejections.
+        for (const mode of ["direct", "custom-thenable"]) {
+            let stopCalls = 0;
+            let thenReads = 0;
+            const track = {
+                readyState: "live",
+                stop() {
+                    stopCalls++;
+                    this.readyState = "ended";
+                },
+            };
+            const throwingStream = {
+                getTracks: () => [track],
+                getAudioTracks: () => [track],
+                get then() {
+                    thenReads++;
+                    throw new Error(`record-stream-then-boom-${mode}`);
+                },
+            };
+            const recApp = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            return mode === "direct" ? throwingStream : { then(res) { res(throwingStream); } };
+                        },
+                        enumerateDevices: async () => [],
+                    },
+                },
+            });
+            recApp.context.openModal();
+            recApp.element("newVoiceName").value = "MyVoice";
+            await recApp.context.handleRecordClick();
+            await settle();
+            assert.equal(thenReads, 1, `${mode}: throwing stream .then getter ran`);
+            assert.equal(stopCalls, 1, `${mode}: handleRecordClick stopped tracks on throwing .then getter`);
+            assert.equal(track.readyState, "ended", `${mode}: microphone track ended`);
+            assert.match(
+                recApp.element("dialogMessage").textContent,
+                new RegExp(`record-stream-then-boom-${mode}`),
+                `${mode}: error dialog reported throwing .then error`
+            );
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

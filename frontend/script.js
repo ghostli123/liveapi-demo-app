@@ -3403,6 +3403,35 @@ function isCrossRealmNativeScriptPromiseThen(target, then) {
 }
 
 /**
+ * Returns `true` when `target` may have a callable `.then` property (an own or
+ * inherited function value or getter, a deep prototype chain, or a hostile/
+ * revoked Proxy) without invoking any `.then` getter. Returns `false` when
+ * `target` has no `.then` descriptor on its prototype chain or its nearest
+ * `.then` descriptor is a non-function data property or setter-only accessor.
+ * @param {unknown} target
+ * @returns {boolean}
+ */
+function hasPossibleScriptThenProperty(target) {
+    if (!target || (typeof target !== "object" && typeof target !== "function")) {
+        return false;
+    }
+    try {
+        let obj = /** @type {object | null} */ (target);
+        for (let depth = 0; obj && depth < 16; depth += 1) {
+            const desc = Object.getOwnPropertyDescriptor(obj, "then");
+            if (desc) {
+                return "value" in desc ? typeof desc.value === "function" : typeof desc.get === "function";
+            }
+            obj = Object.getPrototypeOf(obj);
+        }
+        return obj !== null;
+    } catch {
+        // Hostile Proxy or revoked Proxy: conservatively treat as possible thenable.
+        return true;
+    }
+}
+
+/**
  * Awaits a thenable only while the caller still owns the operation, without
  * reading `.then` after supersession or leaking native Promise rejections
  * when `.then` is missing, throwing, or superseded. Resolves to `{ value }`
@@ -3536,19 +3565,21 @@ function awaitOwnedValue(value, isOwned, options) {
         try {
             owned = isOwned();
         } catch (error) {
-            if (!cleanupAbandonedNative(current) && fromFinish) {
+            if (!cleanupAbandonedNative(current) && (fromFinish || !hasPossibleScriptThenProperty(current))) {
                 cleanupNonNativeResolved(current);
             }
             return Promise.reject(error);
         }
         if (!owned) {
-            return settleSuperseded(current, fromFinish);
+            return settleSuperseded(current, fromFinish || !hasPossibleScriptThenProperty(current));
         }
         let then;
         try {
             then = /** @type {{then?: unknown}} */ (current).then;
         } catch (error) {
-            cleanupAbandonedNative(current);
+            if (!cleanupAbandonedNative(current)) {
+                cleanupNonNativeResolved(current);
+            }
             return Promise.reject(error);
         }
         try {

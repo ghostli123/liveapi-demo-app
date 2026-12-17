@@ -69181,3 +69181,376 @@ test("awaitOwnedMediaValue() unwraps shadowed-.then native Promises without brea
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedMediaValue() cleans up plain non-Promise streams on entry/post-then supersession and throwing .then getters (852-F1)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+
+    const makeTrackStream = (kind = "audio") => {
+        const track = {
+            kind,
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        return {
+            track,
+            stream: {
+                getTracks: () => [track],
+                getAudioTracks: () => (kind === "audio" ? [track] : []),
+                getVideoTracks: () => (kind === "video" ? [track] : []),
+            },
+        };
+    };
+
+    try {
+        const ctx = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "globalThis"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        for (const [realm, PromiseCtor, ErrorCtor] of [
+            ["vm", ctx.globalThis.Promise, ctx.globalThis.Error],
+            ["host", Promise, Error],
+        ]) {
+            // 1. Entry supersession & throwing isOwned(): cleans up non-thenable plain objects
+            //    (no .then, data then: null, setter-only then), skips pending custom thenables,
+            //    deep prototype chains, and hostile/revoked Proxies without reading .then.
+            {
+                const plain = { tag: `plain-${realm}` };
+                const nullThen = { tag: `null-then-${realm}`, then: null };
+                const setterOnly = { tag: `setter-only-${realm}` };
+                Object.defineProperty(setterOnly, "then", {
+                    configurable: true,
+                    set() {},
+                });
+                const cleaned = [];
+                for (const target of [plain, nullThen, setterOnly]) {
+                    const res = await ctx.awaitOwnedMediaValue(target, () => false, {
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    assert.equal(res.value, undefined, `${realm}: superseded entry resolves undefined`);
+                }
+                assert.deepEqual(
+                    cleaned,
+                    [plain, nullThen, setterOnly],
+                    `${realm}: entry supersession cleans up non-thenable plain objects`
+                );
+
+                const cleanedThrow = [];
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(
+                            plain,
+                            () => {
+                                throw new ErrorCtor(`entry-owned-boom-${realm}`);
+                            },
+                            { onSupersededValue: (v) => cleanedThrow.push(v) }
+                        ),
+                    new RegExp(`entry-owned-boom-${realm}`)
+                );
+                assert.deepEqual(
+                    cleanedThrow,
+                    [plain],
+                    `${realm}: throwing entry isOwned cleans up plain non-thenable object`
+                );
+
+                let getterReads = 0;
+                const fnThenable = { then() {} };
+                const getterThenable = {};
+                Object.defineProperty(getterThenable, "then", {
+                    configurable: true,
+                    get() {
+                        getterReads++;
+                        return () => {};
+                    },
+                });
+                const revoked = Proxy.revocable({}, {});
+                revoked.revoke();
+                const hostileProxy = new Proxy(
+                    {},
+                    {
+                        getOwnPropertyDescriptor() {
+                            throw new ErrorCtor(`desc-boom-${realm}`);
+                        },
+                    }
+                );
+                let deep = {};
+                for (let i = 0; i < 18; i += 1) {
+                    deep = Object.create(deep);
+                }
+                const skippedCleaned = [];
+                for (const target of [fnThenable, getterThenable, revoked.proxy, hostileProxy, deep]) {
+                    const res = await ctx.awaitOwnedMediaValue(target, () => false, {
+                        onSupersededValue: (v) => skippedCleaned.push(v),
+                    });
+                    assert.equal(res.value, undefined);
+                }
+                assert.equal(getterReads, 0, `${realm}: entry supersession never invokes .then getter`);
+                assert.deepEqual(
+                    skippedCleaned,
+                    [],
+                    `${realm}: entry supersession skips pending custom thenables, deep chains, and hostile Proxies`
+                );
+            }
+
+            // 2. Post-.then-read supersession & throwing isOwned() clean up non-thenable objects
+            //    even on top-level entry (fromFinish === false), while skipping pending custom thenables.
+            {
+                let owned = true;
+                const plain = { tag: `post-then-plain-${realm}` };
+                Object.defineProperty(plain, "then", {
+                    configurable: true,
+                    get() {
+                        owned = false;
+                        return undefined;
+                    },
+                });
+                const cleaned = [];
+                const res = await ctx.awaitOwnedMediaValue(plain, () => owned, {
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                assert.equal(res.value, undefined);
+                assert.deepEqual(cleaned, [plain], `${realm}: post-.then supersession cleans up plain object`);
+
+                let calls = 0;
+                const plainThrow = { tag: `post-then-throw-${realm}` };
+                Object.defineProperty(plainThrow, "then", {
+                    configurable: true,
+                    get() {
+                        calls++;
+                        return null;
+                    },
+                });
+                const cleanedThrow = [];
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(
+                            plainThrow,
+                            () => {
+                                if (calls > 0) throw new ErrorCtor(`post-owned-boom-${realm}`);
+                                return true;
+                            },
+                            { onSupersededValue: (v) => cleanedThrow.push(v) }
+                        ),
+                    new RegExp(`post-owned-boom-${realm}`)
+                );
+                assert.deepEqual(
+                    cleanedThrow,
+                    [plainThrow],
+                    `${realm}: post-.then throwing isOwned cleans up plain object`
+                );
+
+                let ownedThenable = true;
+                let invoked = 0;
+                const pendingThenable = {};
+                Object.defineProperty(pendingThenable, "then", {
+                    configurable: true,
+                    get() {
+                        ownedThenable = false;
+                        return () => {
+                            invoked++;
+                        };
+                    },
+                });
+                const skipped = [];
+                const resPending = await ctx.awaitOwnedMediaValue(pendingThenable, () => ownedThenable, {
+                    onSupersededValue: (v) => skipped.push(v),
+                });
+                assert.equal(resPending.value, undefined);
+                assert.equal(invoked, 0);
+                assert.deepEqual(skipped, [], `${realm}: post-.then supersession skips pending custom thenable`);
+            }
+
+            // 3. Throwing .then getter on non-Promise object invokes onSupersededValue(current)
+            //    both at entry and from custom thenable finish(), while native Promise cleans up resolved value.
+            {
+                const throwingDirect = { tag: `throwing-direct-${realm}` };
+                Object.defineProperty(throwingDirect, "then", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor(`direct-then-boom-${realm}`);
+                    },
+                });
+                const cleanedDirect = [];
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(throwingDirect, () => true, {
+                            onSupersededValue: (v) => cleanedDirect.push(v),
+                        }),
+                    new RegExp(`direct-then-boom-${realm}`)
+                );
+                assert.deepEqual(
+                    cleanedDirect,
+                    [throwingDirect],
+                    `${realm}: throwing .then getter at entry cleans up non-Promise value`
+                );
+
+                const throwingResolved = { tag: `throwing-resolved-${realm}` };
+                Object.defineProperty(throwingResolved, "then", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor(`resolved-then-boom-${realm}`);
+                    },
+                });
+                const cleanedResolved = [];
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue({ then(res) { res(throwingResolved); } }, () => true, {
+                            onSupersededValue: (v) => cleanedResolved.push(v),
+                        }),
+                    new RegExp(`resolved-then-boom-${realm}`)
+                );
+                assert.deepEqual(
+                    cleanedResolved,
+                    [throwingResolved],
+                    `${realm}: throwing .then getter from custom thenable cleans up resolved value`
+                );
+
+                const lateVal = { tag: `native-throwing-then-${realm}` };
+                const nativeP = PromiseCtor.resolve(lateVal);
+                Object.defineProperty(nativeP, "then", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor(`native-then-boom-${realm}`);
+                    },
+                });
+                const cleanedNative = [];
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(nativeP, () => true, {
+                            onSupersededValue: (v) => cleanedNative.push(v),
+                        }),
+                    new RegExp(`native-then-boom-${realm}`)
+                );
+                await settle();
+                assert.deepEqual(
+                    cleanedNative,
+                    [lateVal],
+                    `${realm}: native Promise with throwing .then cleans up resolved value, not the Promise`
+                );
+            }
+        }
+
+        // 4. End-to-end media managers: connectMicrophone(), startMicrophone(), startWebcam(), startCapture().
+        {
+            // 4a. LiveAudioInputManager.connectMicrophone() entry supersession returning plain MediaStream
+            const { track, stream } = makeTrackStream("audio");
+            let gumCalls = 0;
+            let mgr;
+            const mgrCtx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                console: { log() {}, warn() {}, error() {} },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            gumCalls++;
+                            mgr.disconnectMicrophone();
+                            return stream;
+                        },
+                    },
+                },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: () => Promise.resolve() };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+            });
+            mgr = new mgrCtx.LiveAudioInputManager();
+            await mgr.connectMicrophone();
+            assert.equal(gumCalls, 1, "connectMicrophone called getUserMedia");
+            assert.equal(track.stopped, 1, "connectMicrophone stopped plain stream on entry supersession");
+            assert.equal(track.readyState, "ended");
+        }
+        {
+            // 4b. G3RtcWebRtcManager.startMicrophone() .then getter supersession + throwing .then getter
+            const { track: t1, stream: s1 } = makeTrackStream("audio");
+            const { track: t2, stream: s2 } = makeTrackStream("audio");
+            let rtc;
+            let thenReads = 0;
+            Object.defineProperty(s1, "then", {
+                configurable: true,
+                get() {
+                    thenReads++;
+                    rtc.stopMicrophone();
+                    return undefined;
+                },
+            });
+            let throwingReads = 0;
+            Object.defineProperty(s2, "then", {
+                configurable: true,
+                get() {
+                    throwingReads++;
+                    throw new Error("rtc-stream-then-boom");
+                },
+            });
+            let mode = 0;
+            const rtcCtx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error() {} },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            mode++;
+                            return mode === 1 ? s1 : { then(res) { res(s2); } };
+                        },
+                    },
+                },
+                document: { getElementById: () => null },
+            });
+            rtc = new rtcCtx.G3RtcWebRtcManager(null);
+            await rtc.startMicrophone();
+            assert.equal(thenReads, 1, "startMicrophone read plain stream .then getter");
+            assert.equal(t1.stopped, 1, "startMicrophone stopped plain stream on .then getter supersession");
+
+            await assert.rejects(() => rtc.startMicrophone(), /rtc-stream-then-boom/);
+            assert.equal(throwingReads, 1, "startMicrophone read resolved stream throwing .then getter");
+            assert.equal(t2.stopped, 1, "startMicrophone stopped stream when .then getter threw");
+        }
+        {
+            // 4c. LiveVideoManager.startWebcam() & LiveScreenManager.startCapture() entry supersession on plain streams
+            const { track: camTrack, stream: camStream } = makeTrackStream("video");
+            const { track: scrTrack, stream: scrStream } = makeTrackStream("video");
+            let camMgr;
+            let scrMgr;
+            const vidCtx = loadScript("live-media-manager.js", ["LiveVideoManager", "LiveScreenManager"], {
+                console: { log() {}, warn() {}, error() {} },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            camMgr.stopWebcam();
+                            return camStream;
+                        },
+                        getDisplayMedia() {
+                            scrMgr.stopCapture();
+                            return scrStream;
+                        },
+                    },
+                },
+                setInterval: () => 1,
+                clearInterval: () => {},
+            });
+            camMgr = new vidCtx.LiveVideoManager(null, null);
+            scrMgr = new vidCtx.LiveScreenManager(null, null);
+            assert.equal(await camMgr.startWebcam({ sendFrames: false }), false);
+            assert.equal(camTrack.stopped, 1, "startWebcam stopped plain stream on entry supersession");
+            assert.equal(await scrMgr.startCapture({ sendFrames: false }), false);
+            assert.equal(scrTrack.stopped, 1, "startCapture stopped plain stream on entry supersession");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
