@@ -6293,8 +6293,8 @@ function readAppStateWithFallback(key, defaultValue) {
 }
 
 /**
- * Clears `AppState[key]` when it still holds `expectedValue` (and
- * `canClearOnReadError` still confirms ownership) or cannot be read (throwing getter), while
+ * Clears `AppState[key]` when `canClearOnReadError` confirms ownership and
+ * `AppState[key]` still holds `expectedValue` (or cannot be read), while
  * preserving readable replacement values. Pass `canClearOnReadError` returning
  * `false` when a newer take has already claimed the slot.
  * @template {"mediaRecorder" | "cleanupRecording" | "cancelRecording"} K
@@ -6304,6 +6304,9 @@ function readAppStateWithFallback(key, defaultValue) {
  * @returns {boolean} True when the field matched or was unreadable while still owned.
  */
 function clearOwnedAppStateField(key, expectedValue, canClearOnReadError) {
+    if (typeof canClearOnReadError === "function" && !canClearOnReadError()) {
+        return false;
+    }
     let shouldClear;
     try {
         shouldClear = AppState[key] === expectedValue;
@@ -6450,16 +6453,27 @@ function isAttemptSuperseded(key, attempt, attemptCount) {
 
 /**
  * Checks a plain data-property `AppState[key]` without invoking custom getters,
- * detecting direct external mutations (`AppState[key] = ...`) while preserving
+ * detecting direct external mutations (`AppState[key] = ...`), `delete AppState[key]`
+ * (when `hadOwnData` is true), and setter-only redefinitions while preserving
  * single-read semantics for one-shot getter stubs.
  * @param {AttemptKey} key
  * @param {number} attempt
+ * @param {boolean} [hadOwnData]
  * @returns {boolean}
  */
-function isAttemptDataValueSuperseded(key, attempt) {
+function isAttemptDataValueSuperseded(key, attempt, hadOwnData = true) {
     try {
         const desc = Object.getOwnPropertyDescriptor(AppState, key);
-        return Boolean(desc && "value" in desc && desc.value !== attempt);
+        if (desc) {
+            if ("value" in desc) {
+                return desc.value !== attempt;
+            }
+            if (typeof desc.get !== "function") {
+                return attempt !== undefined;
+            }
+            return false;
+        }
+        return hadOwnData && attempt !== undefined;
     } catch {
         return false;
     }
@@ -7236,6 +7250,20 @@ async function startScreenCapture() {
     /** @type {LiveScreenManager | null | undefined} */
     let screen = null;
     let startPromise;
+    const stopStaleScreenCapture = () => {
+        if (screenAttempt !== screenCaptureAttempt) return;
+        runCleanupStep(
+            "screen.stopCapture",
+            () => {
+                const stopCapture = screen?.stopCapture;
+                if (screenAttempt !== screenCaptureAttempt) return;
+                if (screen && typeof stopCapture === "function") {
+                    stopCapture.call(screen);
+                }
+            },
+            () => screenAttempt === screenCaptureAttempt
+        );
+    };
     try {
         screen = AppState.liveScreenManager;
         if (isPrePickerStale()) return;
@@ -7252,20 +7280,6 @@ async function startScreenCapture() {
         if (isPrePickerStale()) return;
         // False: the session ended or the camera started while the picker
         // was open, and the pick was dropped.
-        const stopStaleScreenCapture = () => {
-            if (screenAttempt !== screenCaptureAttempt) return;
-            runCleanupStep(
-                "screen.stopCapture",
-                () => {
-                    const stopCapture = screen?.stopCapture;
-                    if (screenAttempt !== screenCaptureAttempt) return;
-                    if (screen && typeof stopCapture === "function") {
-                        stopCapture.call(screen);
-                    }
-                },
-                () => screenAttempt === screenCaptureAttempt
-            );
-        };
         startPromise = startCapture.call(screen, { sendFrames });
         if (isPrePickerStale()) {
             if (startPromise && (typeof startPromise === "object" || typeof startPromise === "function")) {
@@ -7361,9 +7375,15 @@ async function startScreenCapture() {
         // the picker doesn't invalidate a camera start already in flight.
         ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
-        if (isStale()) return;
+        if (isStale()) {
+            stopStaleScreenCapture();
+            return;
+        }
         setAppState("videoOwner", "screen");
-        if (isStale()) return;
+        if (isStale()) {
+            stopStaleScreenCapture();
+            return;
+        }
         // The camera and the screen share the preview, so only one runs at a time.
         runCleanupStep(
             "liveVideoManager.stopWebcam",
@@ -7378,24 +7398,42 @@ async function startScreenCapture() {
             },
             isOwned
         );
-        if (isStale()) return;
+        if (isStale()) {
+            stopStaleScreenCapture();
+            return;
+        }
         runCleanupStep("showCameraState", () => showCameraState(false), isOwned);
-        if (isStale()) return;
+        if (isStale()) {
+            stopStaleScreenCapture();
+            return;
+        }
         // Re-check after the picker: media may have fallen back to WebSocket while
         // it was open, so don't attach to a closed manager.
         const webRtcManager = webRtcManagerIfActive();
-        if (isStale()) return;
+        if (isStale()) {
+            stopStaleScreenCapture();
+            return;
+        }
         if (webRtcManager) {
             const stream = screen.stream;
-            if (isStale()) return;
+            if (isStale()) {
+                stopStaleScreenCapture();
+                return;
+            }
             const attachVideoStream = webRtcManager.attachVideoStream;
-            if (isStale()) return;
+            if (isStale()) {
+                stopStaleScreenCapture();
+                return;
+            }
             if (typeof attachVideoStream !== "function") {
                 throw new Error("WebRTC video attachment is not available");
             }
             attachPromise = attachVideoStream.call(webRtcManager, stream);
             await awaitOwnedValue(attachPromise, isNotStale, { fallbackNativePromise: true });
-            if (isStale()) return;
+            if (isStale()) {
+                stopStaleScreenCapture();
+                return;
+            }
             sendFramesIfWebSocket(screen);
         } else {
             sendFramesIfWebSocket(screen, null);
@@ -10377,12 +10415,13 @@ function stopRecording() {
     let expectedStopCount = recordingStopCount;
     const attemptCountAtStart = AppStateAttemptCounts.recordingAttempt;
     const attemptReadAtStart = tryReadProp(AppState, "recordingAttempt");
-    const isSameTakeCounters = () =>
+    const isSameTakeExceptStopCounters = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
         modalStateChangeCount === modalGenAtStart &&
-        recordingStopCount === expectedStopCount &&
         AppStateAttemptCounts.recordingAttempt === attemptCountAtStart;
+    const isSameTakeCounters = () =>
+        isSameTakeExceptStopCounters() && recordingStopCount === expectedStopCount;
     const isSameTake = () => {
         if (!isSameTakeCounters()) return false;
         if (attemptReadAtStart.ok) {
@@ -10390,6 +10429,17 @@ function stopRecording() {
             if (!isSameTakeCounters() || currentAttempt !== attemptReadAtStart.value) return false;
         }
         return true;
+    };
+    const isTakeSupersededBeyondStop = () => {
+        if (recordingStopCount === expectedStopCount) return true;
+        if (!isSameTakeExceptStopCounters()) return true;
+        if (attemptReadAtStart.ok) {
+            const currentAttempt = readProp(AppState, "recordingAttempt", attemptReadAtStart.value);
+            if (!isSameTakeExceptStopCounters() || currentAttempt !== attemptReadAtStart.value) {
+                return true;
+            }
+        }
+        return false;
     };
     if (!isSameTake()) return;
 
@@ -10413,13 +10463,29 @@ function stopRecording() {
         !hasStopError && recorder ? tryReadProp(AppState, "cancelRecording") : null;
     if (!isSameTake()) return;
 
+    const cleanupSupersededBeforeStop = () => {
+        if (!isTakeSupersededBeyondStop()) return;
+        const staleCleanup =
+            cleanupReadBeforeStop && cleanupReadBeforeStop.ok
+                ? /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeStop.value)
+                : null;
+        cleanupActiveRecording(recorder, staleCleanup, {
+            isSameTake: () => false,
+            cleanupAlreadyCleared: true,
+            cancelAlreadyCleared: true,
+        });
+    };
+
     let stopped = false;
     let clearedIsRecording = false;
     let uiGenBeforeStop = recordButtonUiGeneration;
     if (!hasStopError && recorder) {
         try {
             const stop = recorder.stop;
-            if (!isSameTake()) return;
+            if (!isSameTake()) {
+                cleanupSupersededBeforeStop();
+                return;
+            }
             if (typeof stop === "function") {
                 const recorderObj =
                     typeof recorder === "object" || typeof recorder === "function"
@@ -10432,7 +10498,10 @@ function stopRecording() {
                 expectedStopCount = ++recordingStopCount;
                 writeAppStateWithFallback("isRecording", false, "clear isRecording", isSameTake);
                 clearedIsRecording = true;
-                if (!isSameTake()) return;
+                if (!isSameTake()) {
+                    cleanupSupersededBeforeStop();
+                    return;
+                }
                 uiGenBeforeStop = recordButtonUiGeneration;
                 if (recorderObj) {
                     stoppingRecorders.add(recorderObj);

@@ -201,6 +201,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "resetLatencyTurn",
         "nextAttempt",
         "isAttemptSuperseded",
+        "isAttemptDataValueSuperseded",
         "toggleSchedulingDisable",
         "endSession",
         "refreshDeviceLists",
@@ -28042,7 +28043,13 @@ test("bumpAttempt() fallback counters supersede in-flight startAudioInput(), sta
             }
             await assert.doesNotReject(() => pending);
             assert.equal(framesStarted, 0, `screen/${outcome}: no frames started`);
-            assert.equal(screenStopped, 0, `screen/${outcome}: superseded catch must not stop newer screen`);
+            assert.equal(
+                screenStopped,
+                outcome === "resolve" ? 1 : 0,
+                outcome === "resolve"
+                    ? "screen/resolve: post-picker stale exit stops superseded screen capture"
+                    : "screen/reject: superseded catch must not stop newer screen"
+            );
             assert.deepEqual(dialogs, [], `screen/${outcome}: no stale modal`);
         }
 
@@ -42937,18 +42944,21 @@ test("notePageActivity(), clearOwnedAppStateField(), and webRtcManagerIfActive()
         }
     }
 
-    // 2. clearOwnedAppStateField(): re-checks ownership predicate after a normal matching read as well as on throw,
-    //    skips predicate on mismatched replacement values, and clears normally when owned.
+    // 2. clearOwnedAppStateField(): checks ownership predicate before and after reading AppState[key],
+    //    skips reading AppState[key] when already superseded, skips post-read predicate on mismatched
+    //    replacement values, and clears normally when owned.
     for (const mode of ["normalOwned", "normalNoPredicate", "supersededInGetter", "replacement", "throwOwned", "throwSuperseded"]) {
         const { context } = loadApp();
         const expected = { id: "expected-rec" };
         const replacement = { id: "replacement-rec" };
         let owned = mode !== "throwSuperseded";
         let predicateCalls = 0;
+        let getterCalls = 0;
         const writes = [];
         Object.defineProperty(context.AppState, "mediaRecorder", {
             configurable: true,
             get() {
+                getterCalls++;
                 if (mode === "supersededInGetter") {
                     owned = false;
                     return expected;
@@ -42973,26 +42983,32 @@ test("notePageActivity(), clearOwnedAppStateField(), and webRtcManagerIfActive()
         const res = context.clearOwnedAppStateField("mediaRecorder", expected, predicate);
         if (mode === "normalOwned") {
             assert.equal(res, true);
-            assert.equal(predicateCalls, 1);
+            assert.equal(predicateCalls, 2);
+            assert.equal(getterCalls, 1);
             assert.deepEqual(writes, [null]);
         } else if (mode === "normalNoPredicate") {
             assert.equal(res, true);
+            assert.equal(getterCalls, 1);
             assert.deepEqual(writes, [null]);
         } else if (mode === "supersededInGetter") {
             assert.equal(res, false);
-            assert.equal(predicateCalls, 1);
+            assert.equal(predicateCalls, 2);
+            assert.equal(getterCalls, 1);
             assert.deepEqual(writes, [], "must not clear field after getter hands off ownership");
         } else if (mode === "replacement") {
             assert.equal(res, false);
-            assert.equal(predicateCalls, 0);
+            assert.equal(predicateCalls, 1);
+            assert.equal(getterCalls, 1);
             assert.deepEqual(writes, []);
         } else if (mode === "throwOwned") {
             assert.equal(res, true);
-            assert.equal(predicateCalls, 1);
+            assert.equal(predicateCalls, 2);
+            assert.equal(getterCalls, 1);
             assert.deepEqual(writes, [null]);
         } else if (mode === "throwSuperseded") {
             assert.equal(res, false);
             assert.equal(predicateCalls, 1);
+            assert.equal(getterCalls, 0, "must not read AppState[key] when already superseded");
             assert.deepEqual(writes, []);
         }
     }
@@ -62287,5 +62303,394 @@ test("attachOwnedRejectionHandler() invokes onRejected via Promise.prototype.the
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {
         process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("isAttemptDataValueSuperseded() detects delete and setter-only redefinitions without invoking getters (846-F3)", async () => {
+    // 1. Direct isAttemptDataValueSuperseded() semantics.
+    {
+        const { context } = loadApp();
+        const initial = context.AppState.videoAttempt;
+        assert.equal(context.isAttemptDataValueSuperseded("videoAttempt", initial), false);
+        assert.equal(context.isAttemptDataValueSuperseded("videoAttempt", initial + 1), true);
+
+        // Setter-only redefinition is detected without invoking a getter.
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            set() {},
+        });
+        assert.equal(context.isAttemptDataValueSuperseded("videoAttempt", initial), true);
+
+        // Custom getter is never invoked (preserves single-read getter stubs).
+        let getterCalls = 0;
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                return initial + 99;
+            },
+        });
+        assert.equal(context.isAttemptDataValueSuperseded("videoAttempt", initial), false);
+        assert.equal(getterCalls, 0);
+
+        // Deleting own data property is detected when hadOwnData is true (default), ignored when false.
+        delete context.AppState.videoAttempt;
+        assert.equal(context.isAttemptDataValueSuperseded("videoAttempt", initial), true);
+        assert.equal(context.isAttemptDataValueSuperseded("videoAttempt", initial, false), false);
+    }
+
+    // 2. startScreenCapture(): deleting or redefining AppState.videoAttempt as setter-only during
+    //    the screen picker stops the stale capture and never writes NaN into AppState.videoAttempt.
+    for (const mode of ["delete", "setterOnly"]) {
+        const { context } = loadSession();
+        let stopCaptureCalls = 0;
+        const picker = Promise.withResolvers();
+        context.AppState.liveScreenManager = {
+            intervalMs: 1000,
+            stream: { id: `scr-${mode}` },
+            startCapture() {
+                return picker.promise;
+            },
+            stopCapture() {
+                stopCaptureCalls++;
+            },
+            startSendingFrames() {},
+        };
+
+        const pending = context.startScreenCapture();
+        await new Promise((r) => setImmediate(r));
+        if (mode === "delete") {
+            delete context.AppState.videoAttempt;
+        } else {
+            Object.defineProperty(context.AppState, "videoAttempt", {
+                configurable: true,
+                set() {},
+            });
+        }
+        picker.resolve(true);
+        await pending;
+
+        assert.equal(stopCaptureCalls, 1, `${mode}: stops stale screen capture`);
+        assert.equal(
+            Number.isNaN(context.AppState.videoAttempt),
+            false,
+            `${mode}: does not poison AppState.videoAttempt with NaN`
+        );
+        assert.equal(context.AppState.videoOwner, null, `${mode}: does not claim videoOwner`);
+    }
+});
+
+test("startScreenCapture() stops newly started screen capture on post-picker stale exits while protecting newer shares (846-F4)", async () => {
+    const sites = [
+        "afterNextAttempt",
+        "afterVideoOwner",
+        "afterStopWebcam",
+        "afterWebRtcLookup",
+        "afterStreamGetter",
+        "afterAttachGetter",
+        "afterAttachAwait",
+    ];
+    for (const site of sites) {
+        const { context } = loadSession();
+        let stopCaptureCalls = 0;
+        let framesStarted = 0;
+        const attachDeferred = Promise.withResolvers();
+        let hooked = false;
+        const triggerSupersede = () => {
+            if (!hooked) {
+                hooked = true;
+                context.cameraBtnClick();
+            }
+        };
+
+        if (site === "afterNextAttempt") {
+            let va = context.AppState.videoAttempt;
+            Object.defineProperty(context.AppState, "videoAttempt", {
+                configurable: true,
+                get: () => va,
+                set(v) {
+                    va = v;
+                    triggerSupersede();
+                },
+            });
+        }
+        if (site === "afterVideoOwner") {
+            let owner = null;
+            Object.defineProperty(context.AppState, "videoOwner", {
+                configurable: true,
+                get: () => owner,
+                set(v) {
+                    owner = v;
+                    if (v === "screen") triggerSupersede();
+                },
+            });
+        }
+
+        context.AppState.liveVideoManager = {
+            stopWebcam() {
+                if (site === "afterStopWebcam") triggerSupersede();
+            },
+        };
+
+        const rtc = {
+            closed: false,
+            get attachVideoStream() {
+                if (site === "afterAttachGetter") triggerSupersede();
+                return () => attachDeferred.promise;
+            },
+            detachVideoStream() {},
+        };
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        if (site === "afterWebRtcLookup") {
+            let rtcReads = 0;
+            Object.defineProperty(context.AppState.geminiLiveApi, "webRtcManager", {
+                configurable: true,
+                get() {
+                    rtcReads++;
+                    // Read 1 is pre-picker sendFrames check; read 2 is post-picker webRtcManagerIfActive().
+                    if (rtcReads === 2) triggerSupersede();
+                    return rtc;
+                },
+            });
+        } else {
+            context.AppState.geminiLiveApi.webRtcManager = rtc;
+        }
+
+        const screen = {
+            intervalMs: 1000,
+            async startCapture() {
+                return true;
+            },
+            stopCapture() {
+                stopCaptureCalls++;
+            },
+            startSendingFrames() {
+                framesStarted++;
+            },
+            get stream() {
+                if (site === "afterStreamGetter") triggerSupersede();
+                return { id: `scr-${site}` };
+            },
+        };
+        context.AppState.liveScreenManager = screen;
+
+        const pending = context.startScreenCapture();
+        if (site === "afterAttachAwait") {
+            await new Promise((r) => setImmediate(r));
+            triggerSupersede();
+            attachDeferred.resolve();
+        }
+        await pending;
+
+        assert.equal(hooked, true, `${site}: supersession triggered`);
+        assert.equal(stopCaptureCalls, 1, `${site}: stops superseded post-picker screen capture`);
+        assert.equal(framesStarted, 0, `${site}: does not start sending stale frames`);
+    }
+
+    // Newer startScreenCapture() bumps screenCaptureAttempt, so stale post-picker exit must not stop it.
+    {
+        const { context } = loadSession();
+        let stopCaptureCalls = 0;
+        const attach1 = Promise.withResolvers();
+        const attach2 = Promise.withResolvers();
+        let attachCalls = 0;
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            closed: false,
+            attachVideoStream() {
+                attachCalls++;
+                return attachCalls === 1 ? attach1.promise : attach2.promise;
+            },
+            detachVideoStream() {},
+        };
+        context.AppState.liveScreenManager = {
+            intervalMs: 1000,
+            stream: { id: "scr-shared" },
+            async startCapture() {
+                return true;
+            },
+            stopCapture() {
+                stopCaptureCalls++;
+            },
+            startSendingFrames() {},
+        };
+
+        const p1 = context.startScreenCapture();
+        await new Promise((r) => setImmediate(r));
+        const p2 = context.startScreenCapture();
+        await new Promise((r) => setImmediate(r));
+        attach2.resolve();
+        await p2;
+        assert.equal(stopCaptureCalls, 0);
+
+        attach1.resolve();
+        await p1;
+        assert.equal(stopCaptureCalls, 0, "stale post-picker exit must not stop a newer screen share");
+    }
+});
+
+test("clearOwnedAppStateField() checks ownership before reading AppState[key] and stopRecording() cleans up superseded pre-stop takes (846-F5)", async () => {
+    // 1. cleanupActiveRecording(..., { isSameTake: () => false }) must not read replacement AppState.cleanupRecording.
+    {
+        const { context } = loadApp();
+        let replacementReads = 0;
+        let oldCleanupCalls = 0;
+        Object.defineProperty(context.AppState, "cleanupRecording", {
+            configurable: true,
+            get() {
+                replacementReads++;
+                return () => {};
+            },
+            set() {},
+        });
+        context.cleanupActiveRecording(
+            { stream: null },
+            () => {
+                oldCleanupCalls++;
+            },
+            { isSameTake: () => false, cancelAlreadyCleared: true }
+        );
+        assert.equal(oldCleanupCalls, 1, "runs old take's cleanup hook");
+        assert.equal(replacementReads, 0, "does not read replacement AppState.cleanupRecording");
+    }
+
+    // 2. stopRecording(): superseding isSameTake() inside recorder.stop getter or AppState.isRecording setter
+    //    cleans up the old take (via cleanupRecording hook or stream tracks fallback) without calling stop() or
+    //    reading the replacement take's AppState.cleanupRecording.
+    for (const site of ["stopGetter", "isRecordingSetter"]) {
+        for (const hasCleanupHook of [true, false]) {
+            const { context } = loadApp();
+            let oldCleanupCalls = 0;
+            let oldTrackStops = 0;
+            let oldStopCalls = 0;
+            let newStopCalls = 0;
+            let replacementCleanupReads = 0;
+            let reentered = false;
+
+            const newRecorder = {
+                stop() {
+                    newStopCalls++;
+                },
+            };
+            const installReplacement = () => {
+                if (reentered) return;
+                reentered = true;
+                context.AppState.recordingAttempt += 1;
+                context.AppState.mediaRecorder = newRecorder;
+                Object.defineProperty(context.AppState, "cleanupRecording", {
+                    configurable: true,
+                    get() {
+                        replacementCleanupReads++;
+                        return () => {};
+                    },
+                    set() {},
+                });
+            };
+
+            const oldStream = {
+                getTracks: () => [
+                    {
+                        stop() {
+                            oldTrackStops++;
+                        },
+                    },
+                ],
+            };
+            const oldRecorder = {
+                stream: oldStream,
+                get stop() {
+                    if (site === "stopGetter") installReplacement();
+                    return () => {
+                        oldStopCalls++;
+                    };
+                },
+            };
+            context.AppState.mediaRecorder = oldRecorder;
+            context.AppState.cleanupRecording = hasCleanupHook
+                ? () => {
+                      oldCleanupCalls++;
+                  }
+                : null;
+            context.AppState.cancelRecording = null;
+
+            let isRec = true;
+            if (site === "isRecordingSetter") {
+                Object.defineProperty(context.AppState, "isRecording", {
+                    configurable: true,
+                    get: () => isRec,
+                    set(v) {
+                        isRec = v;
+                        if (v === false) installReplacement();
+                    },
+                });
+            } else {
+                context.AppState.isRecording = true;
+            }
+
+            assert.doesNotThrow(() => context.stopRecording(), `${site}/${hasCleanupHook}`);
+            assert.equal(reentered, true, `${site}/${hasCleanupHook}: re-entered`);
+            assert.equal(oldStopCalls, 0, `${site}/${hasCleanupHook}: skips stale recorder.stop()`);
+            assert.equal(newStopCalls, 0, `${site}/${hasCleanupHook}: skips replacement recorder.stop()`);
+            assert.equal(
+                replacementCleanupReads,
+                0,
+                `${site}/${hasCleanupHook}: does not read replacement AppState.cleanupRecording`
+            );
+            if (hasCleanupHook) {
+                assert.equal(oldCleanupCalls, 1, `${site}/hook: runs old take cleanupRecording hook`);
+            } else {
+                assert.equal(oldTrackStops, 1, `${site}/fallback: stops old take stream tracks`);
+            }
+        }
+    }
+
+    // 3. Re-entrant stopRecording() on the SAME take inside recorder.stop getter or isRecording setter
+    //    must not prematurely run cleanupActiveRecording() while the inner stopRecording() owns the take.
+    for (const site of ["stopGetter", "isRecordingSetter"]) {
+        const { context } = loadApp();
+        let cleanupCalls = 0;
+        let stopCalls = 0;
+        let reentered = false;
+        const recorder = {
+            get stop() {
+                if (site === "stopGetter" && !reentered) {
+                    reentered = true;
+                    context.stopRecording();
+                }
+                return () => {
+                    stopCalls++;
+                };
+            },
+        };
+        context.AppState.mediaRecorder = recorder;
+        context.AppState.cleanupRecording = () => {
+            cleanupCalls++;
+        };
+        context.AppState.cancelRecording = null;
+        let isRec = true;
+        if (site === "isRecordingSetter") {
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                get: () => isRec,
+                set(v) {
+                    isRec = v;
+                    if (v === false && !reentered) {
+                        reentered = true;
+                        context.stopRecording();
+                    }
+                },
+            });
+        } else {
+            context.AppState.isRecording = true;
+        }
+
+        assert.doesNotThrow(() => context.stopRecording(), `nested stopRecording/${site}`);
+        assert.equal(reentered, true, `nested stopRecording/${site}: re-entered`);
+        assert.equal(stopCalls, 1, `nested stopRecording/${site}: inner stopRecording() stopped once`);
+        assert.equal(
+            cleanupCalls,
+            0,
+            `nested stopRecording/${site}: does not prematurely clean up in-flight take`
+        );
     }
 });
