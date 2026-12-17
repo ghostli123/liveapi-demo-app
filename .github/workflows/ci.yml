@@ -70,13 +70,33 @@ jobs:
       - run: npm ci
       - name: Install Playwright Firefox system deps
         if: matrix.browser == 'firefox'
-        run: npx playwright-core install-deps firefox
+        run: |
+          for attempt in 1 2 3; do
+            if timeout -k 15 180 npx playwright-core install-deps firefox > /tmp/pw-deps.log 2>&1; then
+              cat /tmp/pw-deps.log
+              exit 0
+            fi
+            cat /tmp/pw-deps.log
+            if [ "$attempt" -eq 3 ]; then
+              tail -n 10 /tmp/pw-deps.log | sed 's/%/%25/g; s/\r/%0D/g; s/^/::warning title=playwright-deps::/' || true
+              exit 1
+            fi
+            echo "playwright-core install-deps failed or timed out (attempt $attempt); retrying..."
+            sleep $((attempt * 5))
+          done
       - name: Install Playwright Firefox
         if: matrix.browser == 'firefox'
         run: |
           for attempt in 1 2 3; do
-            timeout -k 15 180 npx playwright-core install --no-progress firefox && break
-            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            if timeout -k 15 180 npx playwright-core install --no-progress firefox > /tmp/pw-install.log 2>&1; then
+              cat /tmp/pw-install.log
+              exit 0
+            fi
+            cat /tmp/pw-install.log
+            if [ "$attempt" -eq 3 ]; then
+              tail -n 10 /tmp/pw-install.log | sed 's/%/%25/g; s/\r/%0D/g; s/^/::warning title=playwright-install::/' || true
+              exit 1
+            fi
             echo "playwright-core install failed or timed out (attempt $attempt); retrying..."
             sleep 5
           done
