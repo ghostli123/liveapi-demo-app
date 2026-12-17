@@ -37113,7 +37113,7 @@ test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises
                     `sendPost/bridged/${realm}/fulfill`
                 );
 
-                // Bridged path: synchronously aborted custom thenable skips .then reads/calls.
+                // Bridged path: synchronously aborted custom thenable skips .then reads/calls and rejects.
                 const acSup = new AbortController();
                 let thenReads = 0;
                 let thenCalls = 0;
@@ -37129,7 +37129,11 @@ test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises
                         },
                     };
                 };
-                await apiBr.sendPostRequest("/api/control", {}, { signal: acSup.signal });
+                await assert.rejects(
+                    () => apiBr.sendPostRequest("/api/control", {}, { signal: acSup.signal }),
+                    (err) => err === acSup.signal.reason,
+                    `sendPost/bridged/${realm}/sup`
+                );
                 assert.equal(thenReads, 0, `sendPost/bridged/${realm}/sup: .then never read`);
                 assert.equal(thenCalls, 0, `sendPost/bridged/${realm}/sup: .then never called`);
 
@@ -37195,11 +37199,15 @@ test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises
                         },
                     };
                 };
-                await api.postWithRetry("/api/control", {}, { attempts: 1, signal: acSup.signal });
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", {}, { attempts: 1, signal: acSup.signal }),
+                    (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                    `postWithRetry/${realm}/sup`
+                );
                 assert.equal(thenReads, 0, `postWithRetry/${realm}/sup: .then never read`);
                 assert.equal(thenCalls, 0, `postWithRetry/${realm}/sup: .then never called`);
 
-                // Throwing isCurrent() inside awaitOwnedApiValue() does not trigger a spurious TypeError retry.
+                // Throwing isCurrent() inside awaitOwnedApiValue() rejects cancelled without triggering a spurious TypeError retry.
                 let attemptsSeen = 0;
                 let throwCurrent = false;
                 api.sendPostRequest = () => {
@@ -37211,13 +37219,18 @@ test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises
                         },
                     };
                 };
-                await api.postWithRetry("/api/control", {}, {
-                    attempts: 3,
-                    isCurrent: () => {
-                        if (throwCurrent) throw new TypeError("isCurrent boom");
-                        return true;
-                    },
-                });
+                await assert.rejects(
+                    () =>
+                        api.postWithRetry("/api/control", {}, {
+                            attempts: 3,
+                            isCurrent: () => {
+                                if (throwCurrent) throw new TypeError("isCurrent boom");
+                                return true;
+                            },
+                        }),
+                    (err) => err && err.cancelled === true && !err.abortedInFlight && err.timeouts === 0,
+                    `postWithRetry/${realm}/throwing-isCurrent`
+                );
                 assert.equal(attemptsSeen, 1, `postWithRetry/${realm}/throwing-isCurrent: no spurious retry`);
             }
 
@@ -37654,6 +37667,523 @@ test("runWithErrorHandler(), abandonSession(), and prepare() guard no-op onFulfi
             const getterReady = await getterApi.prepare(3);
             assert.equal(getterReady, true, "custom-getter connectAttempt succeeds");
             assert.equal(readsDuringAwait, 0, "isDataConnectAttemptChanged does not invoke custom getter");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("sendPostRequest() and postWithRetry() re-check abort, timeout, and isCurrent after awaitOwnedApiValue()", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+    const plain = (v) => JSON.parse(JSON.stringify(v));
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
+                console: { log() {}, warn() {}, error() {} },
+                AbortController,
+                DOMException,
+                setTimeout,
+                clearTimeout,
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+            const ErrorCtor = realm === "host" ? Error : ctx.Error;
+
+            // 1. sendPostRequest(): abort inside fetchJson custom thenable, .then getter,
+            //    nested custom thenable, resolved native Promise (sync & async), plain signal,
+            //    one-shot signal.aborted, pre-aborted custom thenable, and falsy abort reasons.
+            {
+                // 1a. Explicit Error reason inside fetchJson() custom thenable and .then getter.
+                for (const where of ["body", "then-getter", "nested-thenable"]) {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const ac = new AbortController();
+                    const reason = new ErrorCtor(`sendPost-${where}-${realm}`);
+                    let outerThenCalls = 0;
+                    let innerThenCalls = 0;
+                    api.fetchJson = () => {
+                        if (where === "body") {
+                            ac.abort(reason);
+                            return {
+                                then(onF) {
+                                    outerThenCalls++;
+                                    onF({ stale: true });
+                                },
+                            };
+                        }
+                        if (where === "then-getter") {
+                            return {
+                                get then() {
+                                    ac.abort(reason);
+                                    return (onF) => {
+                                        outerThenCalls++;
+                                        onF({ stale: true });
+                                    };
+                                },
+                            };
+                        }
+                        return {
+                            then(onF) {
+                                outerThenCalls++;
+                                onF({
+                                    get then() {
+                                        ac.abort(reason);
+                                        return (innerOnF) => {
+                                            innerThenCalls++;
+                                            innerOnF({ stale: true });
+                                        };
+                                    },
+                                });
+                            },
+                        };
+                    };
+                    await assert.rejects(
+                        () => api.sendPostRequest("/api/control", {}, { signal: ac.signal, timeoutMs: 5000 }),
+                        (err) => err === reason,
+                        `sendPost/${where}/${realm}`
+                    );
+                    if (where === "nested-thenable") {
+                        assert.equal(outerThenCalls, 1, `sendPost/${where}/${realm}: outer ran once`);
+                        assert.equal(innerThenCalls, 0, `sendPost/${where}/${realm}: inner skipped`);
+                    } else {
+                        assert.equal(outerThenCalls, 0, `sendPost/${where}/${realm}: .then skipped`);
+                    }
+                }
+
+                // 1b. Native Promise resolving to stale data after sync or async abort.
+                for (const timing of ["sync", "async"]) {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const ac = new AbortController();
+                    const reason = new ErrorCtor(`sendPost-native-${timing}-${realm}`);
+                    api.fetchJson = () => {
+                        if (timing === "sync") {
+                            ac.abort(reason);
+                            return PromiseCtor.resolve({ stale: true });
+                        }
+                        return new PromiseCtor((resolve) => {
+                            setImmediate(() => {
+                                ac.abort(reason);
+                                resolve({ stale: true });
+                            });
+                        });
+                    };
+                    await assert.rejects(
+                        () => api.sendPostRequest("/api/control", {}, { signal: ac.signal, timeoutMs: 5000 }),
+                        (err) => err === reason,
+                        `sendPost/native-${timing}/${realm}`
+                    );
+                }
+
+                // 1c. Plain non-EventTarget signal (including falsy reason and one-shot aborted getter)
+                //     and pre-aborted custom thenable reject with the abort reason and clear timers.
+                for (const falsyReason of ["", 0, null]) {
+                    const cleared = [];
+                    const ctxPlain = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                        console: { log() {}, warn() {}, error() {} },
+                        AbortController,
+                        setTimeout: () => 77,
+                        clearTimeout: (id) => cleared.push(id),
+                    });
+                    const api = new ctxPlain.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const plainSig = { aborted: false, reason: falsyReason };
+                    api.fetchJson = () => {
+                        plainSig.aborted = true;
+                        return {
+                            then(onF) {
+                                onF({ stale: true });
+                            },
+                        };
+                    };
+                    await assert.rejects(
+                        () => api.sendPostRequest("/api/control", {}, { signal: plainSig, timeoutMs: 5000 }),
+                        (err) => err === falsyReason,
+                        `sendPost/plain-falsy-${String(falsyReason)}/${realm}`
+                    );
+                    assert.deepEqual(cleared, [77], `sendPost/plain-falsy-${String(falsyReason)}/${realm}: timer cleared`);
+                }
+
+                // One-shot plain signal.aborted flips true during isOwned() then returns false afterwards.
+                {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let abortedReads = 0;
+                    const oneShotReason = new ErrorCtor(`oneshot-abort-${realm}`);
+                    const oneShotSig = {
+                        get aborted() {
+                            abortedReads++;
+                            // Read 1: entry check, Read 2: post-listen check, Read 3: post-setTimeout check,
+                            // Read 4: abortedBeforeFetchJson, Read 5: post-fetchJson-getter check,
+                            // Read 6: inside awaitOwnedApiValue isOwned()!
+                            return abortedReads === 6;
+                        },
+                        reason: oneShotReason,
+                    };
+                    api.fetchJson = () => PromiseCtor.resolve({ stale: true });
+                    await assert.rejects(
+                        () => api.sendPostRequest("/api/control", {}, { signal: oneShotSig, timeoutMs: 5000 }),
+                        (err) => err === oneShotReason,
+                        `sendPost/oneshot-signal/${realm}`
+                    );
+                }
+
+                // Pre-aborted signal with custom thenable skips .then and rejects with abort reason.
+                {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const preReason = new ErrorCtor(`pre-aborted-thenable-${realm}`);
+                    const ac = new AbortController();
+                    ac.abort(preReason);
+                    let thenReads = 0;
+                    api.fetchJson = () => ({
+                        get then() {
+                            thenReads++;
+                            return (onF) => onF({ stale: true });
+                        },
+                    });
+                    await assert.rejects(
+                        () => api.sendPostRequest("/api/control", {}, { signal: ac.signal }),
+                        (err) => err === preReason,
+                        `sendPost/pre-aborted-thenable/${realm}`
+                    );
+                    assert.equal(thenReads, 0, `sendPost/pre-aborted-thenable/${realm}: .then skipped`);
+                }
+
+                // forwardAbort() throwing controller.abort() during custom thenable propagates abortError.
+                {
+                    const abortBoom = new Error("controller-abort-boom");
+                    class ThrowingAC {
+                        constructor() {
+                            this.signal = { aborted: false, reason: undefined };
+                        }
+                        abort() {
+                            throw abortBoom;
+                        }
+                    }
+                    const cleared = [];
+                    const ctxThrow = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                        console: { log() {}, warn() {}, error() {} },
+                        AbortController: ThrowingAC,
+                        setTimeout: () => 55,
+                        clearTimeout: (id) => cleared.push(id),
+                    });
+                    const api = new ctxThrow.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const ac = new AbortController();
+                    api.fetchJson = () => {
+                        ac.abort("ignored");
+                        return {
+                            then(onF) {
+                                onF({ stale: true });
+                            },
+                        };
+                    };
+                    await assert.rejects(
+                        () => api.sendPostRequest("/api/control", {}, { signal: ac.signal, timeoutMs: 5000 }),
+                        (err) => err === abortBoom,
+                        `sendPost/forwardAbort-throw/${realm}`
+                    );
+                    assert.deepEqual(cleared, [55], `sendPost/forwardAbort-throw/${realm}: timer cleared`);
+                }
+            }
+
+            // 2. postWithRetry(): abort & isCurrent=false/throwing across custom thenables,
+            //    .then getters, nested thenables, resolved native Promises, one-shot getters,
+            //    and retry timeout preservation.
+            {
+                // 2a. Signal abort inside sendPostRequest custom thenable, .then getter, and native Promise (sync/async).
+                for (const mode of ["custom-body", "custom-getter", "native-sync", "native-async"]) {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const ac = new AbortController();
+                    let calls = 0;
+                    let thenCalls = 0;
+                    api.sendPostRequest = () => {
+                        calls++;
+                        if (mode === "custom-body") {
+                            ac.abort(new ErrorCtor("retry-abort"));
+                            return {
+                                then(onF) {
+                                    thenCalls++;
+                                    onF({ ok: true });
+                                },
+                            };
+                        }
+                        if (mode === "custom-getter") {
+                            return {
+                                get then() {
+                                    ac.abort(new ErrorCtor("retry-getter-abort"));
+                                    return (onF) => {
+                                        thenCalls++;
+                                        onF({ ok: true });
+                                    };
+                                },
+                            };
+                        }
+                        if (mode === "native-sync") {
+                            ac.abort(new ErrorCtor("retry-native-sync"));
+                            return PromiseCtor.resolve({ ok: true });
+                        }
+                        return new PromiseCtor((resolve) => {
+                            setImmediate(() => {
+                                ac.abort(new ErrorCtor("retry-native-async"));
+                                resolve({ ok: true });
+                            });
+                        });
+                    };
+                    await assert.rejects(
+                        () => api.postWithRetry("/api/control", {}, { attempts: 3, signal: ac.signal }),
+                        (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                        `postWithRetry/abort/${mode}/${realm}`
+                    );
+                    assert.equal(calls, 1, `postWithRetry/abort/${mode}/${realm}: single attempt`);
+                    assert.equal(thenCalls, 0, `postWithRetry/abort/${mode}/${realm}: .then skipped`);
+                }
+
+                // 2b. isCurrent=false or throwing across custom thenable, .then getter, nested thenable,
+                //     and async native Promise resolution -> rejects { cancelled: true, timeouts } without abortedInFlight.
+                for (const mode of ["getter-false", "nested-false", "async-false", "async-throw"]) {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let current = true;
+                    let throwNow = false;
+                    let calls = 0;
+                    let staleThenCalls = 0;
+                    api.sendPostRequest = () => {
+                        calls++;
+                        if (mode === "getter-false") {
+                            return {
+                                get then() {
+                                    current = false;
+                                    return (onF) => {
+                                        staleThenCalls++;
+                                        onF({ ok: true });
+                                    };
+                                },
+                            };
+                        }
+                        if (mode === "nested-false") {
+                            return {
+                                then(onF) {
+                                    onF({
+                                        get then() {
+                                            current = false;
+                                            return (innerOnF) => {
+                                                staleThenCalls++;
+                                                innerOnF({ ok: true });
+                                            };
+                                        },
+                                    });
+                                },
+                            };
+                        }
+                        return new PromiseCtor((resolve) => {
+                            setImmediate(() => {
+                                if (mode === "async-throw") throwNow = true;
+                                else current = false;
+                                resolve({ ok: true });
+                            });
+                        });
+                    };
+                    await assert.rejects(
+                        () =>
+                            api.postWithRetry("/api/control", {}, {
+                                attempts: 3,
+                                isCurrent: () => {
+                                    if (throwNow) throw new TypeError("post-await isCurrent boom");
+                                    return current;
+                                },
+                            }),
+                        (err) => err && err.cancelled === true && !err.abortedInFlight && err.timeouts === 0,
+                        `postWithRetry/current/${mode}/${realm}`
+                    );
+                    assert.equal(calls, 1, `postWithRetry/current/${mode}/${realm}: no spurious retry`);
+                    assert.equal(staleThenCalls, 0, `postWithRetry/current/${mode}/${realm}: stale .then skipped`);
+                }
+
+                // 2c. isCurrent() aborting signal while returning true (both during isOwned and post-await).
+                for (const when of ["in-isOwned", "post-await"]) {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const ac = new AbortController();
+                    let currentCalls = 0;
+                    let customThenReads = 0;
+                    let customThenCalls = 0;
+                    api.sendPostRequest = () =>
+                        when === "in-isOwned"
+                            ? {
+                                  get then() {
+                                      customThenReads++;
+                                      return (onF) => {
+                                          customThenCalls++;
+                                          onF({ ok: true });
+                                      };
+                                  },
+                              }
+                            : PromiseCtor.resolve({ ok: true });
+                    await assert.rejects(
+                        () =>
+                            api.postWithRetry("/api/control", {}, {
+                                attempts: 2,
+                                signal: ac.signal,
+                                isCurrent: () => {
+                                    currentCalls++;
+                                    // Calls 1 & 2 are pre-sendPostRequest; call 3 is inside isOwned();
+                                    // call 5 is the post-await stillCurrent check for native Promises.
+                                    if (when === "in-isOwned" && currentCalls === 3) ac.abort();
+                                    if (when === "post-await" && currentCalls === 5) ac.abort();
+                                    return true;
+                                },
+                            }),
+                        (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                        `postWithRetry/current-aborts/${when}/${realm}`
+                    );
+                    assert.equal(customThenReads, 0, `postWithRetry/current-aborts/${when}/${realm}: .then not read`);
+                    assert.equal(customThenCalls, 0, `postWithRetry/current-aborts/${when}/${realm}: .then skipped`);
+                }
+
+                // 2d. One-shot signal.aborted or isCurrent during isOwned() with a rejected native Promise
+                //     stops retries in catch instead of re-reading a flipped-back getter.
+                {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let sigReads = 0;
+                    let attempts = 0;
+                    const oneShotSig = {
+                        get aborted() {
+                            sigReads++;
+                            // Reads 1 & 2 are pre-sendPostRequest; read 3 is inside isOwned().
+                            return sigReads === 3;
+                        },
+                        reason: new ErrorCtor("oneshot-retry-abort"),
+                    };
+                    api.sendPostRequest = () => {
+                        attempts++;
+                        return PromiseCtor.reject(new ErrorCtor("network-interrupted"));
+                    };
+                    await assert.rejects(
+                        () => api.postWithRetry("/api/control", {}, { attempts: 3, signal: oneShotSig }),
+                        (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                        `postWithRetry/oneshot-signal-reject/${realm}`
+                    );
+                    assert.equal(attempts, 1, `postWithRetry/oneshot-signal-reject/${realm}: no retry`);
+
+                    const apiOneShotResolve = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let sigResReads = 0;
+                    let curAfterAbortCalls = 0;
+                    const oneShotResolveSig = {
+                        get aborted() {
+                            sigResReads++;
+                            // Reads 1 & 2 are pre-sendPostRequest; read 3 is inside isOwned().
+                            return sigResReads === 3;
+                        },
+                        reason: new ErrorCtor("oneshot-retry-resolve-abort"),
+                    };
+                    apiOneShotResolve.sendPostRequest = () => PromiseCtor.resolve({ stale: true });
+                    await assert.rejects(
+                        () =>
+                            apiOneShotResolve.postWithRetry("/api/control", {}, {
+                                attempts: 3,
+                                signal: oneShotResolveSig,
+                                isCurrent: () => {
+                                    curAfterAbortCalls++;
+                                    return true;
+                                },
+                            }),
+                        (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                        `postWithRetry/oneshot-signal-resolve/${realm}`
+                    );
+                    assert.equal(curAfterAbortCalls, 2, `postWithRetry/oneshot-signal-resolve/${realm}: isCurrent not called after abort`);
+
+                    const apiCurResolve = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let curResCalls = 0;
+                    apiCurResolve.sendPostRequest = () => PromiseCtor.resolve({ stale: true });
+                    await assert.rejects(
+                        () =>
+                            apiCurResolve.postWithRetry("/api/control", {}, {
+                                attempts: 3,
+                                isCurrent: () => {
+                                    curResCalls++;
+                                    // Calls 1 & 2 are pre-sendPostRequest; call 3 is inside isOwned().
+                                    return curResCalls !== 3;
+                                },
+                            }),
+                        (err) => err && err.cancelled === true && !err.abortedInFlight && err.timeouts === 0,
+                        `postWithRetry/oneshot-current-resolve/${realm}`
+                    );
+                    assert.equal(curResCalls, 3, `postWithRetry/oneshot-current-resolve/${realm}: no post-await re-read`);
+
+                    const apiCur = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let curCalls = 0;
+                    let curAttempts = 0;
+                    apiCur.sendPostRequest = () => {
+                        curAttempts++;
+                        return PromiseCtor.reject(Object.assign(new ErrorCtor("HTTP 503"), { status: 503 }));
+                    };
+                    await assert.rejects(
+                        () =>
+                            apiCur.postWithRetry("/api/control", {}, {
+                                attempts: 3,
+                                isCurrent: () => {
+                                    curCalls++;
+                                    // Calls 1 & 2 are pre-sendPostRequest; call 3 is inside isOwned().
+                                    return curCalls !== 3;
+                                },
+                            }),
+                        (err) => err && err.cancelled === true && !err.abortedInFlight && err.timeouts === 0,
+                        `postWithRetry/oneshot-current-reject/${realm}`
+                    );
+                    assert.equal(curAttempts, 1, `postWithRetry/oneshot-current-reject/${realm}: no retry`);
+                }
+
+                // 2e. After attempt 1 times out, attempt 2 aborting or losing isCurrent preserves timeouts === 1;
+                //     and normal transient retry still loops and returns attempt 2's response.
+                {
+                    const ctxImmediate = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                        console: { log() {}, warn() {}, error() {} },
+                        AbortController,
+                        setTimeout: (fn) => {
+                            setImmediate(fn);
+                            return 1;
+                        },
+                        clearTimeout: () => {},
+                    });
+                    const api = new ctxImmediate.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const ac = new AbortController();
+                    let attempt = 0;
+                    api.sendPostRequest = () => {
+                        attempt++;
+                        if (attempt === 1) {
+                            return PromiseCtor.reject(Object.assign(new ErrorCtor("timed out"), { timeout: true }));
+                        }
+                        ac.abort(new ErrorCtor("cancel-attempt-2"));
+                        return {
+                            then(onF) {
+                                onF({ stale: true });
+                            },
+                        };
+                    };
+                    await assert.rejects(
+                        () => api.postWithRetry("/api/control", {}, { attempts: 3, signal: ac.signal }),
+                        (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 1,
+                        `postWithRetry/timeout-then-abort/${realm}`
+                    );
+
+                    const apiOk = new ctxImmediate.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let okAttempt = 0;
+                    apiOk.sendPostRequest = () => {
+                        okAttempt++;
+                        if (okAttempt === 1) {
+                            return PromiseCtor.reject(Object.assign(new ErrorCtor("HTTP 503"), { status: 503 }));
+                        }
+                        return PromiseCtor.resolve({ ok: `retry-ok-${realm}` });
+                    };
+                    assert.deepEqual(
+                        plain(await apiOk.postWithRetry("/api/control", {}, { attempts: 3 })),
+                        { ok: `retry-ok-${realm}` },
+                        `postWithRetry/control-retry-succeeds/${realm}`
+                    );
+                    assert.equal(okAttempt, 2, `postWithRetry/control-retry-succeeds/${realm}: 2 attempts`);
+                }
+            }
         }
 
         await settle();

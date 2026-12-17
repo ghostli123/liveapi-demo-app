@@ -733,7 +733,7 @@ function suppressApiNativePromiseRejection(value) {
  * @param {unknown} value
  * @param {() => boolean} isOwned
  * @param {{fallbackNativePromise?: boolean, settleSupersededNativePromise?: boolean}} [options]
- * @returns {Promise<{value: unknown}>}
+ * @returns {Promise<{value: unknown, superseded?: boolean}>}
  */
 function awaitOwnedApiValue(value, isOwned, options) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
@@ -744,10 +744,10 @@ function awaitOwnedApiValue(value, isOwned, options) {
      * reading own or prototype `.then` getters. Returns `null` for non-Promise
      * objects or hostile constructors.
      * @param {unknown} target
-     * @returns {Promise<{value: unknown}> | null}
+     * @returns {Promise<{value: unknown, superseded?: boolean}> | null}
      */
     const awaitNativePromise = (target) => {
-        /** @type {((res: {value: unknown}) => void) | undefined} */
+        /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
         let resolveNative;
         /** @type {((err: unknown) => void) | undefined} */
         let rejectNative;
@@ -770,7 +770,7 @@ function awaitOwnedApiValue(value, isOwned, options) {
     };
     /**
      * @param {unknown} current
-     * @returns {Promise<{value: unknown}>}
+     * @returns {Promise<{value: unknown, superseded?: boolean}>}
      */
     const settleSuperseded = (current) => {
         if (options && options.settleSupersededNativePromise) {
@@ -780,12 +780,12 @@ function awaitOwnedApiValue(value, isOwned, options) {
             }
         }
         suppressApiNativePromiseRejection(current);
-        return Promise.resolve({ value: undefined });
+        return Promise.resolve({ value: undefined, superseded: true });
     };
     /**
      * @param {unknown} current
      * @param {Set<unknown> | null} seen
-     * @returns {Promise<{value: unknown}>}
+     * @returns {Promise<{value: unknown, superseded?: boolean}>}
      */
     const awaitValue = (current, seen) => {
         if (!current || (typeof current !== "object" && typeof current !== "function")) {
@@ -7651,17 +7651,24 @@ class GeminiLiveAPI {
             if (typeof fetchJson !== "function") {
                 throw new TypeError("fetchJson is not a function");
             }
+            let fetchAborted = false;
             const fetchPromise = fetchJson.call(this, url, data, controller.signal);
-            const response = (
-                await awaitOwnedApiValue(
-                    fetchPromise,
-                    () => !callerAborted && !timedOut && !isSignalAborted(signal),
-                    {
-                        fallbackNativePromise: true,
-                        settleSupersededNativePromise: true,
+            const ownedResult = await awaitOwnedApiValue(
+                fetchPromise,
+                () => {
+                    if (timedOut || callerAborted) return false;
+                    if (isSignalAborted(signal)) {
+                        fetchAborted = true;
+                        forwardAbort();
+                        return false;
                     }
-                )
-            ).value;
+                    return true;
+                },
+                {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                }
+            );
             if (timedOut) {
                 throw Object.assign(
                     new Error(`the server didn't answer within ${effectiveTimeoutMs / 1000} s`),
@@ -7670,7 +7677,18 @@ class GeminiLiveAPI {
                     }
                 );
             }
-            return /** @type {Object} */ (response);
+            const newlyAborted = !abortedBeforeFetchJson && (fetchAborted || isSignalAborted(signal));
+            if (ownedResult.superseded || newlyAborted) {
+                if (!callerAborted && isSignalAborted(signal)) {
+                    forwardAbort();
+                }
+                if (hasAbortError) {
+                    throw abortError;
+                }
+                const reason = readErrorProp(controller.signal, "reason");
+                throw reason !== undefined ? reason : signalAbortError(signal);
+            }
+            return /** @type {Object} */ (ownedResult.value);
         } catch (error) {
             if (timedOut) {
                 throw Object.assign(
@@ -7947,30 +7965,44 @@ class GeminiLiveAPI {
                     cancelled: false,
                 });
             }
+            let abortedDuringSend = false;
+            let supersededDuringSend = false;
+            /** @type {unknown} */
+            let response;
             try {
                 const sendPromise = sendPostRequest.call(this, url, data, {
                     signal,
                     timeoutMs: CONTROL_TIMEOUT_MS,
                 });
-                return /** @type {Object} */ (
-                    (
-                        await awaitOwnedApiValue(
-                            sendPromise,
-                            () => {
-                                if (isSignalAborted(signal)) return false;
-                                try {
-                                    return Boolean(checkCurrent());
-                                } catch {
+                response = (
+                    await awaitOwnedApiValue(
+                        sendPromise,
+                        () => {
+                            if (isSignalAborted(signal)) {
+                                abortedDuringSend = true;
+                                return false;
+                            }
+                            try {
+                                if (!checkCurrent()) {
+                                    supersededDuringSend = true;
                                     return false;
                                 }
-                            },
-                            {
-                                fallbackNativePromise: true,
-                                settleSupersededNativePromise: true,
+                            } catch {
+                                supersededDuringSend = true;
+                                return false;
                             }
-                        )
-                    ).value
-                );
+                            if (isSignalAborted(signal)) {
+                                abortedDuringSend = true;
+                                return false;
+                            }
+                            return true;
+                        },
+                        {
+                            fallbackNativePromise: true,
+                            settleSupersededNativePromise: true,
+                        }
+                    )
+                ).value;
             } catch (error) {
                 if (readErrorProp(error, "cancelled")) {
                     throw withTimeouts(error, { cancelled: true });
@@ -7993,7 +8025,7 @@ class GeminiLiveAPI {
                     // Proxy with throwing getPrototypeOf trap.
                 }
                 if (isTimeout) timeouts++;
-                if (isSignalAborted(signal)) {
+                if (abortedDuringSend || isSignalAborted(signal)) {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
                     // A caller can also pass a TypeError to AbortController.abort(),
@@ -8024,7 +8056,7 @@ class GeminiLiveAPI {
                         serializationError: isSerializationError,
                     });
                 }
-                if (!checkCurrent() || isSignalAborted(signal)) {
+                if (supersededDuringSend || !checkCurrent() || isSignalAborted(signal)) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 const reason = formatErrorReason(error);
@@ -8095,7 +8127,35 @@ class GeminiLiveAPI {
                         serializationError: isSerializationError,
                     });
                 }
+                continue;
             }
+            if (abortedDuringSend || isSignalAborted(signal)) {
+                throw Object.assign(new Error("cancelled"), {
+                    cancelled: true,
+                    abortedInFlight: true,
+                    timeouts,
+                });
+            }
+            if (supersededDuringSend) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+            }
+            let stillCurrent = false;
+            try {
+                stillCurrent = Boolean(checkCurrent());
+            } catch {
+                // Treat throwing isCurrent as superseded.
+            }
+            if (isSignalAborted(signal)) {
+                throw Object.assign(new Error("cancelled"), {
+                    cancelled: true,
+                    abortedInFlight: true,
+                    timeouts,
+                });
+            }
+            if (!stillCurrent) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+            }
+            return /** @type {Object} */ (response);
         }
     }
 
