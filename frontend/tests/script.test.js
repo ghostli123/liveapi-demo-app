@@ -61298,10 +61298,14 @@ test("window load customElements.whenDefined('md-dialog') awaits null-.then nati
                 const env = loadInsecureLoadEnv((app) => {
                     const PromiseCtor = getPromiseCtor(app);
                     const p = makeNullThen(PromiseCtor.resolve());
+                    let opened = false;
                     Object.defineProperty(p, "constructor", {
                         configurable: true,
                         get() {
-                            app.context.AppUI.showModal(`Modal in ctor (${realm}/${throwInCtor})`);
+                            if (!opened) {
+                                opened = true;
+                                app.context.AppUI.showModal(`Modal in ctor (${realm}/${throwInCtor})`);
+                            }
                             if (throwInCtor) throw new Error("ctor-boom");
                             return PromiseCtor;
                         },
@@ -63569,6 +63573,290 @@ test("simulateFunctionResponse() re-checks non-cancel signal abort and one-shot 
             assert.deepEqual(plainJson(res), { result: { ok: 123 } });
             assert.equal(errors.length, 0);
             assert.equal(chatLines.length, 0);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("window load, startScreenCapture(), and handleRecordClick() suppress rejected native Promises on hostile .constructor fallbacks across host and VM realms", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason && reason.message ? reason.message : reason));
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+
+    function makeOneShotCtorRejected(PromiseCtor, ErrorCtor, message, opts = {}) {
+        const p = PromiseCtor.reject(new ErrorCtor(message));
+        if (opts.nullThen) {
+            Object.defineProperty(p, "then", { value: null, configurable: true });
+        }
+        let ctorReads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                ctorReads++;
+                if (ctorReads === 1) {
+                    if (typeof opts.onFirstCtorRead === "function") opts.onFirstCtorRead();
+                    throw new ErrorCtor(`one-shot ctor boom (${message})`);
+                }
+                return PromiseCtor;
+            },
+        });
+        return { p, getCtorReads: () => ctorReads };
+    }
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            // 1. window load customElements.whenDefined('md-dialog') non-function .then catch fallback.
+            for (const openOtherModal of [false, true]) {
+                const warns = [];
+                const dialogs = [];
+                let loadHandler = null;
+                let whenDefinedCalls = 0;
+                let ctorReads = () => 0;
+                let appRef = null;
+                const app = loadApp({
+                    window: {
+                        isSecureContext: false,
+                        location: { hostname: "192.168.1.5", protocol: "http:", host: "192.168.1.5:8080" },
+                        addEventListener(type, fn) {
+                            if (type === "load") loadHandler = fn;
+                        },
+                        removeEventListener() {},
+                    },
+                    location: { hostname: "192.168.1.5", protocol: "http:", host: "192.168.1.5:8080" },
+                    navigator: {},
+                    requestAnimationFrame: (cb) => cb(),
+                    customElements: {
+                        whenDefined: (tag) => {
+                            if (tag !== "md-dialog") return Promise.resolve();
+                            whenDefinedCalls++;
+                            const PromiseCtor = realm === "vm" ? appRef.context.globalThis.Promise : Promise;
+                            const ErrorCtor = realm === "vm" ? appRef.context.globalThis.Error : Error;
+                            const res = makeOneShotCtorRejected(PromiseCtor, ErrorCtor, `whenDefined-${realm}`, {
+                                nullThen: true,
+                                onFirstCtorRead: openOtherModal
+                                    ? () => appRef.context.AppUI.showModal(`Other modal (${realm})`)
+                                    : undefined,
+                            });
+                            ctorReads = res.getCtorReads;
+                            return res.p;
+                        },
+                    },
+                    console: { log() {}, warn: (...args) => warns.push(args.join(" ")), error() {} },
+                });
+                appRef = app;
+                const origShowModal = app.context.AppUI.showModal.bind(app.context.AppUI);
+                app.context.AppUI.showModal = (msg) => {
+                    dialogs.push(msg);
+                    origShowModal(msg);
+                };
+                assert.equal(typeof loadHandler, "function");
+                loadHandler();
+                await settle();
+                await settle();
+                assert.equal(whenDefinedCalls, 1, `whenDefined (${realm}/${openOtherModal}): called once`);
+                assert.equal(ctorReads(), 2, `whenDefined (${realm}/${openOtherModal}): fell back to suppression`);
+                if (openOtherModal) {
+                    assert.deepEqual(dialogs, [`Other modal (${realm})`]);
+                } else {
+                    assert.equal(dialogs.length, 1, `whenDefined (${realm}): showed insecure notice synchronously`);
+                    assert.match(dialogs[0], /HTTPS|localhost/i);
+                }
+                assert.deepEqual(
+                    warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                    [],
+                    `whenDefined (${realm}/${openOtherModal}): no wait warning`
+                );
+            }
+
+            // 2. startScreenCapture() pre-picker stale exit catch fallback.
+            {
+                const errors = [];
+                const modals = [];
+                const { context } = loadSession({
+                    console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+                });
+                const origShowModal = context.AppUI.showModal.bind(context.AppUI);
+                context.AppUI.showModal = (msg) => {
+                    modals.push(msg);
+                    origShowModal(msg);
+                };
+                const PromiseCtor = realm === "vm" ? context.globalThis.Promise : Promise;
+                const ErrorCtor = realm === "vm" ? context.globalThis.Error : Error;
+                const rejected = makeOneShotCtorRejected(PromiseCtor, ErrorCtor, `screen-start-${realm}`);
+                let startCalls = 0;
+                let stopCallsAfterEnd = 0;
+                let ended = false;
+                context.AppState.liveScreenManager = {
+                    startCapture() {
+                        startCalls++;
+                        context.endSession();
+                        ended = true;
+                        return rejected.p;
+                    },
+                    stopCapture() {
+                        if (ended) stopCallsAfterEnd++;
+                    },
+                };
+                await context.startScreenCapture();
+                await settle();
+                await settle();
+                assert.equal(startCalls, 1, `startScreenCapture (${realm}): startCapture called once`);
+                assert.equal(rejected.getCtorReads(), 2, `startScreenCapture (${realm}): fell back to suppression`);
+                assert.equal(stopCallsAfterEnd, 0, `startScreenCapture (${realm}): no spurious stopCapture`);
+                assert.deepEqual(errors, [], `startScreenCapture (${realm}): no console errors`);
+                assert.deepEqual(modals, [], `startScreenCapture (${realm}): no stale modal`);
+            }
+
+            // 2b. startScreenCapture() pre-picker stale exit plain non-Promise object does not read .then/.constructor.
+            {
+                const { context } = loadSession();
+                let startCalls = 0;
+                let thenReads = 0;
+                let ctorReads = 0;
+                const plain = {};
+                Object.defineProperty(plain, "then", {
+                    configurable: true,
+                    get() {
+                        thenReads++;
+                        return () => {};
+                    },
+                });
+                Object.defineProperty(plain, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        return Promise;
+                    },
+                });
+                context.AppState.liveScreenManager = {
+                    startCapture() {
+                        startCalls++;
+                        context.endSession();
+                        return plain;
+                    },
+                    stopCapture() {},
+                };
+                await context.startScreenCapture();
+                await settle();
+                assert.equal(startCalls, 1, `startScreenCapture plain (${realm}): startCapture called once`);
+                assert.equal(thenReads, 0, `startScreenCapture plain (${realm}): .then never read`);
+                assert.equal(ctorReads, 0, `startScreenCapture plain (${realm}): .constructor never read`);
+            }
+
+            // 3. handleRecordClick() isTakeSuperseded() exit catch fallback.
+            {
+                const errors = [];
+                const modals = [];
+                let gumCalls = 0;
+                let getTracksReads = 0;
+                let rejected = null;
+                let appRef = null;
+                const app = loadApp({
+                    console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                gumCalls++;
+                                const PromiseCtor = realm === "vm" ? appRef.context.globalThis.Promise : Promise;
+                                const ErrorCtor = realm === "vm" ? appRef.context.globalThis.Error : Error;
+                                rejected = makeOneShotCtorRejected(PromiseCtor, ErrorCtor, `gum-${realm}`);
+                                Object.defineProperty(rejected.p, "getTracks", {
+                                    configurable: true,
+                                    get() {
+                                        getTracksReads++;
+                                        return () => [];
+                                    },
+                                });
+                                appRef.context.closeModal();
+                                return rejected.p;
+                            },
+                        },
+                    },
+                });
+                appRef = app;
+                const origShowModal = app.context.AppUI.showModal.bind(app.context.AppUI);
+                app.context.AppUI.showModal = (msg) => {
+                    modals.push(msg);
+                    origShowModal(msg);
+                };
+                app.context.openModal();
+                app.element("newVoiceName").value = `Hostile Ctor Voice ${realm}`;
+                await app.context.handleRecordClick();
+                await settle();
+                await settle();
+                assert.equal(gumCalls, 1, `handleRecordClick (${realm}): getUserMedia called once`);
+                assert.equal(rejected.getCtorReads(), 2, `handleRecordClick (${realm}): fell back to suppression`);
+                assert.equal(
+                    getTracksReads,
+                    0,
+                    `handleRecordClick (${realm}): skipped plain-stream cleanup on native Promise`
+                );
+                assert.deepEqual(errors, [], `handleRecordClick (${realm}): no console errors`);
+                assert.deepEqual(modals, [], `handleRecordClick (${realm}): no stale modal`);
+            }
+
+            // 3b. handleRecordClick() isTakeSuperseded() exit still stops tracks on plain non-Promise MediaStream
+            //     without reading .then or .constructor.
+            {
+                let gumCalls = 0;
+                let stopCalls = 0;
+                let thenReads = 0;
+                let ctorReads = 0;
+                const plainStream = {
+                    getTracks() {
+                        return [
+                            {
+                                kind: "audio",
+                                readyState: "live",
+                                stop() {
+                                    stopCalls++;
+                                },
+                            },
+                        ];
+                    },
+                };
+                Object.defineProperty(plainStream, "then", {
+                    configurable: true,
+                    get() {
+                        thenReads++;
+                        return () => {};
+                    },
+                });
+                Object.defineProperty(plainStream, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        return Promise;
+                    },
+                });
+                let appRef = null;
+                const app = loadApp({
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                gumCalls++;
+                                appRef.context.closeModal();
+                                return plainStream;
+                            },
+                        },
+                    },
+                });
+                appRef = app;
+                app.context.openModal();
+                app.element("newVoiceName").value = `Plain Stream Voice ${realm}`;
+                await app.context.handleRecordClick();
+                await settle();
+                assert.equal(gumCalls, 1, `handleRecordClick plain (${realm}): getUserMedia called once`);
+                assert.equal(stopCalls, 1, `handleRecordClick plain (${realm}): stopped live track`);
+                assert.equal(thenReads, 0, `handleRecordClick plain (${realm}): .then never read`);
+                assert.equal(ctorReads, 0, `handleRecordClick plain (${realm}): .constructor never read`);
+            }
         }
 
         await settle();

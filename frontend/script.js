@@ -1515,7 +1515,9 @@ window.addEventListener("load", () => {
                                     suppressScriptNativePromiseRejection(chained);
                                     waitingForDialog = true;
                                 } catch {
-                                    // Non-Promise object or hostile constructor: show notice synchronously below.
+                                    // Non-Promise object or hostile constructor: suppress any rejected native
+                                    // Promise and show notice synchronously below.
+                                    suppressScriptNativePromiseRejection(defined);
                                 }
                                 if (waitingForDialog) {
                                     nativePromise
@@ -7435,7 +7437,9 @@ async function startScreenCapture() {
                     suppressScriptNativePromiseRejection(chained);
                     isNative = true;
                 } catch {
-                    // Non-Promise thenable or hostile constructor: skip stale invocation.
+                    // Non-Promise thenable or hostile constructor: suppress any rejected native
+                    // Promise and skip stale invocation.
+                    suppressScriptNativePromiseRejection(startPromise);
                 }
                 if (isNative) {
                     await settled;
@@ -9987,7 +9991,9 @@ async function handleRecordClick() {
                         suppressScriptNativePromiseRejection(chained);
                         isNative = true;
                     } catch {
-                        // Non-Promise thenable or hostile constructor: fall through to plain-stream cleanup.
+                        // Non-Promise thenable or hostile constructor: suppress any rejected native
+                        // Promise; otherwise fall through to plain-stream cleanup.
+                        isNative = suppressScriptNativePromiseRejection(streamPromise);
                     }
                     if (!isNative) {
                         stopSupersededStream(streamPromise);
