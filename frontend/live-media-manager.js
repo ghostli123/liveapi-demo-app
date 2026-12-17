@@ -321,7 +321,13 @@ function isOwnDataFieldChanged(target, fieldName, expectedValue, hadOwnData) {
  */
 function toSafePromise(value, isOwned, options) {
     const checkOwned = typeof isOwned === "function" ? isOwned : null;
-    const ignoreValue = Boolean(options && options.ignoreValue);
+    let ignoreValue = false;
+    try {
+        ignoreValue = Boolean(options && options.ignoreValue);
+    } catch (error) {
+        suppressNativePromiseRejection(value);
+        return Promise.reject(error);
+    }
     if (value && (typeof value === "object" || typeof value === "function")) {
         if (checkOwned) {
             let owned;
@@ -351,20 +357,11 @@ function toSafePromise(value, isOwned, options) {
             }
         });
         if (isNative) return wrapped;
-        if (checkOwned) {
-            return awaitOwnedMediaValue(value, checkOwned, { fallbackNativePromise: true }).then((wrappedResult) =>
-                ignoreValue ? undefined : wrappedResult.value
-            );
-        }
+        return awaitOwnedMediaValue(value, checkOwned || (() => true), { fallbackNativePromise: true }).then(
+            (wrappedResult) => (ignoreValue ? undefined : wrappedResult.value)
+        );
     }
-    if (ignoreValue) {
-        return Promise.resolve(undefined);
-    }
-    try {
-        return Promise.resolve(value);
-    } catch (error) {
-        return Promise.reject(error);
-    }
+    return Promise.resolve(ignoreValue ? undefined : value);
 }
 
 /**

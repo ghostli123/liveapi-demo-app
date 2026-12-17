@@ -69554,3 +69554,210 @@ test("awaitOwnedMediaValue() cleans up plain non-Promise streams on entry/post-t
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("toSafePromise() awaits non-native thenables and isolates hostile options when isOwned is omitted", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason && reason.message ? reason.message : reason));
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+    try {
+        const ctx = loadScript("live-media-manager.js", ["toSafePromise", "globalThis"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 1. Rejecting custom thenables (sync and async) are awaited and reject even with isOwned omitted + ignoreValue: true.
+        for (const isOwnedArg of [null, undefined, /** @type {unknown} */ ("not-a-fn")]) {
+            for (const mode of ["sync", "async"]) {
+                let thenReads = 0;
+                let thenCalls = 0;
+                const rejectingThenable = {
+                    get then() {
+                        thenReads++;
+                        return (_resolve, reject) => {
+                            thenCalls++;
+                            const err = new Error(`custom-reject-${String(isOwnedArg)}-${mode}`);
+                            if (mode === "async") {
+                                queueMicrotask(() => reject(err));
+                            } else {
+                                reject(err);
+                            }
+                        };
+                    },
+                };
+                await assert.rejects(
+                    () => ctx.toSafePromise(rejectingThenable, isOwnedArg, { ignoreValue: true }),
+                    new RegExp(`custom-reject-${String(isOwnedArg)}-${mode}`)
+                );
+                assert.equal(thenReads, 1, `custom thenable (${String(isOwnedArg)}/${mode}) read .then once`);
+                assert.equal(thenCalls, 1, `custom thenable (${String(isOwnedArg)}/${mode}) invoked .then once`);
+            }
+        }
+
+        // 2. Resolving custom thenables run .then and discard the value only when ignoreValue: true.
+        {
+            let thenReads = 0;
+            let thenCalls = 0;
+            const resolvedPayload = { ok: true };
+            const resolvingThenable = {
+                get then() {
+                    thenReads++;
+                    return (resolve) => {
+                        thenCalls++;
+                        resolve(resolvedPayload);
+                    };
+                },
+            };
+            assert.equal(await ctx.toSafePromise(resolvingThenable, null, { ignoreValue: true }), undefined);
+            assert.equal(thenReads, 1);
+            assert.equal(thenCalls, 1);
+
+            assert.equal(await ctx.toSafePromise(resolvingThenable, null, { ignoreValue: false }), resolvedPayload);
+            assert.equal(thenReads, 2);
+            assert.equal(thenCalls, 2);
+
+            // Custom thenable resolving to a one-shot .then plain object with ignoreValue: true reads inner .then once.
+            let innerReads = 0;
+            const oneShot = { ok: true };
+            Object.defineProperty(oneShot, "then", {
+                configurable: true,
+                get() {
+                    innerReads++;
+                    if (innerReads > 1) throw new Error("oneShot-second-read");
+                    return undefined;
+                },
+            });
+            assert.equal(
+                await ctx.toSafePromise({ then(resolve) { resolve(oneShot); } }, null, { ignoreValue: true }),
+                undefined
+            );
+            assert.equal(innerReads, 1, "one-shot resolved object .then read only once under ignoreValue: true");
+        }
+
+        // 3. Throwing .then getter and synchronously throwing .then function return rejected Promises without sync throw.
+        {
+            let getterReads = 0;
+            const throwingGetter = {
+                get then() {
+                    getterReads++;
+                    throw new Error("getter-then-boom");
+                },
+            };
+            let p1;
+            assert.doesNotThrow(() => {
+                p1 = ctx.toSafePromise(throwingGetter, null, { ignoreValue: true });
+            });
+            await assert.rejects(() => p1, /getter-then-boom/);
+            assert.equal(getterReads, 1);
+
+            let fnCalls = 0;
+            const throwingThen = {
+                then() {
+                    fnCalls++;
+                    throw new Error("fn-then-boom");
+                },
+            };
+            let p2;
+            assert.doesNotThrow(() => {
+                p2 = ctx.toSafePromise(throwingThen, null, { ignoreValue: true });
+            });
+            await assert.rejects(() => p2, /fn-then-boom/);
+            assert.equal(fnCalls, 1);
+        }
+
+        // 4. Function-thenables, plain objects/functions, cycles, and nested rejected native Promises (host & VM).
+        {
+            let fnThenCalls = 0;
+            const fnThenable = () => {};
+            fnThenable.then = (_resolve, reject) => {
+                fnThenCalls++;
+                reject(new Error("func-thenable-boom"));
+            };
+            await assert.rejects(
+                () => ctx.toSafePromise(fnThenable, null, { ignoreValue: true }),
+                /func-thenable-boom/
+            );
+            assert.equal(fnThenCalls, 1);
+
+            const plainObj = { value: 7 };
+            const plainFn = () => 7;
+            assert.equal(await ctx.toSafePromise(plainObj, null, { ignoreValue: true }), undefined);
+            assert.equal(await ctx.toSafePromise(plainObj, null, { ignoreValue: false }), plainObj);
+            assert.equal(await ctx.toSafePromise(plainFn, null, { ignoreValue: true }), undefined);
+            assert.equal(await ctx.toSafePromise(plainFn, null, { ignoreValue: false }), plainFn);
+
+            // Primitives
+            assert.equal(await ctx.toSafePromise(null, null, { ignoreValue: true }), undefined);
+            assert.equal(await ctx.toSafePromise(null, null, { ignoreValue: false }), null);
+            assert.equal(await ctx.toSafePromise("abc", null, { ignoreValue: true }), undefined);
+            assert.equal(await ctx.toSafePromise("abc", null, { ignoreValue: false }), "abc");
+
+            // Self-referencing cycle
+            const cycle = {
+                then(resolve) {
+                    resolve(cycle);
+                },
+            };
+            await assert.rejects(
+                () => ctx.toSafePromise(cycle, null, { ignoreValue: true }),
+                /Chaining cycle detected/
+            );
+
+            // Nested rejected native Promises with null .then and throwing .then across both realms
+            for (const realm of ["host", "vm"]) {
+                const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+                const ErrorCtor = realm === "vm" ? ctx.globalThis.Error : Error;
+
+                const nullThenRej = PromiseCtor.reject(new ErrorCtor(`nested-null-then-${realm}`));
+                nullThenRej.then = null;
+                await assert.rejects(
+                    () => ctx.toSafePromise({ then(resolve) { resolve(nullThenRej); } }, null, { ignoreValue: true }),
+                    new RegExp(`nested-null-then-${realm}`)
+                );
+
+                const throwThenRej = PromiseCtor.reject(new ErrorCtor(`nested-inner-${realm}`));
+                Object.defineProperty(throwThenRej, "then", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor(`nested-throw-then-${realm}`);
+                    },
+                });
+                await assert.rejects(
+                    () => ctx.toSafePromise({ then(resolve) { resolve(throwThenRej); } }, null, { ignoreValue: true }),
+                    new RegExp(`nested-throw-then-${realm}`)
+                );
+
+                // Native Promise with throwing .constructor getter + ignoreValue: true
+                const badCtor = PromiseCtor.resolve(1);
+                Object.defineProperty(badCtor, "constructor", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor(`ignore-ctor-boom-${realm}`);
+                    },
+                });
+                let pCtor;
+                assert.doesNotThrow(() => {
+                    pCtor = ctx.toSafePromise(badCtor, null, { ignoreValue: true });
+                });
+                await assert.rejects(() => pCtor, new RegExp(`ignore-ctor-boom-${realm}`));
+
+                // Throwing options.ignoreValue getter suppresses native Promise rejection and returns rejected Promise
+                const rejForOpts = PromiseCtor.reject(new ErrorCtor(`opts-suppressed-${realm}`));
+                let pOpts;
+                assert.doesNotThrow(() => {
+                    pOpts = ctx.toSafePromise(rejForOpts, null, {
+                        get ignoreValue() {
+                            throw new ErrorCtor(`opts-boom-${realm}`);
+                        },
+                    });
+                });
+                await assert.rejects(() => pOpts, new RegExp(`opts-boom-${realm}`));
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
