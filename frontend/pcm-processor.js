@@ -1,5 +1,32 @@
 // @ts-check
 /**
+ * Calls `console.warn(...args)` on a best-effort basis without letting a
+ * missing, non-object, or throwing `console` / method abort `port.onmessage`.
+ * @param {...unknown} args
+ */
+function warnPcmQuietly(...args) {
+    try {
+        const consoleObj = console;
+        if (!consoleObj || (typeof consoleObj !== "object" && typeof consoleObj !== "function")) {
+            return;
+        }
+        const warn = consoleObj.warn;
+        if (typeof warn === "function") {
+            const result = /** @type {unknown} */ (warn.apply(consoleObj, args));
+            if (result && (typeof result === "object" || typeof result === "function")) {
+                try {
+                    Promise.prototype.then.call(result, undefined, () => {});
+                } catch {
+                    // Non-Promise result or hostile constructor: ignore.
+                }
+            }
+        }
+    } catch {
+        // Best effort; ignore missing or throwing console.warn.
+    }
+}
+
+/**
  * @class PCMProcessor
  * @extends AudioWorkletProcessor
  * @description Plays Float32 PCM chunks posted from the main thread, in order.
@@ -23,7 +50,7 @@ class PCMProcessor extends AudioWorkletProcessor {
             // quantum, or never be shifted off the queue, so playback
             // would stop for good.
             if (!(e.data instanceof Float32Array) || e.data.length === 0) {
-                console.warn("pcm-processor: ignoring a message that isn't Float32 PCM:", e.data);
+                warnPcmQuietly("pcm-processor: ignoring a message that isn't Float32 PCM:", e.data);
                 return;
             }
             this.queue.push(e.data);

@@ -6194,7 +6194,7 @@ function isAttemptSuperseded(key, attempt, attemptCount) {
     } catch (error) {
         const superseded = attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount;
         if (!superseded) {
-            console.error(`Failed to read AppState.${key}:`, error);
+            errorScriptQuietly(`Failed to read AppState.${key}:`, error);
         }
         return superseded || (attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount);
     }
@@ -6780,7 +6780,7 @@ function showIntervalUsed(field, limits) {
         field.value = normalized;
     } catch (error) {
         if (!isStillOwned()) return;
-        console.error("Failed to normalize interval field:", error);
+        errorScriptQuietly("Failed to normalize interval field:", error);
     }
 }
 
@@ -7449,7 +7449,7 @@ async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
     } catch (error) {
         suppressScriptNativePromiseRejection(devicesPromise);
         if (isStillOwned && !isStillOwned()) return [];
-        console.error("Error enumerating media devices:", error);
+        errorScriptQuietly("Error enumerating media devices:", error);
         return [];
     }
 }
@@ -7480,7 +7480,7 @@ function setMaterialSelect(allOptions, selectElement, isCallerOwned) {
                 o = allOptions[i];
             } catch (error) {
                 if (!isStillOwned()) return;
-                console.error("Failed to read select option:", error);
+                errorScriptQuietly("Failed to read select option:", error);
                 if (!isStillOwned()) return;
                 continue;
             }
@@ -7494,7 +7494,7 @@ function setMaterialSelect(allOptions, selectElement, isCallerOwned) {
                 options.push({ id, name });
             } catch (error) {
                 if (!isStillOwned()) return;
-                console.error("Failed to read select option:", error);
+                errorScriptQuietly("Failed to read select option:", error);
                 if (!isStillOwned()) return;
             }
         }
@@ -7506,7 +7506,7 @@ function setMaterialSelect(allOptions, selectElement, isCallerOwned) {
         previousValue = selectElement.value;
     } catch (error) {
         if (!isStillOwned()) return;
-        console.error("Failed to read select value:", error);
+        errorScriptQuietly("Failed to read select value:", error);
     }
     if (!isStillOwned()) return;
     const selectedId = options.some((o) => o.id === previousValue)
@@ -7522,7 +7522,7 @@ function setMaterialSelect(allOptions, selectElement, isCallerOwned) {
         }
     } catch (error) {
         if (!isStillOwned()) return;
-        console.error("Failed to clear select options:", error);
+        errorScriptQuietly("Failed to clear select options:", error);
     }
     if (!isStillOwned()) return;
     try {
@@ -7561,7 +7561,7 @@ function setMaterialSelect(allOptions, selectElement, isCallerOwned) {
         }
     } catch (error) {
         if (!isStillOwned()) return;
-        console.error("Failed to populate select options:", error);
+        errorScriptQuietly("Failed to populate select options:", error);
     }
     if (!isStillOwned()) return;
     // The select registers new options asynchronously; setting its value
@@ -7570,7 +7570,7 @@ function setMaterialSelect(allOptions, selectElement, isCallerOwned) {
         selectElement.value = selectedId;
     } catch (error) {
         if (!isStillOwned()) return;
-        console.error("Failed to set select value:", error);
+        errorScriptQuietly("Failed to set select value:", error);
         return;
     }
     if (!isStillOwned()) return;
@@ -7586,13 +7586,13 @@ function setMaterialSelect(allOptions, selectElement, isCallerOwned) {
                     if (currentValue === selectedId) selectElement.value = selectedId;
                 } catch (error) {
                     if (!isStillOwned()) return;
-                    console.error("Failed to sync select value:", error);
+                    errorScriptQuietly("Failed to sync select value:", error);
                 }
             });
         }
     } catch (error) {
         if (!isStillOwned()) return;
-        console.error("Failed to schedule select value sync:", error);
+        errorScriptQuietly("Failed to schedule select value sync:", error);
     }
 }
 
@@ -7607,7 +7607,7 @@ async function refreshDeviceLists() {
         hasAttempt = true;
     } catch (error) {
         if (AppStateAttemptCounts.deviceListAttempt === attemptCount) {
-            console.error("Failed to track device list refresh attempt:", error);
+            errorScriptQuietly("Failed to track device list refresh attempt:", error);
         }
     }
     const isSuperseded = () =>
@@ -7652,7 +7652,7 @@ async function refreshDeviceLists() {
 }
 
 function refreshDeviceListsSafely() {
-    refreshDeviceLists().catch((error) => console.warn("Could not refresh device lists:", error));
+    refreshDeviceLists().catch((error) => warnScriptQuietly("Could not refresh device lists:", error));
 }
 
 // --- App Lifecycle Handlers (Connect / Disconnect) ---
@@ -7683,7 +7683,7 @@ function announceConnectionStatus(status) {
         announcer.textContent = text;
     } catch (error) {
         if (connectionAnnouncementGeneration !== announcementGen) return;
-        console.error("Failed to update text for #connection-announcer:", error);
+        errorScriptQuietly("Failed to update text for #connection-announcer:", error);
     }
 }
 
@@ -7936,14 +7936,14 @@ function setAppStatus(status) {
                                             }
                                             expectedSavedLinksGen = ++savedVideoLinksGeneration;
                                             savedVideoLinksFallback.push(link);
-                                            console.error("Failed to track saved avatar video link:", trackError);
+                                            errorScriptQuietly("Failed to track saved avatar video link:", trackError);
                                         }
                                     } catch (error) {
                                         if (url && !appended) {
                                             revokeUrl(url);
                                         }
                                         if (!isSavingLinks()) break;
-                                        console.error("Failed to save avatar video:", error);
+                                        errorScriptQuietly("Failed to save avatar video:", error);
                                         if (!isSavingLinks()) break;
                                     }
                                 }
@@ -7952,7 +7952,7 @@ function setAppStatus(status) {
                     }
                 } catch (error) {
                     if (isCurrentStatus()) {
-                        console.error("Failed to save avatar video:", error);
+                        errorScriptQuietly("Failed to save avatar video:", error);
                     }
                 } finally {
                     if (isCurrentStatus()) {
@@ -7963,7 +7963,7 @@ function setAppStatus(status) {
                             }
                         } catch (error) {
                             if (isCurrentStatus()) {
-                                console.error("Failed to clear recorded video chunks:", error);
+                                errorScriptQuietly("Failed to clear recorded video chunks:", error);
                             }
                         }
                     }
@@ -8197,7 +8197,7 @@ function showHearingUser(hearing) {
         el.hidden = !isHearing;
     } catch (error) {
         if (!isStillOwned()) return;
-        console.error("Failed to update hidden state for #hearing:", error);
+        errorScriptQuietly("Failed to update hidden state for #hearing:", error);
     }
 }
 
@@ -8230,7 +8230,7 @@ function setMediaButtonsEnabled(enabled) {
             if (iconBtn) iconBtn.disabled = !isEnabled;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error(`Failed to update media button ${id}:`, error);
+            errorScriptQuietly(`Failed to update media button ${id}:`, error);
         }
         if (!isStillOwned()) return;
     }
@@ -8755,7 +8755,7 @@ function focusElement(element, isStillOwned = null) {
         if (typeof focus === "function") focus.call(element);
     } catch (error) {
         if (isScriptLogOwned(isStillOwned)) {
-            console.error("Failed to focus element:", error);
+            errorScriptQuietly("Failed to focus element:", error);
         }
     }
 }
@@ -8779,7 +8779,7 @@ function recorderStream(recorder, isStillOwned = null) {
             recordingAbandonCount === abandonCountAtStart &&
             recordingStopCount === stopCountAtStart;
         if (isScriptLogOwned(isStillOwned) && isDefaultOwned) {
-            console.error("Error reading voice recording stream:", error);
+            errorScriptQuietly("Error reading voice recording stream:", error);
         }
         return null;
     }
@@ -8806,7 +8806,7 @@ function recorderMimeType(recorder, isStillOwned = null) {
             recordingAbandonCount === abandonCountAtStart &&
             recordingStopCount === stopCountAtStart;
         if (isScriptLogOwned(isStillOwned) && isDefaultOwned) {
-            console.error("Error reading voice recording MIME type:", error);
+            errorScriptQuietly("Error reading voice recording MIME type:", error);
         }
         return "";
     }
@@ -10454,7 +10454,7 @@ function downloadBlob(blob, filename, isStillOwned) {
         click = clickFn;
     } catch (error) {
         if (isStillOwned && !isStillOwned()) return;
-        console.warn("Could not create download link:", error);
+        warnScriptQuietly("Could not create download link:", error);
         return;
     }
     const url = createObjectURL.call(urlApi, blob);

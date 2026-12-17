@@ -64,3 +64,100 @@ test("process() ignores missing or empty output channels without dropping queued
     }
     assert.deepEqual(render(processor), [1, 2, 3, 0]);
 });
+
+test("port.onmessage ignores invalid messages even when console.warn is missing, throwing, or async-rejecting", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const loadProcessor = (consoleOverride) => {
+        let cls = null;
+        const globals = {
+            Float32Array,
+            AudioWorkletProcessor: class {
+                constructor() {
+                    this.port = {};
+                }
+            },
+            registerProcessor: (_name, c) => {
+                cls = c;
+            },
+        };
+        if (consoleOverride !== undefined) {
+            globals.console = consoleOverride;
+        }
+        const ctx = loadScript("pcm-processor.js", ["globalThis"], globals);
+        return { processor: new cls(), ctx };
+    };
+
+    try {
+        // 1. Throwing console.warn does not break playback of surrounding chunks.
+        {
+            const warned = [];
+            const { processor } = loadProcessor({
+                warn(...args) {
+                    warned.push(String(args[0]));
+                    throw new Error("console.warn boom");
+                },
+            });
+            processor.port.onmessage({ data: new Float32Array([1, 2]) });
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad" }));
+            assert.doesNotThrow(() => processor.port.onmessage({ data: new Float32Array(0) }));
+            processor.port.onmessage({ data: new Float32Array([3, 4]) });
+            assert.equal(warned.length, 2);
+            assert.match(warned[0], /pcm-processor: ignoring/);
+            assert.deepEqual(render(processor), [1, 2, 3, 4]);
+        }
+
+        // 2. Null, primitive, or missing-warn console does not throw.
+        for (const badConsole of [null, 42, {}]) {
+            const { processor } = loadProcessor(badConsole);
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad" }));
+            processor.port.onmessage({ data: new Float32Array([5, 6]) });
+            assert.deepEqual(render(processor, 2), [5, 6]);
+        }
+
+        // 3. Throwing console getter on globalThis does not throw.
+        {
+            const { processor, ctx } = loadProcessor({});
+            Object.defineProperty(ctx.globalThis, "console", {
+                configurable: true,
+                get() {
+                    throw new Error("console getter boom");
+                },
+            });
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad" }));
+            processor.port.onmessage({ data: new Float32Array([7, 8]) });
+            assert.deepEqual(render(processor, 2), [7, 8]);
+        }
+
+        // 4. Async-rejecting console.warn does not leak unhandledRejection; single read of console & warn.
+        {
+            let consoleReads = 0;
+            let warnReads = 0;
+            const { processor, ctx } = loadProcessor({});
+            const consoleObj = {};
+            Object.defineProperty(consoleObj, "warn", {
+                configurable: true,
+                get() {
+                    warnReads++;
+                    return () => Promise.reject(new Error("async warn boom"));
+                },
+            });
+            Object.defineProperty(ctx.globalThis, "console", {
+                configurable: true,
+                get() {
+                    consoleReads++;
+                    return consoleObj;
+                },
+            });
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad" }));
+            assert.equal(consoleReads, 1, "reads console once");
+            assert.equal(warnReads, 1, "reads console.warn once");
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+        }
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});

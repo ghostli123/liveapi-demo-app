@@ -237,6 +237,12 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "showRecordingProcessing",
         "sendFramesIfWebSocket",
         "endAudioStream",
+        "focusElement",
+        "recorderStream",
+        "downloadBlob",
+        "getAvailableDevices",
+        "refreshDeviceListsSafely",
+        "showHearingUser",
         "globalThis",
     ];
     const context = loadScript("script.js", exportNames, {
@@ -59405,6 +59411,516 @@ test("script.js guards throwing console calls in chat, transcript, and user-mess
                 "still appends user message before input clear throw"
             );
             assert.ok(logged.some(([m]) => m.includes("Failed to clear message input:")));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("script.js guards throwing console calls in attempt, interval, focus, recording-meta, and download helpers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingConsole = (logged) => ({
+        log(...args) {
+            logged.push(["log", String(args[0])]);
+            throw new Error("console.log boom");
+        },
+        warn(...args) {
+            logged.push(["warn", String(args[0])]);
+            throw new Error("console.warn boom");
+        },
+        error(...args) {
+            logged.push(["error", String(args[0])]);
+            throw new Error("console.error boom");
+        },
+    });
+
+    try {
+        // 1a. isAttemptSuperseded() survives throwing console.error when AppState[key] getter throws.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            const attemptCount = context.AppStateAttemptCounts.micAttempt;
+            Object.defineProperty(context.AppState, "micAttempt", {
+                configurable: true,
+                get() {
+                    throw new Error("micAttempt getter boom");
+                },
+            });
+            assert.equal(context.isAttemptSuperseded("micAttempt", 1, attemptCount), false);
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to read AppState.micAttempt:")));
+        }
+
+        // 1b. showIntervalUsed() survives throwing console.error when field.value throws.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            const field = {};
+            Object.defineProperty(field, "value", {
+                configurable: true,
+                get() {
+                    throw new Error("interval getter boom");
+                },
+            });
+            assert.doesNotThrow(() => context.showIntervalUsed(field, { min: 100, max: 5000, fallback: 500 }));
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to normalize interval field:")));
+        }
+
+        // 1c. focusElement() survives throwing console.error when element.focus() throws.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            assert.doesNotThrow(() =>
+                context.focusElement({
+                    focus() {
+                        throw new Error("focus boom");
+                    },
+                })
+            );
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to focus element:")));
+        }
+
+        // 1d. recorderStream() and recorderMimeType() survive throwing console.error when recorder getters throw.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            const badRecorder = {};
+            Object.defineProperty(badRecorder, "stream", {
+                configurable: true,
+                get() {
+                    throw new Error("stream getter boom");
+                },
+            });
+            Object.defineProperty(badRecorder, "mimeType", {
+                configurable: true,
+                get() {
+                    throw new Error("mimeType getter boom");
+                },
+            });
+            assert.equal(context.recorderStream(badRecorder), null);
+            assert.equal(context.recorderMimeType(badRecorder), "");
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Error reading voice recording stream:")));
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Error reading voice recording MIME type:")));
+        }
+
+        // 1e. downloadBlob() survives throwing console.warn when document.createElement() throws.
+        {
+            const logged = [];
+            const { context, document } = loadApp({
+                console: makeThrowingConsole(logged),
+                URL: { createObjectURL: () => "blob:dl", revokeObjectURL() {} },
+            });
+            document.createElement = () => {
+                throw new Error("createElement boom");
+            };
+            assert.doesNotThrow(() => context.downloadBlob({ size: 4 }, "out.mp4"));
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not create download link:")));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("script.js guards throwing console calls in device enumeration, setMaterialSelect, and refreshDeviceLists helpers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingConsole = (logged) => ({
+        log(...args) {
+            logged.push(["log", String(args[0])]);
+            throw new Error("console.log boom");
+        },
+        warn(...args) {
+            logged.push(["warn", String(args[0])]);
+            throw new Error("console.warn boom");
+        },
+        error(...args) {
+            logged.push(["error", String(args[0])]);
+            throw new Error("console.error boom");
+        },
+    });
+
+    try {
+        // 2a. getAvailableDevices() returns [] instead of rejecting when enumerateDevices() rejects and console.error throws.
+        {
+            const logged = [];
+            const { context } = loadApp({
+                console: makeThrowingConsole(logged),
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () => Promise.reject(new Error("enumerate boom")),
+                    },
+                },
+            });
+            const devices = await context.getAvailableDevices("audioinput", "Microphone");
+            assert.deepEqual(Array.from(devices), []);
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Error enumerating media devices:")));
+        }
+
+        // 2b. setMaterialSelect() survives throwing console.error across all 8 catch sites.
+        //     Site 1 (allOptions[i] getter) & Site 2 (option.id/name getter): skips bad entries and still populates valid ones.
+        {
+            const logged = [];
+            const appended = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            const badObj = {};
+            Object.defineProperty(badObj, "id", {
+                configurable: true,
+                get() {
+                    throw new Error("option.id boom");
+                },
+            });
+            const opts = [{ id: "ok1", name: "Good 1" }, badObj, { id: "ok2", name: "Good 2" }];
+            Object.defineProperty(opts, 0, {
+                configurable: true,
+                get() {
+                    throw new Error("slot 0 boom");
+                },
+            });
+            const sel = {
+                value: "",
+                replaceChildren() {},
+                appendChild(node) {
+                    appended.push(node.value);
+                },
+            };
+            assert.doesNotThrow(() => context.setMaterialSelect(opts, sel));
+            assert.deepEqual(appended, ["ok2"], "continues reading options after slot and property throws");
+            assert.equal(sel.value, "ok2");
+            assert.equal(
+                logged.filter(([m, s]) => m === "error" && s.includes("Failed to read select option:")).length,
+                2
+            );
+        }
+
+        //     Sites 3 (read select.value), 4 (replaceChildren), 5 (populate options), 6 (set select.value).
+        {
+            const logged = [];
+            let clearCalled = 0;
+            let appendCalled = 0;
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            const sel = {
+                replaceChildren() {
+                    clearCalled++;
+                    throw new Error("replaceChildren boom");
+                },
+                appendChild() {
+                    appendCalled++;
+                    throw new Error("appendChild boom");
+                },
+            };
+            Object.defineProperty(sel, "value", {
+                configurable: true,
+                get() {
+                    throw new Error("value get boom");
+                },
+                set() {
+                    throw new Error("value set boom");
+                },
+            });
+            assert.doesNotThrow(() => context.setMaterialSelect([{ id: "cam1", name: "Cam 1" }], sel));
+            assert.equal(clearCalled, 1, "still runs replaceChildren after value-read throw");
+            assert.equal(appendCalled, 1, "still populates options after replaceChildren throw");
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to read select value:")));
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to clear select options:")));
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to populate select options:")));
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to set select value:")));
+        }
+
+        //     Site 7 (sync select value inside rAF callback) & Site 8 (scheduling rAF throws).
+        {
+            const logged = [];
+            const rafCbs = [];
+            const { context } = loadApp({
+                console: makeThrowingConsole(logged),
+                requestAnimationFrame: (cb) => {
+                    rafCbs.push(cb);
+                    return rafCbs.length;
+                },
+            });
+            let reads = 0;
+            const sel = {
+                replaceChildren() {},
+                appendChild() {},
+            };
+            Object.defineProperty(sel, "value", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads >= 2) throw new Error("raf value get boom");
+                    return "";
+                },
+                set() {},
+            });
+            assert.doesNotThrow(() => context.setMaterialSelect([{ id: "cam1", name: "Cam 1" }], sel));
+            assert.equal(rafCbs.length, 1);
+            assert.doesNotThrow(() => rafCbs[0]());
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to sync select value:")));
+        }
+        {
+            const logged = [];
+            const { context } = loadApp({
+                console: makeThrowingConsole(logged),
+                requestAnimationFrame: () => {
+                    throw new Error("raf schedule boom");
+                },
+            });
+            const sel = { value: "", replaceChildren() {}, appendChild() {} };
+            assert.doesNotThrow(() => context.setMaterialSelect([{ id: "cam1", name: "Cam 1" }], sel));
+            assert.equal(sel.value, "cam1");
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to schedule select value sync:")));
+        }
+
+        // 2c. refreshDeviceLists() survives throwing console.error when AppState is frozen and nextAttempt() throws.
+        {
+            const logged = [];
+            const { context, element } = loadApp({
+                console: makeThrowingConsole(logged),
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () =>
+                            Promise.resolve([
+                                { kind: "videoinput", deviceId: "c1", label: "Cam 1" },
+                                { kind: "audioinput", deviceId: "m1", label: "Mic 1" },
+                            ]),
+                    },
+                },
+            });
+            Object.freeze(context.AppState);
+            await assert.doesNotReject(() => context.refreshDeviceLists());
+            assert.equal(element("cameraSource").value, "c1");
+            assert.equal(element("audioSource").value, "m1");
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to track device list refresh attempt:"))
+            );
+        }
+
+        // 2d. refreshDeviceListsSafely() survives throwing console.warn when refreshDeviceLists() rejects.
+        {
+            const logged = [];
+            const { context } = loadApp({
+                console: makeThrowingConsole(logged),
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () => Promise.resolve([]),
+                    },
+                },
+            });
+            context.AppUI.getElement = () => {
+                throw new Error("getElement boom");
+            };
+            assert.doesNotThrow(() => context.refreshDeviceListsSafely());
+            await settle();
+            await settle();
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not refresh device lists:")));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test('script.js guards throwing console calls in announceConnectionStatus, setAppStatus("disconnected"), showHearingUser, and setMediaButtonsEnabled', async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingConsole = (logged) => ({
+        log(...args) {
+            logged.push(["log", String(args[0])]);
+            throw new Error("console.log boom");
+        },
+        warn(...args) {
+            logged.push(["warn", String(args[0])]);
+            throw new Error("console.warn boom");
+        },
+        error(...args) {
+            logged.push(["error", String(args[0])]);
+            throw new Error("console.error boom");
+        },
+    });
+
+    try {
+        // 3a. announceConnectionStatus() survives throwing console.error when #connection-announcer.textContent throws.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            const announcer = element("connection-announcer");
+            Object.defineProperty(announcer, "textContent", {
+                configurable: true,
+                get: () => "",
+                set() {
+                    throw new Error("announcer textContent boom");
+                },
+            });
+            assert.doesNotThrow(() => context.announceConnectionStatus("connected"));
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to update text for #connection-announcer:"))
+            );
+        }
+
+        // 3b. setAppStatus("disconnected") saved-video links survive throwing console.error across all 4 catches:
+        //     Site 1: tracking savedVideoLinks fails (frozen ChatState + frozen savedVideoLinks) -> loop still saves both parts and clears chunks.
+        {
+            const logged = [];
+            const appendedLinks = [];
+            let clearCalls = 0;
+            let urlCounter = 0;
+            const { context, document } = loadApp({
+                console: makeThrowingConsole(logged),
+                URL: {
+                    createObjectURL: () => `blob:track-${++urlCounter}`,
+                    revokeObjectURL() {},
+                },
+            });
+            const origCreate = document.createElement;
+            document.createElement = (tag) => {
+                const node = origCreate(tag);
+                node.append = (...args) => {
+                    for (const arg of args) {
+                        if (arg && typeof arg === "object") appendedLinks.push(arg);
+                    }
+                };
+                return node;
+            };
+            Object.freeze(context.ChatState.savedVideoLinks);
+            Object.freeze(context.ChatState);
+            context.AppState.liveVideoOutputManager = {
+                getRecordings: () => [{ part: 1 }, { part: 2 }],
+                clearRecordedChunks() {
+                    clearCalls++;
+                },
+            };
+            assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+            assert.equal(appendedLinks.length, 2, "continues saving remaining recordings after trackError");
+            assert.equal(clearCalls, 1, "still clears recorded chunks");
+            assert.equal(
+                logged.filter(([m, s]) => m === "error" && s.includes("Failed to track saved avatar video link:")).length,
+                2
+            );
+            assert.equal(
+                logged.some(([, s]) => s.includes("Failed to save avatar video:")),
+                false,
+                "trackError console throw does not fall through into outer save catch"
+            );
+        }
+
+        //     Site 2: per-recording save throws on part 1 -> loop still saves part 2 and clears chunks.
+        {
+            const logged = [];
+            const appendedLinks = [];
+            let clearCalls = 0;
+            let createCalls = 0;
+            const { context, document } = loadApp({
+                console: makeThrowingConsole(logged),
+                URL: {
+                    createObjectURL: () => {
+                        createCalls++;
+                        if (createCalls === 1) throw new Error("createObjectURL part 1 boom");
+                        return `blob:part-${createCalls}`;
+                    },
+                    revokeObjectURL() {},
+                },
+            });
+            const origCreate = document.createElement;
+            document.createElement = (tag) => {
+                const node = origCreate(tag);
+                node.append = (...args) => {
+                    for (const arg of args) {
+                        if (arg && typeof arg === "object") appendedLinks.push(arg);
+                    }
+                };
+                return node;
+            };
+            context.AppState.liveVideoOutputManager = {
+                getRecordings: () => [{ part: 1 }, { part: 2 }],
+                clearRecordedChunks() {
+                    clearCalls++;
+                },
+            };
+            assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+            assert.equal(appendedLinks.length, 1, "still saves second recording after first throws");
+            assert.equal(clearCalls, 1, "still clears recorded chunks");
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to save avatar video:")));
+        }
+
+        //     Site 3: outer save catch (getRecordings() throws) -> still runs finally clearRecordedChunks().
+        {
+            const logged = [];
+            let clearCalls = 0;
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            context.AppState.liveVideoOutputManager = {
+                getRecordings() {
+                    throw new Error("getRecordings boom");
+                },
+                clearRecordedChunks() {
+                    clearCalls++;
+                },
+            };
+            assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+            assert.equal(clearCalls, 1, "still runs finally clearRecordedChunks after outer save error");
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to save avatar video:")));
+        }
+
+        //     Site 4: finally clearRecordedChunks() throws.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            context.AppState.liveVideoOutputManager = {
+                getRecordings: () => [],
+                clearRecordedChunks() {
+                    throw new Error("clearRecordedChunks boom");
+                },
+            };
+            assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to clear recorded video chunks:")));
+        }
+
+        // 3c. showHearingUser() survives throwing console.error when #hearing.hidden throws.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            const hearing = element("hearing");
+            Object.defineProperty(hearing, "hidden", {
+                configurable: true,
+                get: () => true,
+                set() {
+                    throw new Error("hearing hidden boom");
+                },
+            });
+            assert.doesNotThrow(() => context.showHearingUser(true));
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to update hidden state for #hearing:")));
+        }
+
+        // 3d. setMediaButtonsEnabled() survives throwing console.error on one button and still updates the remaining buttons.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            const camIcon = { disabled: true };
+            const screenIcon = { disabled: true };
+            element("micOffBtn").querySelector = () => {
+                throw new Error("micOffBtn querySelector boom");
+            };
+            element("cameraOffBtn").querySelector = () => camIcon;
+            element("screenBtn").querySelector = () => screenIcon;
+            assert.doesNotThrow(() => context.setMediaButtonsEnabled(true));
+            assert.equal(camIcon.disabled, false, "still enables cameraOffBtn after micOffBtn throw");
+            assert.equal(screenIcon.disabled, false, "still enables screenBtn after micOffBtn throw");
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to update media button micOffBtn:")));
         }
 
         await settle();
