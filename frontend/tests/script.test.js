@@ -54916,70 +54916,84 @@ test("handleFunctionCallRequest() skips stale #disconnected DOM lookup after con
     }
 });
 
-test("connectBtnClick() suppresses rejected native Promise with non-function .then", () => {
-    for (const mode of ["null-then", "function-then"]) {
-        let spyCalls = 0;
-        let connectCalls = 0;
-        const held = [];
-        let origThen;
-        let reportedError = null;
-        const app = loadSession({
-            Promise,
-            location: { protocol: "https:", host: "example.com" },
-            getAvatarVideoElement: () => null,
-            console: {
-                log() {},
-                warn() {},
-                error(msg, err) {
-                    if (String(msg).includes("Failed to start session:")) {
-                        reportedError = err;
-                    }
+test("connectBtnClick() reports rejected native Promise with non-function .then via Promise.prototype.then", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        for (const mode of ["null-then", "function-then"]) {
+            let spyCalls = 0;
+            let connectCalls = 0;
+            const held = [];
+            let origThen;
+            let reportedError = null;
+            const app = loadSession({
+                Promise,
+                location: { protocol: "https:", host: "example.com" },
+                getAvatarVideoElement: () => null,
+                console: {
+                    log() {},
+                    warn() {},
+                    error(msg, err) {
+                        if (String(msg).includes("Failed to start session:")) {
+                            reportedError = err;
+                        }
+                    },
                 },
-            },
-        });
-        const PromiseCtor = Promise;
-        app.context.AppState.geminiLiveApi = new Proxy(
-            {
-                connect() {
-                    connectCalls++;
-                    if (mode === "null-then") {
-                        const p = PromiseCtor.reject(new Error("connect null-then"));
-                        Object.defineProperty(p, "then", { value: null });
-                        held.push(p);
-                        return p;
-                    }
-                    return {
-                        then(_onFulfilled, onRejected) {
-                            onRejected(new Error("connect rejected"));
-                        },
-                    };
+            });
+            const PromiseCtor = Promise;
+            app.context.AppState.geminiLiveApi = new Proxy(
+                {
+                    connect() {
+                        connectCalls++;
+                        if (mode === "null-then") {
+                            const p = PromiseCtor.reject(new Error("connect null-then"));
+                            Object.defineProperty(p, "then", { value: null });
+                            held.push(p);
+                            return p;
+                        }
+                        return {
+                            then(_onFulfilled, onRejected) {
+                                onRejected(new Error("connect rejected"));
+                            },
+                        };
+                    },
                 },
-            },
-            {
-                get(t, k) {
-                    return k in t ? t[k] : () => {};
-                },
+                {
+                    get(t, k) {
+                        return k in t ? t[k] : () => {};
+                    },
+                }
+            );
+            origThen = PromiseCtor.prototype.then;
+            PromiseCtor.prototype.then = function (...args) {
+                spyCalls++;
+                return origThen.apply(this, args);
+            };
+            try {
+                app.context.connectBtnClick();
+                await settle();
+                assert.equal(connectCalls, 1, `${mode}: called api.connect() once`);
+                if (mode === "null-then") {
+                    assert.ok(spyCalls >= 1, "null-then: attached rejection handler via Promise.prototype.then");
+                    assert.ok(reportedError instanceof Error, "null-then: reported connect failure");
+                    assert.equal(reportedError.message, "connect null-then");
+                } else {
+                    assert.ok(reportedError instanceof Error, "function-then: reported connect failure");
+                    assert.equal(reportedError.message, "connect rejected");
+                }
+                assert.equal(app.element("disconnected").hidden, false, `${mode}: recovered to disconnected`);
+                assert.equal(app.element("connecting").hidden, true, `${mode}: hid connecting badge`);
+                assert.equal(app.element("connectBtn").disabled, false, `${mode}: re-enabled connectBtn`);
+            } finally {
+                PromiseCtor.prototype.then = origThen;
+                for (const p of held) origThen.call(p, () => {}, () => {});
             }
-        );
-        origThen = PromiseCtor.prototype.then;
-        PromiseCtor.prototype.then = function (...args) {
-            spyCalls++;
-            return origThen.apply(this, args);
-        };
-        try {
-            app.context.connectBtnClick();
-            assert.equal(connectCalls, 1, `${mode}: called api.connect() once`);
-            if (mode === "null-then") {
-                assert.equal(spyCalls, 1, "null-then: suppressed rejection via Promise.prototype.then");
-                assert.equal(reportedError, null, "null-then: non-thenable does not report connect failure");
-            } else {
-                assert.ok(reportedError instanceof Error, "function-then: reported connect failure");
-                assert.equal(reportedError.message, "connect rejected");
-            }
-        } finally {
-            PromiseCtor.prototype.then = origThen;
-            for (const p of held) origThen.call(p, undefined, () => {});
         }
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
     }
 });
 
@@ -61971,6 +61985,300 @@ test("handleRecordClick() and startScreenCapture() clean up superseded custom th
             } else {
                 assert.equal(stopCalls, 1, `${mode}: stale/abandoned screen capture stopped once`);
                 assert.equal(frameStarts, 0, `${mode}: stale screen capture does not start sending frames`);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("attachOwnedRejectionHandler() invokes onRejected via Promise.prototype.then for rejected native Promises with non-function .then (846-F1)", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeNullThen = (promise, thenValue = null) => {
+            Object.defineProperty(promise, "then", { configurable: true, value: thenValue });
+            return promise;
+        };
+
+        for (const realm of ["host", "vm"]) {
+            // 1. connectBtnClick() recovers UI and reports failure on rejected null-.then native Promise,
+            //    and suppresses stale failure if superseded before or during .then read.
+            for (const mode of ["active", "superseded-before-settle", "superseded-in-getter"]) {
+                const errors = [];
+                let connectCalls = 0;
+                const app = loadSession({
+                    location: { protocol: "https:", host: "example.com" },
+                    getAvatarVideoElement: () => null,
+                    console: {
+                        log() {},
+                        warn() {},
+                        error(...args) {
+                            errors.push(args);
+                        },
+                    },
+                });
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                let rejectConnect;
+                app.context.AppState.geminiLiveApi = new Proxy(
+                    {
+                        connect() {
+                            connectCalls++;
+                            if (mode === "superseded-before-settle") {
+                                const p = new PromiseCtor((_res, rej) => {
+                                    rejectConnect = rej;
+                                });
+                                return makeNullThen(p, null);
+                            }
+                            const p = PromiseCtor.reject(new Error(`connect failed (${realm}/${mode})`));
+                            if (mode === "superseded-in-getter") {
+                                Object.defineProperty(p, "then", {
+                                    configurable: true,
+                                    get() {
+                                        app.context.endSession();
+                                        return null;
+                                    },
+                                });
+                                return p;
+                            }
+                            return makeNullThen(p, null);
+                        },
+                        disconnect() {},
+                    },
+                    {
+                        get(t, k) {
+                            return k in t ? t[k] : () => {};
+                        },
+                    }
+                );
+
+                app.context.connectBtnClick();
+                if (mode === "superseded-before-settle") {
+                    app.context.endSession();
+                    rejectConnect(new Error(`late connect failed (${realm})`));
+                }
+                await settle();
+                await settle();
+
+                assert.equal(connectCalls, 1, `connectBtnClick (${realm}/${mode}): called connect once`);
+                if (mode === "active") {
+                    assert.equal(app.element("disconnected").hidden, false, `${realm}: recovered to disconnected`);
+                    assert.equal(app.element("connecting").hidden, true, `${realm}: hid connecting badge`);
+                    assert.equal(app.element("connectBtn").disabled, false, `${realm}: re-enabled connectBtn`);
+                    assert.match(
+                        app.element("dialogMessage").textContent,
+                        new RegExp(`Could not start the session: connect failed \\(${realm}/active\\)`),
+                        `${realm}: error modal reports connect failure`
+                    );
+                    assert.ok(
+                        errors.some((a) => String(a[0]).includes("Failed to start session:")),
+                        `${realm}: logged connect failure`
+                    );
+                } else {
+                    assert.equal(
+                        errors.some((a) => String(a[0]).includes("Failed to start session:")),
+                        false,
+                        `${realm}/${mode}: superseded connect does not log stale failure`
+                    );
+                    assert.equal(
+                        app.element("dialogMessage").textContent || "",
+                        "",
+                        `${realm}/${mode}: superseded connect does not open error modal`
+                    );
+                }
+            }
+
+            // 2. handleSessionResumptionReconnect() logs onErrorMessage rejection on rejected null-.then Promise.
+            {
+                const errors = [];
+                let callbackCalls = 0;
+                const app = loadSession({
+                    console: {
+                        log() {},
+                        warn() {},
+                        error(...args) {
+                            errors.push(args);
+                        },
+                    },
+                });
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                const api = app.context.AppState.geminiLiveApi;
+                Object.defineProperty(api, "resume", {
+                    configurable: true,
+                    get() {
+                        throw new Error(`resume setup boom (${realm})`);
+                    },
+                });
+                api.onErrorMessage = () => {
+                    callbackCalls++;
+                    return makeNullThen(PromiseCtor.reject(new Error(`resume cb null-then (${realm})`)), null);
+                };
+                await app.context.handleSessionResumptionReconnect();
+                await settle();
+                await settle();
+                assert.equal(callbackCalls, 1, `resumption (${realm}): invoked onErrorMessage`);
+                assert.ok(
+                    errors.some(
+                        (a) =>
+                            String(a[0]).includes("Session resumption error callback rejected:") &&
+                            a[1] instanceof Error &&
+                            a[1].message === `resume cb null-then (${realm})`
+                    ),
+                    `resumption (${realm}): logged rejected null-.then callback Promise`
+                );
+            }
+
+            // 3. handleReceiveResponse("FUNCTION_CALL") logs null-.then rejection while owned and suppresses after endSession().
+            for (const superseded of [false, true]) {
+                const errors = [];
+                let fcCalls = 0;
+                let rejectFc;
+                const app = loadSession({
+                    console: {
+                        log() {},
+                        warn() {},
+                        error(...args) {
+                            errors.push(args);
+                        },
+                    },
+                });
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                app.context.handleFunctionCallRequest = () => {
+                    fcCalls++;
+                    const p = new PromiseCtor((_res, rej) => {
+                        rejectFc = rej;
+                    });
+                    return makeNullThen(p, 42);
+                };
+                app.context.handleReceiveResponse({ type: "FUNCTION_CALL", data: [{ name: "tool" }] });
+                if (superseded) {
+                    app.context.endSession();
+                }
+                rejectFc(new Error(`fc non-fn-then (${realm})`));
+                await settle();
+                await settle();
+                assert.equal(fcCalls, 1, `FUNCTION_CALL (${realm}/superseded=${superseded}): invoked handler`);
+                assert.equal(
+                    errors.some((a) => String(a[0]).includes("Failed to handle function call request:")),
+                    !superseded,
+                    `FUNCTION_CALL (${realm}/superseded=${superseded}): expected log=${!superseded}`
+                );
+            }
+
+            // 4. Direct attachOwnedRejectionHandler() edges for non-function .then:
+            //    - isolates throwing/rejecting/non-function onRejected
+            //    - passes no-op onFulfilled so fulfilled payloads & revoked Proxies never re-read .then
+            //    - suppresses rejected native chained Promise from custom Symbol.species
+            //    - falls back to suppressScriptNativePromiseRejection on one-shot throwing constructor getter
+            //    - ignores plain non-Promise objects without throwing or invoking onRejected
+            {
+                const app = loadApp();
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                let syncThrowCalls = 0;
+                let asyncRejectCalls = 0;
+                let plainCalls = 0;
+
+                app.context.attachOwnedRejectionHandler(
+                    makeNullThen(PromiseCtor.reject(new Error(`direct sync (${realm})`)), null),
+                    () => true,
+                    () => {
+                        syncThrowCalls++;
+                        throw new Error("sync onRejected boom");
+                    }
+                );
+                app.context.attachOwnedRejectionHandler(
+                    makeNullThen(PromiseCtor.reject(new Error(`direct async (${realm})`)), undefined),
+                    () => true,
+                    () => {
+                        asyncRejectCalls++;
+                        return makeNullThen(PromiseCtor.reject(new Error("async onRejected null-then boom")), null);
+                    }
+                );
+                app.context.attachOwnedRejectionHandler(
+                    makeNullThen(PromiseCtor.reject(new Error(`direct null handler (${realm})`)), "not-a-fn"),
+                    () => true,
+                    null
+                );
+
+                // Fulfilled null-.then Promise resolving to one-shot .then object and revoked Proxy.
+                let payloadThenReads = 0;
+                const payload = {};
+                const fulfilledPayload = makeNullThen(PromiseCtor.resolve(payload), null);
+                Object.defineProperty(payload, "then", {
+                    configurable: true,
+                    get() {
+                        payloadThenReads++;
+                        throw new Error("payload .then must not be read");
+                    },
+                });
+                const revoked = Proxy.revocable({}, {});
+                const fulfilledRevoked = makeNullThen(PromiseCtor.resolve(revoked.proxy), null);
+                revoked.revoke();
+                let fulfilledRejectCalls = 0;
+                app.context.attachOwnedRejectionHandler(fulfilledPayload, () => true, () => {
+                    fulfilledRejectCalls++;
+                });
+                app.context.attachOwnedRejectionHandler(fulfilledRevoked, () => true, () => {
+                    fulfilledRejectCalls++;
+                });
+
+                // Custom Symbol.species returning a rejected native chained Promise.
+                let speciesRejects = 0;
+                const speciesPromise = makeNullThen(PromiseCtor.reject(new Error(`species (${realm})`)), null);
+                Object.defineProperty(speciesPromise, "constructor", {
+                    configurable: true,
+                    value: {
+                        [Symbol.species]: function (executor) {
+                            executor(
+                                () => {},
+                                () => {}
+                            );
+                            return PromiseCtor.reject(new Error(`species chained reject (${realm})`));
+                        },
+                    },
+                });
+                app.context.attachOwnedRejectionHandler(speciesPromise, () => true, () => {
+                    speciesRejects++;
+                });
+
+                // One-shot throwing constructor getter falls back to suppressScriptNativePromiseRejection(result).
+                let ctorReads = 0;
+                const oneShotCtorPromise = makeNullThen(PromiseCtor.reject(new Error(`oneshot ctor (${realm})`)), null);
+                Object.defineProperty(oneShotCtorPromise, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        if (ctorReads === 1) {
+                            throw new Error("ctor boom #1");
+                        }
+                        return PromiseCtor;
+                    },
+                });
+                assert.doesNotThrow(() =>
+                    app.context.attachOwnedRejectionHandler(oneShotCtorPromise, () => true, () => {})
+                );
+
+                // Plain non-Promise objects do not throw or call onRejected.
+                assert.doesNotThrow(() =>
+                    app.context.attachOwnedRejectionHandler({ then: null }, () => true, () => {
+                        plainCalls++;
+                    })
+                );
+
+                await settle();
+                await settle();
+                assert.equal(syncThrowCalls, 1, `direct (${realm}): isolated sync-throwing onRejected`);
+                assert.equal(asyncRejectCalls, 1, `direct (${realm}): isolated async-rejecting onRejected`);
+                assert.equal(payloadThenReads, 0, `direct (${realm}): fulfilled null-.then payload .then not read`);
+                assert.equal(fulfilledRejectCalls, 0, `direct (${realm}): fulfilled null-.then did not call onRejected`);
+                assert.equal(speciesRejects, 1, `direct (${realm}): species Promise invoked onRejected`);
+                assert.equal(ctorReads, 2, `direct (${realm}): one-shot throwing constructor fell back to suppression`);
+                assert.equal(plainCalls, 0, `direct (${realm}): plain object did not call onRejected`);
             }
         }
 

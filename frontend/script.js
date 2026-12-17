@@ -3639,10 +3639,11 @@ function awaitOwnedValue(value, isOwned, options) {
 }
 
 /**
- * Attaches a rejection handler to a thenable only while the caller still owns
- * the operation, falling back to native `Promise.prototype.then` suppression
- * when superseded or when reading/invoking `.then` throws. Isolates throwing
- * or asynchronously rejecting `onRejected` handlers and suppresses any rejected
+ * Attaches a rejection handler to a thenable (or native Promise with a
+ * non-function `.then`) only while the caller still owns the operation,
+ * falling back to native `Promise.prototype.then` suppression when superseded
+ * or when reading/invoking `.then` throws. Isolates throwing or
+ * asynchronously rejecting `onRejected` handlers and suppresses any rejected
  * native Promise returned by `.then()`.
  * @param {unknown} result
  * @param {() => boolean} isOwned
@@ -3652,6 +3653,15 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
     if (!result || (typeof result !== "object" && typeof result !== "function")) {
         return;
     }
+    /** @param {unknown} error */
+    const handleRejection = (error) => {
+        if (typeof onRejected !== "function") return;
+        try {
+            suppressScriptNativePromiseRejection(onRejected(error));
+        } catch {
+            // Best effort; ignore throwing rejection handlers.
+        }
+    };
     try {
         if (!isOwned()) {
             suppressScriptNativePromiseRejection(result);
@@ -3663,24 +3673,19 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
             return;
         }
         if (typeof then === "function") {
-            const chained = then.call(
-                result,
-                () => {},
-                (error) => {
-                    if (typeof onRejected !== "function") return;
-                    try {
-                        suppressScriptNativePromiseRejection(onRejected(error));
-                    } catch {
-                        // Best effort; ignore throwing rejection handlers.
-                    }
-                }
-            );
+            const chained = then.call(result, () => {}, handleRejection);
             if (then !== Promise.prototype.then) {
                 suppressScriptNativePromiseRejection(result);
             }
             suppressScriptNativePromiseRejection(chained);
         } else {
-            suppressScriptNativePromiseRejection(result);
+            try {
+                const chained = Promise.prototype.then.call(result, () => {}, handleRejection);
+                suppressScriptNativePromiseRejection(chained);
+            } catch {
+                // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                suppressScriptNativePromiseRejection(result);
+            }
         }
     } catch (error) {
         suppressScriptNativePromiseRejection(result);
