@@ -36119,3 +36119,606 @@ test("GeminiLiveAPI closes Cycle 834 audit findings (post-fetch TypeError retrie
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("sendInitialSetupMessages() and fetchJson() guard external/host Promises via awaitOwnedApiValue()", async () => {
+    const settle = () => new Promise((r) => setImmediate(r));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    class FakeWS {
+        constructor(url) {
+            this.url = url;
+            this.readyState = 1;
+            this.sent = [];
+            this.closed = false;
+        }
+        send(data) {
+            this.sent.push(JSON.parse(data));
+        }
+        close() {
+            this.closed = true;
+            this.readyState = 3;
+        }
+    }
+    FakeWS.OPEN = 1;
+
+    const makeNullThenPromise = (PromiseCtor, kind, payload, extra = {}) => {
+        const p = kind === "reject" ? PromiseCtor.reject(payload) : PromiseCtor.resolve(payload);
+        Object.defineProperty(p, "then", { value: null, configurable: true });
+        Object.assign(p, extra);
+        return p;
+    };
+
+    const makeThrowingThenPromise = (PromiseCtor, payload, getterErr, onGet) => {
+        const p = PromiseCtor.reject(payload);
+        Object.defineProperty(p, "then", {
+            configurable: true,
+            get() {
+                if (onGet) onGet();
+                throw getterErr;
+            },
+        });
+        return p;
+    };
+
+    try {
+        // 1. sendInitialSetupMessages(): webRtcManager.initiateSession()
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
+                WebSocket: FakeWS,
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+            const ErrorCtor = realm === "host" ? Error : ctx.Error;
+
+            // 1a. Rejected null-.then native Promise rejects with real error, sends no setup, leaks no unhandledRejection.
+            const api1a = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api1a.setTransportMode("webrtc");
+            api1a.responseModalities = ["AUDIO"];
+            api1a.setupWebSocketToService();
+            const ws1a = api1a.webSocket;
+            let initCalls1a = 0;
+            api1a.webRtcManager = {
+                initiateSession() {
+                    initCalls1a++;
+                    return makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`init-null-then-${realm}`));
+                },
+                close() {},
+            };
+            await assert.rejects(
+                () => api1a.sendInitialSetupMessages(ws1a),
+                new RegExp(`init-null-then-${realm}`),
+                `initiateSession/${realm}/reject-null-then`
+            );
+            assert.equal(initCalls1a, 1);
+            assert.equal(ws1a.sent.length, 0);
+            api1a.disconnect();
+
+            // 1b. Fulfilled null-.then native Promise unwraps real offerSdp.
+            const api1b = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api1b.setTransportMode("webrtc");
+            api1b.responseModalities = ["AUDIO"];
+            api1b.setupWebSocketToService();
+            const ws1b = api1b.webSocket;
+            api1b.webRtcManager = {
+                initiateSession() {
+                    return makeNullThenPromise(PromiseCtor, "resolve", `v=0-${realm}\r\n`);
+                },
+                close() {},
+            };
+            await api1b.sendInitialSetupMessages(ws1b);
+            assert.equal(ws1b.sent.length, 1);
+            assert.equal(ws1b.sent[0].setup.rtc_setup.offer_sdp, `v=0-${realm}\r\n`);
+            api1b.disconnect();
+
+            // 1c. Throwing .then getter on rejected native Promise suppresses native rejection and propagates getter error
+            //     when still owned, or returns quietly when superseded before throwing.
+            const api1c = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api1c.setTransportMode("webrtc");
+            api1c.responseModalities = ["AUDIO"];
+            api1c.setupWebSocketToService();
+            const ws1c = api1c.webSocket;
+            api1c.webRtcManager = {
+                initiateSession() {
+                    return makeThrowingThenPromise(
+                        PromiseCtor,
+                        new ErrorCtor(`init-native-${realm}`),
+                        new ErrorCtor(`init-getter-${realm}`)
+                    );
+                },
+                close() {},
+            };
+            await assert.rejects(
+                () => api1c.sendInitialSetupMessages(ws1c),
+                new RegExp(`init-getter-${realm}`),
+                `initiateSession/${realm}/throw-then`
+            );
+            assert.equal(ws1c.sent.length, 0);
+            api1c.disconnect();
+
+            // 1d. Synchronously superseded inside initiateSession() skips .then on custom thenables,
+            //     suppresses rejected native Promises, and does not hang on pending native Promises.
+            for (const mode of ["ws-swap-thenable", "rtc-swap-thenable", "disconnect-rejected", "disconnect-pending", "then-getter-supersedes"]) {
+                const api1d = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+                api1d.setTransportMode("webrtc");
+                api1d.responseModalities = ["AUDIO"];
+                api1d.setupWebSocketToService();
+                const ws1d = api1d.webSocket;
+                let thenReads = 0;
+                let thenCalls = 0;
+                api1d.webRtcManager = {
+                    initiateSession() {
+                        if (mode === "ws-swap-thenable") {
+                            api1d.webSocket = new FakeWS("ws://x/ws2");
+                            return {
+                                get then() {
+                                    thenReads++;
+                                    return (onF) => {
+                                        thenCalls++;
+                                        onF("v=0-stale");
+                                    };
+                                },
+                            };
+                        }
+                        if (mode === "rtc-swap-thenable") {
+                            api1d.webRtcManager = { close() {} };
+                            return {
+                                get then() {
+                                    thenReads++;
+                                    return (onF) => {
+                                        thenCalls++;
+                                        onF("v=0-stale");
+                                    };
+                                },
+                            };
+                        }
+                        if (mode === "disconnect-rejected") {
+                            api1d.disconnect();
+                            return makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`sup-rej-${realm}`));
+                        }
+                        if (mode === "disconnect-pending") {
+                            api1d.disconnect();
+                            return new PromiseCtor(() => {});
+                        }
+                        return {
+                            get then() {
+                                thenReads++;
+                                api1d.webSocket = null;
+                                return (onF) => {
+                                    thenCalls++;
+                                    onF("v=0-getter-sup");
+                                };
+                            },
+                        };
+                    },
+                    close() {},
+                };
+                await api1d.sendInitialSetupMessages(ws1d);
+                assert.equal(ws1d.sent.length, 0, `initiateSession/${realm}/${mode}: no setup sent`);
+                assert.equal(thenCalls, 0, `initiateSession/${realm}/${mode}: .then never invoked`);
+                if (mode === "ws-swap-thenable" || mode === "rtc-swap-thenable") {
+                    assert.equal(thenReads, 0, `initiateSession/${realm}/${mode}: .then never read`);
+                }
+                api1d.disconnect();
+            }
+
+            // 1e. Nested custom thenable unwraps cleanly.
+            const api1e = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api1e.setTransportMode("webrtc");
+            api1e.responseModalities = ["AUDIO"];
+            api1e.setupWebSocketToService();
+            const ws1e = api1e.webSocket;
+            api1e.webRtcManager = {
+                initiateSession() {
+                    return {
+                        then(onF) {
+                            onF({
+                                then(onF2) {
+                                    onF2(`v=0-nested-${realm}\r\n`);
+                                },
+                            });
+                        },
+                    };
+                },
+                close() {},
+            };
+            await api1e.sendInitialSetupMessages(ws1e);
+            assert.equal(ws1e.sent.length, 1);
+            assert.equal(ws1e.sent[0].setup.rtc_setup.offer_sdp, `v=0-nested-${realm}\r\n`);
+            api1e.disconnect();
+        }
+
+        // 2. fetchJson(): fetch()
+        for (const realm of ["host", "vm"]) {
+            let fetchImpl = null;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error", "TypeError"], {
+                AbortController,
+                fetch: (url, init) => fetchImpl(url, init),
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout: (fn, ms) => {
+                    if (ms < 10000) fn();
+                    return 1;
+                },
+                clearTimeout() {},
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+            const ErrorCtor = realm === "host" ? Error : ctx.Error;
+            const TypeErrorCtor = ctx.TypeError;
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+
+            // 2a. Rejected null-.then native Promise (even with Response-like own props) rejects with real error.
+            let fetchCalls2a = 0;
+            fetchImpl = () => {
+                fetchCalls2a++;
+                return makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`fetch-null-then-${realm}`), {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ bypassed: true }),
+                });
+            };
+            await assert.rejects(
+                () => api.fetchJson("/api/control", { a: 1 }),
+                new RegExp(`fetch-null-then-${realm}`),
+                `fetch/${realm}/reject-null-then`
+            );
+            assert.equal(fetchCalls2a, 1);
+
+            // 2b. Network TypeError via null-.then native Promise still retries in postWithRetry().
+            let fetchCalls2b = 0;
+            fetchImpl = () => {
+                fetchCalls2b++;
+                if (fetchCalls2b === 1) {
+                    return makeNullThenPromise(PromiseCtor, "reject", new TypeErrorCtor("Failed to fetch"));
+                }
+                return makeNullThenPromise(PromiseCtor, "resolve", {
+                    ok: true,
+                    status: 200,
+                    json: () => makeNullThenPromise(PromiseCtor, "resolve", { ok: true, realm }),
+                });
+            };
+            const res2b = await api.postWithRetry("/api/control", { a: 1 }, { attempts: 2 });
+            assert.deepEqual(plain(res2b), { ok: true, realm });
+            assert.equal(fetchCalls2b, 2);
+
+            // 2c. Throwing .then getter on rejected native Promise suppresses native rejection and propagates getter error.
+            fetchImpl = () =>
+                makeThrowingThenPromise(
+                    PromiseCtor,
+                    new ErrorCtor(`fetch-native-${realm}`),
+                    new ErrorCtor(`fetch-getter-${realm}`)
+                );
+            await assert.rejects(
+                () => api.fetchJson("/api/control", { a: 1 }),
+                new RegExp(`fetch-getter-${realm}`),
+                `fetch/${realm}/throw-then`
+            );
+
+            // 2d. Synchronously aborted signal inside fetch() skips custom .then and marks post-fetch abort.
+            {
+                const ac = new AbortController();
+                let thenReads = 0;
+                let thenCalls = 0;
+                fetchImpl = () => {
+                    ac.abort(new ErrorCtor(`fetch-sync-abort-${realm}`));
+                    return {
+                        get then() {
+                            thenReads++;
+                            return (onF) => {
+                                thenCalls++;
+                                onF({ ok: true, status: 200, json: async () => ({}) });
+                            };
+                        },
+                    };
+                };
+                await assert.rejects(
+                    () => api.fetchJson("/api/control", { a: 1 }, ac.signal),
+                    new RegExp(`fetch-sync-abort-${realm}`),
+                    `fetch/${realm}/sync-abort-thenable`
+                );
+                assert.equal(thenReads, 0);
+                assert.equal(thenCalls, 0);
+            }
+
+            // 2e. Synchronously aborted signal inside fetch() returning a rejected native Promise preserves
+            //     pre-response network TypeError classification (abortedInFlight: false) without reading .then.
+            {
+                const ac = new AbortController();
+                fetchImpl = () => {
+                    ac.abort(new ErrorCtor(`different-reason-${realm}`));
+                    return makeNullThenPromise(PromiseCtor, "reject", new TypeErrorCtor("Failed to fetch"));
+                };
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", { a: 1 }, { signal: ac.signal }),
+                    (err) => err?.cancelled === true && err?.abortedInFlight === false,
+                    `fetch/${realm}/sync-abort-native-net-typeerror`
+                );
+            }
+
+            // 2f. Synchronously aborted signal inside fetch() returning a fulfilled native Promise
+            //     rejects with abort reason without accessing response.json.
+            {
+                const ac = new AbortController();
+                let jsonGetterCalls = 0;
+                fetchImpl = () => {
+                    ac.abort(new ErrorCtor(`fetch-resolved-after-abort-${realm}`));
+                    return PromiseCtor.resolve({
+                        ok: true,
+                        status: 200,
+                        get json() {
+                            jsonGetterCalls++;
+                            return async () => ({ ok: true });
+                        },
+                    });
+                };
+                await assert.rejects(
+                    () => api.fetchJson("/api/control", { a: 1 }, ac.signal),
+                    new RegExp(`fetch-resolved-after-abort-${realm}`),
+                    `fetch/${realm}/sync-abort-native-fulfilled`
+                );
+                assert.equal(jsonGetterCalls, 0);
+            }
+
+            // 2g. .then getter aborting signal skips calling .then and rejects with abort reason.
+            {
+                const ac = new AbortController();
+                let thenCalls = 0;
+                fetchImpl = () => ({
+                    get then() {
+                        ac.abort(new ErrorCtor(`fetch-getter-abort-${realm}`));
+                        return (onF) => {
+                            thenCalls++;
+                            onF({ ok: true, status: 200, json: async () => ({}) });
+                        };
+                    },
+                });
+                await assert.rejects(
+                    () => api.fetchJson("/api/control", { a: 1 }, ac.signal),
+                    new RegExp(`fetch-getter-abort-${realm}`),
+                    `fetch/${realm}/then-getter-abort`
+                );
+                assert.equal(thenCalls, 0);
+            }
+
+            // 2h. Flaky signal.aborted returning true once inside awaitOwnedApiValue() still latches fetchAborted.
+            {
+                let abortedReads = 0;
+                let thenCalls = 0;
+                const flakySignal = {
+                    get aborted() {
+                        abortedReads++;
+                        // 1st: abortedBeforeSerialize, 2nd: post-serialize, 3rd: inside awaitOwnedApiValue
+                        return abortedReads === 3;
+                    },
+                    reason: new ErrorCtor(`flaky-fetch-abort-${realm}`),
+                };
+                fetchImpl = () => ({
+                    then(onF) {
+                        thenCalls++;
+                        onF({ ok: true, status: 200, json: async () => ({ ok: true }) });
+                    },
+                });
+                await assert.rejects(
+                    () => api.fetchJson("/api/control", { a: 1 }, flakySignal),
+                    new RegExp(`flaky-fetch-abort-${realm}`),
+                    `fetch/${realm}/flaky-signal-latch`
+                );
+                assert.equal(thenCalls, 0);
+            }
+
+            // 2i. Nested custom thenable returned by fetch() unwraps cleanly.
+            fetchImpl = () => ({
+                then(onF) {
+                    onF({
+                        then(onF2) {
+                            onF2({
+                                ok: true,
+                                status: 200,
+                                json: () => ({
+                                    then(onJ) {
+                                        onJ({
+                                            then(onJ2) {
+                                                onJ2({ nested: realm });
+                                            },
+                                        });
+                                    },
+                                }),
+                            });
+                        },
+                    });
+                },
+            });
+            const res2i = await api.fetchJson("/api/control", { a: 1 });
+            assert.deepEqual(plain(res2i), { nested: realm });
+        }
+
+        // 3. fetchJson(): response.json()
+        for (const realm of ["host", "vm"]) {
+            let fetchImpl = null;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
+                AbortController,
+                fetch: (url, init) => fetchImpl(url, init),
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+            const ErrorCtor = realm === "host" ? Error : ctx.Error;
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+
+            // 3a. 200 OK with null-.then rejected native Promise (even with own JSON-like props) rejects as non-JSON,
+            //     never returning the Promise object or leaking unhandledRejection.
+            let jsonCalls3a = 0;
+            fetchImpl = async () => ({
+                ok: true,
+                status: 200,
+                statusText: "OK",
+                headers: { get: () => "application/json" },
+                json() {
+                    jsonCalls3a++;
+                    return makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`json-null-then-${realm}`), {
+                        project_id: "bypassed",
+                    });
+                },
+            });
+            await assert.rejects(
+                () => api.fetchJson("/api/control", { a: 1 }),
+                /the server's reply wasn't JSON \(HTTP 200, application\/json\)/,
+                `response.json/${realm}/200-reject-null-then`
+            );
+            assert.equal(jsonCalls3a, 1);
+
+            // 3b. 502 error with null-.then rejected native Promise falls through to HTTP 502 error cleanly.
+            fetchImpl = async () => ({
+                ok: false,
+                status: 502,
+                statusText: "Bad Gateway",
+                headers: { get: () => "text/html" },
+                json() {
+                    return makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`json-502-null-then-${realm}`));
+                },
+            });
+            await assert.rejects(
+                () => api.fetchJson("/api/control", { a: 1 }),
+                /HTTP 502: Bad Gateway/,
+                `response.json/${realm}/502-reject-null-then`
+            );
+
+            // 3c. Fulfilled null-.then native Promise returns parsed JSON payload.
+            fetchImpl = async () => ({
+                ok: true,
+                status: 200,
+                statusText: "OK",
+                headers: { get: () => "application/json" },
+                json() {
+                    return makeNullThenPromise(PromiseCtor, "resolve", { ok: true, id: `json-${realm}` });
+                },
+            });
+            const res3c = await api.fetchJson("/api/control", { a: 1 });
+            assert.deepEqual(plain(res3c), { ok: true, id: `json-${realm}` });
+
+            // 3d. Throwing .then getter on rejected native Promise suppresses native rejection and falls through to non-JSON.
+            fetchImpl = async () => ({
+                ok: true,
+                status: 200,
+                statusText: "OK",
+                headers: { get: () => "text/plain" },
+                json() {
+                    return makeThrowingThenPromise(
+                        PromiseCtor,
+                        new ErrorCtor(`json-native-${realm}`),
+                        new ErrorCtor(`json-getter-${realm}`)
+                    );
+                },
+            });
+            await assert.rejects(
+                () => api.fetchJson("/api/control", { a: 1 }),
+                /the server's reply wasn't JSON \(HTTP 200, text\/plain\)/,
+                `response.json/${realm}/throw-then`
+            );
+
+            // 3e. Synchronously aborted signal inside response.json() skips custom .then, suppresses rejected/pending
+            //     native Promises immediately without hanging, and reports abortedInFlight: true in postWithRetry().
+            for (const mode of ["custom-thenable", "rejected-native", "pending-native", "then-getter-aborts"]) {
+                const ac = new AbortController();
+                let thenReads = 0;
+                let thenCalls = 0;
+                fetchImpl = async () => ({
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json() {
+                        if (mode === "custom-thenable") {
+                            ac.abort(new ErrorCtor(`json-abort-${mode}-${realm}`));
+                            return {
+                                get then() {
+                                    thenReads++;
+                                    return (onF) => {
+                                        thenCalls++;
+                                        onF({ ok: 1 });
+                                    };
+                                },
+                            };
+                        }
+                        if (mode === "rejected-native") {
+                            ac.abort(new ErrorCtor(`json-abort-${mode}-${realm}`));
+                            return makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`json-sup-rej-${realm}`));
+                        }
+                        if (mode === "pending-native") {
+                            ac.abort(new ErrorCtor(`json-abort-${mode}-${realm}`));
+                            return new PromiseCtor(() => {});
+                        }
+                        return {
+                            get then() {
+                                thenReads++;
+                                ac.abort(new ErrorCtor(`json-abort-${mode}-${realm}`));
+                                return (onF) => {
+                                    thenCalls++;
+                                    onF({ ok: 1 });
+                                };
+                            },
+                        };
+                    },
+                });
+                await assert.rejects(
+                    () => api.fetchJson("/api/control", { a: 1 }, ac.signal),
+                    new RegExp(`json-abort-${mode}-${realm}`),
+                    `response.json/${realm}/${mode}`
+                );
+                assert.equal(thenCalls, 0, `response.json/${realm}/${mode}: .then never called`);
+                if (mode === "custom-thenable") {
+                    assert.equal(thenReads, 0, `response.json/${realm}/${mode}: .then never read`);
+                }
+            }
+
+            // 3f. Flaky signal.aborted returning true once inside response.json() awaitOwnedApiValue() latches jsonAborted.
+            {
+                let abortedReads = 0;
+                let thenCalls = 0;
+                const flakySignal = {
+                    get aborted() {
+                        abortedReads++;
+                        // 1: abortedBeforeSerialize, 2: post-serialize, 3: fetch isOwned (pre-then),
+                        // 4: fetch isOwned (post-then), 5: post-fetch, 6: post-readJson-getter,
+                        // 7: json isOwned (pre-then) -> true!
+                        return abortedReads === 7;
+                    },
+                    reason: new ErrorCtor(`flaky-json-abort-${realm}`),
+                };
+                fetchImpl = async () => ({
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json() {
+                        return {
+                            then(onF) {
+                                thenCalls++;
+                                onF({ ok: true });
+                            },
+                        };
+                    },
+                });
+                await assert.rejects(
+                    () => api.fetchJson("/api/control", { a: 1 }, flakySignal),
+                    new RegExp(`flaky-json-abort-${realm}`),
+                    `response.json/${realm}/flaky-signal-latch`
+                );
+                assert.equal(thenCalls, 0);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

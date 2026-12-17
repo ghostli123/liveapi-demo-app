@@ -650,16 +650,153 @@ function listenForAbort(signal, onAbort) {
 
 /**
  * Suppresses unhandled rejections on a native Promise without reading
- * own or prototype `.then`/`.catch` getters on the value.
+ * own or prototype `.then`/`.catch` getters on the value. Returns `true` when
+ * handled as a native Promise.
  * @param {unknown} value
+ * @returns {boolean}
  */
 function suppressApiNativePromiseRejection(value) {
-    if (!value || (typeof value !== "object" && typeof value !== "function")) return;
+    if (!value || (typeof value !== "object" && typeof value !== "function")) return false;
     try {
         Promise.prototype.then.call(value, undefined, () => {});
+        return true;
     } catch {
         // Non-Promise thenable or hostile constructor: skip stale invocation.
+        return false;
     }
+}
+
+/**
+ * Awaits a value only while the caller still owns the operation, without
+ * reading `.then` after supersession or leaking native Promise rejections
+ * when `.then` is missing, throwing, or superseded. Resolves to `{ value }`
+ * so plain objects and revoked Proxies are never passed back through
+ * `Promise.resolve()` (which would re-read `.then` a second time).
+ * When `options.fallbackNativePromise` is true and a native Promise's own
+ * `.then` is not callable, awaits its real settlement via
+ * `Promise.prototype.then` instead of resolving to `{ value: undefined }`.
+ * When `options.settleSupersededNativePromise` is true and the value is
+ * already superseded, still settles a native Promise via
+ * `Promise.prototype.then` (without reading `.then`) so pre-response network
+ * rejections are preserved while custom thenables skip `.then`.
+ * @param {unknown} value
+ * @param {() => boolean} isOwned
+ * @param {{fallbackNativePromise?: boolean, settleSupersededNativePromise?: boolean}} [options]
+ * @returns {Promise<{value: unknown}>}
+ */
+function awaitOwnedApiValue(value, isOwned, options) {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) {
+        return Promise.resolve({ value });
+    }
+    /**
+     * Awaits a native Promise directly via `Promise.prototype.then` without
+     * reading own or prototype `.then` getters. Returns `null` for non-Promise
+     * objects or hostile constructors.
+     * @param {unknown} target
+     * @returns {Promise<{value: unknown}> | null}
+     */
+    const awaitNativePromise = (target) => {
+        /** @type {((res: {value: unknown}) => void) | undefined} */
+        let resolveNative;
+        /** @type {((err: unknown) => void) | undefined} */
+        let rejectNative;
+        const nativePromise = new Promise((resolve, reject) => {
+            resolveNative = resolve;
+            rejectNative = reject;
+        });
+        try {
+            const chained = Promise.prototype.then.call(
+                target,
+                (resolved) => resolveNative && resolveNative({ value: resolved }),
+                (err) => rejectNative && rejectNative(err)
+            );
+            suppressApiNativePromiseRejection(chained);
+            return nativePromise;
+        } catch {
+            // Non-Promise object or hostile constructor: fall through.
+            return null;
+        }
+    };
+    const settleSuperseded = () => {
+        if (options && options.settleSupersededNativePromise) {
+            const nativePromise = awaitNativePromise(value);
+            if (nativePromise) {
+                return nativePromise;
+            }
+        }
+        suppressApiNativePromiseRejection(value);
+        return Promise.resolve({ value: undefined });
+    };
+    let owned;
+    try {
+        owned = isOwned();
+    } catch (error) {
+        suppressApiNativePromiseRejection(value);
+        return Promise.reject(error);
+    }
+    if (!owned) {
+        return settleSuperseded();
+    }
+    let then;
+    try {
+        then = /** @type {{then?: unknown}} */ (value).then;
+    } catch (error) {
+        suppressApiNativePromiseRejection(value);
+        return Promise.reject(error);
+    }
+    try {
+        owned = isOwned();
+    } catch (error) {
+        suppressApiNativePromiseRejection(value);
+        return Promise.reject(error);
+    }
+    if (!owned) {
+        return settleSuperseded();
+    }
+    if (typeof then !== "function") {
+        if (options && options.fallbackNativePromise) {
+            const nativePromise = awaitNativePromise(value);
+            if (nativePromise) {
+                return nativePromise;
+            }
+        }
+        const isNativePromise = suppressApiNativePromiseRejection(value);
+        return Promise.resolve({ value: isNativePromise ? undefined : value });
+    }
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let isNativeReceiver = then === Promise.prototype.then;
+        /** @param {unknown} resolved */
+        const finish = (resolved) => {
+            if (settled) return;
+            settled = true;
+            if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
+                try {
+                    Promise.resolve(resolved).then((unwrapped) => resolve({ value: unwrapped }), reject);
+                } catch (error) {
+                    reject(error);
+                }
+                return;
+            }
+            resolve({ value: resolved });
+        };
+        /** @param {unknown} error */
+        const fail = (error) => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+        };
+        try {
+            const chained = then.call(value, finish, fail);
+            if (!isNativeReceiver) {
+                isNativeReceiver = suppressApiNativePromiseRejection(value);
+            }
+            suppressApiNativePromiseRejection(chained);
+        } catch (error) {
+            suppressApiNativePromiseRejection(value);
+            fail(error);
+        }
+    });
 }
 
 /**
@@ -6653,9 +6790,14 @@ class GeminiLiveAPI {
                     if (typeof initiateSession !== "function") {
                         throw new TypeError("initiateSession is not a function");
                     }
-                    offerSdp = await initiateSession.call(webRtcManager, {
+                    const offerPromise = initiateSession.call(webRtcManager, {
                         wantsVideo,
                     });
+                    offerSdp = (
+                        await awaitOwnedApiValue(offerPromise, isOwned, {
+                            fallbackNativePromise: true,
+                        })
+                    ).value;
                 } catch (error) {
                     if (!isOwned()) return;
                     throw error;
@@ -7439,7 +7581,8 @@ class GeminiLiveAPI {
         if (!abortedBeforeSerialize && isSignalAborted(signal)) {
             throw signalAbortError(signal);
         }
-        const response = await fetch(url, {
+        let fetchAborted = false;
+        const fetchPromise = fetch(url, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -7447,6 +7590,27 @@ class GeminiLiveAPI {
             body,
             signal,
         });
+        const response = /** @type {Response} */ (
+            (
+                await awaitOwnedApiValue(
+                    fetchPromise,
+                    () => {
+                        if (isSignalAborted(signal)) {
+                            fetchAborted = true;
+                            return false;
+                        }
+                        return true;
+                    },
+                    {
+                        fallbackNativePromise: true,
+                        settleSupersededNativePromise: true,
+                    }
+                )
+            ).value
+        );
+        if (fetchAborted || isSignalAborted(signal)) {
+            throw markPostFetchError(signalAbortError(signal));
+        }
 
         const abortSentinel = Symbol("fetchJsonAbort");
         try {
@@ -7457,7 +7621,24 @@ class GeminiLiveAPI {
                 if (isSignalAborted(signal)) {
                     throw abortSentinel;
                 }
-                receivedData = await readJson.call(response);
+                let jsonAborted = false;
+                const jsonPromise = readJson.call(response);
+                receivedData = (
+                    await awaitOwnedApiValue(
+                        jsonPromise,
+                        () => {
+                            if (isSignalAborted(signal)) {
+                                jsonAborted = true;
+                                return false;
+                            }
+                            return true;
+                        },
+                        { fallbackNativePromise: true }
+                    )
+                ).value;
+                if (jsonAborted || isSignalAborted(signal)) {
+                    throw abortSentinel;
+                }
             } catch (error) {
                 if (error === abortSentinel || isSignalAborted(signal)) {
                     throw abortSentinel;
