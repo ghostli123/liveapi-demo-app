@@ -63203,3 +63203,378 @@ test("awaitOwnedValue() cleans up plain non-Promise streams on entry supersessio
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("simulateFunctionResponse() re-checks non-cancel signal abort and one-shot cancel/timeout state after awaitOwnedValue()", async () => {
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+    };
+    const plainJson = (v) => JSON.parse(JSON.stringify(v));
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeSession = () => {
+        const errors = [];
+        const cleared = [];
+        const chatLines = [];
+        let nextTimerId = 10;
+        const { context, element } = loadSession({
+            AbortController,
+            AbortSignal,
+            console: { error: (...a) => errors.push(a.join(" ")), warn() {}, log() {} },
+            setTimeout: () => ++nextTimerId,
+            clearTimeout: (id) => cleared.push(id),
+        });
+        element("text-chat").appendChild = (node) => chatLines.push(node.textContent);
+        const ws = context.AppState.geminiLiveApi.webSocket;
+        const sessionId = context.AppState.geminiLiveApi.sessionId;
+        return { context, ws, sessionId, errors, cleared, chatLines };
+    };
+
+    try {
+        // 1. Custom thenable whose .then(resolve) aborts with timeout, Error, or undefined reason and resolves a primitive.
+        for (const scenario of [
+            {
+                label: "timeout",
+                trigger: (ctrl) => ctrl.abort("timeout"),
+                expectedError: /didn't answer within 30 s/,
+            },
+            {
+                label: "custom-error",
+                trigger: (ctrl) => ctrl.abort(new Error("aborted mid-flight")),
+                expectedError: /aborted mid-flight/,
+            },
+            {
+                label: "undefined-reason",
+                makeCtrl: () => ({ signal: { aborted: false, reason: undefined }, abort() {} }),
+                trigger: (_ctrl, sig) => {
+                    sig.aborted = true;
+                },
+                expectedError: /Function call aborted/,
+            },
+        ]) {
+            for (const resolvedPrimitive of [undefined, "ok"]) {
+                const { context, ws, sessionId, errors, cleared, chatLines } = makeSession();
+                const ctrl = scenario.makeCtrl ? scenario.makeCtrl() : new AbortController();
+                let thenCalls = 0;
+                context.AppState.geminiLiveApi.sendPostRequest = () => ({
+                    then(resolve) {
+                        thenCalls++;
+                        scenario.trigger(ctrl, ctrl.signal);
+                        resolve(resolvedPrimitive);
+                    },
+                });
+                const res = await context.simulateFunctionResponse(
+                    { id: "c-then", name: "getWeather", args: {} },
+                    sessionId,
+                    ws,
+                    { controller: ctrl, cancelled: false }
+                );
+                assert.equal(thenCalls, 1, `custom thenable ${scenario.label}/${String(resolvedPrimitive)} ran`);
+                assert.ok(res && typeof res.error === "string", `custom thenable ${scenario.label}: returned { error }`);
+                assert.match(res.error, scenario.expectedError, `custom thenable ${scenario.label}: error message`);
+                assert.equal(errors.length, 1, `custom thenable ${scenario.label}: logged one error`);
+                assert.equal(chatLines.length, 1, `custom thenable ${scenario.label}: posted chat error`);
+                assert.equal(cleared.length, 1, `custom thenable ${scenario.label}: cleared timeout timer`);
+            }
+        }
+
+        // 2. Native Promise (normal and null-.then, host and VM realms) resolving after non-cancel abort.
+        for (const realm of ["host", "vm"]) {
+            for (const nullThen of [false, true]) {
+                for (const scenario of [
+                    {
+                        label: "timeout",
+                        trigger: (ctrl) => ctrl.abort("timeout"),
+                        expectedError: /didn't answer within 30 s/,
+                    },
+                    {
+                        label: "custom-error",
+                        trigger: (ctrl) => ctrl.abort(new Error("native mid-flight abort")),
+                        expectedError: /native mid-flight abort/,
+                    },
+                    {
+                        label: "undefined-reason",
+                        makeCtrl: () => ({ signal: { aborted: false, reason: undefined }, abort() {} }),
+                        trigger: (_ctrl, sig) => {
+                            sig.aborted = true;
+                        },
+                        expectedError: /Function call aborted/,
+                    },
+                ]) {
+                    const { context, ws, sessionId, errors, cleared, chatLines } = makeSession();
+                    const PromiseCtor = realm === "vm" ? context.globalThis.Promise : Promise;
+                    const ctrl = scenario.makeCtrl ? scenario.makeCtrl() : new AbortController();
+                    let resolvePost;
+                    context.AppState.geminiLiveApi.sendPostRequest = () => {
+                        const p = new PromiseCtor((r) => {
+                            resolvePost = r;
+                        });
+                        if (nullThen) {
+                            Object.defineProperty(p, "then", { configurable: true, value: null });
+                        }
+                        return p;
+                    };
+                    const pending = context.simulateFunctionResponse(
+                        { id: "c-nat", name: "getWeather", args: {} },
+                        sessionId,
+                        ws,
+                        { controller: ctrl, cancelled: false }
+                    );
+                    await new Promise((r) => setImmediate(r));
+                    scenario.trigger(ctrl, ctrl.signal);
+                    resolvePost({ ok: true });
+                    const res = await pending;
+                    assert.ok(
+                        res && typeof res.error === "string",
+                        `native ${realm} nullThen=${nullThen} ${scenario.label}: returned { error }`
+                    );
+                    assert.match(
+                        res.error,
+                        scenario.expectedError,
+                        `native ${realm} nullThen=${nullThen} ${scenario.label}: error message`
+                    );
+                    assert.equal(errors.length, 1, `native ${realm} nullThen=${nullThen} ${scenario.label}: logged error`);
+                    assert.equal(
+                        chatLines.length,
+                        1,
+                        `native ${realm} nullThen=${nullThen} ${scenario.label}: posted chat error`
+                    );
+                    assert.equal(
+                        cleared.length,
+                        1,
+                        `native ${realm} nullThen=${nullThen} ${scenario.label}: cleared timer`
+                    );
+                }
+            }
+        }
+
+        // 3. Synchronous primitive return from sendPostRequest() after abort("timeout") or abort(Error).
+        for (const scenario of [
+            { label: "timeout", reason: "timeout", expectedError: /didn't answer within 30 s/ },
+            { label: "error", reason: new Error("sync abort boom"), expectedError: /sync abort boom/ },
+        ]) {
+            const { context, ws, sessionId, errors, chatLines } = makeSession();
+            const ctrl = new AbortController();
+            context.AppState.geminiLiveApi.sendPostRequest = () => {
+                ctrl.abort(scenario.reason);
+                return "stale-primitive";
+            };
+            const res = await context.simulateFunctionResponse(
+                { id: "c-prim", name: "getWeather", args: {} },
+                sessionId,
+                ws,
+                { controller: ctrl, cancelled: false }
+            );
+            assert.ok(res && typeof res.error === "string", `sync primitive ${scenario.label}: returned { error }`);
+            assert.match(res.error, scenario.expectedError, `sync primitive ${scenario.label}: error message`);
+            assert.equal(errors.length, 1, `sync primitive ${scenario.label}: logged error`);
+            assert.equal(chatLines.length, 1, `sync primitive ${scenario.label}: posted chat error`);
+        }
+
+        // 4. One-shot signal.reason ("cancelled") and one-shot call.cancelled (true) observed inside
+        //    awaitOwnedValue()'s isOwned() still return null after awaitOwnedValue() resolves { value: undefined }.
+        for (const mode of ["one-shot-reason", "one-shot-call-cancelled"]) {
+            const { context, ws, sessionId, errors, chatLines } = makeSession();
+            let postReturned = false;
+            let triggered = false;
+            let thenReads = 0;
+            const customThenable = {
+                get then() {
+                    thenReads++;
+                    return (r) => r({ leaked: true });
+                },
+            };
+            const sig = {
+                aborted: false,
+                get reason() {
+                    if (mode === "one-shot-reason" && postReturned && !triggered) {
+                        triggered = true;
+                        return "cancelled";
+                    }
+                    return undefined;
+                },
+            };
+            const call = {
+                controller: { signal: sig, abort() {} },
+                get cancelled() {
+                    if (mode === "one-shot-call-cancelled" && postReturned && !triggered) {
+                        triggered = true;
+                        return true;
+                    }
+                    return false;
+                },
+            };
+            context.AppState.geminiLiveApi.sendPostRequest = () => {
+                postReturned = true;
+                return customThenable;
+            };
+            const res = await context.simulateFunctionResponse(
+                { id: "c-oneshot-cancel", name: "getWeather", args: {} },
+                sessionId,
+                ws,
+                call
+            );
+            assert.equal(triggered, true, `${mode}: one-shot cancel getter fired`);
+            assert.equal(thenReads, 0, `${mode}: skipped custom thenable .then read`);
+            assert.equal(res, null, `${mode}: returned null instead of { result: undefined }`);
+            assert.equal(errors.length, 0, `${mode}: logged no errors`);
+            assert.equal(chatLines.length, 0, `${mode}: posted no chat error`);
+        }
+
+        // 5. One-shot signal.reason ("timeout") observed on abort preserves the friendly timeout message in catch.
+        for (const phase of ["during-isOwned", "post-await"]) {
+            const { context, ws, sessionId, errors, chatLines } = makeSession();
+            let armed = false;
+            let emittedTimeout = false;
+            let resolvePost;
+            const sig = {
+                get aborted() {
+                    return armed;
+                },
+                get reason() {
+                    if (armed && !emittedTimeout) {
+                        emittedTimeout = true;
+                        return "timeout";
+                    }
+                    return undefined;
+                },
+            };
+            context.AppState.geminiLiveApi.sendPostRequest = () => {
+                if (phase === "during-isOwned") {
+                    armed = true;
+                    return { then(r) { r({ ok: true }); } };
+                }
+                return new Promise((r) => {
+                    resolvePost = r;
+                });
+            };
+            const pending = context.simulateFunctionResponse(
+                { id: "c-oneshot-to", name: "getWeather", args: {} },
+                sessionId,
+                ws,
+                { controller: { signal: sig, abort() {} }, cancelled: false }
+            );
+            if (phase === "post-await") {
+                await new Promise((r) => setImmediate(r));
+                armed = true;
+                resolvePost({ ok: true });
+            }
+            const res = await pending;
+            assert.equal(emittedTimeout, true, `one-shot timeout ${phase}: fired`);
+            assert.ok(res && typeof res.error === "string", `one-shot timeout ${phase}: returned { error }`);
+            assert.match(res.error, /didn't answer within 30 s/, `one-shot timeout ${phase}: friendly timeout message`);
+            assert.equal(errors.length, 1, `one-shot timeout ${phase}: logged error`);
+            assert.equal(chatLines.length, 1, `one-shot timeout ${phase}: posted chat error`);
+        }
+
+        // 6. signal.aborted getter lazily populating reason ("timeout" or Error) or cancelling the call mid-read.
+        for (const lazyCase of [
+            {
+                label: "lazy-timeout",
+                reason: "timeout",
+                expectedError: /didn't answer within 30 s/,
+            },
+            {
+                label: "lazy-error",
+                reason: new Error("lazy abort reason"),
+                expectedError: /lazy abort reason/,
+            },
+        ]) {
+            const { context, ws, sessionId } = makeSession();
+            let resolvePost;
+            let lazyArmed = false;
+            const sig = {
+                reason: undefined,
+                get aborted() {
+                    if (lazyArmed) {
+                        this.reason = lazyCase.reason;
+                        return true;
+                    }
+                    return false;
+                },
+            };
+            context.AppState.geminiLiveApi.sendPostRequest = () =>
+                new Promise((r) => {
+                    resolvePost = r;
+                });
+            const pending = context.simulateFunctionResponse(
+                { id: "c-lazy-to", name: "getWeather", args: {} },
+                sessionId,
+                ws,
+                { controller: { signal: sig, abort() {} }, cancelled: false }
+            );
+            await new Promise((r) => setImmediate(r));
+            lazyArmed = true;
+            resolvePost({ ok: true });
+            const res = await pending;
+            assert.ok(res && typeof res.error === "string", `${lazyCase.label} returned { error }`);
+            assert.match(res.error, lazyCase.expectedError, `${lazyCase.label} formatted expected message`);
+        }
+        for (const abortedReturn of [false, true]) {
+            for (const cancelKind of ["endSession", "callCancelled", "reasonCancelled"]) {
+                const { context, ws, sessionId, errors, chatLines } = makeSession();
+                let resolvePost;
+                let cancelArmed = false;
+                let fired = false;
+                const call = { cancelled: false, controller: null };
+                const sig = {
+                    reason: undefined,
+                    get aborted() {
+                        if (cancelArmed && !fired) {
+                            fired = true;
+                            if (cancelKind === "endSession") context.endSession();
+                            else if (cancelKind === "callCancelled") call.cancelled = true;
+                            else this.reason = "cancelled";
+                            return abortedReturn;
+                        }
+                        return false;
+                    },
+                };
+                call.controller = { signal: sig, abort() {} };
+                context.AppState.geminiLiveApi.sendPostRequest = () =>
+                    new Promise((r) => {
+                        resolvePost = r;
+                    });
+                const pending = context.simulateFunctionResponse(
+                    { id: "c-reent-cancel", name: "getWeather", args: {} },
+                    sessionId,
+                    ws,
+                    call
+                );
+                await new Promise((r) => setImmediate(r));
+                cancelArmed = true;
+                resolvePost({ ok: true });
+                const res = await pending;
+                assert.equal(fired, true, `re-entrant ${cancelKind} aborted=${abortedReturn}: getter fired`);
+                assert.equal(res, null, `re-entrant ${cancelKind} aborted=${abortedReturn}: returned null`);
+                assert.equal(errors.length, 0, `re-entrant ${cancelKind} aborted=${abortedReturn}: no error log`);
+                assert.equal(chatLines.length, 0, `re-entrant ${cancelKind} aborted=${abortedReturn}: no chat error`);
+            }
+        }
+
+        // 7. Control: non-aborted native Promise still returns { result }.
+        {
+            const { context, ws, sessionId, errors, chatLines } = makeSession();
+            const ctrl = new AbortController();
+            context.AppState.geminiLiveApi.sendPostRequest = () => Promise.resolve({ ok: 123 });
+            const res = await context.simulateFunctionResponse(
+                { id: "c-ok", name: "getWeather", args: {} },
+                sessionId,
+                ws,
+                { controller: ctrl, cancelled: false }
+            );
+            assert.deepEqual(plainJson(res), { result: { ok: 123 } });
+            assert.equal(errors.length, 0);
+            assert.equal(chatLines.length, 0);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

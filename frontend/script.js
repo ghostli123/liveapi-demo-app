@@ -4956,7 +4956,12 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     let timer = null;
     let signal;
     let postPromise;
+    let cancelledObserved = false;
+    let abortedWithTimeout = false;
     const readCancelState = (activeSignal) => {
+        if (cancelledObserved) {
+            return { cancelled: true, reason: undefined };
+        }
         const reason = readProp(activeSignal, "reason");
         const cancelled = Boolean(
             isSessionCancelled() ||
@@ -4966,13 +4971,25 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 readProp(call, "cancelled") ||
                 isSessionCancelled()
         );
+        if (cancelled) {
+            cancelledObserved = true;
+        }
         return { cancelled, reason };
     };
     const checkAbortedOrCancelled = (activeSignal) => {
         const state = readCancelState(activeSignal);
         if (state.cancelled) return true;
         if (readProp(activeSignal, "aborted")) {
-            throw state.reason ?? new Error("Function call aborted");
+            const afterAbort = readCancelState(activeSignal);
+            if (afterAbort.cancelled) return true;
+            const abortReason = state.reason ?? afterAbort.reason;
+            if (abortReason === "timeout") {
+                abortedWithTimeout = true;
+            }
+            throw abortReason ?? new Error("Function call aborted");
+        }
+        if (readCancelState(activeSignal).cancelled) {
+            return true;
         }
         return false;
     };
@@ -5038,7 +5055,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 fallbackNativePromise: true,
             })
         ).value;
-        if (readCancelState(signal).cancelled) {
+        if (checkAbortedOrCancelled(signal)) {
             return null;
         }
         return { result };
@@ -5050,7 +5067,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             return null;
         }
         const message =
-            reason === "timeout"
+            reason === "timeout" || abortedWithTimeout
                 ? `the simulator didn't answer within ${FUNCTION_RESPONSE_TIMEOUT_MS / 1000} s`
                 : errorReason(error);
         if (readCancelState(activeSignal).cancelled) {
