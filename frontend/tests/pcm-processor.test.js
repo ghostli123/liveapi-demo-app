@@ -161,3 +161,156 @@ test("port.onmessage ignores invalid messages even when console.warn is missing,
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("warnPcmQuietly passes no-op onFulfilled so resolved revoked Proxies and one-shot .then objects do not re-read .then or leak rejections", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const loadProcessorWithWarn = (warnFn) => {
+        let cls = null;
+        const ctx = loadScript("pcm-processor.js", ["Promise", "Proxy"], {
+            Float32Array,
+            AudioWorkletProcessor: class {
+                constructor() {
+                    this.port = {};
+                }
+            },
+            registerProcessor: (_name, c) => {
+                cls = c;
+            },
+            console: { warn: warnFn },
+        });
+        return { processor: new cls(), ctx };
+    };
+
+    const flush = async () => {
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setTimeout(r, 20));
+    };
+
+    try {
+        // 1. Host-realm and VM-realm native Promises resolved to post-resolution revoked Proxies.
+        for (const realm of ["host", "vm"]) {
+            let warnCalls = 0;
+            let nextResult = null;
+            const { processor, ctx } = loadProcessorWithWarn(() => {
+                warnCalls++;
+                return nextResult;
+            });
+            const P = realm === "vm" ? ctx.Promise : Promise;
+            const Prx = realm === "vm" ? ctx.Proxy : Proxy;
+            const { proxy, revoke } = Prx.revocable({}, {});
+            nextResult = P.resolve(proxy);
+            revoke();
+
+            processor.port.onmessage({ data: new Float32Array([1, 2]) });
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad-revoked" }));
+            processor.port.onmessage({ data: new Float32Array([3, 4]) });
+            await flush();
+
+            assert.equal(warnCalls, 1, `${realm}: console.warn called once`);
+            assert.deepEqual(unhandled, [], `${realm}: no unhandledRejection for resolved revoked Proxy`);
+            assert.deepEqual(render(processor), [1, 2, 3, 4], `${realm}: surrounding PCM chunks still play`);
+        }
+
+        // 2. Host-realm and VM-realm native Promises resolved to one-shot / throwing .then objects.
+        for (const realm of ["host", "vm"]) {
+            let warnCalls = 0;
+            let thenReads = 0;
+            let nextResult = null;
+            const { processor, ctx } = loadProcessorWithWarn(() => {
+                warnCalls++;
+                return nextResult;
+            });
+            const P = realm === "vm" ? ctx.Promise : Promise;
+            const oneShot = {};
+            Object.defineProperty(oneShot, "then", {
+                configurable: true,
+                get() {
+                    thenReads++;
+                    if (thenReads === 1) return undefined;
+                    throw new Error(`${realm} second .then read`);
+                },
+            });
+            nextResult = P.resolve(oneShot);
+            assert.equal(thenReads, 1, `${realm}: Promise.resolve read .then once`);
+
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad-oneshot" }));
+            await flush();
+
+            assert.equal(warnCalls, 1, `${realm}: console.warn called once`);
+            assert.equal(thenReads, 1, `${realm}: warnPcmQuietly must not re-read .then on fulfilled value`);
+            assert.deepEqual(unhandled, [], `${realm}: no unhandledRejection for one-shot .then object`);
+        }
+
+        // 3. Rejected host-realm and VM-realm native Promises with null or throwing .then still stay suppressed.
+        for (const realm of ["host", "vm"]) {
+            for (const mode of ["null-then", "throwing-then"]) {
+                let warnCalls = 0;
+                let thenReads = 0;
+                let nextResult = null;
+                const { processor, ctx } = loadProcessorWithWarn(() => {
+                    warnCalls++;
+                    return nextResult;
+                });
+                const P = realm === "vm" ? ctx.Promise : Promise;
+                const rejected = P.reject(new Error(`${realm} ${mode} reject`));
+                if (mode === "null-then") {
+                    Object.defineProperty(rejected, "then", { value: null, configurable: true });
+                } else {
+                    Object.defineProperty(rejected, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            throw new Error("throwing .then getter");
+                        },
+                    });
+                }
+                nextResult = rejected;
+
+                assert.doesNotThrow(() => processor.port.onmessage({ data: "bad-reject" }));
+                await flush();
+
+                assert.equal(warnCalls, 1, `${realm}/${mode}: console.warn called once`);
+                assert.equal(thenReads, 0, `${realm}/${mode}: does not read own .then getter`);
+                assert.deepEqual(unhandled, [], `${realm}/${mode}: rejected Promise stays suppressed`);
+            }
+        }
+
+        // 4. Non-Promise object with throwing .then and hostile Symbol.species Promise subclass do not throw.
+        {
+            let warnCalls = 0;
+            let nonPromiseThenReads = 0;
+            let nextResult = null;
+            const { processor } = loadProcessorWithWarn(() => {
+                warnCalls++;
+                return nextResult;
+            });
+
+            nextResult = {
+                get then() {
+                    nonPromiseThenReads++;
+                    throw new Error("non-promise .then boom");
+                },
+            };
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad-nonpromise" }));
+
+            class HostileSpeciesPromise extends Promise {
+                static get [Symbol.species]() {
+                    throw new Error("hostile species");
+                }
+            }
+            const speciesPromise = HostileSpeciesPromise.resolve("ok");
+            nextResult = speciesPromise;
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad-species" }));
+            await flush();
+
+            assert.equal(warnCalls, 2);
+            assert.equal(nonPromiseThenReads, 0, "Promise.prototype.then fails brand check before reading .then");
+            assert.deepEqual(unhandled, []);
+        }
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});

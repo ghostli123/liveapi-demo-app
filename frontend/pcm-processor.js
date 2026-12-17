@@ -15,7 +15,11 @@ function warnPcmQuietly(...args) {
             const result = /** @type {unknown} */ (warn.apply(consoleObj, args));
             if (result && (typeof result === "object" || typeof result === "function")) {
                 try {
-                    Promise.prototype.then.call(result, undefined, () => {});
+                    Promise.prototype.then.call(
+                        result,
+                        () => {},
+                        () => {}
+                    );
                 } catch {
                     // Non-Promise result or hostile constructor: ignore.
                 }
