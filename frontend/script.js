@@ -101,7 +101,7 @@ function setOwnedHidden(ui, id, hidden, isCallerOwned) {
             el.hidden = hidden;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error(`Failed to update hidden state for #${id}:`, error);
+            errorScriptQuietly(`Failed to update hidden state for #${id}:`, error);
         }
     } finally {
         if (activeHiddenUpdateById.get(id) === gen) {
@@ -144,7 +144,7 @@ function setOwnedDisabled(ui, id, disabled, isCallerOwned) {
             el.disabled = disabled;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error(`Failed to update disabled state for #${id}:`, error);
+            errorScriptQuietly(`Failed to update disabled state for #${id}:`, error);
         }
     } finally {
         if (activeDisabledUpdateById.get(id) === gen) {
@@ -189,7 +189,7 @@ function setOwnedSelectDisabled(ui, id, disabled, isCallerOwned) {
             el.disabled = isDisabled;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error(`Failed to update disabled state for #${id}:`, error);
+            errorScriptQuietly(`Failed to update disabled state for #${id}:`, error);
         }
         if (!isStillOwned()) return;
         try {
@@ -200,7 +200,7 @@ function setOwnedSelectDisabled(ui, id, disabled, isCallerOwned) {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error(`Failed to update aria-disabled for #${id}:`, error);
+            errorScriptQuietly(`Failed to update aria-disabled for #${id}:`, error);
         }
     } finally {
         if (activeSelectDisabledById.get(id) === gen) {
@@ -243,7 +243,7 @@ function setOwnedText(ui, id, text, isCallerOwned) {
             el.textContent = text; // Secure against XSS
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error(`Failed to update text for #${id}:`, error);
+            errorScriptQuietly(`Failed to update text for #${id}:`, error);
         }
     } finally {
         if (activeTextUpdateById.get(id) === gen) {
@@ -328,7 +328,7 @@ function setOwnedButtonWithIcon(ui, id, iconName, text, isCallerOwned) {
                     }
                 } catch (error) {
                     if (!isStillOwned()) return;
-                    console.error(`Failed to render icon for #${id}:`, error);
+                    errorScriptQuietly(`Failed to render icon for #${id}:`, error);
                 }
             }
             if (!isStillOwned()) return;
@@ -337,7 +337,7 @@ function setOwnedButtonWithIcon(ui, id, iconName, text, isCallerOwned) {
             appendChild.call(button, textNode);
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error(`Failed to update button #${id}:`, error);
+            errorScriptQuietly(`Failed to update button #${id}:`, error);
         }
     } finally {
         if (activeButtonWithIconById.get(id) === gen) {
@@ -837,7 +837,7 @@ function initApplicationManagers() {
                 }
             } catch (error) {
                 if (isStillOwned()) {
-                    console.error("Failed to update microphone level indicator:", error);
+                    errorScriptQuietly("Failed to update microphone level indicator:", error);
                 }
             }
         };
@@ -882,7 +882,7 @@ function initApplicationManagers() {
     try {
         videoElement = liveVideoManager ? liveVideoManager.previewVideoElement : null;
     } catch (error) {
-        console.warn("Could not access preview video element:", error);
+        warnScriptQuietly("Could not access preview video element:", error);
     }
     // Covers both camera and screen sharing, which share this element.
     addElementListener(videoElement, "loadedmetadata", () => AppUI.setHidden("previewPlaceholder", true));
@@ -2138,7 +2138,7 @@ function syncTransportForEnvironment(envVal) {
         }
     } catch (error) {
         if (!isStillOwned()) return;
-        console.error("Failed to sync transport mode:", error);
+        errorScriptQuietly("Failed to sync transport mode:", error);
     }
 }
 
@@ -2182,7 +2182,7 @@ function handleEnvironmentChange() {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error("Failed to update model for environment:", error);
+            errorScriptQuietly("Failed to update model for environment:", error);
         }
         if (!isStillOwned()) return;
     }
@@ -2216,7 +2216,7 @@ function handleModelChange() {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error("Failed to update location for model:", error);
+            errorScriptQuietly("Failed to update location for model:", error);
         }
         if (!isStillOwned()) return;
     }
@@ -2244,7 +2244,7 @@ function handleModelChange() {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error("Failed to update environment for model:", error);
+            errorScriptQuietly("Failed to update environment for model:", error);
         }
         if (!isStillOwned()) return;
         syncTransportForEnvironment(nextEnv);
@@ -5116,7 +5116,7 @@ function isScrolledToBottom(container, isStillOwned) {
         return scrollHeight - scrollTop - clientHeight < 24;
     } catch (error) {
         if (isStillOwned && !isStillOwned()) return false;
-        console.error("Failed to read chat scroll position:", error);
+        errorScriptQuietly("Failed to read chat scroll position:", error);
         return false;
     }
 }
@@ -5133,7 +5133,7 @@ function scrollToBottom(container, isStillOwned) {
         container.scrollTop = scrollHeight;
     } catch (error) {
         if (isStillOwned && !isStillOwned()) return;
-        console.error("Failed to scroll chat to bottom:", error);
+        errorScriptQuietly("Failed to scroll chat to bottom:", error);
     }
 }
 
@@ -5185,7 +5185,7 @@ function addMessageToChat(text, kind = "system", dom) {
         appendChild = appendFn;
     } catch (error) {
         if (!isSameSession()) return null;
-        console.error("Failed to append chat message:", error);
+        errorScriptQuietly("Failed to append chat message:", error);
         return null;
     }
 
@@ -5206,7 +5206,7 @@ function addMessageToChat(text, kind = "system", dom) {
         appendChild.call(textChat, line);
     } catch (error) {
         if (!isSameSession()) return null;
-        console.error("Failed to append chat message:", error);
+        errorScriptQuietly("Failed to append chat message:", error);
         return null;
     }
     if (atBottom && isSameSession()) {
@@ -5276,7 +5276,7 @@ function newSystemMessage(message) {
         }
     } catch (error) {
         if (!isStillOwned()) return null;
-        console.error("Failed to collapse repeated system message:", error);
+        errorScriptQuietly("Failed to collapse repeated system message:", error);
     }
     if (!isStillOwned()) return null;
     const line = addMessageToChat(message, "system");
@@ -5287,7 +5287,7 @@ function newSystemMessage(message) {
         if (dataset) dataset.message = message;
     } catch (error) {
         if (!isStillOwned()) return line;
-        console.error("Failed to record system message metadata:", error);
+        errorScriptQuietly("Failed to record system message metadata:", error);
     }
     return line;
 }
@@ -5422,7 +5422,7 @@ function setTranscriptLine(lines, stream, line) {
             return;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error("Failed to update transcript line state:", error);
+            errorScriptQuietly("Failed to update transcript line state:", error);
         }
         if (!isStillOwned()) return;
     }
@@ -5456,7 +5456,7 @@ function appendTranscript(stream, text, options = {}) {
             fixSpacing = options.fixSpacing !== false;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error("Failed to read transcript options:", error);
+            errorScriptQuietly("Failed to read transcript options:", error);
         }
         if (!isStillOwned()) return;
     }
@@ -5470,7 +5470,7 @@ function appendTranscript(stream, text, options = {}) {
             connected = Boolean(line.isConnected);
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error("Failed to check transcript line connection:", error);
+            errorScriptQuietly("Failed to check transcript line connection:", error);
         }
         if (!isStillOwned()) return;
     }
@@ -5494,7 +5494,7 @@ function appendTranscript(stream, text, options = {}) {
         line.textContent = existingText + text;
     } catch (error) {
         if (isStillOwned()) {
-            console.error("Failed to update transcript line:", error);
+            errorScriptQuietly("Failed to update transcript line:", error);
         }
         return;
     }
@@ -5552,7 +5552,7 @@ function newUserMessage() {
         rawValue = textMessage.value;
     } catch (error) {
         if (isSameSession()) {
-            console.error("Failed to read message input:", error);
+            errorScriptQuietly("Failed to read message input:", error);
         }
         return;
     }
@@ -5572,7 +5572,7 @@ function newUserMessage() {
             }
         } catch (error) {
             if (isSameSession()) {
-                console.error("Failed to send text message:", error);
+                errorScriptQuietly("Failed to send text message:", error);
                 if (
                     !isSameSession() ||
                     modalOpenAttemptCount !== modalOpenAtStart ||
@@ -5624,7 +5624,7 @@ function newUserMessage() {
         textMessage.value = "";
     } catch (error) {
         if (isSameSession()) {
-            console.error("Failed to clear message input:", error);
+            errorScriptQuietly("Failed to clear message input:", error);
         }
     }
 }
@@ -5646,7 +5646,7 @@ function webRtcManagerIfActive(api) {
         return endSessionCount === sessionAtStart ? webRtcManager : null;
     } catch (error) {
         if (endSessionCount === sessionAtStart) {
-            console.error("Failed to read WebRTC manager:", error);
+            errorScriptQuietly("Failed to read WebRTC manager:", error);
         }
         return null;
     }
@@ -5675,7 +5675,7 @@ function showMicState(on) {
             micBtn.hidden = !isOn;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error("Failed to update hidden state for #micBtn:", error);
+            errorScriptQuietly("Failed to update hidden state for #micBtn:", error);
         }
         if (!isStillOwned()) return;
     }
@@ -5686,7 +5686,7 @@ function showMicState(on) {
             micOffBtn.hidden = isOn;
         } catch (error) {
             if (isStillOwned()) {
-                console.error("Failed to update hidden state for #micOffBtn:", error);
+                errorScriptQuietly("Failed to update hidden state for #micOffBtn:", error);
             }
         }
     }
@@ -5704,7 +5704,7 @@ function showCameraState(on) {
             cameraBtn.hidden = !isOn;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error("Failed to update hidden state for #cameraBtn:", error);
+            errorScriptQuietly("Failed to update hidden state for #cameraBtn:", error);
         }
         if (!isStillOwned()) return;
     }
@@ -5715,7 +5715,7 @@ function showCameraState(on) {
             cameraOffBtn.hidden = isOn;
         } catch (error) {
             if (isStillOwned()) {
-                console.error("Failed to update hidden state for #cameraOffBtn:", error);
+                errorScriptQuietly("Failed to update hidden state for #cameraOffBtn:", error);
             }
         }
     }

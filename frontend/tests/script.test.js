@@ -58816,3 +58816,601 @@ test("script.js guards throwing console calls in window load, addElementListener
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("script.js guards throwing console calls in AppUI helpers and initApplicationManagers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingConsole = (logged) => ({
+        log(...args) {
+            logged.push(["log", String(args[0])]);
+            throw new Error("console.log boom");
+        },
+        warn(...args) {
+            logged.push(["warn", String(args[0])]);
+            throw new Error("console.warn boom");
+        },
+        error(...args) {
+            logged.push(["error", String(args[0])]);
+            throw new Error("console.error boom");
+        },
+    });
+
+    try {
+        // 1a. AppUI.setHidden() and AppUI.setDisabled() survive throwing console.error.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            const micBtn = element("micBtn");
+            Object.defineProperty(micBtn, "hidden", {
+                configurable: true,
+                get: () => false,
+                set() {
+                    throw new Error("hidden boom");
+                },
+            });
+            const connectBtn = element("connectBtn");
+            Object.defineProperty(connectBtn, "disabled", {
+                configurable: true,
+                get: () => false,
+                set() {
+                    throw new Error("disabled boom");
+                },
+            });
+            assert.doesNotThrow(() => context.AppUI.setHidden("micBtn", true));
+            assert.doesNotThrow(() => context.AppUI.setDisabled("connectBtn", true));
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to update hidden state for #micBtn:")));
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to update disabled state for #connectBtn:"))
+            );
+        }
+
+        // 1b. AppUI.setSelectDisabled() survives throwing console.error on disabled setter (still sets aria-disabled)
+        //     and on setAttribute().
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            const envSelect = element("envApiHost");
+            Object.defineProperty(envSelect, "disabled", {
+                configurable: true,
+                get: () => false,
+                set() {
+                    throw new Error("select disabled boom");
+                },
+            });
+            assert.doesNotThrow(() => context.AppUI.setSelectDisabled("envApiHost", true));
+            assert.equal(envSelect.attributes["aria-disabled"], "true", "still sets aria-disabled after disabled throw");
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to update disabled state for #envApiHost:"))
+            );
+
+            envSelect.setAttribute = () => {
+                throw new Error("aria-disabled boom");
+            };
+            assert.doesNotThrow(() => context.AppUI.setSelectDisabled("envApiHost", false));
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to update aria-disabled for #envApiHost:"))
+            );
+        }
+
+        // 1c. AppUI.setText() survives throwing console.error.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            const status = element("connectionStatus");
+            Object.defineProperty(status, "textContent", {
+                configurable: true,
+                get: () => "",
+                set() {
+                    throw new Error("textContent boom");
+                },
+            });
+            assert.doesNotThrow(() => context.AppUI.setText("connectionStatus", "Connected"));
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to update text for #connectionStatus:"))
+            );
+        }
+
+        // 1d. AppUI.setButtonWithIcon() survives throwing console.error on icon render (still appends label)
+        //     and on outer button update failure.
+        {
+            const logged = [];
+            const { context, element, document } = loadApp({ console: makeThrowingConsole(logged) });
+            const btn = element("recordVoiceBtn");
+            const appended = [];
+            btn.replaceChildren = () => {
+                appended.length = 0;
+            };
+            btn.appendChild = (node) => {
+                appended.push(node);
+                return node;
+            };
+            document.createElement = () => ({
+                className: "",
+                textContent: "",
+                setAttribute() {
+                    throw new Error("icon setAttribute boom");
+                },
+            });
+            document.createTextNode = (text) => ({ nodeType: 3, textContent: text });
+            assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordVoiceBtn", "mic", "Record"));
+            assert.equal(appended.length, 1, "still appends button label after icon render failure");
+            assert.equal(appended[0].textContent, " Record");
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Failed to render icon for #recordVoiceBtn:")));
+
+            btn.replaceChildren = () => {
+                throw new Error("replaceChildren boom");
+            };
+            assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordVoiceBtn", "mic", "Record"));
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to update button #recordVoiceBtn:"))
+            );
+        }
+
+        // 1e. initApplicationManagers() survives throwing console.error in micLevelMeter.onLevel
+        //     and throwing console.warn when reading previewVideoElement, and still wires callbacks.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingConsole(logged) });
+            const micLevelBar = element("micLevelBar");
+            Object.defineProperty(micLevelBar, "style", {
+                configurable: true,
+                get() {
+                    throw new Error("micLevelBar style boom");
+                },
+            });
+            assert.doesNotThrow(() => context.AppState.micLevelMeter.onLevel(0.5));
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to update microphone level indicator:"))
+            );
+
+            class ThrowingPreviewVideoManager extends FakeFrameSource {
+                get previewVideoElement() {
+                    throw new Error("previewVideoElement boom");
+                }
+                set previewVideoElement(_value) {}
+            }
+            const logged2 = [];
+            const app2 = loadApp({
+                LiveVideoManager: ThrowingPreviewVideoManager,
+                console: makeThrowingConsole(logged2),
+            });
+            assert.equal(
+                typeof app2.context.AppState.liveVideoManager.onNewFrame,
+                "function",
+                "still wires liveVideoManager.onNewFrame after previewVideoElement throw"
+            );
+            assert.equal(
+                typeof app2.context.AppState.liveScreenManager.onNewFrame,
+                "function",
+                "still wires liveScreenManager.onNewFrame"
+            );
+            assert.ok(
+                logged2.some(([m, s]) => m === "warn" && s.includes("Could not access preview video element:"))
+            );
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("script.js guards throwing console calls in environment/model sync and media-button state helpers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingErrorConsole = (logged) => ({
+        log() {},
+        warn() {},
+        error(...args) {
+            logged.push(String(args[0]));
+            throw new Error("console.error boom");
+        },
+    });
+
+    try {
+        // 2a. syncTransportForEnvironment() survives throwing console.error.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const transport = element("transportMode");
+            Object.defineProperty(transport, "value", {
+                configurable: true,
+                get() {
+                    throw new Error("transport value boom");
+                },
+                set() {},
+            });
+            assert.doesNotThrow(() => context.syncTransportForEnvironment("prod"));
+            assert.ok(logged.some((m) => m.includes("Failed to sync transport mode:")));
+        }
+
+        // 2b. handleEnvironmentChange() survives throwing console.error on modelSelect.value
+        //     and still runs syncTransportForEnvironment().
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            element("envApiHost").value = "prod";
+            element("transportMode").value = "webrtc";
+            const modelSelect = element("liveApiModel");
+            Object.defineProperty(modelSelect, "value", {
+                configurable: true,
+                get() {
+                    throw new Error("model value boom");
+                },
+                set() {},
+            });
+            assert.doesNotThrow(() => context.handleEnvironmentChange());
+            assert.equal(element("transportMode").value, "websocket", "still syncs transport mode for WS-only env");
+            assert.ok(logged.some((m) => m.includes("Failed to update model for environment:")));
+        }
+
+        // 2c. handleModelChange() survives throwing console.error on location.value (still updates envApiHost)
+        //     and on envApiHost.value (still updates location and syncs transport).
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            element("liveApiModel").value = "gemini-3.5-live-early-exp";
+            element("envApiHost").value = "prod-us-rep";
+            const locationEl = element("location");
+            Object.defineProperty(locationEl, "value", {
+                configurable: true,
+                get() {
+                    throw new Error("location value boom");
+                },
+                set() {},
+            });
+            assert.doesNotThrow(() => context.handleModelChange());
+            assert.equal(element("envApiHost").value, "prod", "still updates envApiHost after location throw");
+            assert.ok(logged.some((m) => m.includes("Failed to update location for model:")));
+        }
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            element("liveApiModel").value = "gemini-3.5-live-early-exp";
+            element("location").value = "europe-west4";
+            const envEl = element("envApiHost");
+            Object.defineProperty(envEl, "value", {
+                configurable: true,
+                get() {
+                    throw new Error("env value boom");
+                },
+                set() {},
+            });
+            assert.doesNotThrow(() => context.handleModelChange());
+            assert.equal(element("location").value, "us-central1", "still updates location before env throw");
+            assert.ok(logged.some((m) => m.includes("Failed to update environment for model:")));
+        }
+
+        // 2d. webRtcManagerIfActive() survives throwing console.error and returns null.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const hostileApi = { transportMode: "webrtc" };
+            Object.defineProperty(hostileApi, "webRtcManager", {
+                configurable: true,
+                get() {
+                    throw new Error("webRtcManager getter boom");
+                },
+            });
+            let result = "unset";
+            assert.doesNotThrow(() => {
+                result = context.webRtcManagerIfActive(hostileApi);
+            });
+            assert.equal(result, null);
+            assert.ok(logged.some((m) => m.includes("Failed to read WebRTC manager:")));
+        }
+
+        // 2e. showMicState() survives throwing console.error on #micBtn (still updates #micOffBtn) and #micOffBtn.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const micBtn = element("micBtn");
+            const micOffBtn = element("micOffBtn");
+            micOffBtn.hidden = false;
+            Object.defineProperty(micBtn, "hidden", {
+                configurable: true,
+                get: () => false,
+                set() {
+                    throw new Error("micBtn hidden boom");
+                },
+            });
+            assert.doesNotThrow(() => context.showMicState(true));
+            assert.equal(micOffBtn.hidden, true, "still updates #micOffBtn after #micBtn throw");
+            assert.ok(logged.some((m) => m.includes("Failed to update hidden state for #micBtn:")));
+
+            Object.defineProperty(micOffBtn, "hidden", {
+                configurable: true,
+                get: () => true,
+                set() {
+                    throw new Error("micOffBtn hidden boom");
+                },
+            });
+            assert.doesNotThrow(() => context.showMicState(false));
+            assert.ok(logged.some((m) => m.includes("Failed to update hidden state for #micOffBtn:")));
+        }
+
+        // 2f. showCameraState() survives throwing console.error on #cameraBtn (still updates #cameraOffBtn) and #cameraOffBtn.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const cameraBtn = element("cameraBtn");
+            const cameraOffBtn = element("cameraOffBtn");
+            cameraOffBtn.hidden = false;
+            Object.defineProperty(cameraBtn, "hidden", {
+                configurable: true,
+                get: () => false,
+                set() {
+                    throw new Error("cameraBtn hidden boom");
+                },
+            });
+            assert.doesNotThrow(() => context.showCameraState(true));
+            assert.equal(cameraOffBtn.hidden, true, "still updates #cameraOffBtn after #cameraBtn throw");
+            assert.ok(logged.some((m) => m.includes("Failed to update hidden state for #cameraBtn:")));
+
+            Object.defineProperty(cameraOffBtn, "hidden", {
+                configurable: true,
+                get: () => true,
+                set() {
+                    throw new Error("cameraOffBtn hidden boom");
+                },
+            });
+            assert.doesNotThrow(() => context.showCameraState(false));
+            assert.ok(logged.some((m) => m.includes("Failed to update hidden state for #cameraOffBtn:")));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("script.js guards throwing console calls in chat, transcript, and user-message helpers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingErrorConsole = (logged) => ({
+        log() {},
+        warn() {},
+        error(...args) {
+            logged.push([String(args[0]), args[1] ? String(args[1].message || args[1]) : ""]);
+            throw new Error("console.error boom");
+        },
+    });
+
+    try {
+        // 3a. isScrolledToBottom() and scrollToBottom() survive throwing console.error.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const badScrollRead = {};
+            Object.defineProperty(badScrollRead, "scrollHeight", {
+                configurable: true,
+                get() {
+                    throw new Error("scrollHeight boom");
+                },
+            });
+            let atBottom = true;
+            assert.doesNotThrow(() => {
+                atBottom = context.isScrolledToBottom(badScrollRead);
+            });
+            assert.equal(atBottom, false);
+            assert.ok(logged.some(([m]) => m.includes("Failed to read chat scroll position:")));
+
+            const badScrollWrite = { scrollHeight: 200 };
+            Object.defineProperty(badScrollWrite, "scrollTop", {
+                configurable: true,
+                get: () => 0,
+                set() {
+                    throw new Error("scrollTop boom");
+                },
+            });
+            assert.doesNotThrow(() => context.scrollToBottom(badScrollWrite));
+            assert.ok(logged.some(([m]) => m.includes("Failed to scroll chat to bottom:")));
+        }
+
+        // 3b. addMessageToChat() survives throwing console.error in both DOM lookup and element creation/append catches.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const chat = element("text-chat");
+            Object.defineProperty(chat, "appendChild", {
+                configurable: true,
+                get() {
+                    throw new Error("appendChild getter boom");
+                },
+            });
+            let line = "unset";
+            assert.doesNotThrow(() => {
+                line = context.addMessageToChat("hello", "system");
+            });
+            assert.equal(line, null);
+            assert.ok(
+                logged.some(([m, e]) => m.includes("Failed to append chat message:") && e.includes("appendChild getter boom"))
+            );
+        }
+        {
+            const logged = [];
+            const { context, document } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            document.createElement = () => {
+                throw new Error("createElement call boom");
+            };
+            let line = "unset";
+            assert.doesNotThrow(() => {
+                line = context.addMessageToChat("hello", "system");
+            });
+            assert.equal(line, null);
+            assert.ok(
+                logged.some(([m, e]) => m.includes("Failed to append chat message:") && e.includes("createElement call boom"))
+            );
+        }
+
+        // 3c. newSystemMessage() survives throwing console.error on collapse check (still appends fresh line)
+        //     and on recording dataset.message metadata (still returns appended line).
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const chat = element("text-chat");
+            Object.defineProperty(chat, "lastElementChild", {
+                configurable: true,
+                get() {
+                    throw new Error("lastElementChild boom");
+                },
+            });
+            let line = null;
+            assert.doesNotThrow(() => {
+                line = context.newSystemMessage("Session started");
+            });
+            assert.ok(line, "still appends a system message line after collapse error");
+            assert.equal(line.textContent, "Session started");
+            assert.ok(logged.some(([m]) => m.includes("Failed to collapse repeated system message:")));
+        }
+        {
+            const logged = [];
+            const { context, document } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            document.createElement = () => {
+                const p = { className: "", textContent: "", isConnected: true };
+                Object.defineProperty(p, "dataset", {
+                    configurable: true,
+                    get() {
+                        throw new Error("dataset getter boom");
+                    },
+                });
+                return p;
+            };
+            let line = null;
+            assert.doesNotThrow(() => {
+                line = context.newSystemMessage("Metadata fail");
+            });
+            assert.ok(line, "still returns appended system message line after metadata error");
+            assert.equal(line.textContent, "Metadata fail");
+            assert.ok(logged.some(([m]) => m.includes("Failed to record system message metadata:")));
+        }
+
+        // 3d. setTranscriptLine() and appendTranscript() survive throwing console.error across all 4 catches.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const frozenLines = Object.freeze({ input: null, output: null });
+            Object.defineProperty(context.ChatState, "transcriptLines", {
+                configurable: true,
+                get: () => frozenLines,
+                set() {
+                    throw new Error("ChatState.transcriptLines setter boom");
+                },
+            });
+            const fakeLine = { textContent: "You: " };
+            assert.doesNotThrow(() => context.setTranscriptLine(frozenLines, "input", fakeLine));
+            assert.equal(context.transcriptLinesFallback.input.active, true, "falls back to private slot on setter failure");
+            assert.equal(context.transcriptLinesFallback.input.value, fakeLine);
+            assert.ok(logged.some(([m]) => m.includes("Failed to update transcript line state:")));
+        }
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const badOpts = {};
+            Object.defineProperty(badOpts, "fixSpacing", {
+                configurable: true,
+                get() {
+                    throw new Error("fixSpacing boom");
+                },
+            });
+            assert.doesNotThrow(() => context.appendTranscript("output", "Hello", badOpts));
+            assert.equal(context.ChatState.transcriptLines.output.textContent, "Gemini: Hello");
+            assert.ok(logged.some(([m]) => m.includes("Failed to read transcript options:")));
+
+            const badConnectedLine = {};
+            Object.defineProperty(badConnectedLine, "isConnected", {
+                configurable: true,
+                get() {
+                    throw new Error("isConnected boom");
+                },
+            });
+            context.ChatState.transcriptLines.input = badConnectedLine;
+            assert.doesNotThrow(() => context.appendTranscript("input", "Hi"));
+            assert.equal(context.ChatState.transcriptLines.input.textContent, "You: Hi");
+            assert.ok(logged.some(([m]) => m.includes("Failed to check transcript line connection:")));
+
+            const badTextLine = { isConnected: true };
+            Object.defineProperty(badTextLine, "textContent", {
+                configurable: true,
+                get: () => "Gemini: ",
+                set() {
+                    throw new Error("line textContent boom");
+                },
+            });
+            context.ChatState.transcriptLines.output = badTextLine;
+            assert.doesNotThrow(() => context.appendTranscript("output", "World"));
+            assert.ok(logged.some(([m]) => m.includes("Failed to update transcript line:")));
+        }
+
+        // 3e. newUserMessage() survives throwing console.error on input read, sendTextMessage() throw (still shows modal),
+        //     and input clear after a successful send.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const input = element("text-message");
+            Object.defineProperty(input, "value", {
+                configurable: true,
+                get() {
+                    throw new Error("input value getter boom");
+                },
+                set() {},
+            });
+            assert.doesNotThrow(() => context.newUserMessage());
+            assert.ok(logged.some(([m]) => m.includes("Failed to read message input:")));
+        }
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const dialogs = recordDialogs(context);
+            element("text-message").value = "hello";
+            context.AppState.geminiLiveApi.sendTextMessage = () => {
+                throw new Error("send boom");
+            };
+            assert.doesNotThrow(() => context.newUserMessage());
+            assert.equal(dialogs.length, 1, "still shows error modal when console.error throws");
+            assert.match(dialogs[0], /Could not send message: send boom/);
+            assert.equal(element("text-message").value, "hello", "keeps unsent message in input");
+            assert.ok(logged.some(([m]) => m.includes("Failed to send text message:")));
+        }
+        {
+            const logged = [];
+            const { context, element } = loadApp({ console: makeThrowingErrorConsole(logged) });
+            const chatLines = [];
+            element("text-chat").appendChild = (node) => {
+                chatLines.push(node);
+                return node;
+            };
+            const input = element("text-message");
+            Object.defineProperty(input, "value", {
+                configurable: true,
+                get: () => "hi there",
+                set() {
+                    throw new Error("input clear boom");
+                },
+            });
+            context.AppState.geminiLiveApi.sendTextMessage = () => true;
+            assert.doesNotThrow(() => context.newUserMessage());
+            assert.ok(
+                chatLines.some((c) => c.textContent === "You: hi there"),
+                "still appends user message before input clear throw"
+            );
+            assert.ok(logged.some(([m]) => m.includes("Failed to clear message input:")));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
