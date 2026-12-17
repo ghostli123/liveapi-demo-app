@@ -3340,11 +3340,15 @@ function errorScriptQuietly(...args) {
  * when `.then` is missing, throwing, or superseded. Resolves to `{ value }`
  * so plain objects and revoked Proxies are never passed back through
  * `Promise.resolve()` (which would re-read `.then` a second time).
+ * When `options.fallbackNativePromise` is true and a native Promise's own
+ * `.then` is not callable, awaits its real settlement via
+ * `Promise.prototype.then` instead of resolving to `{ value: undefined }`.
  * @param {unknown} value
  * @param {() => boolean} isOwned
+ * @param {{fallbackNativePromise?: boolean}} [options]
  * @returns {Promise<{value: unknown}>}
  */
-function awaitOwnedValue(value, isOwned) {
+function awaitOwnedValue(value, isOwned, options) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
         return Promise.resolve({ value });
     }
@@ -3377,6 +3381,31 @@ function awaitOwnedValue(value, isOwned) {
         return Promise.resolve({ value: undefined });
     }
     if (typeof then !== "function") {
+        if (options && options.fallbackNativePromise) {
+            /** @type {((res: {value: unknown}) => void) | undefined} */
+            let resolveNative;
+            /** @type {((err: unknown) => void) | undefined} */
+            let rejectNative;
+            const nativePromise = new Promise((resolve, reject) => {
+                resolveNative = resolve;
+                rejectNative = reject;
+            });
+            let isNative = false;
+            try {
+                const chained = Promise.prototype.then.call(
+                    value,
+                    (resolved) => resolveNative && resolveNative({ value: resolved }),
+                    (err) => rejectNative && rejectNative(err)
+                );
+                suppressScriptNativePromiseRejection(chained);
+                isNative = true;
+            } catch {
+                // Non-Promise object or hostile constructor: fall through.
+            }
+            if (isNative) {
+                return nativePromise;
+            }
+        }
         const isNativePromise = suppressScriptNativePromiseRejection(value);
         return Promise.resolve({ value: isNativePromise ? undefined : value });
     }
@@ -4599,6 +4628,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     /** @type {number | null} */
     let timer = null;
     let signal;
+    let postPromise;
     const readCancelState = (activeSignal) => {
         const reason = readProp(activeSignal, "reason");
         const cancelled = Boolean(
@@ -4665,7 +4695,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         if (checkAbortedOrCancelled(signal)) {
             return null;
         }
-        const result = await sendPostRequest.call(
+        postPromise = sendPostRequest.call(
             api,
             frUrl,
             {
@@ -4676,11 +4706,17 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             },
             { signal }
         );
+        const result = (
+            await awaitOwnedValue(postPromise, () => !checkAbortedOrCancelled(signal), {
+                fallbackNativePromise: true,
+            })
+        ).value;
         if (readCancelState(signal).cancelled) {
             return null;
         }
         return { result };
     } catch (error) {
+        suppressScriptNativePromiseRejection(postPromise);
         const activeSignal = signal ?? readProp(controller, "signal");
         const { cancelled, reason } = readCancelState(activeSignal);
         if (cancelled) {
@@ -6804,6 +6840,9 @@ async function startCameraCapture() {
             : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount) ||
         endSessionCount !== sessionAtStart;
     const isOwned = () => !isSuperseded();
+    const isNotStale = () => !isStale();
+    let startPromise;
+    let attachPromise;
     try {
         ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
@@ -6855,7 +6894,10 @@ async function startCameraCapture() {
         // WebRTC sends the camera track itself; WebSocket sends JPEG frames.
         const sendFrames = !webRtcManagerIfActive();
         if (isStale()) return;
-        const started = await startWebcam.call(camera, { sendFrames });
+        startPromise = startWebcam.call(camera, { sendFrames });
+        const started = (
+            await awaitOwnedValue(startPromise, isNotStale, { fallbackNativePromise: true })
+        ).value;
         if (isStale()) return;
         if (started === false) {
             writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
@@ -6889,7 +6931,8 @@ async function startCameraCapture() {
             if (typeof attachVideoStream !== "function") {
                 throw new Error("WebRTC video attachment is not available");
             }
-            await attachVideoStream.call(webRtcManager, stream);
+            attachPromise = attachVideoStream.call(webRtcManager, stream);
+            await awaitOwnedValue(attachPromise, isNotStale, { fallbackNativePromise: true });
             if (isStale()) return;
             sendFramesIfWebSocket(camera);
         } else {
@@ -6898,6 +6941,8 @@ async function startCameraCapture() {
         if (isStale()) return;
         refreshDeviceListsSafely();
     } catch (err) {
+        suppressScriptNativePromiseRejection(startPromise);
+        suppressScriptNativePromiseRejection(attachPromise);
         if (isSuperseded()) return;
         const modalOpenBeforeCatch = modalOpenAttemptCount;
         const dialogGenBeforeCatch = showModalGeneration;
@@ -6975,8 +7020,10 @@ async function startScreenCapture() {
         screenCaptureAttempt !== screenAttempt ||
         AppStateAttemptCounts.videoAttempt !== videoAttemptCountAtStart ||
         (videoAttemptAtStart !== undefined && isAttemptDataValueSuperseded("videoAttempt", videoAttemptAtStart));
+    const isPrePickerOwned = () => !isPrePickerStale();
     /** @type {LiveScreenManager | null | undefined} */
     let screen = null;
+    let startPromise;
     try {
         screen = AppState.liveScreenManager;
         if (isPrePickerStale()) return;
@@ -6993,24 +7040,63 @@ async function startScreenCapture() {
         if (isPrePickerStale()) return;
         // False: the session ended or the camera started while the picker
         // was open, and the pick was dropped.
-        if (!(await startCapture.call(screen, { sendFrames }))) return;
+        const stopStaleScreenCapture = () => {
+            if (screenAttempt !== screenCaptureAttempt) return;
+            runCleanupStep(
+                "screen.stopCapture",
+                () => {
+                    const stopCapture = screen?.stopCapture;
+                    if (screenAttempt !== screenCaptureAttempt) return;
+                    if (screen && typeof stopCapture === "function") {
+                        stopCapture.call(screen);
+                    }
+                },
+                () => screenAttempt === screenCaptureAttempt
+            );
+        };
+        startPromise = startCapture.call(screen, { sendFrames });
         if (isPrePickerStale()) {
-            if (screenAttempt === screenCaptureAttempt) {
-                runCleanupStep(
-                    "screen.stopCapture",
-                    () => {
-                        const stopCapture = screen?.stopCapture;
-                        if (screenAttempt !== screenCaptureAttempt) return;
-                        if (screen && typeof stopCapture === "function") {
-                            stopCapture.call(screen);
+            if (startPromise && (typeof startPromise === "object" || typeof startPromise === "function")) {
+                let isNative = false;
+                /** @type {(() => void) | undefined} */
+                let done;
+                const settled = new Promise((resolve) => {
+                    done = () => resolve(undefined);
+                });
+                try {
+                    const chained = Promise.prototype.then.call(
+                        startPromise,
+                        (lateStarted) => {
+                            if (lateStarted) stopStaleScreenCapture();
+                            if (done) done();
+                        },
+                        () => {
+                            if (done) done();
                         }
-                    },
-                    () => screenAttempt === screenCaptureAttempt
-                );
+                    );
+                    suppressScriptNativePromiseRejection(chained);
+                    isNative = true;
+                } catch {
+                    // Non-Promise thenable or hostile constructor: skip stale invocation.
+                }
+                if (isNative) {
+                    await settled;
+                }
+            } else if (startPromise) {
+                stopStaleScreenCapture();
             }
             return;
         }
+        const started = (
+            await awaitOwnedValue(startPromise, isPrePickerOwned, { fallbackNativePromise: true })
+        ).value;
+        if (!started) return;
+        if (isPrePickerStale()) {
+            stopStaleScreenCapture();
+            return;
+        }
     } catch (err) {
+        suppressScriptNativePromiseRejection(startPromise);
         if (isPrePickerStale()) return;
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
@@ -7051,6 +7137,8 @@ async function startScreenCapture() {
             : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount) ||
         endSessionCount !== sessionAtStart;
     const isOwned = () => !isSuperseded();
+    const isNotStale = () => !isStale();
+    let attachPromise;
     try {
         // Claim video ownership only after the user picks a screen, so cancelling
         // the picker doesn't invalidate a camera start already in flight.
@@ -7088,13 +7176,15 @@ async function startScreenCapture() {
             if (typeof attachVideoStream !== "function") {
                 throw new Error("WebRTC video attachment is not available");
             }
-            await attachVideoStream.call(webRtcManager, stream);
+            attachPromise = attachVideoStream.call(webRtcManager, stream);
+            await awaitOwnedValue(attachPromise, isNotStale, { fallbackNativePromise: true });
             if (isStale()) return;
             sendFramesIfWebSocket(screen);
         } else {
             sendFramesIfWebSocket(screen, null);
         }
     } catch (err) {
+        suppressScriptNativePromiseRejection(attachPromise);
         if (isSuperseded()) return;
         const modalOpenBeforeCatch = modalOpenAttemptCount;
         const dialogGenBeforeCatch = showModalGeneration;

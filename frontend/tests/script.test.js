@@ -59930,3 +59930,412 @@ test('script.js guards throwing console calls in announceConnectionStatus, setAp
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("startCameraCapture(), startScreenCapture(), and simulateFunctionResponse() guard hostile and superseded Promises via awaitOwnedValue()", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    const makeHostilePromise = (PromiseCtor, mode, msg, name) => {
+        const err = new Error(msg);
+        if (name) err.name = name;
+        const p = PromiseCtor.reject(err);
+        if (mode === "null-then") {
+            Object.defineProperty(p, "then", { configurable: true, value: null });
+        } else if (mode === "throwing-then") {
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                get() {
+                    throw new Error(`${msg} getter boom`);
+                },
+            });
+        } else if (mode === "throwing-then-call") {
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                value() {
+                    throw new Error(`${msg} call boom`);
+                },
+            });
+        } else if (mode === "chained-reject") {
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                value(_onFulfilled, onRejected) {
+                    Promise.prototype.then.call(this, undefined, onRejected);
+                    return PromiseCtor.reject(new Error(`${msg} chained boom`));
+                },
+            });
+        } else if (mode === "shadowed-then") {
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                value(_onFulfilled, onRejected) {
+                    onRejected(new Error(`${msg} shadowed`));
+                    return undefined;
+                },
+            });
+        }
+        return p;
+    };
+    const makeNullThenResolve = (PromiseCtor, val) => {
+        const p = PromiseCtor.resolve(val);
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        return p;
+    };
+    const makeCustomThenable = () => {
+        let thenReads = 0;
+        let thenCalls = 0;
+        const thenable = {};
+        Object.defineProperty(thenable, "then", {
+            configurable: true,
+            get() {
+                thenReads++;
+                return (resolve) => {
+                    thenCalls++;
+                    resolve(true);
+                };
+            },
+        });
+        return { thenable, getThenReads: () => thenReads, getThenCalls: () => thenCalls };
+    };
+    try {
+        // 1. startCameraCapture() startWebcam & attachVideoStream
+        for (const stage of ["startWebcam", "attachVideoStream"]) {
+            for (const realm of ["host", "vm"]) {
+                for (const mode of ["null-then", "throwing-then", "throwing-then-call", "chained-reject", "shadowed-then"]) {
+                    let stageCalls = 0;
+                    let stopWebcamCalls = 0;
+                    let detachCalls = 0;
+                    const { context, element } = loadSession();
+                    const dialogs = recordDialogs(context);
+                    const PromiseCtor = realm === "vm" ? context.globalThis.Promise : Promise;
+                    const hostile = () => {
+                        stageCalls++;
+                        return makeHostilePromise(PromiseCtor, mode, `cam-${stage}-${realm}-${mode}`);
+                    };
+                    if (stage === "startWebcam") {
+                        context.AppState.geminiLiveApi.transportMode = "websocket";
+                        context.AppState.liveVideoManager = {
+                            startWebcam: hostile,
+                            stopWebcam() {
+                                stopWebcamCalls++;
+                            },
+                            startSendingFrames() {},
+                        };
+                    } else {
+                        context.AppState.geminiLiveApi.transportMode = "webrtc";
+                        context.AppState.geminiLiveApi.webRtcManager = {
+                            pc: { connectionState: "connected" },
+                            attachVideoStream: hostile,
+                            detachVideoStream() {
+                                detachCalls++;
+                            },
+                        };
+                        context.AppState.liveVideoManager = {
+                            stream: { id: "cam-stream" },
+                            async startWebcam() {
+                                return true;
+                            },
+                            stopWebcam() {
+                                stopWebcamCalls++;
+                            },
+                            startSendingFrames() {},
+                        };
+                    }
+                    await context.startCameraCapture();
+                    await settle();
+                    assert.equal(stageCalls, 1, `startCameraCapture ${stage} ${realm}/${mode} ran`);
+                    assert.equal(context.AppState.videoOwner, null, `startCameraCapture ${stage} ${realm}/${mode} cleared videoOwner`);
+                    assert.ok(stopWebcamCalls >= 1, `startCameraCapture ${stage} ${realm}/${mode} stopped webcam`);
+                    if (stage === "attachVideoStream") {
+                        assert.equal(detachCalls, 1, `startCameraCapture ${stage} ${realm}/${mode} detached WebRTC`);
+                    }
+                    assert.equal(dialogs.length, 1, `startCameraCapture ${stage} ${realm}/${mode} showed modal`);
+                    assert.match(dialogs[0], /Could not start the camera:/);
+                    if (mode === "null-then") {
+                        assert.match(dialogs[0], new RegExp(`cam-${stage}-${realm}-null-then`));
+                    }
+                    assert.equal(element("cameraBtn").hidden, true);
+                }
+            }
+            // Superseded custom thenable & rejected native Promise
+            for (const kind of ["custom-thenable", "native-rejected"]) {
+                let stageCalls = 0;
+                const custom = makeCustomThenable();
+                const { context } = loadSession();
+                const dialogs = recordDialogs(context);
+                const supersede = () => {
+                    stageCalls++;
+                    context.endSession();
+                    return kind === "custom-thenable"
+                        ? custom.thenable
+                        : Promise.reject(new Error(`cam-${stage}-superseded`));
+                };
+                if (stage === "startWebcam") {
+                    context.AppState.geminiLiveApi.transportMode = "websocket";
+                    context.AppState.liveVideoManager = {
+                        startWebcam: supersede,
+                        stopWebcam() {},
+                    };
+                } else {
+                    context.AppState.geminiLiveApi.transportMode = "webrtc";
+                    context.AppState.geminiLiveApi.webRtcManager = {
+                        pc: { connectionState: "connected" },
+                        attachVideoStream: supersede,
+                        detachVideoStream() {},
+                    };
+                    context.AppState.liveVideoManager = {
+                        stream: { id: "cam-stream" },
+                        async startWebcam() {
+                            return true;
+                        },
+                        stopWebcam() {},
+                    };
+                }
+                await context.startCameraCapture();
+                await settle();
+                assert.equal(stageCalls, 1, `startCameraCapture ${stage} ${kind} ran`);
+                assert.equal(dialogs.length, 0, `startCameraCapture ${stage} ${kind} suppressed modal`);
+                if (kind === "custom-thenable") {
+                    assert.equal(custom.getThenReads(), 0, `startCameraCapture ${stage} skipped stale .then read`);
+                    assert.equal(custom.getThenCalls(), 0, `startCameraCapture ${stage} skipped stale .then call`);
+                }
+            }
+        }
+        // Fulfilled null-.then native Promise resolving false in startCameraCapture()
+        {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.AppState.geminiLiveApi.transportMode = "websocket";
+            context.AppState.liveVideoManager = {
+                startWebcam() {
+                    return makeNullThenResolve(Promise, false);
+                },
+                stopWebcam() {},
+            };
+            await context.startCameraCapture();
+            await settle();
+            assert.equal(context.AppState.videoOwner, null, "null-.then false startWebcam clears videoOwner");
+            assert.equal(dialogs.length, 0, "null-.then false startWebcam shows no error modal");
+        }
+
+        // 2. startScreenCapture() startCapture & attachVideoStream
+        for (const stage of ["startCapture", "attachVideoStream"]) {
+            for (const realm of ["host", "vm"]) {
+                for (const mode of ["null-then", "throwing-then", "throwing-then-call", "chained-reject", "shadowed-then"]) {
+                    let stageCalls = 0;
+                    let stopCaptureCalls = 0;
+                    let detachCalls = 0;
+                    const { context } = loadSession();
+                    const dialogs = recordDialogs(context);
+                    const PromiseCtor = realm === "vm" ? context.globalThis.Promise : Promise;
+                    const hostile = () => {
+                        stageCalls++;
+                        return makeHostilePromise(PromiseCtor, mode, `scr-${stage}-${realm}-${mode}`);
+                    };
+                    if (stage === "startCapture") {
+                        context.AppState.geminiLiveApi.transportMode = "websocket";
+                        context.AppState.liveScreenManager = {
+                            startCapture: hostile,
+                            stopCapture() {
+                                stopCaptureCalls++;
+                            },
+                            startSendingFrames() {},
+                        };
+                    } else {
+                        context.AppState.geminiLiveApi.transportMode = "webrtc";
+                        context.AppState.geminiLiveApi.webRtcManager = {
+                            pc: { connectionState: "connected" },
+                            attachVideoStream: hostile,
+                            detachVideoStream() {
+                                detachCalls++;
+                            },
+                        };
+                        context.AppState.liveScreenManager = {
+                            stream: { id: "scr-stream" },
+                            async startCapture() {
+                                return true;
+                            },
+                            stopCapture() {
+                                stopCaptureCalls++;
+                            },
+                            startSendingFrames() {},
+                        };
+                    }
+                    await context.startScreenCapture();
+                    await settle();
+                    assert.equal(stageCalls, 1, `startScreenCapture ${stage} ${realm}/${mode} ran`);
+                    assert.equal(context.AppState.videoOwner, null, `startScreenCapture ${stage} ${realm}/${mode} videoOwner null`);
+                    if (stage === "attachVideoStream") {
+                        assert.equal(stopCaptureCalls, 1, `startScreenCapture ${stage} ${realm}/${mode} stopped capture`);
+                        assert.equal(detachCalls, 1, `startScreenCapture ${stage} ${realm}/${mode} detached WebRTC`);
+                    }
+                    assert.equal(dialogs.length, 1, `startScreenCapture ${stage} ${realm}/${mode} showed modal`);
+                    assert.match(dialogs[0], /Could not share the screen:/);
+                    if (mode === "null-then") {
+                        assert.match(dialogs[0], new RegExp(`scr-${stage}-${realm}-null-then`));
+                    }
+                }
+            }
+            // Superseded custom thenable & rejected native Promise
+            for (const kind of ["custom-thenable", "native-rejected"]) {
+                let stageCalls = 0;
+                const custom = makeCustomThenable();
+                const { context } = loadSession();
+                const dialogs = recordDialogs(context);
+                const supersede = () => {
+                    stageCalls++;
+                    context.endSession();
+                    return kind === "custom-thenable"
+                        ? custom.thenable
+                        : Promise.reject(new Error(`scr-${stage}-superseded`));
+                };
+                if (stage === "startCapture") {
+                    context.AppState.geminiLiveApi.transportMode = "websocket";
+                    context.AppState.liveScreenManager = {
+                        startCapture: supersede,
+                        stopCapture() {},
+                    };
+                } else {
+                    context.AppState.geminiLiveApi.transportMode = "webrtc";
+                    context.AppState.geminiLiveApi.webRtcManager = {
+                        pc: { connectionState: "connected" },
+                        attachVideoStream: supersede,
+                        detachVideoStream() {},
+                    };
+                    context.AppState.liveScreenManager = {
+                        stream: { id: "scr-stream" },
+                        async startCapture() {
+                            return true;
+                        },
+                        stopCapture() {},
+                    };
+                }
+                await context.startScreenCapture();
+                await settle();
+                assert.equal(stageCalls, 1, `startScreenCapture ${stage} ${kind} ran`);
+                assert.equal(dialogs.length, 0, `startScreenCapture ${stage} ${kind} suppressed modal`);
+                if (kind === "custom-thenable") {
+                    assert.equal(custom.getThenReads(), 0, `startScreenCapture ${stage} skipped stale .then read`);
+                    assert.equal(custom.getThenCalls(), 0, `startScreenCapture ${stage} skipped stale .then call`);
+                }
+            }
+        }
+        // NotAllowedError null-.then rejection in startScreenCapture() stays silent, and sync true after endSession stops capture
+        {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.AppState.geminiLiveApi.transportMode = "websocket";
+            context.AppState.liveScreenManager = {
+                startCapture() {
+                    return makeHostilePromise(Promise, "null-then", "picker cancelled", "NotAllowedError");
+                },
+                stopCapture() {},
+            };
+            await context.startScreenCapture();
+            await settle();
+            assert.equal(dialogs.length, 0, "null-.then NotAllowedError shows no modal");
+            assert.equal(context.AppState.videoOwner, null);
+
+            let syncStopCallsAfterEnd = 0;
+            let ended = false;
+            context.AppState.liveScreenManager = {
+                startCapture() {
+                    context.endSession();
+                    ended = true;
+                    return true;
+                },
+                stopCapture() {
+                    if (ended) syncStopCallsAfterEnd++;
+                },
+            };
+            await context.startScreenCapture();
+            assert.equal(syncStopCallsAfterEnd, 1, "superseded sync true startCapture stops leaked capture");
+        }
+
+        // 3. simulateFunctionResponse() sendPostRequest
+        for (const realm of ["host", "vm"]) {
+            for (const mode of ["null-then", "throwing-then", "throwing-then-call", "chained-reject", "shadowed-then"]) {
+                let postCalls = 0;
+                const { context } = loadSession({ setTimeout: () => 1, clearTimeout() {} });
+                const PromiseCtor = realm === "vm" ? context.globalThis.Promise : Promise;
+                const ws = context.AppState.geminiLiveApi.webSocket;
+                context.AppState.geminiLiveApi.sendPostRequest = () => {
+                    postCalls++;
+                    return makeHostilePromise(PromiseCtor, mode, `sim-post-${realm}-${mode}`);
+                };
+                const res = await context.simulateFunctionResponse(
+                    { id: "c1", name: "lookup", args: {} },
+                    "s1",
+                    ws,
+                    { cancelled: false, controller: { signal: { aborted: false }, abort() {} } }
+                );
+                await settle();
+                assert.equal(postCalls, 1, `simulateFunctionResponse ${realm}/${mode} ran`);
+                assert.ok(res && typeof res.error === "string", `simulateFunctionResponse ${realm}/${mode} returned { error }`);
+                if (mode === "null-then") {
+                    assert.match(res.error, new RegExp(`sim-post-${realm}-null-then`));
+                }
+            }
+        }
+        // Fulfilled null-.then native Promise, plain sync object, superseded cancel, and sync timeout abort
+        {
+            const { context } = loadSession({ setTimeout: () => 1, clearTimeout() {} });
+            const ws = context.AppState.geminiLiveApi.webSocket;
+            context.AppState.geminiLiveApi.sendPostRequest = () => makeNullThenResolve(Promise, { answer: 42 });
+            const resNative = await context.simulateFunctionResponse(
+                { id: "c2", name: "lookup", args: {} },
+                "s1",
+                ws,
+                { cancelled: false, controller: { signal: { aborted: false }, abort() {} } }
+            );
+            assert.deepEqual(plainJson(resNative), { result: { answer: 42 } });
+
+            context.AppState.geminiLiveApi.sendPostRequest = () => ({ answer: 99 });
+            const resPlain = await context.simulateFunctionResponse(
+                { id: "c3", name: "lookup", args: {} },
+                "s1",
+                ws,
+                { cancelled: false, controller: { signal: { aborted: false }, abort() {} } }
+            );
+            assert.deepEqual(plainJson(resPlain), { result: { answer: 99 } });
+
+            const customCancel = makeCustomThenable();
+            context.AppState.geminiLiveApi.sendPostRequest = () => {
+                context.abortPendingFunctionCalls("ended");
+                return customCancel.thenable;
+            };
+            const resCancelled = await context.simulateFunctionResponse(
+                { id: "c4", name: "lookup", args: {} },
+                "s1",
+                ws,
+                { cancelled: false, controller: { signal: { aborted: false }, abort() {} } }
+            );
+            assert.equal(resCancelled, null, "cancelled simulateFunctionResponse returns null");
+            assert.equal(customCancel.getThenReads(), 0, "cancelled simulateFunctionResponse skips .then read");
+            assert.equal(customCancel.getThenCalls(), 0, "cancelled simulateFunctionResponse skips .then call");
+
+            const customTimeout = makeCustomThenable();
+            const timeoutSignal = { aborted: false, reason: undefined };
+            context.AppState.geminiLiveApi.sendPostRequest = () => {
+                timeoutSignal.aborted = true;
+                timeoutSignal.reason = "timeout";
+                return customTimeout.thenable;
+            };
+            const resTimedOut = await context.simulateFunctionResponse(
+                { id: "c5", name: "lookup", args: {} },
+                "s1",
+                ws,
+                { cancelled: false, controller: { signal: timeoutSignal, abort() {} } }
+            );
+            assert.ok(resTimedOut && typeof resTimedOut.error === "string");
+            assert.match(resTimedOut.error, /didn't answer within/);
+            assert.equal(customTimeout.getThenReads(), 0, "timed-out simulateFunctionResponse skips .then read");
+            assert.equal(customTimeout.getThenCalls(), 0, "timed-out simulateFunctionResponse skips .then call");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
