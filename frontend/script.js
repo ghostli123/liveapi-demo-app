@@ -2419,7 +2419,7 @@ async function toVoiceSample(audioData, options, isStillOwned) {
             return { base64: "", durationS: 0 };
         }
         decoded = /** @type {AudioBuffer} */ (
-            (await awaitOwnedValue(decodePromise, isOwned)).value
+            (await awaitOwnedValue(decodePromise, isOwned, { fallbackNativePromise: true })).value
         );
     } catch (error) {
         suppressScriptNativePromiseRejection(decodePromise);
@@ -2466,7 +2466,7 @@ async function toVoiceSample(audioData, options, isStillOwned) {
             return { base64: "", durationS: 0 };
         }
         rendered = /** @type {AudioBuffer} */ (
-            (await awaitOwnedValue(renderPromise, isOwned)).value
+            (await awaitOwnedValue(renderPromise, isOwned, { fallbackNativePromise: true })).value
         );
     } catch (error) {
         suppressScriptNativePromiseRejection(renderPromise);
@@ -2802,7 +2802,7 @@ async function useSampleAvatar() {
             return;
         }
         const response = /** @type {Response} */ (
-            (await awaitOwnedValue(fetchPromise, isAvatarOwned)).value
+            (await awaitOwnedValue(fetchPromise, isAvatarOwned, { fallbackNativePromise: true })).value
         );
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         const ok = response.ok;
@@ -2823,7 +2823,7 @@ async function useSampleAvatar() {
             return;
         }
         const blob = /** @type {Blob} */ (
-            (await awaitOwnedValue(blobPromise, isAvatarNotStale)).value
+            (await awaitOwnedValue(blobPromise, isAvatarNotStale, { fallbackNativePromise: true })).value
         );
         if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
         await setAvatarImage(blob, "sample image", attempt, attemptCount);
@@ -2895,7 +2895,7 @@ async function handleAudioFileInputChange(event) {
             return;
         }
         const buffer = /** @type {ArrayBuffer} */ (
-            (await awaitOwnedValue(bufferPromise, isVoiceNotStale)).value
+            (await awaitOwnedValue(bufferPromise, isVoiceNotStale, { fallbackNativePromise: true })).value
         );
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
         const { base64, durationS } = await toVoiceSample(buffer, undefined, isVoiceNotStale);
@@ -4466,7 +4466,7 @@ async function handleSessionResumptionReconnect() {
     }
     try {
         const resumePromise = /** @type {unknown} */ (resumeFn.call(api, resumptionHandle));
-        await awaitOwnedValue(resumePromise, isSessionUnended);
+        await awaitOwnedValue(resumePromise, isSessionUnended, { fallbackNativePromise: true });
     } catch (error) {
         // resume() normally reports the error and ends the session via
         // onErrorMessage(); if it rejected without ending the session (e.g.
@@ -5838,7 +5838,7 @@ async function startAudioInput() {
                 throw new Error("Microphone input is not available");
             }
             const startMicPromise = /** @type {unknown} */ (startMicrophone.call(webRtcManager, deviceId));
-            await awaitOwnedValue(startMicPromise, () => !isStale());
+            await awaitOwnedValue(startMicPromise, () => !isStale(), { fallbackNativePromise: true });
         } else {
             const currentAudioInput = AppState.liveAudioInputManager;
             if (isStale()) return false;
@@ -5875,7 +5875,7 @@ async function startAudioInput() {
             const updateIntervalPromise = /** @type {unknown} */ (
                 updateAudioInterval.call(currentAudioInput, audioInterval)
             );
-            await awaitOwnedValue(updateIntervalPromise, () => !isStale());
+            await awaitOwnedValue(updateIntervalPromise, () => !isStale(), { fallbackNativePromise: true });
         }
         if (isStale()) return false;
         if (!isMicOn()) {
@@ -9588,7 +9588,7 @@ async function handleRecordClick() {
                 }
                 return;
             }
-            const streamResult = await awaitOwnedValue(streamPromise, isTakeOwned);
+            const streamResult = await awaitOwnedValue(streamPromise, isTakeOwned, { fallbackNativePromise: true });
             stream = /** @type {MediaStream | null} */ (streamResult.value ?? null);
             if (isAttemptStale("recordingAttempt", attempt, attemptCount)) {
                 // The dialog was closed, or Record clicked again, meanwhile.
@@ -9812,7 +9812,8 @@ async function handleRecordClick() {
                         return;
                     }
                     const rawAudio = /** @type {ArrayBuffer} */ (
-                        (await awaitOwnedValue(rawAudioPromise, isTakeNotAbandoned)).value
+                        (await awaitOwnedValue(rawAudioPromise, isTakeNotAbandoned, { fallbackNativePromise: true }))
+                            .value
                     );
                     if (abandoned()) return;
                     // The encoder can add a few milliseconds past the limit.

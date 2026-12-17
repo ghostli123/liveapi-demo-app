@@ -56805,7 +56805,7 @@ test("handleRecordClick(), startAudioInput(), and handleSessionResumptionReconne
             assert.equal(gumCalls, 1);
             assert.equal(app.context.AppState.isRecording, false, `must not enter recording on null-.then (${realm})`);
             assert.equal(dialogs.length, 1);
-            assert.match(dialogs[0], /Could not start recording: Microphone stream is not available/);
+            assert.match(dialogs[0], new RegExp(`Could not start recording: record-gum-null-then-${realm}`));
             assert.deepEqual(unhandled, [], `record getUserMedia null-.then (${realm})`);
         }
 
@@ -56904,6 +56904,7 @@ test("handleRecordClick(), startAudioInput(), and handleSessionResumptionReconne
                 const custom = makeCustomThenable();
                 const chained = makeChainedRejectThenable(Promise, `start-audio-chained-${transport}`, undefined);
                 const app = loadApp();
+                const dialogs = recordDialogs(app.context);
                 app.element("micBtn").hidden = false;
                 app.element("micOffBtn").hidden = true;
                 const stubMethod = () => {
@@ -56936,8 +56937,14 @@ test("handleRecordClick(), startAudioInput(), and handleSessionResumptionReconne
                     assert.equal(started, false);
                     assert.equal(custom.getThenReads(), 0, `startAudioInput ${transport} skipped stale .then`);
                     assert.equal(custom.getThenCalls(), 0);
+                    assert.deepEqual(dialogs, []);
                 } else if (mode === "chained-reject") {
                     assert.equal(chained.getThenCalls(), 1);
+                } else {
+                    assert.equal(started, false, `startAudioInput ${transport}/${mode} returns false on null-.then reject`);
+                    assert.equal(app.element("micBtn").hidden, true, `startAudioInput ${transport}/${mode} turns mic off`);
+                    assert.equal(dialogs.length, 1, `startAudioInput ${transport}/${mode} shows modal`);
+                    assert.match(dialogs[0], new RegExp(`start-audio-${transport}-${mode}`));
                 }
                 assert.deepEqual(unhandled, [], `startAudioInput ${transport}/${mode} unhandled`);
             }
@@ -56950,7 +56957,12 @@ test("handleRecordClick(), startAudioInput(), and handleSessionResumptionReconne
             const custom = makeCustomThenable();
             const chained = makeChainedRejectThenable(Promise, "resume-chained", undefined);
             const app = loadApp();
+            const dialogs = recordDialogs(app.context);
             const api = app.context.AppState.geminiLiveApi;
+            let disconnectCalls = 0;
+            api.disconnect = () => {
+                disconnectCalls++;
+            };
             api.latestResumptionHandle = "h-822";
             api.resume = () => {
                 resumeCalls++;
@@ -56970,8 +56982,13 @@ test("handleRecordClick(), startAudioInput(), and handleSessionResumptionReconne
             if (mode === "superseded-custom") {
                 assert.equal(custom.getThenReads(), 0, "superseded resume skipped stale .then");
                 assert.equal(custom.getThenCalls(), 0);
+                assert.deepEqual(dialogs, []);
             } else if (mode === "chained-reject") {
                 assert.equal(chained.getThenCalls(), 1);
+            } else {
+                assert.equal(disconnectCalls, 1, `handleSessionResumptionReconnect ${mode} ended session`);
+                assert.equal(dialogs.length, 1, `handleSessionResumptionReconnect ${mode} showed modal`);
+                assert.match(dialogs[0], new RegExp(`Could not resume the session: resume-${mode}`));
             }
             assert.deepEqual(unhandled, [], `handleSessionResumptionReconnect ${mode} unhandled`);
         }
@@ -60330,6 +60347,437 @@ test("startCameraCapture(), startScreenCapture(), and simulateFunctionResponse()
             assert.match(resTimedOut.error, /didn't answer within/);
             assert.equal(customTimeout.getThenReads(), 0, "timed-out simulateFunctionResponse skips .then read");
             assert.equal(customTimeout.getThenCalls(), 0, "timed-out simulateFunctionResponse skips .then call");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("handleSessionResumptionReconnect(), startAudioInput(), toVoiceSample(), useSampleAvatar(), handleAudioFileInputChange(), and handleRecordClick() pass fallbackNativePromise to awaitOwnedValue()", async () => {
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+    };
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeNullThenReject = (PromiseCtor, msg, name) => {
+        const err = new Error(msg);
+        if (name) err.name = name;
+        const p = PromiseCtor.reject(err);
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        return p;
+    };
+    const makeNullThenResolve = (PromiseCtor, value) => {
+        const p = PromiseCtor.resolve(value);
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        return p;
+    };
+    const makeDeferredNullThen = (PromiseCtor) => {
+        let resolve;
+        let reject;
+        const p = new PromiseCtor((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        return { promise: p, resolve, reject };
+    };
+    const fakeRendered = {
+        numberOfChannels: 1,
+        length: 240,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array(240),
+    };
+    class SyncFileReader {
+        readAsDataURL() {
+            this.result = "data:image/png;base64,iVBORw0KGgo=";
+            queueMicrotask(() => this.onload && this.onload());
+        }
+    }
+    class SyncWavFileReader {
+        readAsDataURL() {
+            this.result = "data:audio/wav;base64,UklGRg==";
+            queueMicrotask(() => this.onload && this.onload());
+        }
+    }
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            // 1. handleSessionResumptionReconnect(): rejected & pending fulfilled null-.then api.resume()
+            {
+                let resumeCalls = 0;
+                let disconnectCalls = 0;
+                const app = loadSession();
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                const dialogs = recordDialogs(app.context);
+                const api = app.context.AppState.geminiLiveApi;
+                api.latestResumptionHandle = "h-resume";
+                api.disconnect = () => {
+                    disconnectCalls++;
+                };
+                api.resume = () => {
+                    resumeCalls++;
+                    return makeNullThenReject(PromiseCtor, `resume-real-err-${realm}`);
+                };
+                await app.context.handleSessionResumptionReconnect();
+                assert.equal(resumeCalls, 1);
+                assert.equal(disconnectCalls, 1, `resume reject (${realm}) ends session`);
+                assert.equal(dialogs.length, 1);
+                assert.match(dialogs[0], new RegExp(`Could not resume the session: resume-real-err-${realm}`));
+
+                // Pending fulfilled null-.then waits for settlement before resolving.
+                const app2 = loadSession();
+                const PromiseCtor2 = realm === "vm" ? app2.context.globalThis.Promise : Promise;
+                const deferred = makeDeferredNullThen(PromiseCtor2);
+                let finished = false;
+                app2.context.AppState.geminiLiveApi.latestResumptionHandle = "h-resume-ok";
+                app2.context.AppState.geminiLiveApi.resume = () => deferred.promise;
+                const pending = app2.context.handleSessionResumptionReconnect().then(() => {
+                    finished = true;
+                });
+                await settle();
+                assert.equal(finished, false, `resume pending null-.then (${realm}) must wait`);
+                deferred.resolve(undefined);
+                await pending;
+                assert.equal(finished, true, `resume pending null-.then (${realm}) settled`);
+            }
+
+            // 2. startAudioInput() WebRTC & WebSocket: rejected & pending fulfilled null-.then
+            for (const transport of ["webrtc", "websocket"]) {
+                let calls = 0;
+                const app = loadSession();
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                const dialogs = recordDialogs(app.context);
+                app.element("micBtn").hidden = false;
+                app.element("micOffBtn").hidden = true;
+                const failStub = () => {
+                    calls++;
+                    return makeNullThenReject(PromiseCtor, `mic-fail-${transport}-${realm}`);
+                };
+                if (transport === "webrtc") {
+                    app.context.AppState.geminiLiveApi.transportMode = "webrtc";
+                    app.context.AppState.geminiLiveApi.webRtcManager = {
+                        pc: { connectionState: "connected" },
+                        startMicrophone: failStub,
+                        stopMicrophone() {},
+                    };
+                } else {
+                    app.context.AppState.geminiLiveApi.transportMode = "websocket";
+                    app.context.AppState.liveAudioInputManager.updateAudioInterval = failStub;
+                }
+                const started = await app.context.startAudioInput();
+                assert.equal(calls, 1);
+                assert.equal(started, false, `startAudioInput ${transport}/${realm} returns false on rejection`);
+                assert.equal(app.element("micBtn").hidden, true, `startAudioInput ${transport}/${realm} hides micBtn`);
+                assert.equal(dialogs.length, 1);
+                assert.match(dialogs[0], new RegExp(`mic-fail-${transport}-${realm}`));
+
+                // Pending fulfilled null-.then waits before returning true.
+                const app2 = loadSession();
+                const PromiseCtor2 = realm === "vm" ? app2.context.globalThis.Promise : Promise;
+                const deferred = makeDeferredNullThen(PromiseCtor2);
+                app2.element("micBtn").hidden = false;
+                app2.element("micOffBtn").hidden = true;
+                if (transport === "webrtc") {
+                    app2.context.AppState.geminiLiveApi.transportMode = "webrtc";
+                    app2.context.AppState.geminiLiveApi.webRtcManager = {
+                        pc: { connectionState: "connected" },
+                        startMicrophone: () => deferred.promise,
+                        stopMicrophone() {},
+                    };
+                } else {
+                    app2.context.AppState.geminiLiveApi.transportMode = "websocket";
+                    app2.context.AppState.liveAudioInputManager.updateAudioInterval = () => deferred.promise;
+                }
+                let done = false;
+                const pending = app2.context.startAudioInput().then((res) => {
+                    done = true;
+                    return res;
+                });
+                await settle();
+                assert.equal(done, false, `startAudioInput ${transport}/${realm} waits for pending null-.then`);
+                deferred.resolve(undefined);
+                assert.equal(await pending, true, `startAudioInput ${transport}/${realm} returns true after settle`);
+            }
+
+            // 3. toVoiceSample(): rejected & fulfilled null-.then for decodeAudioData() and startRendering()
+            {
+                let mode = "decode-reject";
+                let app;
+                class NullThenOfflineAudioContext {
+                    constructor() {
+                        this.destination = {};
+                    }
+                    decodeAudioData() {
+                        const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                        if (mode === "decode-reject") {
+                            return makeNullThenReject(PromiseCtor, `decode-real-${realm}`);
+                        }
+                        return makeNullThenResolve(PromiseCtor, { duration: 12 });
+                    }
+                    createBufferSource() {
+                        return { buffer: null, connect() {}, start() {} };
+                    }
+                    startRendering() {
+                        const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                        if (mode === "render-reject") {
+                            return makeNullThenReject(PromiseCtor, `render-real-${realm}`);
+                        }
+                        return makeNullThenResolve(PromiseCtor, fakeRendered);
+                    }
+                }
+                app = loadApp({
+                    OfflineAudioContext: NullThenOfflineAudioContext,
+                    FileReader: SyncWavFileReader,
+                });
+                await assert.rejects(
+                    () => app.context.toVoiceSample(new ArrayBuffer(8)),
+                    new RegExp(`decode-real-${realm}`)
+                );
+                mode = "render-reject";
+                await assert.rejects(
+                    () => app.context.toVoiceSample(new ArrayBuffer(8)),
+                    new RegExp(`render-real-${realm}`)
+                );
+                mode = "resolve";
+                const sample = await app.context.toVoiceSample(new ArrayBuffer(8));
+                assert.equal(sample.base64, "UklGRg==");
+                assert.equal(sample.durationS, 12);
+            }
+
+            // 4. useSampleAvatar(): rejected & fulfilled null-.then for fetch() and response.blob()
+            {
+                let mode = "fetch-reject";
+                let app;
+                app = loadApp({
+                    FileReader: SyncFileReader,
+                    fetch: () => {
+                        const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                        if (mode === "fetch-reject") {
+                            return makeNullThenReject(PromiseCtor, `avatar-fetch-real-${realm}`);
+                        }
+                        return makeNullThenResolve(PromiseCtor, {
+                            ok: true,
+                            blob: () =>
+                                mode === "blob-reject"
+                                    ? makeNullThenReject(PromiseCtor, `avatar-blob-real-${realm}`)
+                                    : makeNullThenResolve(PromiseCtor, { type: "image/png", size: 8 }),
+                        });
+                    },
+                });
+                const dialogs = recordDialogs(app.context);
+                await app.context.useSampleAvatar();
+                assert.equal(dialogs.length, 1);
+                assert.match(dialogs[0], new RegExp(`Could not load the sample avatar image: avatar-fetch-real-${realm}`));
+
+                dialogs.length = 0;
+                mode = "blob-reject";
+                await app.context.useSampleAvatar();
+                assert.equal(dialogs.length, 1);
+                assert.match(dialogs[0], new RegExp(`Could not load the sample avatar image: avatar-blob-real-${realm}`));
+
+                dialogs.length = 0;
+                mode = "resolve";
+                await app.context.useSampleAvatar();
+                assert.deepEqual(dialogs, []);
+                assert.equal(app.context.AppState.customAvatar.image, "iVBORw0KGgo=");
+                assert.equal(app.element("avatarName").textContent, "Avatar: sample image");
+            }
+
+            // 5. handleAudioFileInputChange(): rejected & fulfilled null-.then for file.arrayBuffer()
+            {
+                class OkOfflineAudioContext {
+                    constructor() {
+                        this.destination = {};
+                    }
+                    decodeAudioData(buf) {
+                        assert.ok(buf instanceof ArrayBuffer, `handleAudioFileInputChange (${realm}) got ArrayBuffer`);
+                        return Promise.resolve({ duration: 12 });
+                    }
+                    createBufferSource() {
+                        return { buffer: null, connect() {}, start() {} };
+                    }
+                    startRendering() {
+                        return Promise.resolve(fakeRendered);
+                    }
+                }
+                const app = loadApp({
+                    OfflineAudioContext: OkOfflineAudioContext,
+                    FileReader: SyncWavFileReader,
+                });
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                const dialogs = recordDialogs(app.context);
+                await app.context.handleAudioFileInputChange({
+                    target: {
+                        value: "bad.wav",
+                        files: [
+                            {
+                                name: "bad.wav",
+                                size: 16,
+                                arrayBuffer: () => makeNullThenReject(PromiseCtor, `voice-buf-real-${realm}`),
+                            },
+                        ],
+                    },
+                });
+                assert.equal(dialogs.length, 1);
+                assert.match(
+                    dialogs[0],
+                    new RegExp(`Could not use "bad\\.wav" as a voice sample: voice-buf-real-${realm}`)
+                );
+
+                dialogs.length = 0;
+                await app.context.handleAudioFileInputChange({
+                    target: {
+                        value: "good.wav",
+                        files: [
+                            {
+                                name: "good.wav",
+                                size: 16,
+                                arrayBuffer: () => makeNullThenResolve(PromiseCtor, new ArrayBuffer(16)),
+                            },
+                        ],
+                    },
+                });
+                assert.equal(dialogs.length, 1);
+                assert.match(dialogs[0], /Branded voice "good\.wav" is selected/);
+                assert.equal(app.context.AppState.customVoiceBase64, "UklGRg==");
+            }
+
+            // 6. handleRecordClick(): rejected & fulfilled null-.then for getUserMedia() and audioBlob.arrayBuffer(),
+            //    plus stopping late tracks when a pending null-.then getUserMedia() is superseded.
+            {
+                let activeRec = null;
+                let blobMode = "reject";
+                let gumMode = "reject";
+                let deferredGum = null;
+                let app;
+                class NullThenBlob {
+                    arrayBuffer() {
+                        const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                        return blobMode === "reject"
+                            ? makeNullThenReject(PromiseCtor, `rec-blob-real-${realm}`)
+                            : makeNullThenResolve(PromiseCtor, new ArrayBuffer(16));
+                    }
+                }
+                class FakeRecorder {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.mimeType = "audio/webm";
+                        this.state = "inactive";
+                        activeRec = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                        this.onstop?.();
+                    }
+                }
+                class OkOfflineAudioContext {
+                    constructor() {
+                        this.destination = {};
+                    }
+                    decodeAudioData(buf) {
+                        assert.ok(buf instanceof ArrayBuffer, `record onstop (${realm}) got ArrayBuffer`);
+                        return Promise.resolve({ duration: 12 });
+                    }
+                    createBufferSource() {
+                        return { buffer: null, connect() {}, start() {} };
+                    }
+                    startRendering() {
+                        return Promise.resolve(fakeRendered);
+                    }
+                }
+                const makeTrack = () => ({
+                    stopped: false,
+                    readyState: "live",
+                    stop() {
+                        this.stopped = true;
+                        this.readyState = "ended";
+                    },
+                    addEventListener() {},
+                    removeEventListener() {},
+                });
+                app = loadApp({
+                    Blob: NullThenBlob,
+                    MediaRecorder: FakeRecorder,
+                    OfflineAudioContext: OkOfflineAudioContext,
+                    FileReader: SyncWavFileReader,
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                                if (gumMode === "reject") {
+                                    return makeNullThenReject(PromiseCtor, `rec-gum-real-${realm}`, "NotAllowedError");
+                                }
+                                if (gumMode === "deferred") {
+                                    deferredGum = makeDeferredNullThen(PromiseCtor);
+                                    return deferredGum.promise;
+                                }
+                                return makeNullThenResolve(PromiseCtor, { getTracks: () => [makeTrack()] });
+                            },
+                        },
+                    },
+                });
+                const dialogs = recordDialogs(app.context);
+                app.context.openModal();
+                app.element("newVoiceName").value = "RecNullThen";
+
+                // 6a. Rejected null-.then getUserMedia surfaces permission error instead of missing-stream fallback.
+                await app.context.handleRecordClick();
+                assert.equal(app.context.AppState.isRecording, false);
+                assert.equal(dialogs.length, 1);
+                assert.match(dialogs[0], /Could not access the microphone\. Please check your browser permissions\./);
+
+                // 6b. Fulfilled null-.then getUserMedia starts recording; rejected null-.then audioBlob.arrayBuffer
+                //     surfaces the real error in onstop.
+                dialogs.length = 0;
+                gumMode = "resolve";
+                blobMode = "reject";
+                await app.context.handleRecordClick();
+                assert.equal(app.context.AppState.isRecording, true, `record start (${realm}) used null-.then stream`);
+                activeRec.stop();
+                await settle();
+                assert.equal(dialogs.length, 1);
+                assert.match(dialogs[0], new RegExp(`Could not process the recording: rec-blob-real-${realm}`));
+
+                // 6c. Fulfilled null-.then getUserMedia + fulfilled null-.then audioBlob.arrayBuffer saves voice.
+                dialogs.length = 0;
+                blobMode = "resolve";
+                app.element("newVoiceName").value = `SavedVoice-${realm}`;
+                await app.context.handleRecordClick();
+                assert.equal(app.context.AppState.isRecording, true);
+                activeRec.stop();
+                await settle();
+                assert.equal(dialogs.length, 1);
+                assert.match(dialogs[0], new RegExp(`New branded voice "SavedVoice-${realm}" has been created and selected`));
+                assert.equal(app.context.AppState.customVoiceBase64, "UklGRg==");
+
+                // 6d. Pending null-.then getUserMedia superseded while awaiting stops late stream tracks.
+                dialogs.length = 0;
+                gumMode = "deferred";
+                app.context.openModal();
+                app.element("newVoiceName").value = `SupersededVoice-${realm}`;
+                const lateTrack = makeTrack();
+                const pendingTake = app.context.handleRecordClick();
+                app.context.closeModal();
+                deferredGum.resolve({ getTracks: () => [lateTrack] });
+                await pendingTake;
+                await settle();
+                assert.equal(lateTrack.stopped, true, `superseded null-.then getUserMedia (${realm}) stopped late track`);
+                assert.equal(app.context.AppState.isRecording, false);
+                assert.deepEqual(dialogs, []);
+            }
         }
 
         await settle();
