@@ -38193,3 +38193,211 @@ test("sendPostRequest() and postWithRetry() re-check abort, timeout, and isCurre
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedApiValue() unwraps shadowed-.then native Promises without breaking cross-realm native Promise optimization", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+    try {
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript("gemini-live-api.js", ["awaitOwnedApiValue", "GeminiLiveAPI", "globalThis"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+            const ErrorCtor = realm === "vm" ? ctx.globalThis.Error : Error;
+
+            // 1. Shadowed custom .then resolving asynchronously (and synchronously) to a rejected inner Promise
+            //    rejects with the inner error and leaks 0 unhandledRejections.
+            for (const mode of ["async", "sync"]) {
+                const outer = PromiseCtor.resolve("ignored");
+                const inner = PromiseCtor.reject(new ErrorCtor(`api-shadowed-inner-reject-${realm}-${mode}`));
+                let customThenCalls = 0;
+                Object.defineProperty(outer, "then", {
+                    configurable: true,
+                    value(onF) {
+                        customThenCalls++;
+                        if (mode === "async") {
+                            queueMicrotask(() => onF(inner));
+                        } else {
+                            onF(inner);
+                        }
+                    },
+                });
+                await assert.rejects(
+                    () => ctx.awaitOwnedApiValue(outer, () => true, { fallbackNativePromise: true }),
+                    new RegExp(`api-shadowed-inner-reject-${realm}-${mode}`),
+                    `${realm}/${mode}: shadowed .then unwraps rejected inner Promise`
+                );
+                assert.equal(customThenCalls, 1, `${realm}/${mode}: custom .then invoked once`);
+            }
+
+            // 2. Shadowed custom .then resolving asynchronously to a fulfilled inner Promise, superseded nested thenable,
+            //    and chaining cycle.
+            {
+                const finalVal = { ok: `api-final-${realm}` };
+                const outer = PromiseCtor.resolve("ignored");
+                Object.defineProperty(outer, "then", {
+                    configurable: true,
+                    value(onF) {
+                        queueMicrotask(() => onF(PromiseCtor.resolve(finalVal)));
+                    },
+                });
+                const res = await ctx.awaitOwnedApiValue(outer, () => true, { fallbackNativePromise: true });
+                assert.equal(res.value, finalVal, `${realm}: shadowed .then unwraps fulfilled inner Promise`);
+
+                let owned = true;
+                const outerSup = PromiseCtor.resolve("ignored");
+                const innerSup = {
+                    then(onF) {
+                        owned = false;
+                        onF({ stale: true });
+                    },
+                };
+                Object.defineProperty(outerSup, "then", {
+                    configurable: true,
+                    value(onF) {
+                        queueMicrotask(() => onF(innerSup));
+                    },
+                });
+                const resSup = await ctx.awaitOwnedApiValue(outerSup, () => owned, { fallbackNativePromise: true });
+                assert.equal(resSup.value, undefined, `${realm}: superseded nested thenable resolves undefined`);
+                assert.equal(resSup.superseded, true, `${realm}: superseded nested thenable preserves superseded flag`);
+
+                const cycleOuter = PromiseCtor.resolve("ignored");
+                Object.defineProperty(cycleOuter, "then", {
+                    configurable: true,
+                    value(onF) {
+                        queueMicrotask(() => onF(cycleOuter));
+                    },
+                });
+                await assert.rejects(
+                    () => ctx.awaitOwnedApiValue(cycleOuter, () => true, { fallbackNativePromise: true }),
+                    /Chaining cycle/,
+                    `${realm}: shadowed .then cycle rejects`
+                );
+            }
+
+            // 3. Unshadowed native Promise (plain, subclass, own getter returning PromiseCtor.prototype.then)
+            //    preserves zero re-reads of .then for one-shot objects and revoked Proxies.
+            {
+                class SubPromise extends PromiseCtor {}
+                for (const kind of ["plain", "subclass", "ownGetter"]) {
+                    let thenReads = 0;
+                    const oneShot = { ok: `api-${realm}-${kind}` };
+                    Object.defineProperty(oneShot, "then", {
+                        get() {
+                            thenReads++;
+                            if (thenReads > 1) throw new Error("second-.then-read");
+                            return undefined;
+                        },
+                    });
+                    const pOneShot = kind === "subclass" ? SubPromise.resolve(oneShot) : PromiseCtor.resolve(oneShot);
+                    if (kind === "ownGetter") {
+                        Object.defineProperty(pOneShot, "then", {
+                            configurable: true,
+                            get: () => PromiseCtor.prototype.then,
+                        });
+                    }
+                    const resOneShot = await ctx.awaitOwnedApiValue(pOneShot, () => true, {
+                        fallbackNativePromise: true,
+                    });
+                    assert.equal(resOneShot.value, oneShot, `${realm}/${kind}: returned one-shot payload`);
+                    assert.equal(thenReads, 1, `${realm}/${kind}: read .then exactly once`);
+
+                    const pair = Proxy.revocable({ ok: true }, {});
+                    const pRevoked = kind === "subclass" ? SubPromise.resolve(pair.proxy) : PromiseCtor.resolve(pair.proxy);
+                    if (kind === "ownGetter") {
+                        Object.defineProperty(pRevoked, "then", {
+                            configurable: true,
+                            get: () => PromiseCtor.prototype.then,
+                        });
+                    }
+                    pair.revoke();
+                    const resRevoked = await ctx.awaitOwnedApiValue(pRevoked, () => true, {
+                        fallbackNativePromise: true,
+                    });
+                    assert.equal(resRevoked.value, pair.proxy, `${realm}/${kind}: returned revoked Proxy without re-reading .then`);
+                }
+            }
+
+            // 4. Bound / Proxy / comment-spoofed .then functions and throwing getPrototypeOf targets stay safe.
+            {
+                const proxyOuter = PromiseCtor.resolve("ignored");
+                const proxyInner = PromiseCtor.reject(new ErrorCtor(`api-proxy-inner-${realm}`));
+                const proxyThen = new Proxy(PromiseCtor.prototype.then, {
+                    apply(_t, _thisArg, args) {
+                        queueMicrotask(() => args[0](proxyInner));
+                    },
+                });
+                Object.defineProperty(proxyOuter, "then", { configurable: true, value: proxyThen });
+                await assert.rejects(
+                    () => ctx.awaitOwnedApiValue(proxyOuter, () => true, { fallbackNativePromise: true }),
+                    new RegExp(`api-proxy-inner-${realm}`),
+                    `${realm}: Proxy-wrapped .then unwraps rejected inner Promise`
+                );
+
+                const hostileProtoTarget = new Proxy(
+                    {
+                        then(onF) {
+                            onF("api-proto-ok");
+                        },
+                    },
+                    {
+                        getPrototypeOf() {
+                            throw new Error("proto-trap-boom");
+                        },
+                    }
+                );
+                const protoRes = await ctx.awaitOwnedApiValue(hostileProtoTarget, () => true);
+                assert.equal(protoRes.value, "api-proto-ok", `${realm}: throwing getPrototypeOf falls back safely`);
+
+                const fakeProtoOuter = PromiseCtor.resolve("ignored");
+                const fakeProtoInner = PromiseCtor.reject(new ErrorCtor(`api-fakeproto-inner-${realm}`));
+                const fakeProto = {
+                    [Symbol.toStringTag]: "Promise",
+                    then(onF) {
+                        queueMicrotask(() => onF(fakeProtoInner));
+                    },
+                };
+                Object.setPrototypeOf(fakeProtoOuter, fakeProto);
+                await assert.rejects(
+                    () => ctx.awaitOwnedApiValue(fakeProtoOuter, () => true, { fallbackNativePromise: true }),
+                    new RegExp(`api-fakeproto-inner-${realm}`),
+                    `${realm}: fake Promise-tagged prototype custom .then unwraps rejected inner Promise`
+                );
+            }
+
+            // 5. End-to-end GeminiLiveAPI.sendPostRequest(): shadowed fetchJson Promise resolving to a rejected inner
+            //    Promise rejects sendPostRequest() with the inner error and leaks 0 unhandledRejections.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let fetchCalls = 0;
+                api.fetchJson = () => {
+                    fetchCalls++;
+                    const outer = PromiseCtor.resolve({ ignored: true });
+                    const inner = PromiseCtor.reject(new ErrorCtor(`sendPost-shadowed-inner-${realm}`));
+                    Object.defineProperty(outer, "then", {
+                        configurable: true,
+                        value(onF) {
+                            queueMicrotask(() => onF(inner));
+                        },
+                    });
+                    return outer;
+                };
+                await assert.rejects(
+                    () => api.sendPostRequest("/api/control", {}),
+                    new RegExp(`sendPost-shadowed-inner-${realm}`),
+                    `${realm}: sendPostRequest rejects with inner error`
+                );
+                assert.equal(fetchCalls, 1, `${realm}: fetchJson ran`);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

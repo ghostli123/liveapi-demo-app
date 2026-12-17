@@ -718,6 +718,41 @@ function suppressApiNativePromiseRejection(value) {
 }
 
 /**
+ * Returns `true` when `then` is the native `Promise.prototype.then` from a
+ * `Promise.prototype` on `target`'s prototype chain without invoking getters.
+ * @param {unknown} target
+ * @param {unknown} then
+ * @returns {boolean}
+ */
+function isCrossRealmNativeApiPromiseThen(target, then) {
+    if (typeof then !== "function") return false;
+    try {
+        if (!/^function\s+then\s*\(\s*\)\s*\{\s*\[native code\]\s*\}$/.test(Function.prototype.toString.call(then))) {
+            return false;
+        }
+        let proto = Object.getPrototypeOf(target);
+        for (let depth = 0; proto && depth < 16; depth += 1) {
+            const desc = Object.getOwnPropertyDescriptor(proto, "then");
+            if (desc) {
+                if (!("value" in desc) || desc.value !== then) {
+                    return false;
+                }
+                const tagDesc = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);
+                if (!tagDesc || !("value" in tagDesc) || tagDesc.value !== "Promise") {
+                    return false;
+                }
+                const baseProto = Object.getPrototypeOf(proto);
+                return Boolean(baseProto && Object.getPrototypeOf(baseProto) === null);
+            }
+            proto = Object.getPrototypeOf(proto);
+        }
+    } catch {
+        // Ignore hostile prototypes or revoked Proxies.
+    }
+    return false;
+}
+
+/**
  * Awaits a value only while the caller still owns the operation, without
  * reading `.then` after supersession or leaking native Promise rejections
  * when `.then` is missing, throwing, or superseded. Resolves to `{ value }`
@@ -827,6 +862,8 @@ function awaitOwnedApiValue(value, isOwned, options) {
             const isNativePromise = suppressApiNativePromiseRejection(current);
             return Promise.resolve({ value: isNativePromise ? undefined : current });
         }
+        const maybeCrossRealmNativeThen =
+            then !== Promise.prototype.then && isCrossRealmNativeApiPromiseThen(current, then);
         return new Promise((resolve, reject) => {
             let settled = false;
             let isNativeReceiver = then === Promise.prototype.then;
@@ -862,7 +899,8 @@ function awaitOwnedApiValue(value, isOwned, options) {
             try {
                 const chained = then.call(current, finish, fail);
                 if (!isNativeReceiver) {
-                    isNativeReceiver = suppressApiNativePromiseRejection(current);
+                    const isNativePromise = suppressApiNativePromiseRejection(current);
+                    isNativeReceiver = isNativePromise && maybeCrossRealmNativeThen;
                 }
                 suppressApiNativePromiseRejection(chained);
             } catch (error) {

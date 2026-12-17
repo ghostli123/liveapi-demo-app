@@ -68858,3 +68858,326 @@ test("LiveAudioOutputManager._initializeAudioContext() toSafePromise() guards su
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedMediaValue() unwraps shadowed-.then native Promises without breaking cross-realm native Promise optimization", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+    try {
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "LiveAudioInputManager", "globalThis"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+            const ErrorCtor = realm === "vm" ? ctx.globalThis.Error : Error;
+
+            // 1. Shadowed custom .then resolving asynchronously (and synchronously) to a rejected inner Promise
+            //    rejects with the inner error, leaks 0 unhandledRejections, and cleans up the abandoned outer native value.
+            for (const mode of ["async", "sync"]) {
+                const abandonedVal = { tag: `media-abandoned-${realm}-${mode}` };
+                const cleaned = [];
+                const outer = PromiseCtor.resolve(abandonedVal);
+                const inner = PromiseCtor.reject(new ErrorCtor(`media-shadowed-inner-reject-${realm}-${mode}`));
+                let customThenCalls = 0;
+                Object.defineProperty(outer, "then", {
+                    configurable: true,
+                    value(onF) {
+                        customThenCalls++;
+                        if (mode === "async") {
+                            queueMicrotask(() => onF(inner));
+                        } else {
+                            onF(inner);
+                        }
+                    },
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(outer, () => true, {
+                            fallbackNativePromise: true,
+                            onSupersededValue: (v) => cleaned.push(v),
+                        }),
+                    new RegExp(`media-shadowed-inner-reject-${realm}-${mode}`),
+                    `${realm}/${mode}: shadowed .then unwraps rejected inner Promise`
+                );
+                await settle();
+                assert.equal(customThenCalls, 1, `${realm}/${mode}: custom .then invoked once`);
+                assert.deepEqual(cleaned, [abandonedVal], `${realm}/${mode}: abandoned outer native value cleaned up once`);
+            }
+
+            // 2. Shadowed custom .then resolving asynchronously to a fulfilled inner Promise and nested custom thenable:
+            //    unwraps to final payload, cleans up abandoned outer native value when different, preserves when equal,
+            //    and cleans up both outer and inner when nested thenable is superseded.
+            {
+                const abandonedVal = { tag: `media-outer-diff-${realm}` };
+                const finalVal = { tag: `media-inner-final-${realm}` };
+                const cleaned = [];
+                const outer = PromiseCtor.resolve(abandonedVal);
+                const innerPromise = PromiseCtor.resolve(finalVal);
+                Object.defineProperty(outer, "then", {
+                    configurable: true,
+                    value(onF) {
+                        queueMicrotask(() => onF(innerPromise));
+                    },
+                });
+                const res = await ctx.awaitOwnedMediaValue(outer, () => true, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                await settle();
+                assert.equal(res.value, finalVal, `${realm}: shadowed .then unwraps fulfilled inner Promise`);
+                assert.deepEqual(cleaned, [abandonedVal], `${realm}: different outer native value cleaned up`);
+
+                const sharedVal = { tag: `media-shared-${realm}` };
+                const cleanedShared = [];
+                const outerShared = PromiseCtor.resolve(sharedVal);
+                Object.defineProperty(outerShared, "then", {
+                    configurable: true,
+                    value(onF) {
+                        queueMicrotask(() => onF(PromiseCtor.resolve(sharedVal)));
+                    },
+                });
+                const resShared = await ctx.awaitOwnedMediaValue(outerShared, () => true, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleanedShared.push(v),
+                });
+                await settle();
+                assert.equal(resShared.value, sharedVal, `${realm}: shadowed .then wrapping same value returns it`);
+                assert.deepEqual(cleanedShared, [], `${realm}: matching value is not prematurely cleaned up`);
+
+                let owned = true;
+                const outerSupVal = { tag: `media-outer-sup-${realm}` };
+                const outerSup = PromiseCtor.resolve(outerSupVal);
+                const innerSupVal = { tag: `media-inner-sup-${realm}` };
+                const cleanedSup = [];
+                const innerThenable = {
+                    then(onF) {
+                        owned = false;
+                        onF(innerSupVal);
+                    },
+                };
+                Object.defineProperty(outerSup, "then", {
+                    configurable: true,
+                    value(onF) {
+                        queueMicrotask(() => onF(innerThenable));
+                    },
+                });
+                const resSup = await ctx.awaitOwnedMediaValue(outerSup, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleanedSup.push(v),
+                });
+                await settle();
+                assert.equal(resSup.value, undefined, `${realm}: superseded nested thenable resolves undefined`);
+                assert.ok(cleanedSup.includes(outerSupVal), `${realm}: outer native value cleaned on nested supersession`);
+                assert.ok(cleanedSup.includes(innerSupVal), `${realm}: inner value cleaned on nested supersession`);
+
+                // Superseded nested thenable when outer native Promise resolves to undefined still calls onSupersededValue(undefined).
+                let ownedUndef = true;
+                const cleanedUndef = [];
+                const outerUndef = PromiseCtor.resolve(undefined);
+                const innerUndef = {
+                    then(onF) {
+                        ownedUndef = false;
+                        onF({ stale: true });
+                    },
+                };
+                Object.defineProperty(outerUndef, "then", {
+                    configurable: true,
+                    value(onF) {
+                        queueMicrotask(() => onF(innerUndef));
+                    },
+                });
+                await ctx.awaitOwnedMediaValue(outerUndef, () => ownedUndef, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleanedUndef.push(v),
+                });
+                await settle();
+                assert.ok(cleanedUndef.includes(undefined), `${realm}: superseded nested thenable cleans outer undefined`);
+            }
+
+            // 3. Shadowed custom .then resolving back to outer triggers cycle rejection and cleans up outer native value.
+            {
+                const abandonedVal = { tag: `media-cycle-${realm}` };
+                const cleaned = [];
+                const outer = PromiseCtor.resolve(abandonedVal);
+                Object.defineProperty(outer, "then", {
+                    configurable: true,
+                    value(onF) {
+                        queueMicrotask(() => onF(outer));
+                    },
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(outer, () => true, {
+                            fallbackNativePromise: true,
+                            onSupersededValue: (v) => cleaned.push(v),
+                        }),
+                    /Chaining cycle/,
+                    `${realm}: shadowed .then cycle rejects`
+                );
+                await settle();
+                assert.deepEqual(cleaned, [abandonedVal], `${realm}: cycle cleans up outer native value`);
+            }
+
+            // 4. Unshadowed native Promise (including cross-realm Promise, Promise subclass, and own getter returning
+            //    PromiseCtor.prototype.then) keeps isNativeReceiver=true so one-shot .then objects and revoked Proxies
+            //    never re-read .then or throw.
+            {
+                class SubPromise extends PromiseCtor {}
+                for (const kind of ["plain", "subclass", "ownGetter"]) {
+                    let thenReads = 0;
+                    const oneShot = { ok: `media-${realm}-${kind}` };
+                    Object.defineProperty(oneShot, "then", {
+                        get() {
+                            thenReads++;
+                            if (thenReads > 1) throw new Error("second-.then-read");
+                            return undefined;
+                        },
+                    });
+                    const pOneShot = kind === "subclass" ? SubPromise.resolve(oneShot) : PromiseCtor.resolve(oneShot);
+                    if (kind === "ownGetter") {
+                        Object.defineProperty(pOneShot, "then", {
+                            configurable: true,
+                            get: () => PromiseCtor.prototype.then,
+                        });
+                    }
+                    const resOneShot = await ctx.awaitOwnedMediaValue(pOneShot, () => true, {
+                        fallbackNativePromise: true,
+                    });
+                    assert.equal(resOneShot.value, oneShot, `${realm}/${kind}: returned one-shot payload`);
+                    assert.equal(thenReads, 1, `${realm}/${kind}: read .then exactly once`);
+
+                    const pair = Proxy.revocable({ ok: true }, {});
+                    const pRevoked = kind === "subclass" ? SubPromise.resolve(pair.proxy) : PromiseCtor.resolve(pair.proxy);
+                    if (kind === "ownGetter") {
+                        Object.defineProperty(pRevoked, "then", {
+                            configurable: true,
+                            get: () => PromiseCtor.prototype.then,
+                        });
+                    }
+                    pair.revoke();
+                    const resRevoked = await ctx.awaitOwnedMediaValue(pRevoked, () => true, {
+                        fallbackNativePromise: true,
+                    });
+                    assert.equal(resRevoked.value, pair.proxy, `${realm}/${kind}: returned revoked Proxy without re-reading .then`);
+                }
+            }
+
+            // 5. Bound / Proxy / comment-spoofed .then functions and throwing getPrototypeOf targets stay safe.
+            {
+                const boundOuter = PromiseCtor.resolve("ignored");
+                const boundInner = PromiseCtor.reject(new ErrorCtor(`media-bound-inner-${realm}`));
+                const boundThen = function then(onF) {
+                    /* [native code] */
+                    queueMicrotask(() => onF(boundInner));
+                }.bind(null);
+                Object.defineProperty(boundOuter, "then", { configurable: true, value: boundThen });
+                await assert.rejects(
+                    () => ctx.awaitOwnedMediaValue(boundOuter, () => true, { fallbackNativePromise: true }),
+                    new RegExp(`media-bound-inner-${realm}`),
+                    `${realm}: bound shadowed .then unwraps rejected inner Promise`
+                );
+
+                const proxyOuter = PromiseCtor.resolve("ignored");
+                const proxyInner = PromiseCtor.reject(new ErrorCtor(`media-proxy-inner-${realm}`));
+                const proxyThen = new Proxy(PromiseCtor.prototype.then, {
+                    apply(_t, _thisArg, args) {
+                        queueMicrotask(() => args[0](proxyInner));
+                    },
+                });
+                Object.defineProperty(proxyOuter, "then", { configurable: true, value: proxyThen });
+                await assert.rejects(
+                    () => ctx.awaitOwnedMediaValue(proxyOuter, () => true, { fallbackNativePromise: true }),
+                    new RegExp(`media-proxy-inner-${realm}`),
+                    `${realm}: Proxy-wrapped .then unwraps rejected inner Promise`
+                );
+
+                const hostileProtoTarget = new Proxy(
+                    {
+                        then(onF) {
+                            onF("proto-trap-ok");
+                        },
+                    },
+                    {
+                        getPrototypeOf() {
+                            throw new Error("proto-trap-boom");
+                        },
+                    }
+                );
+                const protoRes = await ctx.awaitOwnedMediaValue(hostileProtoTarget, () => true);
+                assert.equal(protoRes.value, "proto-trap-ok", `${realm}: throwing getPrototypeOf falls back safely`);
+
+                // Fake Promise-tagged prototype with a custom JS .then still unwraps nested Promises.
+                const fakeProtoOuter = PromiseCtor.resolve("ignored");
+                const fakeProtoInner = PromiseCtor.reject(new ErrorCtor(`media-fakeproto-inner-${realm}`));
+                const fakeProto = {
+                    [Symbol.toStringTag]: "Promise",
+                    then(onF) {
+                        queueMicrotask(() => onF(fakeProtoInner));
+                    },
+                };
+                Object.setPrototypeOf(fakeProtoOuter, fakeProto);
+                await assert.rejects(
+                    () => ctx.awaitOwnedMediaValue(fakeProtoOuter, () => true, { fallbackNativePromise: true }),
+                    new RegExp(`media-fakeproto-inner-${realm}`),
+                    `${realm}: fake Promise-tagged prototype custom .then unwraps rejected inner Promise`
+                );
+            }
+
+            // 6. End-to-end LiveAudioInputManager.connectMicrophone(): shadowed getUserMedia Promise resolving to a
+            //    rejected inner Promise rejects connectMicrophone(), stops the abandoned stream, and leaks 0 rejections.
+            {
+                let stopped = 0;
+                const abandonedStream = {
+                    getTracks: () => [{ stop: () => stopped++ }],
+                    getAudioTracks: () => [{ readyState: "live", stop: () => stopped++ }],
+                };
+                const gumOuter = PromiseCtor.resolve(abandonedStream);
+                const gumInner = PromiseCtor.reject(new ErrorCtor(`gum-shadowed-inner-${realm}`));
+                let gumCalls = 0;
+                Object.defineProperty(gumOuter, "then", {
+                    configurable: true,
+                    value(onF) {
+                        queueMicrotask(() => onF(gumInner));
+                    },
+                });
+                const mgrCtx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                gumCalls++;
+                                return gumOuter;
+                            },
+                        },
+                    },
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                            this.audioWorklet = { addModule: () => Promise.resolve() };
+                        }
+                        close() {
+                            this.state = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                const mgr = new mgrCtx.LiveAudioInputManager();
+                await assert.rejects(
+                    () => mgr.connectMicrophone(),
+                    new RegExp(`gum-shadowed-inner-${realm}`),
+                    `${realm}: connectMicrophone rejects with inner error`
+                );
+                await settle();
+                assert.equal(gumCalls, 1, `${realm}: getUserMedia ran`);
+                assert.equal(stopped, 1, `${realm}: abandoned MediaStream tracks stopped`);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -368,6 +368,41 @@ function toSafePromise(value, isOwned, options) {
 }
 
 /**
+ * Returns `true` when `then` is the native `Promise.prototype.then` from a
+ * `Promise.prototype` on `target`'s prototype chain without invoking getters.
+ * @param {unknown} target
+ * @param {unknown} then
+ * @returns {boolean}
+ */
+function isCrossRealmNativeMediaPromiseThen(target, then) {
+    if (typeof then !== "function") return false;
+    try {
+        if (!/^function\s+then\s*\(\s*\)\s*\{\s*\[native code\]\s*\}$/.test(Function.prototype.toString.call(then))) {
+            return false;
+        }
+        let proto = Object.getPrototypeOf(target);
+        for (let depth = 0; proto && depth < 16; depth += 1) {
+            const desc = Object.getOwnPropertyDescriptor(proto, "then");
+            if (desc) {
+                if (!("value" in desc) || desc.value !== then) {
+                    return false;
+                }
+                const tagDesc = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);
+                if (!tagDesc || !("value" in tagDesc) || tagDesc.value !== "Promise") {
+                    return false;
+                }
+                const baseProto = Object.getPrototypeOf(proto);
+                return Boolean(baseProto && Object.getPrototypeOf(baseProto) === null);
+            }
+            proto = Object.getPrototypeOf(proto);
+        }
+    } catch {
+        // Ignore hostile prototypes or revoked Proxies.
+    }
+    return false;
+}
+
+/**
  * Awaits a value only while the caller still owns the operation, without
  * reading `.then` after supersession or leaking native Promise rejections
  * when `.then` is missing, throwing, or superseded. Resolves to `{ value }`
@@ -394,6 +429,10 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         return Promise.resolve({ value });
     }
     const onSupersededValue = options && typeof options.onSupersededValue === "function" ? options.onSupersededValue : null;
+    /** @type {Set<unknown> | null} */
+    const cleanedSupersededValues = onSupersededValue ? new Set() : null;
+    /** @type {WeakSet<object>} */
+    const supersededWrappers = new WeakSet();
     /**
      * Best-effort invocation of `onSupersededValue` for an abandoned non-Promise
      * value resolved from a custom thenable.
@@ -401,6 +440,10 @@ function awaitOwnedMediaValue(value, isOwned, options) {
      */
     const cleanupNonNativeResolved = (resolved) => {
         if (!onSupersededValue) return;
+        if (cleanedSupersededValues) {
+            if (cleanedSupersededValues.has(resolved)) return;
+            cleanedSupersededValues.add(resolved);
+        }
         try {
             onSupersededValue(resolved);
         } catch {
@@ -475,7 +518,9 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         if (!cleanupAbandonedNative(current) && cleanupNonNative) {
             cleanupNonNativeResolved(current);
         }
-        return Promise.resolve({ value: undefined });
+        const supersededResult = { value: undefined };
+        supersededWrappers.add(supersededResult);
+        return Promise.resolve(supersededResult);
     };
     /**
      * @param {unknown} current
@@ -527,13 +572,28 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             const isNativePromise = cleanupAbandonedNative(current);
             return Promise.resolve({ value: isNativePromise ? undefined : current });
         }
+        const maybeCrossRealmNativeThen =
+            then !== Promise.prototype.then && isCrossRealmNativeMediaPromiseThen(current, then);
         return new Promise((resolve, reject) => {
             let settled = false;
+            let outerSettled = false;
             let failed = false;
             let handedToCaller = false;
             /** @type {unknown} */
             let handedValue;
+            let hasPendingNative = false;
+            /** @type {unknown} */
+            let pendingNativeValue;
             let isNativeReceiver = then === Promise.prototype.then;
+            const flushPendingNative = () => {
+                if (!hasPendingNative) return;
+                const nativeResolved = pendingNativeValue;
+                hasPendingNative = false;
+                pendingNativeValue = undefined;
+                if (failed || !handedToCaller || !Object.is(handedValue, nativeResolved)) {
+                    cleanupNonNativeResolved(nativeResolved);
+                }
+            };
             /**
              * Watches a native Promise whose own `.then` was shadowed so late
              * native fulfillment still runs `onSupersededValue` whenever the
@@ -551,19 +611,24 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                     const chained = Promise.prototype.then.call(
                         target,
                         (nativeResolved) => {
-                            let shouldCleanup = failed;
-                            if (!shouldCleanup) {
-                                if (settled) {
-                                    shouldCleanup = !handedToCaller || handedValue !== nativeResolved;
-                                } else {
+                            if (!outerSettled) {
+                                if (!settled) {
+                                    let supersededNow;
                                     try {
-                                        shouldCleanup = !isOwned();
+                                        supersededNow = !isOwned();
                                     } catch {
-                                        shouldCleanup = true;
+                                        supersededNow = true;
+                                    }
+                                    if (supersededNow) {
+                                        cleanupNonNativeResolved(nativeResolved);
+                                        return;
                                     }
                                 }
+                                hasPendingNative = true;
+                                pendingNativeValue = nativeResolved;
+                                return;
                             }
-                            if (shouldCleanup) {
+                            if (failed || !handedToCaller || !Object.is(handedValue, nativeResolved)) {
                                 cleanupNonNativeResolved(nativeResolved);
                             }
                         },
@@ -583,6 +648,8 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
                     if (resolved === current || (seen && seen.has(resolved))) {
                         failed = true;
+                        outerSettled = true;
+                        flushPendingNative();
                         reject(new TypeError("Chaining cycle detected for thenable"));
                         return;
                     }
@@ -593,27 +660,41 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                         const chainedNested = Promise.prototype.then.call(
                             nested,
                             (wrapped) => {
-                                handedToCaller = true;
-                                handedValue = wrapped && typeof wrapped === "object" ? wrapped.value : undefined;
+                                const wasSuperseded = Boolean(
+                                    wrapped && typeof wrapped === "object" && supersededWrappers.has(wrapped)
+                                );
+                                handedToCaller = !wasSuperseded;
+                                handedValue =
+                                    !wasSuperseded && wrapped && typeof wrapped === "object"
+                                        ? wrapped.value
+                                        : undefined;
+                                outerSettled = true;
+                                flushPendingNative();
                                 resolve(wrapped);
                             },
                             (error) => {
                                 failed = true;
+                                outerSettled = true;
+                                flushPendingNative();
                                 reject(error);
                             }
                         );
                         suppressNativePromiseRejection(chainedNested);
                     } catch (error) {
                         failed = true;
+                        outerSettled = true;
                         if (!cleanupAbandonedNative(resolved)) {
                             cleanupNonNativeResolved(resolved);
                         }
+                        flushPendingNative();
                         reject(error);
                     }
                     return;
                 }
                 handedToCaller = true;
                 handedValue = resolved;
+                outerSettled = true;
+                flushPendingNative();
                 resolve({ value: resolved });
             };
             /** @param {unknown} error */
@@ -621,12 +702,15 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 if (settled) return;
                 settled = true;
                 failed = true;
+                outerSettled = true;
+                flushPendingNative();
                 reject(error);
             };
             try {
                 const chained = then.call(current, finish, fail);
                 if (!isNativeReceiver) {
-                    isNativeReceiver = watchAbandonedNative(current);
+                    const isNativePromise = watchAbandonedNative(current);
+                    isNativeReceiver = isNativePromise && maybeCrossRealmNativeThen;
                 }
                 suppressNativePromiseRejection(chained);
             } catch (error) {
