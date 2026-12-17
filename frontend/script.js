@@ -1498,7 +1498,34 @@ window.addEventListener("load", () => {
                                         }
                                     });
                             } else {
-                                suppressScriptNativePromiseRejection(defined);
+                                /** @type {((value: undefined) => void) | undefined} */
+                                let resolveNative;
+                                /** @type {((error: unknown) => void) | undefined} */
+                                let rejectNative;
+                                const nativePromise = new Promise((resolve, reject) => {
+                                    resolveNative = resolve;
+                                    rejectNative = reject;
+                                });
+                                try {
+                                    const chained = Promise.prototype.then.call(
+                                        defined,
+                                        () => resolveNative && resolveNative(undefined),
+                                        (error) => rejectNative && rejectNative(error)
+                                    );
+                                    suppressScriptNativePromiseRejection(chained);
+                                    waitingForDialog = true;
+                                } catch {
+                                    // Non-Promise object or hostile constructor: show notice synchronously below.
+                                }
+                                if (waitingForDialog) {
+                                    nativePromise
+                                        .then(showInsecureNotice)
+                                        .catch((error) => {
+                                            if (isInsecureNoticeOwned()) {
+                                                warnScriptQuietly("Could not wait for md-dialog:", error);
+                                            }
+                                        });
+                                }
                             }
                         }
                     }

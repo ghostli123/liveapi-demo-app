@@ -309,22 +309,56 @@ function isOwnDataFieldChanged(target, fieldName, expectedValue, hadOwnData) {
 /**
  * Wraps a return value into a clean Promise without letting a hostile `.then`
  * getter on a native Promise leave its rejection unhandled or throw on later
- * `.then()`/`.catch()` chaining.
+ * `.then()`/`.catch()` chaining. When `isOwned` is provided, skips invoking
+ * `.then` on superseded non-native thenables. When `options.ignoreValue` is
+ * true, resolves native Promises and non-native results to `undefined` so a
+ * fulfilled post-resolution revoked Proxy or one-shot `.then` object cannot
+ * fail resolution.
  * @param {unknown} value
+ * @param {(() => boolean) | null} [isOwned]
+ * @param {{ignoreValue?: boolean} | null} [options]
  * @returns {Promise<unknown>}
  */
-function toSafePromise(value) {
+function toSafePromise(value, isOwned, options) {
+    const checkOwned = typeof isOwned === "function" ? isOwned : null;
+    const ignoreValue = Boolean(options && options.ignoreValue);
     if (value && (typeof value === "object" || typeof value === "function")) {
+        if (checkOwned) {
+            let owned;
+            try {
+                owned = checkOwned();
+            } catch (error) {
+                suppressNativePromiseRejection(value);
+                return Promise.reject(error);
+            }
+            if (!owned) {
+                suppressNativePromiseRejection(value);
+                return Promise.resolve(undefined);
+            }
+        }
         let isNative = false;
         const wrapped = new Promise((resolve, reject) => {
             try {
-                Promise.prototype.then.call(value, resolve, reject);
+                const chained = Promise.prototype.then.call(
+                    value,
+                    ignoreValue ? () => resolve(undefined) : resolve,
+                    reject
+                );
+                suppressNativePromiseRejection(chained);
                 isNative = true;
             } catch {
                 // Non-Promise thenable or hostile constructor: fall back below.
             }
         });
         if (isNative) return wrapped;
+        if (checkOwned) {
+            return awaitOwnedMediaValue(value, checkOwned, { fallbackNativePromise: true }).then((wrappedResult) =>
+                ignoreValue ? undefined : wrappedResult.value
+            );
+        }
+    }
+    if (ignoreValue) {
+        return Promise.resolve(undefined);
     }
     try {
         return Promise.resolve(value);
@@ -2345,6 +2379,10 @@ class LiveAudioOutputManager {
         if (isSuperseded()) {
             return { ready: rejectedSuperseded(), audioContext: null };
         }
+        const hadOwnDataGeneration = hasOwnDataProperty(this, "generation");
+        const isDataGenerationChanged = () =>
+            isOwnDataFieldChanged(this, "generation", generation, hadOwnDataGeneration);
+        const isInitOwned = () => !isSuperseded() && !isDataGenerationChanged();
         let audioContext;
         try {
             const AudioContextCtor = getAudioContextConstructor();
@@ -2426,24 +2464,33 @@ class LiveAudioOutputManager {
                     throw new TypeError("AudioWorklet.addModule is not a function");
                 }
                 moduleResult = addModule.call(audioWorklet, "/frontend/pcm-processor.js");
-                if (isSuperseded()) {
+                if (isSuperseded() || isDataGenerationChanged()) {
+                    if (isDataGenerationChanged()) {
+                        supersededByGeneration = true;
+                    }
                     suppressNativePromiseRejection(moduleResult);
                     aborted = true;
                     closeOnce();
                     unregisterAudioOutputInit(this, initRecord);
                     return { ready: rejectedSuperseded(), audioContext: null };
                 }
-                loaded = toSafePromise(moduleResult);
+                loaded = toSafePromise(moduleResult, isInitOwned, { ignoreValue: true });
             } else {
                 loaded = Promise.reject(new Error("AudioWorklet is unavailable: the page needs HTTPS or localhost"));
             }
         } catch (error) {
             suppressNativePromiseRejection(moduleResult);
-            const wasSupersededBeforeLog = isSuperseded();
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            const wasSupersededBeforeLog = isSuperseded() || supersededByGeneration;
             if (!wasSupersededBeforeLog) {
                 errorMediaQuietly("Could not load the audio player:", error);
             }
-            const wasSuperseded = wasSupersededBeforeLog || isSuperseded();
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            const wasSuperseded = wasSupersededBeforeLog || isSuperseded() || supersededByGeneration;
             aborted = true;
             closeOnce();
             unregisterAudioOutputInit(this, initRecord);
@@ -2456,7 +2503,10 @@ class LiveAudioOutputManager {
             }
             return { ready: failed, audioContext: null };
         }
-        if (isSuperseded()) {
+        if (isSuperseded() || isDataGenerationChanged()) {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
             aborted = true;
             loaded.catch(() => {});
             closeOnce();

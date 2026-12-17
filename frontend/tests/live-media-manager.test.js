@@ -68579,3 +68579,282 @@ test("G3RtcWebRtcManager._applyVideoSenderMaxFramerate() routes setParameters() 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager._initializeAudioContext() toSafePromise() guards superseded custom thenables and revoked-Proxy fulfillments", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason && reason.message ? reason.message : reason));
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    const makeAudioEnv = (addModuleImpl) => {
+        const errors = [];
+        let closed = 0;
+        let workletNodesCreated = 0;
+        const ctx = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager", "toSafePromise", "globalThis"],
+            {
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+                performance: { now: () => 1000 },
+                setTimeout,
+                clearTimeout,
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.destination = {};
+                        this.audioWorklet = {
+                            addModule: () => addModuleImpl(ctx),
+                        };
+                    }
+                    close() {
+                        closed++;
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        workletNodesCreated++;
+                        this.port = { postMessage() {} };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+            }
+        );
+        const mgr = new ctx.LiveAudioOutputManager();
+        let backOffCalls = 0;
+        const origBackOff = mgr.backOff.bind(mgr);
+        mgr.backOff = (...args) => {
+            backOffCalls++;
+            return origBackOff(...args);
+        };
+        return {
+            ctx,
+            mgr,
+            errors,
+            get closed() {
+                return closed;
+            },
+            get workletNodesCreated() {
+                return workletNodesCreated;
+            },
+            get backOffCalls() {
+                return backOffCalls;
+            },
+        };
+    };
+
+    try {
+        // 1. Native Promise fulfilled with post-resolution revoked Proxy or one-shot .then object succeeds
+        //    across both host and VM realms without triggering backOff().
+        for (const realm of ["host", "vm"]) {
+            const pair = Proxy.revocable({ ok: true }, {});
+            const envRevoked = makeAudioEnv((ctx) => {
+                const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+                const p = PromiseCtor.resolve(pair.proxy);
+                pair.revoke();
+                return p;
+            });
+            const node = await envRevoked.mgr.initializeAudioContext();
+            assert.ok(node, `revoked-Proxy fulfillment (${realm}) resolved to worklet node`);
+            assert.equal(envRevoked.workletNodesCreated, 1);
+            assert.equal(envRevoked.backOffCalls, 0);
+            assert.deepEqual(envRevoked.errors, []);
+
+            let thenReads = 0;
+            const oneShot = { ok: true };
+            Object.defineProperty(oneShot, "then", {
+                configurable: true,
+                get() {
+                    thenReads++;
+                    if (thenReads > 1) throw new Error(`second-.then-read-${realm}`);
+                    return undefined;
+                },
+            });
+            const envOneShot = makeAudioEnv((ctx) => {
+                const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+                return PromiseCtor.resolve(oneShot);
+            });
+            const node2 = await envOneShot.mgr.initializeAudioContext();
+            assert.ok(node2, `one-shot .then fulfillment (${realm}) resolved to worklet node`);
+            assert.equal(thenReads, 1, `one-shot .then (${realm}) read only once`);
+            assert.equal(envOneShot.backOffCalls, 0);
+            assert.deepEqual(envOneShot.errors, []);
+        }
+
+        // 2. Custom thenable whose .then getter synchronously supersedes via close(), resume(),
+        //    direct generation++, or delete generation skips invoking .then and cleans up quietly.
+        for (const mode of ["close", "resume", "gen-bump", "gen-delete"]) {
+            let addModuleCalls = 0;
+            let thenReads = 0;
+            let thenCalls = 0;
+            let env;
+            env = makeAudioEnv(() => {
+                addModuleCalls++;
+                if (addModuleCalls > 1) return Promise.resolve();
+                return {
+                    get then() {
+                        thenReads++;
+                        if (mode === "close") env.mgr.close();
+                        else if (mode === "resume") env.mgr.resume();
+                        else if (mode === "gen-bump") env.mgr.generation++;
+                        else delete env.mgr.generation;
+                        return (onF) => {
+                            thenCalls++;
+                            onF();
+                        };
+                    },
+                };
+            });
+            await assert.rejects(() => env.mgr.initializeAudioContext(), /superseded/);
+            await settle();
+            assert.equal(thenReads, 1, `custom thenable (${mode}) read .then once`);
+            assert.equal(thenCalls, 0, `custom thenable (${mode}) skipped invoking .then after supersession`);
+            assert.equal(env.workletNodesCreated, mode === "resume" ? 1 : 0);
+            assert.equal(env.closed, 1);
+            assert.equal(env.backOffCalls, 0);
+            assert.deepEqual(env.errors, []);
+        }
+
+        // 3. Nested custom thenable superseded inside inner .then getter skips invoking inner .then.
+        {
+            let innerReads = 0;
+            let innerCalls = 0;
+            let env;
+            env = makeAudioEnv(() => ({
+                then(onF) {
+                    onF({
+                        get then() {
+                            innerReads++;
+                            env.mgr.close();
+                            return (res) => {
+                                innerCalls++;
+                                res();
+                            };
+                        },
+                    });
+                },
+            }));
+            await assert.rejects(() => env.mgr.initializeAudioContext(), /superseded/);
+            assert.equal(innerReads, 1);
+            assert.equal(innerCalls, 0);
+            assert.equal(env.workletNodesCreated, 0);
+            assert.equal(env.closed, 1);
+            assert.equal(env.backOffCalls, 0);
+            assert.deepEqual(env.errors, []);
+        }
+
+        // 4. Native Promise with .constructor getter calling close() and throwing vs throwing while owned,
+        //    plus addModule() directly bumping generation before returning rejected Promise or throwing.
+        for (const realm of ["host", "vm"]) {
+            let envSupCtor;
+            let supCtorThenReads = 0;
+            envSupCtor = makeAudioEnv((ctx) => {
+                const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+                const p = PromiseCtor.resolve();
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    get() {
+                        envSupCtor.mgr.close();
+                        throw new Error(`sup-ctor-${realm}`);
+                    },
+                });
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    get() {
+                        supCtorThenReads++;
+                        return () => {};
+                    },
+                });
+                return p;
+            });
+            await assert.rejects(() => envSupCtor.mgr.initializeAudioContext(), /superseded/);
+            assert.equal(supCtorThenReads, 0, `superseded .constructor (${realm}) skipped reading .then`);
+            assert.equal(envSupCtor.closed, 1);
+            assert.equal(envSupCtor.backOffCalls, 0);
+            assert.deepEqual(envSupCtor.errors, []);
+
+            const envOwnedCtor = makeAudioEnv((ctx) => {
+                const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+                const p = PromiseCtor.resolve();
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    get() {
+                        throw new Error(`owned-ctor-${realm}`);
+                    },
+                });
+                return p;
+            });
+            const initRes = envOwnedCtor.mgr._initializeAudioContext();
+            assert.notEqual(initRes.audioContext, null, `owned .constructor (${realm}) did not throw synchronously`);
+            assert.equal(envOwnedCtor.backOffCalls, 0, `owned .constructor (${realm}) settled asynchronously`);
+            await assert.rejects(() => initRes.ready, new RegExp(`owned-ctor-${realm}`));
+            await settle();
+            assert.equal(envOwnedCtor.backOffCalls, 1);
+            assert.equal(envOwnedCtor.closed, 1);
+        }
+
+        // 5. Direct generation++ inside addModule() before returning rejected native Promise or throwing.
+        {
+            let envGenRej;
+            envGenRej = makeAudioEnv(() => {
+                envGenRej.mgr.generation++;
+                return Promise.reject(new Error("late-gen-rej"));
+            });
+            await assert.rejects(() => envGenRej.mgr.initializeAudioContext(), /superseded/);
+            assert.equal(envGenRej.closed, 1);
+            assert.equal(envGenRej.backOffCalls, 0);
+            assert.deepEqual(envGenRej.errors, []);
+
+            let envGenThrow;
+            envGenThrow = makeAudioEnv(() => {
+                envGenThrow.mgr.generation++;
+                throw new Error("sync-gen-throw");
+            });
+            await assert.rejects(() => envGenThrow.mgr.initializeAudioContext(), /sync-gen-throw/);
+            assert.equal(envGenThrow.closed, 1);
+            assert.equal(envGenThrow.backOffCalls, 0);
+            assert.deepEqual(envGenThrow.errors, []);
+        }
+
+        // 6. Direct toSafePromise() ownership, throwing isOwned(), and ignoreValue behavior.
+        {
+            const env = makeAudioEnv(() => Promise.resolve());
+            let thenReads = 0;
+            const custom = {
+                get then() {
+                    thenReads++;
+                    return () => {};
+                },
+            };
+            assert.equal(await env.ctx.toSafePromise(custom, () => false), undefined);
+            assert.equal(thenReads, 0, "toSafePromise skips .then when isOwned() is false on entry");
+
+            const rej1 = Promise.reject(new Error("toSafePromise-suppressed-1"));
+            assert.equal(await env.ctx.toSafePromise(rej1, () => false), undefined);
+
+            const rej2 = Promise.reject(new Error("toSafePromise-suppressed-2"));
+            await assert.rejects(
+                () =>
+                    env.ctx.toSafePromise(rej2, () => {
+                        throw new Error("isOwned-boom");
+                    }),
+                /isOwned-boom/
+            );
+
+            assert.equal(await env.ctx.toSafePromise(42), 42);
+            assert.equal(await env.ctx.toSafePromise(42, null, { ignoreValue: true }), undefined);
+
+            const pair = Proxy.revocable({}, {});
+            const p = Promise.resolve(pair.proxy);
+            pair.revoke();
+            assert.equal(await env.ctx.toSafePromise(p, null, { ignoreValue: true }), undefined);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

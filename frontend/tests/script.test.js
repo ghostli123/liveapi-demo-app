@@ -53747,8 +53747,8 @@ test("restoreSettings() and window load insecure-context notice guard superseded
                 await new Promise((resolve) => setTimeout(resolve, 15));
                 const dialogWarns = warns.filter((w) => w.includes("Could not wait for md-dialog:"));
                 if (mode === "null-then") {
-                    assert.equal(dialogWarns.length, 0, `window load ${realm}/${mode}: no warning`);
-                    assert.equal(dialogs.length, 1, `window load ${realm}/${mode}: showed insecure notice`);
+                    assert.equal(dialogWarns.length, 1, `window load ${realm}/${mode}: logged warning`);
+                    assert.equal(dialogs.length, 0, `window load ${realm}/${mode}: skipped insecure notice on reject`);
                 } else if (mode === "throwing-getter") {
                     assert.equal(dialogWarns.length, 1, `window load ${realm}/${mode}: logged warning`);
                     assert.equal(dialogs.length, 1, `window load ${realm}/${mode}: fell back to insecure notice`);
@@ -61112,6 +61112,193 @@ test("awaitOwnedValue() wraps native receivers directly, delegates nested thenab
             assert.equal(done, true);
             assert.deepEqual(dialogs, [], `superseded null-.then file.text() (${realm}) suppressed modal`);
             assert.equal(app.context.AppState.functionCallDefinition, null);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("window load customElements.whenDefined('md-dialog') awaits null-.then native Promises across host and VM realms", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason && reason.message ? reason.message : reason));
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    const makeNullThen = (p) => {
+        Object.defineProperty(p, "then", { value: null, configurable: true });
+        return p;
+    };
+
+    const loadInsecureLoadEnv = (whenDefinedImpl) => {
+        const warns = [];
+        const dialogs = [];
+        let loadHandler = null;
+        let appRef = null;
+        const app = loadApp({
+            window: {
+                isSecureContext: false,
+                location: { hostname: "192.168.1.5", protocol: "http:", host: "192.168.1.5:8080" },
+                addEventListener(type, fn) {
+                    if (type === "load") loadHandler = fn;
+                },
+                removeEventListener() {},
+            },
+            location: { hostname: "192.168.1.5", protocol: "http:", host: "192.168.1.5:8080" },
+            navigator: {},
+            requestAnimationFrame: (cb) => cb(),
+            customElements: {
+                whenDefined: (tag) => (tag === "md-dialog" ? whenDefinedImpl(appRef) : Promise.resolve()),
+            },
+            console: { log() {}, warn: (...args) => warns.push(args.join(" ")), error() {} },
+        });
+        appRef = app;
+        const origShowModal = app.context.AppUI.showModal.bind(app.context.AppUI);
+        app.context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            origShowModal(msg);
+        };
+        return {
+            app,
+            warns,
+            dialogs,
+            triggerLoad() {
+                assert.equal(typeof loadHandler, "function", "window load listener registered");
+                loadHandler();
+            },
+        };
+    };
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            const getPromiseCtor = (app) => (realm === "vm" ? app.context.globalThis.Promise : Promise);
+
+            // 1. Rejected null-.then native Promise warns once and skips insecure notice.
+            {
+                const env = loadInsecureLoadEnv((app) =>
+                    makeNullThen(getPromiseCtor(app).reject(new Error(`whenDefined-null-then-reject-${realm}`)))
+                );
+                env.triggerLoad();
+                assert.deepEqual(env.dialogs, [], `rejected null-.then (${realm}): did not show notice synchronously`);
+                await settle();
+                await settle();
+                assert.deepEqual(env.dialogs, [], `rejected null-.then (${realm}): did not show notice after settle`);
+                const dialogWarns = env.warns.filter((w) => w.includes("Could not wait for md-dialog:"));
+                assert.equal(dialogWarns.length, 1, `rejected null-.then (${realm}): logged warning once`);
+                assert.match(dialogWarns[0], new RegExp(`whenDefined-null-then-reject-${realm}`));
+            }
+
+            // 2. Pending null-.then native Promise waits until settled (even resolving to a revoked Proxy).
+            {
+                let resolvePending;
+                const env = loadInsecureLoadEnv((app) => {
+                    const PromiseCtor = getPromiseCtor(app);
+                    return makeNullThen(
+                        new PromiseCtor((res) => {
+                            resolvePending = res;
+                        })
+                    );
+                });
+                env.triggerLoad();
+                await settle();
+                assert.deepEqual(env.dialogs, [], `pending null-.then (${realm}): waited before showing notice`);
+                const pair = Proxy.revocable({}, {});
+                resolvePending(pair.proxy);
+                pair.revoke();
+                await settle();
+                await settle();
+                assert.equal(env.dialogs.length, 1, `pending null-.then (${realm}): showed notice after resolve`);
+                assert.match(env.dialogs[0], /HTTPS|localhost/i);
+                assert.deepEqual(
+                    env.warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                    []
+                );
+            }
+
+            // 3. Pending null-.then native Promise superseded by another modal preserves it on both resolve and reject.
+            for (const outcome of ["resolve", "reject"]) {
+                let settlePending;
+                const env = loadInsecureLoadEnv((app) => {
+                    const PromiseCtor = getPromiseCtor(app);
+                    return makeNullThen(
+                        new PromiseCtor((res, rej) => {
+                            settlePending = outcome === "resolve" ? res : rej;
+                        })
+                    );
+                });
+                env.triggerLoad();
+                await settle();
+                env.app.context.AppUI.showModal(`Other modal (${realm}/${outcome})`);
+                settlePending(outcome === "resolve" ? undefined : new Error(`late-reject-${realm}`));
+                await settle();
+                await settle();
+                assert.deepEqual(env.dialogs, [`Other modal (${realm}/${outcome})`]);
+                assert.deepEqual(
+                    env.warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                    []
+                );
+            }
+
+            // 4. Fulfilled null-.then native Promise (resolving to a revoked Proxy) waits asynchronously then shows notice.
+            {
+                const pair = Proxy.revocable({}, {});
+                const env = loadInsecureLoadEnv((app) => {
+                    const p = makeNullThen(getPromiseCtor(app).resolve(pair.proxy));
+                    pair.revoke();
+                    return p;
+                });
+                env.triggerLoad();
+                assert.deepEqual(env.dialogs, [], `fulfilled null-.then (${realm}): waited asynchronously`);
+                await settle();
+                await settle();
+                assert.equal(env.dialogs.length, 1);
+                assert.match(env.dialogs[0], /HTTPS|localhost/i);
+                assert.deepEqual(
+                    env.warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                    []
+                );
+            }
+
+            // 5. Null-.then native Promise whose .constructor getter opens another modal (throwing or returning Promise)
+            //    preserves the other modal.
+            for (const throwInCtor of [false, true]) {
+                const env = loadInsecureLoadEnv((app) => {
+                    const PromiseCtor = getPromiseCtor(app);
+                    const p = makeNullThen(PromiseCtor.resolve());
+                    Object.defineProperty(p, "constructor", {
+                        configurable: true,
+                        get() {
+                            app.context.AppUI.showModal(`Modal in ctor (${realm}/${throwInCtor})`);
+                            if (throwInCtor) throw new Error("ctor-boom");
+                            return PromiseCtor;
+                        },
+                    });
+                    return p;
+                });
+                env.triggerLoad();
+                await settle();
+                await settle();
+                assert.deepEqual(env.dialogs, [`Modal in ctor (${realm}/${throwInCtor})`]);
+                assert.deepEqual(
+                    env.warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                    []
+                );
+            }
+        }
+
+        // 6. Plain non-Promise object and primitive return values still show the insecure notice synchronously.
+        for (const nonPromise of [{}, undefined]) {
+            const env = loadInsecureLoadEnv(() => nonPromise);
+            env.triggerLoad();
+            assert.equal(env.dialogs.length, 1, `non-Promise (${typeof nonPromise}) showed notice synchronously`);
+            assert.match(env.dialogs[0], /HTTPS|localhost/i);
+            assert.deepEqual(
+                env.warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                []
+            );
         }
 
         await settle();
