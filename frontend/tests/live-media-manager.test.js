@@ -62850,8 +62850,9 @@ test("G3RtcWebRtcManager startMicrophone/attachVideoStream guard _replaceTrack g
     }
 
     // 3. _replaceTrack() & _applyVideoSenderMaxFramerate(): rejected native Promises whose
-    //    .then is shadowed with null or a hanging function never emit unhandledRejection,
-    //    while normal rejections still propagate out of _replaceTrack() and are caught in
+    //    .then is shadowed with null or a hanging function never emit unhandledRejection;
+    //    null-.then native rejections propagate out of _replaceTrack() via
+    //    awaitOwnedMediaValue({ fallbackNativePromise: true }) and are caught in
     //    _applyVideoSenderMaxFramerate().
     const unhandled = [];
     const onUnhandled = (reason) => unhandled.push(reason);
@@ -62868,16 +62869,18 @@ test("G3RtcWebRtcManager startMicrophone/attachVideoStream guard _replaceTrack g
         };
 
         let replaceNullCalls = 0;
-        await assert.doesNotReject(() =>
-            rtc._replaceTrack(
-                {
-                    replaceTrack() {
-                        replaceNullCalls++;
-                        return mkShadowedReject("replace null-then boom", null);
+        await assert.rejects(
+            () =>
+                rtc._replaceTrack(
+                    {
+                        replaceTrack() {
+                            replaceNullCalls++;
+                            return mkShadowedReject("replace null-then boom", null);
+                        },
                     },
-                },
-                null
-            )
+                    null
+                ),
+            /replace null-then boom/
         );
         assert.equal(replaceNullCalls, 1, "_replaceTrack: invoked null-then replaceTrack");
 
@@ -66488,6 +66491,649 @@ test("G3RtcWebRtcManager RTCPeerConnection host awaits guard null-then and throw
                 assert.equal(elements["upload-speed"].textContent, "2.00");
                 assert.equal(elements["webrtc-fps"].textContent, "24.0");
                 assert.equal(elements["webrtc-packet-loss"].textContent, "3");
+                rtc.close();
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("updateAudioInterval, _replaceTrack, and WebRTC _replaceTrack callers guard hostile Promises and supersession", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    try {
+        const makeTrack = (kind, id) => {
+            let stopped = false;
+            return {
+                kind,
+                id,
+                get readyState() {
+                    return stopped ? "ended" : "live";
+                },
+                get stopped() {
+                    return stopped;
+                },
+                stop() {
+                    stopped = true;
+                },
+                addEventListener() {},
+                removeEventListener() {},
+            };
+        };
+
+        const makeStream = (kind, id) => {
+            const track = makeTrack(kind, id);
+            return {
+                track,
+                getAudioTracks: () => (kind === "audio" ? [track] : []),
+                getVideoTracks: () => (kind === "video" ? [track] : []),
+                getTracks: () => [track],
+            };
+        };
+
+        let nextGumStream = null;
+        let createdPcs = [];
+        let setParametersCalls = 0;
+
+        class FakePC {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\nm=audio 9\r\na=mid:0\r\nm=video 9\r\na=mid:1\r\n" };
+                this.connectionState = "connected";
+                this.closed = false;
+                createdPcs.push(this);
+            }
+            addTransceiver(kind) {
+                return {
+                    mid: kind === "audio" ? "0" : "1",
+                    receiver: { track: { kind } },
+                    sender: {
+                        kind,
+                        replaceTrack: async () => {},
+                        getParameters: () => ({ encodings: [{}] }),
+                        setParameters: async () => {
+                            setParametersCalls++;
+                        },
+                    },
+                };
+            }
+            async setLocalDescription() {}
+            addEventListener() {}
+            removeEventListener() {}
+            createDataChannel() {
+                return { close() {} };
+            }
+            close() {
+                this.closed = true;
+            }
+        }
+
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioInputManager", "G3RtcWebRtcManager", "Promise"], {
+            RTCPeerConnection: FakePC,
+            MediaStream: class {
+                constructor() {
+                    this.id = "remote-1";
+                }
+                addTrack() {}
+                getTracks() {
+                    return [];
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => nextGumStream(),
+                },
+            },
+            randomId: () => "group-1",
+            console: { log() {}, warn() {}, error() {} },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            document: { getElementById: () => ({ textContent: "" }) },
+        });
+
+        const makeNullThenReject = (PromiseCtor, msg) => {
+            const p = PromiseCtor.reject(new Error(msg));
+            Object.defineProperty(p, "then", { value: null, configurable: true });
+            return p;
+        };
+        const makeNullThenResolve = (PromiseCtor, val) => {
+            const p = PromiseCtor.resolve(val);
+            Object.defineProperty(p, "then", { value: null, configurable: true });
+            return p;
+        };
+        const makeThrowingThenReject = (PromiseCtor, innerMsg, thenMsg, beforeThrow) => {
+            const p = PromiseCtor.reject(new Error(innerMsg));
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                get() {
+                    if (beforeThrow) beforeThrow();
+                    throw new Error(thenMsg);
+                },
+            });
+            return p;
+        };
+
+        // 1. LiveAudioInputManager.updateAudioInterval()
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.Promise],
+        ]) {
+            // Null-.then rejected native Promise rejects with real error, zero unhandledRejection.
+            {
+                const mgr = new ctx.LiveAudioInputManager();
+                let calls = 0;
+                mgr.connectMicrophone = () => {
+                    calls++;
+                    return makeNullThenReject(PromiseCtor, `update-${realm}-null-rej`);
+                };
+                await assert.rejects(() => mgr.updateAudioInterval(150), new RegExp(`update-${realm}-null-rej`));
+                assert.equal(calls, 1);
+                assert.equal(mgr.intervalMs, 150);
+            }
+            // Null-.then fulfilled native Promise resolves cleanly.
+            {
+                const mgr = new ctx.LiveAudioInputManager();
+                mgr.connectMicrophone = () => makeNullThenResolve(PromiseCtor, undefined);
+                await assert.doesNotReject(() => mgr.updateAudioInterval(200));
+                assert.equal(mgr.intervalMs, 200);
+            }
+            // Throwing .then getter on rejected native Promise rejects with getter error and suppresses inner.
+            {
+                const mgr = new ctx.LiveAudioInputManager();
+                mgr.connectMicrophone = () =>
+                    makeThrowingThenReject(PromiseCtor, `update-${realm}-inner`, `update-${realm}-then-boom`);
+                await assert.rejects(() => mgr.updateAudioInterval(250), new RegExp(`update-${realm}-then-boom`));
+            }
+        }
+        // Re-entrant supersession inside intervalMs setter and connectMicrophone getter aborts before calling.
+        for (const trigger of ["interval-setter", "connect-getter"]) {
+            for (const action of ["update", "connect", "disconnect"]) {
+                const mgr = new ctx.LiveAudioInputManager();
+                let storedInterval = 1000;
+                let connectGetterReads = 0;
+                let connectCalls = 0;
+                let fired = false;
+                const supersede = () => {
+                    if (fired) return;
+                    fired = true;
+                    if (action === "update") {
+                        mgr.updateAudioInterval(300).catch(() => {});
+                    } else if (action === "connect") {
+                        ctx.LiveAudioInputManager.prototype.connectMicrophone.call(mgr).catch(() => {});
+                    } else {
+                        mgr.disconnectMicrophone();
+                    }
+                };
+                if (trigger === "interval-setter") {
+                    Object.defineProperty(mgr, "intervalMs", {
+                        configurable: true,
+                        get() {
+                            return storedInterval;
+                        },
+                        set(v) {
+                            storedInterval = v;
+                            supersede();
+                        },
+                    });
+                }
+                Object.defineProperty(mgr, "connectMicrophone", {
+                    configurable: true,
+                    get() {
+                        connectGetterReads++;
+                        if (trigger === "connect-getter") supersede();
+                        return () => {
+                            connectCalls++;
+                            return Promise.resolve();
+                        };
+                    },
+                });
+                await assert.doesNotReject(() => mgr.updateAudioInterval(120));
+                assert.equal(
+                    connectGetterReads,
+                    trigger === "interval-setter" ? (action === "update" ? 1 : 0) : action === "update" ? 2 : 1,
+                    `updateAudioInterval ${trigger}/${action} getter reads`
+                );
+                assert.equal(
+                    connectCalls,
+                    action === "update" ? 1 : 0,
+                    `updateAudioInterval ${trigger}/${action} skipped stale connectMicrophone`
+                );
+            }
+        }
+        // Re-entrant supersession inside connectMicrophone override or custom thenable's .then getter skips .then.
+        for (const mode of [
+            "sync-disconnect",
+            "sync-update",
+            "sync-double-connect",
+            "getter-disconnect",
+            "getter-update",
+            "getter-connect",
+        ]) {
+            const mgr = new ctx.LiveAudioInputManager();
+            let thenReads = 0;
+            let thenCalls = 0;
+            let reentered = false;
+            const supersede = () => {
+                if (reentered) return;
+                reentered = true;
+                if (mode.endsWith("disconnect")) mgr.disconnectMicrophone();
+                else if (mode.endsWith("update")) mgr.updateAudioInterval(400).catch(() => {});
+                else if (mode === "sync-double-connect") {
+                    ctx.LiveAudioInputManager.prototype.connectMicrophone.call(mgr).catch(() => {});
+                    ctx.LiveAudioInputManager.prototype.connectMicrophone.call(mgr).catch(() => {});
+                } else {
+                    ctx.LiveAudioInputManager.prototype.connectMicrophone.call(mgr).catch(() => {});
+                }
+            };
+            mgr.connectMicrophone = () => {
+                if (reentered) return Promise.resolve();
+                if (mode.startsWith("sync-")) supersede();
+                return {
+                    get then() {
+                        thenReads++;
+                        if (mode.startsWith("getter-")) supersede();
+                        return (res) => {
+                            thenCalls++;
+                            res();
+                        };
+                    },
+                };
+            };
+            await assert.doesNotReject(() => mgr.updateAudioInterval(150));
+            assert.equal(thenReads, mode.startsWith("getter-") ? 1 : 0, `updateAudioInterval ${mode} .then reads`);
+            assert.equal(thenCalls, 0, `updateAudioInterval ${mode} .then not called`);
+        }
+        // Delegating override + .then getter disconnect also skips .then, and nested thenable unwraps cleanly.
+        {
+            const mgr = new ctx.LiveAudioInputManager();
+            let thenCalls = 0;
+            mgr.connectMicrophone = () => {
+                ctx.LiveAudioInputManager.prototype.connectMicrophone.call(mgr).catch(() => {});
+                return {
+                    get then() {
+                        mgr.disconnectMicrophone();
+                        return (res) => {
+                            thenCalls++;
+                            res();
+                        };
+                    },
+                };
+            };
+            await assert.doesNotReject(() => mgr.updateAudioInterval(160));
+            assert.equal(thenCalls, 0, "updateAudioInterval delegated .then getter disconnect skips .then");
+
+            const mgr2 = new ctx.LiveAudioInputManager();
+            let nestedCalls = 0;
+            mgr2.connectMicrophone = () => ({
+                then(res) {
+                    res({
+                        then(res2) {
+                            nestedCalls++;
+                            res2();
+                        },
+                    });
+                },
+            });
+            await assert.doesNotReject(() => mgr2.updateAudioInterval(180));
+            assert.equal(nestedCalls, 1, "updateAudioInterval unwraps nested custom thenable");
+        }
+
+        // 2. G3RtcWebRtcManager._replaceTrack()
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.Promise],
+        ]) {
+            const rtc = new ctx.G3RtcWebRtcManager();
+            let calls = 0;
+            await assert.rejects(
+                () =>
+                    rtc._replaceTrack(
+                        {
+                            replaceTrack() {
+                                calls++;
+                                return makeNullThenReject(PromiseCtor, `rt-${realm}-null-rej`);
+                            },
+                        },
+                        null
+                    ),
+                new RegExp(`rt-${realm}-null-rej`)
+            );
+            assert.equal(calls, 1);
+
+            await assert.doesNotReject(() =>
+                rtc._replaceTrack({ replaceTrack: () => makeNullThenResolve(PromiseCtor, undefined) }, null)
+            );
+
+            await assert.rejects(
+                () =>
+                    rtc._replaceTrack(
+                        {
+                            replaceTrack: () =>
+                                makeThrowingThenReject(PromiseCtor, `rt-${realm}-inner`, `rt-${realm}-then-boom`),
+                        },
+                        null
+                    ),
+                new RegExp(`rt-${realm}-then-boom`)
+            );
+
+            // Fulfilled native Promise resolving to a post-resolution revoked Proxy never leaks unhandledRejection.
+            const { proxy, revoke } = Proxy.revocable({}, {});
+            const resolvedProxy = PromiseCtor.resolve(proxy);
+            revoke();
+            await assert.doesNotReject(() => rtc._replaceTrack({ replaceTrack: () => resolvedProxy }, null));
+        }
+        // Custom thenable whose .then getter closes or trips shouldAbort skips .then (even if it then throws).
+        for (const mode of ["getter-close", "getter-abort", "getter-close-throw", "getter-abort-throw"]) {
+            const rtc = new ctx.G3RtcWebRtcManager();
+            let aborted = false;
+            let thenCalls = 0;
+            const sender = {
+                replaceTrack() {
+                    if (mode.endsWith("-throw")) {
+                        return makeThrowingThenReject(Promise, "inner-aborted-rt", "getter-aborted-throw", () => {
+                            if (mode.includes("close")) rtc.close();
+                            else aborted = true;
+                        });
+                    }
+                    return {
+                        get then() {
+                            if (mode.includes("close")) rtc.close();
+                            else aborted = true;
+                            return (res) => {
+                                thenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                },
+            };
+            await assert.doesNotReject(() => rtc._replaceTrack(sender, null, () => aborted));
+            assert.equal(thenCalls, 0, `_replaceTrack ${mode} skipped .then`);
+        }
+        // Late rejection on a pending custom thenable after close() wins dropped does not leak unhandledRejection.
+        {
+            const rtc = new ctx.G3RtcWebRtcManager();
+            let rejectLater;
+            const replacing = rtc._replaceTrack(
+                {
+                    replaceTrack: () => ({
+                        then(_res, rej) {
+                            rejectLater = rej;
+                        },
+                    }),
+                },
+                null
+            );
+            await Promise.resolve();
+            rtc.close();
+            await assert.doesNotReject(() => replacing);
+            rejectLater(new Error("late-custom-thenable-rej"));
+        }
+
+        // 3. G3RtcWebRtcManager.startMicrophone() (_replaceTrack site)
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.Promise],
+        ]) {
+            const rtc = new ctx.G3RtcWebRtcManager();
+            await rtc.initiateSession({ wantsVideo: false });
+            const stream = makeStream("audio", `mic-${realm}-1`);
+            nextGumStream = () => stream;
+            let calls = 0;
+            rtc._replaceTrack = () => {
+                calls++;
+                return makeNullThenReject(PromiseCtor, `startMic-${realm}-null-rej`);
+            };
+            await assert.rejects(() => rtc.startMicrophone(), new RegExp(`startMic-${realm}-null-rej`));
+            assert.equal(calls, 1);
+            assert.equal(rtc.micStream, null, "startMicrophone cleared micStream on null-then rejection");
+            assert.equal(stream.track.stopped, true, "startMicrophone stopped track on null-then rejection");
+
+            const stream2 = makeStream("audio", `mic-${realm}-2`);
+            nextGumStream = () => stream2;
+            rtc._replaceTrack = () =>
+                makeThrowingThenReject(PromiseCtor, `startMic-${realm}-inner`, `startMic-${realm}-then-boom`);
+            await assert.rejects(() => rtc.startMicrophone(), new RegExp(`startMic-${realm}-then-boom`));
+            assert.equal(stream2.track.stopped, true);
+            rtc.close();
+        }
+        for (const mode of [
+            "sync-stop",
+            "sync-gen",
+            "sync-close",
+            "sync-initiate",
+            "getter-stop",
+            "getter-close",
+            "sync-stop-pending-native",
+        ]) {
+            const rtc = new ctx.G3RtcWebRtcManager();
+            await rtc.initiateSession({ wantsVideo: false });
+            const stream = makeStream("audio", `mic-${mode}`);
+            nextGumStream = () => stream;
+            let thenReads = 0;
+            let thenCalls = 0;
+            let superseded = false;
+            const supersede = () => {
+                if (superseded) return;
+                superseded = true;
+                if (mode.includes("stop")) rtc.stopMicrophone();
+                else if (mode.includes("gen")) rtc.micGeneration++;
+                else if (mode.includes("close")) rtc.close();
+                else rtc.initiateSession({ wantsVideo: false }).catch(() => {});
+            };
+            rtc._replaceTrack = () => {
+                if (superseded) return Promise.resolve();
+                if (mode === "sync-stop-pending-native") {
+                    supersede();
+                    return new Promise(() => {});
+                }
+                if (mode.startsWith("sync-")) supersede();
+                return {
+                    get then() {
+                        thenReads++;
+                        if (mode.startsWith("getter-")) supersede();
+                        return (res) => {
+                            thenCalls++;
+                            res();
+                        };
+                    },
+                };
+            };
+            await assert.doesNotReject(() => rtc.startMicrophone());
+            assert.equal(thenReads, mode.startsWith("getter-") ? 1 : 0, `startMicrophone ${mode} .then reads`);
+            assert.equal(thenCalls, 0, `startMicrophone ${mode} skipped .then`);
+            if (mode.includes("stop") || mode.includes("gen")) {
+                assert.equal(stream.track.stopped, true, `startMicrophone ${mode} stopped superseded stream`);
+            }
+            rtc.close();
+        }
+
+        // 4. G3RtcWebRtcManager.attachVideoStream() (_replaceTrack site)
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.Promise],
+        ]) {
+            const rtc = new ctx.G3RtcWebRtcManager();
+            await rtc.initiateSession({ wantsVideo: true });
+            const vStream = makeStream("video", `vid-${realm}-1`);
+            let calls = 0;
+            rtc._replaceTrack = () => {
+                calls++;
+                return makeNullThenReject(PromiseCtor, `attach-${realm}-null-rej`);
+            };
+            await assert.rejects(() => rtc.attachVideoStream(vStream), new RegExp(`attach-${realm}-null-rej`));
+            assert.equal(calls, 1);
+            assert.equal(rtc.videoTrack, null, "attachVideoStream cleared videoTrack on null-then rejection");
+
+            const vStream2 = makeStream("video", `vid-${realm}-2`);
+            rtc._replaceTrack = () =>
+                makeThrowingThenReject(PromiseCtor, `attach-${realm}-inner`, `attach-${realm}-then-boom`);
+            await assert.rejects(() => rtc.attachVideoStream(vStream2), new RegExp(`attach-${realm}-then-boom`));
+            assert.equal(rtc.videoTrack, null);
+            rtc.close();
+        }
+        for (const mode of [
+            "sync-detach",
+            "sync-gen",
+            "sync-close",
+            "sync-initiate",
+            "getter-detach",
+            "getter-close",
+            "sync-detach-pending-native",
+        ]) {
+            const rtc = new ctx.G3RtcWebRtcManager();
+            await rtc.initiateSession({ wantsVideo: true });
+            const vStream = makeStream("video", `vid-${mode}`);
+            let thenReads = 0;
+            let thenCalls = 0;
+            let superseded = false;
+            const supersede = () => {
+                if (superseded) return;
+                superseded = true;
+                if (mode.includes("detach")) rtc.detachVideoStream();
+                else if (mode.includes("gen")) rtc.videoGeneration++;
+                else if (mode.includes("close")) rtc.close();
+                else rtc.initiateSession({ wantsVideo: true }).catch(() => {});
+            };
+            rtc._replaceTrack = () => {
+                if (superseded) return Promise.resolve();
+                if (mode === "sync-detach-pending-native") {
+                    supersede();
+                    return new Promise(() => {});
+                }
+                if (mode.startsWith("sync-")) supersede();
+                return {
+                    get then() {
+                        thenReads++;
+                        if (mode.startsWith("getter-")) supersede();
+                        return (res) => {
+                            thenCalls++;
+                            res();
+                        };
+                    },
+                };
+            };
+            await assert.doesNotReject(() => rtc.attachVideoStream(vStream));
+            assert.equal(thenReads, mode.startsWith("getter-") ? 1 : 0, `attachVideoStream ${mode} .then reads`);
+            assert.equal(thenCalls, 0, `attachVideoStream ${mode} skipped .then`);
+            if (mode.includes("detach") || mode.includes("gen")) {
+                assert.equal(rtc.videoTrack, null, `attachVideoStream ${mode} cleared videoTrack`);
+            }
+            rtc.close();
+        }
+
+        // 5 & 6. G3RtcWebRtcManager.initiateSession() (audio & video _replaceTrack sites)
+        for (const kind of ["audio", "video"]) {
+            for (const [realm, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.Promise],
+            ]) {
+                createdPcs = [];
+                const rtc = new ctx.G3RtcWebRtcManager();
+                if (kind === "audio") rtc.micStream = makeStream("audio", `init-a-${realm}`);
+                else rtc.videoTrack = makeTrack("video", `init-v-${realm}`);
+                let calls = 0;
+                rtc._replaceTrack = () => {
+                    calls++;
+                    return makeNullThenReject(PromiseCtor, `init-${kind}-${realm}-null-rej`);
+                };
+                await assert.rejects(
+                    () => rtc.initiateSession({ wantsVideo: kind === "video" }),
+                    new RegExp(`init-${kind}-${realm}-null-rej`)
+                );
+                assert.equal(calls, 1);
+                assert.equal(createdPcs[0].closed, true, `initiateSession ${kind} closed pc on null-then rej`);
+
+                createdPcs = [];
+                rtc._replaceTrack = () =>
+                    makeThrowingThenReject(PromiseCtor, `init-${kind}-${realm}-inner`, `init-${kind}-${realm}-boom`);
+                await assert.rejects(
+                    () => rtc.initiateSession({ wantsVideo: kind === "video" }),
+                    new RegExp(`init-${kind}-${realm}-boom`)
+                );
+                assert.equal(createdPcs[0].closed, true);
+                rtc.close();
+            }
+
+            // Session supersession (close, pc swap, pending native after close) skips .then and throws closed error.
+            for (const mode of ["sync-close", "sync-pc-swap", "getter-close", "sync-close-pending-native"]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                if (kind === "audio") rtc.micStream = makeStream("audio", `init-a-${mode}`);
+                else rtc.videoTrack = makeTrack("video", `init-v-${mode}`);
+                let thenReads = 0;
+                let thenCalls = 0;
+                const supersede = () => {
+                    if (mode.includes("pc-swap")) rtc.pc = { close() {} };
+                    else rtc.close();
+                };
+                rtc._replaceTrack = () => {
+                    if (mode === "sync-close-pending-native") {
+                        supersede();
+                        return new Promise(() => {});
+                    }
+                    if (mode.startsWith("sync-")) supersede();
+                    return {
+                        get then() {
+                            thenReads++;
+                            if (mode.startsWith("getter-")) supersede();
+                            return (res) => {
+                                thenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                };
+                await assert.rejects(
+                    () => rtc.initiateSession({ wantsVideo: kind === "video" }),
+                    /The WebRTC session was closed\./
+                );
+                assert.equal(thenReads, mode.startsWith("getter-") ? 1 : 0, `initiateSession ${kind}/${mode} reads`);
+                assert.equal(thenCalls, 0, `initiateSession ${kind}/${mode} skipped .then`);
+                rtc.close();
+            }
+
+            // Media-only supersession (stopMicrophone / detachVideoStream) skips .then and lets initiateSession finish.
+            for (const phase of ["sync", "getter"]) {
+                setParametersCalls = 0;
+                const rtc = new ctx.G3RtcWebRtcManager();
+                if (kind === "audio") rtc.micStream = makeStream("audio", `init-a-med-${phase}`);
+                else rtc.videoTrack = makeTrack("video", `init-v-med-${phase}`);
+                let thenReads = 0;
+                let thenCalls = 0;
+                const supersedeMedia = () => {
+                    if (kind === "audio") rtc.stopMicrophone();
+                    else rtc.detachVideoStream();
+                };
+                rtc._replaceTrack = () => {
+                    if (phase === "sync") supersedeMedia();
+                    return {
+                        get then() {
+                            thenReads++;
+                            if (phase === "getter") supersedeMedia();
+                            return (res) => {
+                                thenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                };
+                const sdp = await rtc.initiateSession({ wantsVideo: kind === "video" });
+                assert.equal(typeof sdp, "string");
+                assert.equal(thenReads, phase === "getter" ? 1 : 0);
+                assert.equal(thenCalls, 0, `initiateSession ${kind} media-supersede ${phase} skipped .then`);
+                if (kind === "video") {
+                    assert.equal(setParametersCalls, 0, "detached video skips _applyVideoSenderMaxFramerate");
+                }
                 rtc.close();
             }
         }

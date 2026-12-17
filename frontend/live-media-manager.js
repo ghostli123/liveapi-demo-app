@@ -3166,6 +3166,13 @@ const audioInputSyntheticDisconnectCounts = new WeakMap();
 const audioInputConnectCounts = new WeakMap();
 
 /**
+ * Counts updateAudioInterval() entries per LiveAudioInputManager so a
+ * re-entrant updateAudioInterval() supersedes an outer call cleanly.
+ * @type {WeakMap<object, number>}
+ */
+const audioInputUpdateIntervalCounts = new WeakMap();
+
+/**
  * Counts recordChunk() entries per LiveAudioInputManager so a re-entrant
  * recordChunk() inside `pcmData` or element/codec getters supersedes an outer
  * call cleanly instead of duplicating audio or wiping newer samples.
@@ -3375,8 +3382,29 @@ class LiveAudioInputManager {
 
     // Update the audio interval in milliseconds (based on user input)
     async updateAudioInterval(interval) {
+        const updateCount = (audioInputUpdateIntervalCounts.get(this) || 0) + 1;
+        audioInputUpdateIntervalCounts.set(this, updateCount);
+        const connectCountBefore = audioInputConnectCounts.get(this) || 0;
+        const disconnectCountBefore = audioInputDisconnectCounts.get(this) || 0;
+        const isBeforeCallOwned = () =>
+            (audioInputUpdateIntervalCounts.get(this) || 0) === updateCount &&
+            (audioInputConnectCounts.get(this) || 0) === connectCountBefore &&
+            (audioInputDisconnectCounts.get(this) || 0) === disconnectCountBefore;
         this.intervalMs = parseIntervalMs(interval, AUDIO_INTERVAL_MS);
-        await this.connectMicrophone();
+        if (!isBeforeCallOwned()) return;
+        const connectMicrophone = this.connectMicrophone;
+        if (!isBeforeCallOwned()) return;
+        const pending = connectMicrophone.call(this);
+        const delegatedToConnect = (audioInputConnectCounts.get(this) || 0) === connectCountBefore + 1;
+        const expectedDisconnectCount = delegatedToConnect
+            ? audioInputDisconnectCounts.get(this) || 0
+            : disconnectCountBefore;
+        const isUpdateOwned = () =>
+            (audioInputUpdateIntervalCounts.get(this) || 0) === updateCount &&
+            (audioInputConnectCounts.get(this) || 0) ===
+                (delegatedToConnect ? connectCountBefore + 1 : connectCountBefore) &&
+            (audioInputDisconnectCounts.get(this) || 0) === expectedDisconnectCount;
+        await awaitOwnedMediaValue(pending, isUpdateOwned, { fallbackNativePromise: true });
     }
 
     async connectMicrophone() {
@@ -9268,7 +9296,11 @@ class G3RtcWebRtcManager {
                 const replaceTrack = this._replaceTrack;
                 ensureOpen();
                 if (!isMicChanged()) {
-                    await replaceTrack.call(this, sendAudioSender, micTrack, isMicChanged);
+                    await awaitOwnedMediaValue(
+                        replaceTrack.call(this, sendAudioSender, micTrack, isMicChanged),
+                        () => isSessionOpen() && !isMicChanged(),
+                        { fallbackNativePromise: true }
+                    );
                     ensureOpen();
                 }
             }
@@ -9285,7 +9317,11 @@ class G3RtcWebRtcManager {
                 const replaceTrack = this._replaceTrack;
                 ensureOpen();
                 if (!isVideoChanged()) {
-                    await replaceTrack.call(this, sendVideoSender, videoTrack, isVideoChanged);
+                    await awaitOwnedMediaValue(
+                        replaceTrack.call(this, sendVideoSender, videoTrack, isVideoChanged),
+                        () => isSessionOpen() && !isVideoChanged(),
+                        { fallbackNativePromise: true }
+                    );
                     ensureOpen();
                     if (!isVideoChanged()) {
                         await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
@@ -10493,11 +10529,21 @@ class G3RtcWebRtcManager {
                         ) {
                             return;
                         }
-                        await replaceTrack.call(
-                            this,
-                            audioSender,
-                            audioTrack,
-                            () => isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()
+                        const isReplaceOwned = () =>
+                            !isStopped() &&
+                            !isSupersededByNewerStart() &&
+                            !isDataMicGenerationChanged() &&
+                            (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeSender &&
+                            (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeSender;
+                        await awaitOwnedMediaValue(
+                            replaceTrack.call(
+                                this,
+                                audioSender,
+                                audioTrack,
+                                () => isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()
+                            ),
+                            isReplaceOwned,
+                            { fallbackNativePromise: true }
                         );
                     }
                 } catch (error) {
@@ -10637,8 +10683,14 @@ class G3RtcWebRtcManager {
                 suppressNativePromiseRejection(pending);
                 return;
             }
-            suppressNativePromiseRejection(pending);
-            await Promise.race([pending, dropped]);
+            const ownedPending = awaitOwnedMediaValue(pending, () => !isAborted(), {
+                fallbackNativePromise: true,
+            });
+            suppressNativePromiseRejection(ownedPending);
+            if (isAborted()) {
+                return;
+            }
+            await Promise.race([dropped, ownedPending]);
         } finally {
             if (registeredSendersDropped) {
                 try {
@@ -11018,11 +11070,21 @@ class G3RtcWebRtcManager {
                 ) {
                     return;
                 }
-                await replaceTrack.call(
-                    this,
-                    videoSender,
-                    track,
-                    () => isDetached() || isSupersededByNewerAttach() || isDataVideoGenerationChanged()
+                const isReplaceOwned = () =>
+                    !isDetached() &&
+                    !isSupersededByNewerAttach() &&
+                    !isDataVideoGenerationChanged() &&
+                    (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeSender &&
+                    (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeSender;
+                await awaitOwnedMediaValue(
+                    replaceTrack.call(
+                        this,
+                        videoSender,
+                        track,
+                        () => isDetached() || isSupersededByNewerAttach() || isDataVideoGenerationChanged()
+                    ),
+                    isReplaceOwned,
+                    { fallbackNativePromise: true }
                 );
             }
         } catch (error) {
