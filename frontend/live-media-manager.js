@@ -211,7 +211,11 @@ function isOwnedForLog(isStillOwned) {
 function suppressNativePromiseRejection(value) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) return false;
     try {
-        Promise.prototype.then.call(value, undefined, () => {});
+        Promise.prototype.then.call(
+            value,
+            () => {},
+            () => {}
+        );
         return true;
     } catch {
         // Non-Promise thenable or hostile constructor: skip.
@@ -285,13 +289,17 @@ function toSafePromise(value) {
  * When `options.fallbackNativePromise` is true and a native Promise's own
  * `.then` is not callable, awaits its real settlement via
  * `Promise.prototype.then` instead of resolving to `{ value: undefined }`.
+ * When `options.settleSupersededNativePromise` is true and the value is
+ * already superseded, still settles a native Promise via
+ * `Promise.prototype.then` (without reading `.then`) so synchronous failure
+ * rejections are preserved while custom thenables skip `.then`.
  * When `options.onSupersededValue` is provided and an abandoned or superseded
  * value is a native Promise, attaches a `Promise.prototype.then` handler
  * (without reading `.then`) so any late-resolved resource (e.g. `MediaStream`)
  * can still be released cleanly.
  * @param {unknown} value
  * @param {() => boolean} isOwned
- * @param {{fallbackNativePromise?: boolean, onSupersededValue?: ((resolved: unknown) => void) | null}} [options]
+ * @param {{fallbackNativePromise?: boolean, settleSupersededNativePromise?: boolean, onSupersededValue?: ((resolved: unknown) => void) | null}} [options]
  * @returns {Promise<{value: unknown}>}
  */
 function awaitOwnedMediaValue(value, isOwned, options) {
@@ -299,6 +307,35 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         return Promise.resolve({ value });
     }
     const onSupersededValue = options && typeof options.onSupersededValue === "function" ? options.onSupersededValue : null;
+    /**
+     * Awaits a native Promise directly via `Promise.prototype.then` without
+     * reading own or prototype `.then` getters. Returns `null` for non-Promise
+     * objects or hostile constructors.
+     * @param {unknown} target
+     * @returns {Promise<{value: unknown}> | null}
+     */
+    const awaitNativePromise = (target) => {
+        /** @type {((res: {value: unknown}) => void) | undefined} */
+        let resolveNative;
+        /** @type {((err: unknown) => void) | undefined} */
+        let rejectNative;
+        const nativePromise = new Promise((resolve, reject) => {
+            resolveNative = resolve;
+            rejectNative = reject;
+        });
+        try {
+            const chained = Promise.prototype.then.call(
+                target,
+                (resolved) => resolveNative && resolveNative({ value: resolved }),
+                (err) => rejectNative && rejectNative(err)
+            );
+            suppressNativePromiseRejection(chained);
+            return nativePromise;
+        } catch {
+            // Non-Promise object or hostile constructor: fall through.
+            return null;
+        }
+    };
     /**
      * Suppresses rejections on a native Promise without reading `.then`, and
      * forwards any late resolution to `onSupersededValue` when provided.
@@ -327,6 +364,16 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         }
         return suppressNativePromiseRejection(target);
     };
+    const settleSuperseded = () => {
+        if (options && options.settleSupersededNativePromise) {
+            const nativePromise = awaitNativePromise(value);
+            if (nativePromise) {
+                return nativePromise;
+            }
+        }
+        cleanupAbandonedNative(value);
+        return Promise.resolve({ value: undefined });
+    };
     let owned;
     try {
         owned = isOwned();
@@ -335,8 +382,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         return Promise.reject(error);
     }
     if (!owned) {
-        cleanupAbandonedNative(value);
-        return Promise.resolve({ value: undefined });
+        return settleSuperseded();
     }
     let then;
     try {
@@ -352,32 +398,12 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         return Promise.reject(error);
     }
     if (!owned) {
-        cleanupAbandonedNative(value);
-        return Promise.resolve({ value: undefined });
+        return settleSuperseded();
     }
     if (typeof then !== "function") {
         if (options && options.fallbackNativePromise) {
-            /** @type {((res: {value: unknown}) => void) | undefined} */
-            let resolveNative;
-            /** @type {((err: unknown) => void) | undefined} */
-            let rejectNative;
-            const nativePromise = new Promise((resolve, reject) => {
-                resolveNative = resolve;
-                rejectNative = reject;
-            });
-            let isNative = false;
-            try {
-                const chained = Promise.prototype.then.call(
-                    value,
-                    (resolved) => resolveNative && resolveNative({ value: resolved }),
-                    (err) => rejectNative && rejectNative(err)
-                );
-                suppressNativePromiseRejection(chained);
-                isNative = true;
-            } catch {
-                // Non-Promise object or hostile constructor: fall through.
-            }
-            if (isNative) {
+            const nativePromise = awaitNativePromise(value);
+            if (nativePromise) {
                 return nativePromise;
             }
         }
@@ -9074,6 +9100,18 @@ class G3RtcWebRtcManager {
         const isSuperseded = () =>
             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
             (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
+        const isDataPcChanged = () => {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "pc");
+                if (desc && "value" in desc) {
+                    return desc.value !== pc;
+                }
+            } catch {
+                // Ignore descriptor lookup errors; explicit ensureOpen() checks still guard below.
+            }
+            return false;
+        };
+        const isSessionOpen = () => !isSuperseded() && !isDataPcChanged();
         // close() (e.g. Disconnect) or a newer initiateSession() may run while
         // this sets up or awaits; stop then instead of touching the newer connection.
         const ensureOpen = () => {
@@ -9310,17 +9348,30 @@ class G3RtcWebRtcManager {
 
             const setLocalDescription = /** @type {() => Promise<void>} */ (pc.setLocalDescription);
             ensureOpen();
-            await setLocalDescription.call(pc);
+            await awaitOwnedMediaValue(setLocalDescription.call(pc), isSessionOpen, {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
+            });
             ensureOpen();
             const waitForIceGathering = this.waitForIceGathering;
             ensureOpen();
-            await waitForIceGathering.call(this, WEBRTC_ICE_GATHERING_TIMEOUT_MS);
+            await awaitOwnedMediaValue(
+                waitForIceGathering.call(this, WEBRTC_ICE_GATHERING_TIMEOUT_MS),
+                isSessionOpen,
+                {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                }
+            );
             ensureOpen();
             const setFinalLocalDescription = /** @type {() => Promise<void>} */ (
                 pc.setLocalDescription
             );
             ensureOpen();
-            await setFinalLocalDescription.call(pc);
+            await awaitOwnedMediaValue(setFinalLocalDescription.call(pc), isSessionOpen, {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
+            });
             ensureOpen();
 
             const midToGroupId = new Map();
@@ -9727,10 +9778,14 @@ class G3RtcWebRtcManager {
             pc.setRemoteDescription
         );
         if (!isSessionStillOwned()) return;
-        await setRemoteDescription.call(pc, {
-            type: "answer",
-            sdp: G3RtcWebRtcManager.fixAnswerSdp(answerSdp),
-        });
+        await awaitOwnedMediaValue(
+            setRemoteDescription.call(pc, {
+                type: "answer",
+                sdp: G3RtcWebRtcManager.fixAnswerSdp(answerSdp),
+            }),
+            isSessionStillOwned,
+            { fallbackNativePromise: true }
+        );
         // close() (e.g. Disconnect) or a newer session ran meanwhile; don't
         // start polling or a connect timer for a connection that's gone.
         if (!isSessionStillOwned()) return;
@@ -11209,7 +11264,13 @@ class G3RtcWebRtcManager {
                             !disarmed && isPollOwned() && this.pc === pc && !disarmed && isPollOwned();
                         const getStats = pc.getStats;
                         if (!isTickCurrent()) return;
-                        const stats = await getStats.call(pc);
+                        const stats = /** @type {RTCStatsReport | null | undefined} */ (
+                            (
+                                await awaitOwnedMediaValue(getStats.call(pc), isTickCurrent, {
+                                    fallbackNativePromise: true,
+                                })
+                            ).value
+                        );
                         if (!isTickCurrent()) return;
                         let bytesReceived = 0;
                         let hasBytesReceived = false;

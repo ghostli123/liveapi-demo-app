@@ -65843,3 +65843,659 @@ test("media/worklet host awaits guard null-then and throwing-then native Promise
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager RTCPeerConnection host awaits guard null-then and throwing-then native Promises and skip superseded custom thenables", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeNullThenRejected = (PromiseCtor, message) => {
+        const p = PromiseCtor.reject(new Error(message));
+        p.then = null;
+        return p;
+    };
+
+    const makeNullThenResolved = (PromiseCtor, val) => {
+        const p = PromiseCtor.resolve(val);
+        p.then = null;
+        return p;
+    };
+
+    const makeThrowingThenPromise = (basePromise, getterMessage) => {
+        Object.defineProperty(basePromise, "then", {
+            configurable: true,
+            get() {
+                throw new Error(getterMessage);
+            },
+        });
+        return basePromise;
+    };
+
+    const makeFakeTrack = (kind = "audio") => ({
+        kind,
+        readyState: "live",
+        stop() {
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+        removeEventListener() {},
+    });
+
+    const loadRtcHarness = (pcFactory, extra = {}) => {
+        const createdPcs = [];
+        const intervals = [];
+        const clearedIntervals = [];
+        const warnings = [];
+        const elements = extra.elements || {};
+        let nowMs = extra.initialNowMs ?? 1000;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "Promise"], {
+            RTCPeerConnection: function () {
+                const pc = pcFactory(createdPcs.length);
+                createdPcs.push(pc);
+                return pc;
+            },
+            MediaStream: function () {
+                return { id: "remote-1", addTrack() {}, getTracks: () => [] };
+            },
+            document: {
+                getElementById: (id) => elements[id] || null,
+            },
+            performance: {
+                now: () => nowMs,
+            },
+            setTimeout: (fn) => {
+                if (extra.onTimeout) extra.onTimeout(fn);
+                return 1;
+            },
+            clearTimeout() {},
+            setInterval: (fn) => {
+                const id = intervals.length + 1;
+                intervals.push({ id, fn });
+                return id;
+            },
+            clearInterval: (id) => clearedIntervals.push(id),
+            randomId: () => "g1",
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error() {},
+            },
+        });
+        return {
+            ctx,
+            createdPcs,
+            intervals,
+            clearedIntervals,
+            warnings,
+            setNowMs: (ms) => {
+                nowMs = ms;
+            },
+        };
+    };
+
+    const makeBasePc = (overrides = {}) => ({
+        signalingState: "stable",
+        iceGatheringState: "complete",
+        connectionState: "connected",
+        localDescription: { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" },
+        closed: 0,
+        addTransceiver: (kind) => ({
+            mid: kind === "audio" ? "0" : "1",
+            sender: {
+                replaceTrack: async () => {},
+                getParameters: () => ({}),
+                setParameters: async () => {},
+            },
+            receiver: { track: makeFakeTrack(kind) },
+        }),
+        setLocalDescription: async () => {},
+        setRemoteDescription: async () => {},
+        getStats: async () => new Map(),
+        createDataChannel: () => ({ close() {} }),
+        close() {
+            this.closed++;
+        },
+        ...overrides,
+    });
+
+    try {
+        // 1-3. initiateSession(): setLocalDescription#1, waitForIceGathering, setLocalDescription#2
+        for (const site of ["sld1", "ice", "sld2"]) {
+            let siteCalls = 0;
+            let nextSiteResult = null;
+            const { ctx, createdPcs } = loadRtcHarness((index) => {
+                let sldCall = 0;
+                return makeBasePc({
+                    setLocalDescription() {
+                        if (index > 0 && site !== "sld1" && site !== "sld2") {
+                            return Promise.resolve();
+                        }
+                        sldCall++;
+                        if (site === "sld1" && sldCall === 1) {
+                            siteCalls++;
+                            return nextSiteResult();
+                        }
+                        if (site === "sld2" && sldCall === 2) {
+                            siteCalls++;
+                            return nextSiteResult();
+                        }
+                        return Promise.resolve();
+                    },
+                });
+            });
+            const bindIce = (rtc) => {
+                if (site === "ice") {
+                    rtc.waitForIceGathering = () => {
+                        siteCalls++;
+                        return nextSiteResult();
+                    };
+                }
+            };
+
+            // 1a. Host and VM realm null-.then rejected & fulfilled native Promises.
+            for (const [realmLabel, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.Promise],
+            ]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                bindIce(rtc);
+                const callsBefore = siteCalls;
+                const pcCountBefore = createdPcs.length;
+                nextSiteResult = () => makeNullThenRejected(PromiseCtor, `${site}-null-then-${realmLabel}`);
+                await assert.rejects(
+                    () => rtc.initiateSession({ wantsVideo: false }),
+                    new RegExp(`${site}-null-then-${realmLabel}`),
+                    `${site} (${realmLabel}) rejects with real error`
+                );
+                assert.equal(siteCalls, callsBefore + 1);
+                assert.equal(createdPcs[pcCountBefore].closed, 1, `${site} (${realmLabel}) closed pc on rejection`);
+                assert.equal(rtc.pc, null, `${site} (${realmLabel}) cleared rtc.pc on rejection`);
+
+                nextSiteResult = () => makeNullThenResolved(PromiseCtor, undefined);
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp, "string");
+                assert.match(sdp, /v=0/);
+                rtc.close();
+            }
+
+            // 1b. Throwing .then getter on rejected native Promise suppresses underlying rejection.
+            {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                bindIce(rtc);
+                nextSiteResult = () =>
+                    makeThrowingThenPromise(
+                        Promise.reject(new Error(`hidden-${site}-rej`)),
+                        `${site}-then-getter-boom`
+                    );
+                await assert.rejects(
+                    () => rtc.initiateSession({ wantsVideo: false }),
+                    new RegExp(`${site}-then-getter-boom`)
+                );
+                assert.equal(rtc.pc, null);
+            }
+
+            // 1c. Synchronous close() or direct plain-data pc swap skips custom thenable .then reads/calls.
+            for (const mode of ["close", "pc-swap", "getter-close", "getter-pc-swap"]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                bindIce(rtc);
+                let thenReads = 0;
+                let thenCalls = 0;
+                const otherPc = makeBasePc();
+                nextSiteResult = () => {
+                    if (mode === "close") rtc.close();
+                    if (mode === "pc-swap") rtc.pc = otherPc;
+                    return {
+                        get then() {
+                            thenReads++;
+                            if (mode === "getter-close") rtc.close();
+                            if (mode === "getter-pc-swap") rtc.pc = otherPc;
+                            return (res) => {
+                                thenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                };
+                await assert.rejects(
+                    () => rtc.initiateSession({ wantsVideo: false }),
+                    /The WebRTC session was closed\./
+                );
+                assert.equal(
+                    thenReads,
+                    mode.startsWith("getter-") ? 1 : 0,
+                    `${site} (${mode}): unexpected .then getter read count`
+                );
+                assert.equal(thenCalls, 0, `${site} (${mode}): superseded custom .then must not run`);
+                assert.equal(otherPc.closed, 0, `${site} (${mode}): replacement pc untouched`);
+            }
+
+            // 1d. Superseded rejected native Promise (with throwing .then getter) still propagates real error
+            //     without reading .then or leaking unhandledRejection.
+            {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                bindIce(rtc);
+                let thenReads = 0;
+                nextSiteResult = () => {
+                    rtc.close();
+                    const p = Promise.reject(new Error(`${site}-sync-close-native-rej`));
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            throw new Error("should-not-read-then");
+                        },
+                    });
+                    return p;
+                };
+                await assert.rejects(
+                    () => rtc.initiateSession({ wantsVideo: false }),
+                    new RegExp(`${site}-sync-close-native-rej`)
+                );
+                assert.equal(thenReads, 0, `${site}: superseded native Promise skipped .then read`);
+            }
+
+            // 1e. Nested custom thenable unwraps cleanly.
+            {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                bindIce(rtc);
+                nextSiteResult = () => ({
+                    then(res) {
+                        res({
+                            then(res2) {
+                                res2();
+                            },
+                        });
+                    },
+                });
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.match(sdp, /v=0/);
+                rtc.close();
+            }
+        }
+
+        // 4. completeSession(): setRemoteDescription
+        {
+            let srdCalls = 0;
+            let nextSrd = null;
+            let timeoutCount = 0;
+            const { ctx, intervals } = loadRtcHarness(
+                () =>
+                    makeBasePc({
+                        connectionState: "connecting",
+                        setRemoteDescription() {
+                            srdCalls++;
+                            return nextSrd();
+                        },
+                    }),
+                {
+                    onTimeout: () => {
+                        timeoutCount++;
+                    },
+                }
+            );
+
+            for (const [realmLabel, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.Promise],
+            ]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                const callsBefore = srdCalls;
+                const intervalsBefore = intervals.length;
+                const timeoutsBefore = timeoutCount;
+                nextSrd = () => makeNullThenRejected(PromiseCtor, `srd-null-then-${realmLabel}`);
+                await assert.rejects(
+                    () => rtc.completeSession("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"),
+                    new RegExp(`srd-null-then-${realmLabel}`),
+                    `completeSession (${realmLabel}) rejects with real error`
+                );
+                assert.equal(srdCalls, callsBefore + 1);
+                assert.equal(intervals.length, intervalsBefore, `completeSession (${realmLabel}) did not start polling`);
+                assert.equal(timeoutCount, timeoutsBefore, `completeSession (${realmLabel}) did not arm connectTimer`);
+
+                nextSrd = () => makeNullThenResolved(PromiseCtor, undefined);
+                await rtc.completeSession("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n");
+                assert.equal(intervals.length, intervalsBefore + 1, `completeSession (${realmLabel}) started polling`);
+                assert.equal(timeoutCount, timeoutsBefore + 1, `completeSession (${realmLabel}) armed connectTimer`);
+                rtc.close();
+            }
+
+            // Throwing .then getter on rejected native Promise.
+            {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                const intervalsBefore = intervals.length;
+                nextSrd = () =>
+                    makeThrowingThenPromise(Promise.reject(new Error("hidden-srd-rej")), "srd-then-getter-boom");
+                await assert.rejects(
+                    () => rtc.completeSession("v=0\r\n"),
+                    /srd-then-getter-boom/
+                );
+                assert.equal(intervals.length, intervalsBefore);
+                rtc.close();
+            }
+
+            // Synchronous close / pc swap skips custom thenable .then reads and calls.
+            for (const mode of ["close", "pc-swap", "getter-close", "getter-pc-swap"]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                const intervalsBefore = intervals.length;
+                let thenReads = 0;
+                let thenCalls = 0;
+                const otherPc = makeBasePc();
+                nextSrd = () => {
+                    if (mode === "close") rtc.close();
+                    if (mode === "pc-swap") rtc.pc = otherPc;
+                    return {
+                        get then() {
+                            thenReads++;
+                            if (mode === "getter-close") rtc.close();
+                            if (mode === "getter-pc-swap") rtc.pc = otherPc;
+                            return (res) => {
+                                thenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                };
+                await rtc.completeSession("v=0\r\n");
+                assert.equal(thenReads, mode.startsWith("getter-") ? 1 : 0);
+                assert.equal(thenCalls, 0);
+                assert.equal(intervals.length, intervalsBefore);
+                rtc.close();
+            }
+
+            // Sync close() with never-settling or rejected native Promise returns immediately without hanging or reading .then.
+            for (const kind of ["pending", "rejected"]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                const intervalsBefore = intervals.length;
+                let thenReads = 0;
+                nextSrd = () => {
+                    rtc.close();
+                    const p =
+                        kind === "pending"
+                            ? new Promise(() => {})
+                            : Promise.reject(new Error("srd-abandoned-rej"));
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            throw new Error("should-not-read-then");
+                        },
+                    });
+                    return p;
+                };
+                await rtc.completeSession("v=0\r\n");
+                assert.equal(thenReads, 0, `completeSession (${kind}) skipped .then read`);
+                assert.equal(intervals.length, intervalsBefore);
+            }
+
+            // Nested custom thenable unwraps cleanly.
+            {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                const intervalsBefore = intervals.length;
+                nextSrd = () => ({
+                    then(res) {
+                        res({
+                            then(res2) {
+                                res2();
+                            },
+                        });
+                    },
+                });
+                await rtc.completeSession("v=0\r\n");
+                assert.equal(intervals.length, intervalsBefore + 1);
+                rtc.close();
+            }
+        }
+
+        // 5. startStatsPolling(): getStats
+        {
+            let statsCalls = 0;
+            let nextStats = null;
+            const elements = {
+                "download-speed": { textContent: "init" },
+                "upload-speed": { textContent: "init" },
+                "webrtc-fps": { textContent: "init" },
+                "webrtc-packet-loss": { textContent: "init" },
+            };
+            const { ctx, intervals, warnings, setNowMs } = loadRtcHarness(
+                () =>
+                    makeBasePc({
+                        getStats() {
+                            statsCalls++;
+                            return nextStats();
+                        },
+                    }),
+                { elements, initialNowMs: 1000 }
+            );
+
+            const makeReportMap = (bytesReceived, bytesSent, fps, packetsLost) =>
+                new Map([
+                    ["in", { type: "inbound-rtp", kind: "video", bytesReceived, framesPerSecond: fps, packetsLost }],
+                    ["out", { type: "outbound-rtp", kind: "audio", bytesSent }],
+                ]);
+
+            for (const [realmLabel, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.Promise],
+            ]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                setNowMs(1000);
+                rtc.startStatsPolling();
+                const tick = intervals[intervals.length - 1].fn;
+                elements["download-speed"].textContent = "keep";
+                elements["webrtc-fps"].textContent = "keep";
+                const callsBefore = statsCalls;
+                const warnsBefore = warnings.length;
+
+                setNowMs(2000);
+                nextStats = () => makeNullThenRejected(PromiseCtor, `stats-null-then-${realmLabel}`);
+                await tick();
+                assert.equal(statsCalls, callsBefore + 1);
+                assert.equal(warnings.length, warnsBefore + 1, `getStats (${realmLabel}) warned on null-.then rejection`);
+                assert.match(String(warnings[warnings.length - 1][1]), new RegExp(`stats-null-then-${realmLabel}`));
+                assert.equal(elements["download-speed"].textContent, "keep", "metrics untouched on rejected getStats");
+                assert.equal(elements["webrtc-fps"].textContent, "keep");
+
+                nextStats = () => makeNullThenResolved(PromiseCtor, makeReportMap(2048, 1024, 15, 2));
+                await tick();
+                assert.equal(elements["download-speed"].textContent, "2.00");
+                assert.equal(elements["upload-speed"].textContent, "1.00");
+                assert.equal(elements["webrtc-fps"].textContent, "15.0");
+                assert.equal(elements["webrtc-packet-loss"].textContent, "2");
+                rtc.close();
+            }
+
+            // Native Promise resolving to an object with a one-shot .then getter does not re-read .then.
+            {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                setNowMs(1000);
+                rtc.startStatsPolling();
+                const tick = intervals[intervals.length - 1].fn;
+                let reportThenReads = 0;
+                const reportObj = {
+                    get then() {
+                        reportThenReads++;
+                        if (reportThenReads > 1) {
+                            throw new Error("stats-then-reread");
+                        }
+                        return undefined;
+                    },
+                    forEach(cb) {
+                        cb({ type: "inbound-rtp", kind: "video", bytesReceived: 4096, framesPerSecond: 20, packetsLost: 1 });
+                    },
+                };
+                setNowMs(2000);
+                const warnsBefore = warnings.length;
+                nextStats = () => Promise.resolve(reportObj);
+                await tick();
+                assert.equal(warnings.length, warnsBefore);
+                assert.equal(reportThenReads, 1, "resolved stats object .then read only once by native Promise.resolve");
+                assert.equal(elements["download-speed"].textContent, "4.00");
+                assert.equal(elements["webrtc-fps"].textContent, "20.0");
+
+                // Native Promise resolving to a post-resolution revoked Proxy never re-reads .then
+                // inside suppressNativePromiseRejection() or awaitOwnedMediaValue().
+                const { proxy: revokedStats, revoke } = Proxy.revocable({}, {});
+                const revokedPromise = Promise.resolve(revokedStats);
+                revoke();
+                const warnsBeforeRevoked = warnings.length;
+                nextStats = () => revokedPromise;
+                await tick();
+                assert.equal(warnings.length, warnsBeforeRevoked + 1, "revoked stats Proxy fails at stats.forEach, not Promise unwrap");
+                assert.match(String(warnings[warnings.length - 1][1]), /revoked/i);
+                rtc.close();
+            }
+
+            // Throwing .then getter on rejected native Promise warns and suppresses underlying rejection.
+            {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                setNowMs(1000);
+                rtc.startStatsPolling();
+                const tick = intervals[intervals.length - 1].fn;
+                const warnsBefore = warnings.length;
+                nextStats = () =>
+                    makeThrowingThenPromise(Promise.reject(new Error("hidden-stats-rej")), "stats-then-getter-boom");
+                await tick();
+                assert.equal(warnings.length, warnsBefore + 1);
+                assert.match(String(warnings[warnings.length - 1][1]), /stats-then-getter-boom/);
+                rtc.close();
+            }
+
+            // Synchronous close / stopStatsPolling / nested startStatsPolling / pc swap skips custom thenable .then.
+            for (const mode of [
+                "close",
+                "stop",
+                "nested",
+                "pc-swap",
+                "getter-close",
+                "getter-stop",
+                "getter-pc-swap",
+            ]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                setNowMs(1000);
+                rtc.startStatsPolling();
+                const tick = intervals[intervals.length - 1].fn;
+                const warnsBefore = warnings.length;
+                let thenReads = 0;
+                let thenCalls = 0;
+                const otherPc = makeBasePc();
+                const supersede = (kind) => {
+                    if (kind === "close") rtc.close();
+                    else if (kind === "stop") rtc.stopStatsPolling();
+                    else if (kind === "nested") rtc.startStatsPolling();
+                    else if (kind === "pc-swap") rtc.pc = otherPc;
+                };
+                nextStats = () => {
+                    if (!mode.startsWith("getter-")) supersede(mode);
+                    return {
+                        get then() {
+                            thenReads++;
+                            if (mode.startsWith("getter-")) supersede(mode.slice("getter-".length));
+                            return (res) => {
+                                thenCalls++;
+                                res(makeReportMap(1024, 1024, 10, 0));
+                            };
+                        },
+                    };
+                };
+                await tick();
+                assert.equal(thenReads, mode.startsWith("getter-") ? 1 : 0, `getStats (${mode}) .then reads`);
+                assert.equal(thenCalls, 0, `getStats (${mode}) superseded .then must not run`);
+                assert.equal(warnings.length, warnsBefore, `getStats (${mode}) must not warn`);
+                rtc.close();
+            }
+
+            // Sync stopStatsPolling with pending/rejected native Promise returns immediately without hanging or reading .then.
+            for (const kind of ["pending", "rejected"]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                setNowMs(1000);
+                rtc.startStatsPolling();
+                const tick = intervals[intervals.length - 1].fn;
+                const warnsBefore = warnings.length;
+                let thenReads = 0;
+                nextStats = () => {
+                    rtc.stopStatsPolling();
+                    const p =
+                        kind === "pending"
+                            ? new Promise(() => {})
+                            : Promise.reject(new Error("stats-abandoned-rej"));
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            throw new Error("should-not-read-then");
+                        },
+                    });
+                    return p;
+                };
+                await tick();
+                assert.equal(thenReads, 0, `getStats (${kind}) skipped .then read`);
+                assert.equal(warnings.length, warnsBefore, `getStats (${kind}) stayed quiet`);
+                rtc.close();
+            }
+
+            // Throwing this.pc getter installed synchronously inside getStats() suppresses rejected native Promise and warns.
+            {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                setNowMs(1000);
+                rtc.startStatsPolling();
+                const tick = intervals[intervals.length - 1].fn;
+                const warnsBefore = warnings.length;
+                nextStats = () => {
+                    Object.defineProperty(rtc, "pc", {
+                        configurable: true,
+                        get() {
+                            throw new Error("pc-getter-stats-boom");
+                        },
+                    });
+                    return Promise.reject(new Error("hidden-pc-stats-rej"));
+                };
+                await tick();
+                assert.equal(warnings.length, warnsBefore + 1);
+                assert.match(String(warnings[warnings.length - 1][1]), /pc-getter-stats-boom/);
+                rtc.stopStatsPolling();
+            }
+
+            // Nested custom thenable unwraps cleanly.
+            {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                await rtc.initiateSession({ wantsVideo: false });
+                setNowMs(1000);
+                rtc.startStatsPolling();
+                const tick = intervals[intervals.length - 1].fn;
+                setNowMs(2000);
+                nextStats = () => ({
+                    then(res) {
+                        res({
+                            then(res2) {
+                                res2(makeReportMap(3072, 2048, 24, 3));
+                            },
+                        });
+                    },
+                });
+                await tick();
+                assert.equal(elements["download-speed"].textContent, "3.00");
+                assert.equal(elements["upload-speed"].textContent, "2.00");
+                assert.equal(elements["webrtc-fps"].textContent, "24.0");
+                assert.equal(elements["webrtc-packet-loss"].textContent, "3");
+                rtc.close();
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
