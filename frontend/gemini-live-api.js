@@ -7707,6 +7707,10 @@ class GeminiLiveAPI {
                 }
             }
         };
+        const makeTimeoutError = () =>
+            Object.assign(new Error(`the server didn't answer within ${effectiveTimeoutMs / 1000} s`), {
+                timeout: true,
+            });
         const forwardAbort = () => {
             callerAborted = true;
             clearTimer();
@@ -7759,26 +7763,24 @@ class GeminiLiveAPI {
                     timer = armedTimer;
                 }
             }
+            if (timedOut) {
+                throw makeTimeoutError();
+            }
             if (hasAbortError) {
                 throw abortError;
             }
-            const abortedBeforeFetchJson = callerAborted || timedOut || isSignalAborted(signal);
+            const abortedBeforeFetchJson = callerAborted || isSignalAborted(signal);
             const fetchJson = this.fetchJson;
+            if (timedOut) {
+                throw makeTimeoutError();
+            }
             if (!callerAborted && isSignalAborted(signal)) {
                 forwardAbort();
             }
             if (hasAbortError) {
                 throw abortError;
             }
-            if (!abortedBeforeFetchJson && (callerAborted || timedOut)) {
-                if (timedOut) {
-                    throw Object.assign(
-                        new Error(`the server didn't answer within ${effectiveTimeoutMs / 1000} s`),
-                        {
-                            timeout: true,
-                        }
-                    );
-                }
+            if (!abortedBeforeFetchJson && callerAborted) {
                 const reason = readErrorProp(controller.signal, "reason");
                 throw reason !== undefined ? reason : signalAbortError(signal);
             }
@@ -7804,14 +7806,10 @@ class GeminiLiveAPI {
                 }
             );
             if (timedOut) {
-                throw Object.assign(
-                    new Error(`the server didn't answer within ${effectiveTimeoutMs / 1000} s`),
-                    {
-                        timeout: true,
-                    }
-                );
+                throw makeTimeoutError();
             }
-            const newlyAborted = !abortedBeforeFetchJson && (fetchAborted || isSignalAborted(signal));
+            const newlyAborted =
+                !abortedBeforeFetchJson && (callerAborted || fetchAborted || isSignalAborted(signal));
             if (ownedResult.superseded || newlyAborted) {
                 if (!callerAborted && isSignalAborted(signal)) {
                     forwardAbort();
@@ -7825,12 +7823,7 @@ class GeminiLiveAPI {
             return /** @type {Object} */ (ownedResult.value);
         } catch (error) {
             if (timedOut) {
-                throw Object.assign(
-                    new Error(`the server didn't answer within ${effectiveTimeoutMs / 1000} s`),
-                    {
-                        timeout: true,
-                    }
-                );
+                throw makeTimeoutError();
             }
             throw error;
         } finally {

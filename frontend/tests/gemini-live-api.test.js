@@ -16176,7 +16176,8 @@ test("sendPostRequest() cleans up abort listeners on forwardAbort() throws and p
         assert.equal(removed, 1);
     }
 
-    // 1d. Async abort and timeout callback throws inside controller.abort() do not escape listeners/timers.
+    // 1d. Async abort and timeout callback throws inside controller.abort() do not escape listeners/timers,
+    //     and sendPostRequest() still rejects with the abort/timeout error instead of resolving stale data.
     {
         let onAbort = null;
         let resolveFetch;
@@ -16216,7 +16217,7 @@ test("sendPostRequest() cleans up abort listeners on forwardAbort() throws and p
         assert.doesNotThrow(() => onAbort());
         assert.equal(timers[0].cleared, true);
         resolveFetch({ ok: true, status: 200, json: async () => ({ ok: true }) });
-        assert.deepEqual(plain(await p1), { ok: true });
+        await assert.rejects(p1, { message: "async abort boom" });
 
         // Timeout callback with throwing controller.abort() also does not throw out of timer.
         let rejectFetch;
@@ -39109,6 +39110,250 @@ test("initBackendService() and setupFuncDeclarationToService() re-check superses
         }
 
         assert.deepEqual(errors, [], "no stale Error in initBackendService / setupFuncDeclarationToService logs");
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("sendPostRequest() checks callerAborted after awaitOwnedApiValue() and timedOut before/after reading this.fetchJson", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+    const plain = (v) => JSON.parse(JSON.stringify(v));
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
+                console: { log() {}, warn() {}, error() {} },
+                AbortController,
+                DOMException,
+                setTimeout,
+                clearTimeout,
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+            const ErrorCtor = realm === "host" ? Error : ctx.Error;
+
+            // 1a. Non-sticky EventTarget signal fires "abort" asynchronously while fetchJson() is in flight
+            //     (leaving signal.aborted === false) and fetchPromise resolves a stale payload:
+            //     sendPostRequest() rejects with the abort reason (including falsy and undefined reasons).
+            for (const [label, reason] of [
+                ["error-reason", new ErrorCtor(`async-nonsticky-${realm}`)],
+                ["string-reason", "custom-abort-reason"],
+                ["empty-string", ""],
+                ["zero", 0],
+                ["null", null],
+                ["undefined", undefined],
+            ]) {
+                let onAbort = null;
+                let removed = 0;
+                const nonStickySignal = {
+                    aborted: false,
+                    reason,
+                    addEventListener(ev, fn) {
+                        if (ev === "abort") onAbort = fn;
+                    },
+                    removeEventListener(ev, fn) {
+                        if (ev === "abort" && fn === onAbort) {
+                            removed++;
+                            onAbort = null;
+                        }
+                    },
+                };
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let resolveFetch;
+                api.fetchJson = () =>
+                    new PromiseCtor((resolve) => {
+                        resolveFetch = resolve;
+                    });
+                const req = api.sendPostRequest("/api/control", {}, { signal: nonStickySignal, timeoutMs: 5000 });
+                assert.equal(typeof onAbort, "function", `nonsticky-async/${label}/${realm}: listener registered`);
+                onAbort();
+                resolveFetch({ session_id: "stale-after-abort" });
+                await assert.rejects(
+                    () => req,
+                    (err) => {
+                        if (reason === undefined) {
+                            return Boolean(err && err.name === "AbortError");
+                        }
+                        return err === reason;
+                    },
+                    `nonsticky-async/${label}/${realm}`
+                );
+                assert.equal(removed, 1, `nonsticky-async/${label}/${realm}: listener removed once`);
+            }
+
+            // 1b. Non-sticky EventTarget signal fires "abort" synchronously inside fetchJson()
+            //     before returning a resolved native Promise or a primitive value, or inside this.fetchJson getter.
+            for (const mode of ["sync-native", "sync-primitive", "getter"]) {
+                let onAbort = null;
+                let removed = 0;
+                let fetchCalls = 0;
+                const syncReason = new ErrorCtor(`nonsticky-${mode}-${realm}`);
+                const nonStickySignal = {
+                    aborted: false,
+                    reason: syncReason,
+                    addEventListener(ev, fn) {
+                        if (ev === "abort") onAbort = fn;
+                    },
+                    removeEventListener(ev, fn) {
+                        if (ev === "abort" && fn === onAbort) {
+                            removed++;
+                            onAbort = null;
+                        }
+                    },
+                };
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                if (mode === "getter") {
+                    Object.defineProperty(api, "fetchJson", {
+                        configurable: true,
+                        get() {
+                            onAbort();
+                            return () => {
+                                fetchCalls++;
+                                return PromiseCtor.resolve({ stale: true });
+                            };
+                        },
+                    });
+                } else {
+                    api.fetchJson = () => {
+                        fetchCalls++;
+                        onAbort();
+                        return mode === "sync-native" ? PromiseCtor.resolve({ stale: true }) : "stale-primitive";
+                    };
+                }
+                await assert.rejects(
+                    () => api.sendPostRequest("/api/control", {}, { signal: nonStickySignal, timeoutMs: 5000 }),
+                    (err) => err === syncReason,
+                    `nonsticky/${mode}/${realm}`
+                );
+                assert.equal(
+                    fetchCalls,
+                    mode === "getter" ? 0 : 1,
+                    `nonsticky/${mode}/${realm}: expected fetchJson call count`
+                );
+                assert.equal(removed, 1, `nonsticky/${mode}/${realm}: listener detached`);
+            }
+
+            // 1c. Synchronous setTimeout() firing timeout callback skips reading and invoking this.fetchJson,
+            //     does not double-clear timer, detaches abort listener, and rejects with timeout error.
+            for (const withThrowingAbort of [false, true]) {
+                const cleared = [];
+                let added = 0;
+                let removed = 0;
+                let fetchGetterReads = 0;
+                let fetchCalls = 0;
+                const plainSig = {
+                    aborted: false,
+                    reason: "late-signal",
+                    addEventListener() {
+                        added++;
+                    },
+                    removeEventListener() {
+                        removed++;
+                    },
+                };
+                class MaybeThrowingAC {
+                    constructor() {
+                        this.signal = { aborted: false, reason: undefined };
+                    }
+                    abort() {
+                        if (withThrowingAbort) throw new ErrorCtor("controller-abort-boom");
+                        this.signal.aborted = true;
+                    }
+                }
+                const ctxSync = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    console: { log() {}, warn() {}, error() {} },
+                    AbortController: withThrowingAbort ? MaybeThrowingAC : AbortController,
+                    setTimeout: (fn) => {
+                        fn();
+                        if (withThrowingAbort) plainSig.aborted = true;
+                        return 91;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new ctxSync.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                Object.defineProperty(api, "fetchJson", {
+                    configurable: true,
+                    get() {
+                        fetchGetterReads++;
+                        return () => {
+                            fetchCalls++;
+                            return PromiseCtor.resolve({ stale: true });
+                        };
+                    },
+                });
+                await assert.rejects(
+                    () => api.sendPostRequest("/api/control", {}, { signal: plainSig, timeoutMs: 100 }),
+                    (err) => err && err.timeout === true && /within 0\.1 s/.test(err.message),
+                    `sync-setTimeout/throwingAbort=${withThrowingAbort}/${realm}`
+                );
+                assert.equal(fetchGetterReads, 0, `sync-setTimeout/${withThrowingAbort}/${realm}: getter skipped`);
+                assert.equal(fetchCalls, 0, `sync-setTimeout/${withThrowingAbort}/${realm}: fetchJson skipped`);
+                assert.deepEqual(cleared, [], `sync-setTimeout/${withThrowingAbort}/${realm}: timer not double-cleared`);
+                assert.equal(added, 1, `sync-setTimeout/${withThrowingAbort}/${realm}: listener added`);
+                assert.equal(removed, 1, `sync-setTimeout/${withThrowingAbort}/${realm}: listener detached`);
+            }
+
+            // 1d. Timeout firing inside this.fetchJson getter skips fetchJson() unconditionally even if
+            //     signal.aborted flipped true right at abortedBeforeFetchJson.
+            {
+                let timeoutCb = null;
+                let abortedReads = 0;
+                let fetchCalls = 0;
+                const cleared = [];
+                const flipOnFourthReadSig = {
+                    get aborted() {
+                        abortedReads++;
+                        // Read 4 is abortedBeforeFetchJson; reads 1-3 stay false so setTimeout arms.
+                        return abortedReads === 4;
+                    },
+                };
+                const ctxGetterTo = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    console: { log() {}, warn() {}, error() {} },
+                    AbortController,
+                    setTimeout: (fn) => {
+                        timeoutCb = fn;
+                        return 44;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new ctxGetterTo.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                Object.defineProperty(api, "fetchJson", {
+                    configurable: true,
+                    get() {
+                        timeoutCb();
+                        return () => {
+                            fetchCalls++;
+                            return PromiseCtor.resolve({ stale: true });
+                        };
+                    },
+                });
+                await assert.rejects(
+                    () => api.sendPostRequest("/api/control", {}, { signal: flipOnFourthReadSig, timeoutMs: 250 }),
+                    (err) => err && err.timeout === true && /within 0\.25 s/.test(err.message),
+                    `getter-timeout-after-abortedBeforeFetchJson/${realm}`
+                );
+                assert.equal(fetchCalls, 0, `getter-timeout-after-abortedBeforeFetchJson/${realm}: fetchJson skipped`);
+                assert.deepEqual(cleared, [], `getter-timeout-after-abortedBeforeFetchJson/${realm}: timer already fired`);
+            }
+
+            // 1e. Positive control: normal non-aborted signal with timeout still resolves cleanly.
+            {
+                const ac = new AbortController();
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                api.fetchJson = () => PromiseCtor.resolve({ session_id: `ok-${realm}` });
+                assert.deepEqual(
+                    plain(await api.sendPostRequest("/api/control", {}, { signal: ac.signal, timeoutMs: 5000 })),
+                    { session_id: `ok-${realm}` },
+                    `control-ok/${realm}`
+                );
+            }
+        }
+
         await settle();
         await settle();
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
