@@ -36722,3 +36722,553 @@ test("sendInitialSetupMessages() and fetchJson() guard external/host Promises vi
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises, superseded thenables, and revoked Proxies via awaitOwnedApiValue()", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+    const plain = (v) => JSON.parse(JSON.stringify(v));
+
+    const makeNullThenPromise = (PromiseCtor, mode, payload) => {
+        const p = mode === "reject" ? PromiseCtor.reject(payload) : PromiseCtor.resolve(payload);
+        Object.defineProperty(p, "then", { value: null, configurable: true });
+        return p;
+    };
+    const makeThrowingThenPromise = (PromiseCtor, nativeErr, getterErr) => {
+        const p = PromiseCtor.reject(nativeErr);
+        Object.defineProperty(p, "then", {
+            configurable: true,
+            get() {
+                throw getterErr;
+            },
+        });
+        return p;
+    };
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            let createdWs = null;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
+                setTimeout,
+                clearTimeout,
+                setInterval: () => 1,
+                clearInterval: () => {},
+                AbortController,
+                crypto: { randomUUID: () => "11111111-1111-4111-8111-111111111111" },
+                WebSocket: class {
+                    constructor() {
+                        this.readyState = 1;
+                        createdWs = this;
+                    }
+                    send() {}
+                    close() {}
+                },
+                performance: { now: () => 1000 },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+            const ErrorCtor = realm === "host" ? Error : ctx.Error;
+
+            // 1. prepare() -> initBackendService(): null-.then reject/fulfill, throwing-.then,
+            //    superseded custom thenable (disconnect & data connectAttempt), and revoked-Proxy fulfillment.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let setupFcCalls = 0;
+                const reported = [];
+                api.onErrorMessage = (m) => reported.push(m);
+                api.initBackendService = () =>
+                    makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`init-null-${realm}`));
+                api.setupFuncDeclarationToService = async () => {
+                    setupFcCalls++;
+                };
+                await assert.rejects(() => api.prepare(0), new RegExp(`init-null-${realm}`), `prepare/init/${realm}/rej`);
+                assert.equal(setupFcCalls, 0, `prepare/init/${realm}/rej: setupFc skipped`);
+                assert.equal(reported.length, 1, `prepare/init/${realm}/rej: reported once`);
+
+                // Null-.then fulfilled native Promise unwraps control object instead of returning Promise.
+                const apiFul = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiFul.initBackendService = () =>
+                    makeNullThenPromise(PromiseCtor, "resolve", { project_id: `p-${realm}`, idle_timeout_s: 45 });
+                apiFul.setupFuncDeclarationToService = async () => {};
+                assert.equal(await apiFul.prepare(0), true, `prepare/init/${realm}/fulfill`);
+                assert.equal(apiFul.projectId, `p-${realm}`, `prepare/init/${realm}/fulfill: projectId`);
+                assert.equal(apiFul.idleTimeoutMs, 45000, `prepare/init/${realm}/fulfill: idleTimeoutMs`);
+
+                // Throwing-.then native Promise rejects with getter error without leaking native rejection.
+                const apiThrow = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiThrow.initBackendService = () =>
+                    makeThrowingThenPromise(
+                        PromiseCtor,
+                        new ErrorCtor(`init-native-${realm}`),
+                        new ErrorCtor(`init-getter-${realm}`)
+                    );
+                await assert.rejects(
+                    () => apiThrow.prepare(0),
+                    new RegExp(`init-getter-${realm}`),
+                    `prepare/init/${realm}/throw-then`
+                );
+
+                // Synchronously superseded custom thenable skips .then reads/calls for disconnect and connectAttempt swap.
+                for (const how of ["disconnect", "attempt", "then-getter-disconnect"]) {
+                    const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let thenReads = 0;
+                    let thenCalls = 0;
+                    apiSup.initBackendService = () => {
+                        if (how === "disconnect") apiSup.disconnect();
+                        else if (how === "attempt") apiSup.connectAttempt = 99;
+                        return {
+                            get then() {
+                                thenReads++;
+                                if (how === "then-getter-disconnect") apiSup.disconnect();
+                                return (onF) => {
+                                    thenCalls++;
+                                    onF({ project_id: "p-stale" });
+                                };
+                            },
+                        };
+                    };
+                    assert.equal(await apiSup.prepare(0), false, `prepare/init/${realm}/${how}`);
+                    assert.equal(thenCalls, 0, `prepare/init/${realm}/${how}: .then never called`);
+                    if (how !== "then-getter-disconnect") {
+                        assert.equal(thenReads, 0, `prepare/init/${realm}/${how}: .then never read`);
+                    }
+                }
+
+                // Revoked Proxy fulfillment (including host-realm Promise) never re-reads .then or leaks rejection.
+                const pair = Proxy.revocable({ project_id: "p-rev", idle_timeout_s: 10 }, {});
+                const apiRev = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiRev.initBackendService = () => {
+                    const p = PromiseCtor.resolve(pair.proxy);
+                    pair.revoke();
+                    return p;
+                };
+                apiRev.setupFuncDeclarationToService = async () => {};
+                assert.equal(await apiRev.prepare(0), true, `prepare/init/${realm}/revoked-proxy`);
+            }
+
+            // 2. prepare() -> setupFuncDeclarationToService(): null-.then reject, superseded custom thenable,
+            //    and synchronously superseded pending native Promise does not hang.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const abandoned = [];
+                api.abandonSession = (id) => abandoned.push(id);
+                api.sessionId = `s-fc-${realm}`;
+                api.initBackendService = async () => ({ project_id: "p1", idle_timeout_s: 60 });
+                api.setupFuncDeclarationToService = () =>
+                    makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`setupfc-null-${realm}`));
+                await assert.rejects(() => api.prepare(0), new RegExp(`setupfc-null-${realm}`), `prepare/fc/${realm}/rej`);
+                assert.deepEqual(abandoned, [`s-fc-${realm}`], `prepare/fc/${realm}/rej: abandoned`);
+
+                for (const mode of ["custom-thenable", "pending-native"]) {
+                    const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let thenReads = 0;
+                    let thenCalls = 0;
+                    apiSup.initBackendService = async () => ({ project_id: "p1", idle_timeout_s: 60 });
+                    apiSup.setupFuncDeclarationToService = () => {
+                        apiSup.disconnect();
+                        if (mode === "pending-native") return new PromiseCtor(() => {});
+                        return {
+                            get then() {
+                                thenReads++;
+                                return (onF) => {
+                                    thenCalls++;
+                                    onF();
+                                };
+                            },
+                        };
+                    };
+                    assert.equal(await apiSup.prepare(0), false, `prepare/fc/${realm}/${mode}`);
+                    assert.equal(thenReads, 0, `prepare/fc/${realm}/${mode}: .then never read`);
+                    assert.equal(thenCalls, 0, `prepare/fc/${realm}/${mode}: .then never called`);
+                }
+            }
+
+            // 3. connect() -> prepare(): null-.then reject/fulfill and superseded custom thenable.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let wsOpened = 0;
+                const reported = [];
+                api.onErrorMessage = (m) => reported.push(m);
+                api.setupWebSocketToService = () => {
+                    wsOpened++;
+                };
+                api.prepare = () => makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`connect-prep-${realm}`));
+                await api.connect();
+                assert.equal(wsOpened, 0, `connect/prepare/${realm}/rej: ws not opened`);
+                assert.equal(reported.length, 1, `connect/prepare/${realm}/rej: reported once`);
+                assert.match(reported[0], new RegExp(`connect-prep-${realm}`), `connect/prepare/${realm}/rej: msg`);
+
+                const apiFalse = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let wsOpenedFalse = 0;
+                apiFalse.setupWebSocketToService = () => {
+                    wsOpenedFalse++;
+                };
+                apiFalse.prepare = () => makeNullThenPromise(PromiseCtor, "resolve", false);
+                await apiFalse.connect();
+                assert.equal(wsOpenedFalse, 0, `connect/prepare/${realm}/resolve-false: ws not opened`);
+
+                const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let thenReads = 0;
+                let thenCalls = 0;
+                let wsOpenedSup = 0;
+                apiSup.setupWebSocketToService = () => {
+                    wsOpenedSup++;
+                };
+                apiSup.prepare = () => {
+                    apiSup.disconnect();
+                    return {
+                        get then() {
+                            thenReads++;
+                            return (onF) => {
+                                thenCalls++;
+                                onF(true);
+                            };
+                        },
+                    };
+                };
+                await apiSup.connect();
+                assert.equal(wsOpenedSup, 0, `connect/prepare/${realm}/sup: ws not opened`);
+                assert.equal(thenReads, 0, `connect/prepare/${realm}/sup: .then never read`);
+                assert.equal(thenCalls, 0, `connect/prepare/${realm}/sup: .then never called`);
+            }
+
+            // 4. resume() -> prepare(): null-.then reject/fulfill and superseded custom thenable with open old WS.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                api.latestResumptionHandle = "h1";
+                let wsOpened = 0;
+                const reported = [];
+                api.onErrorMessage = (m) => reported.push(m);
+                api.setupWebSocketToService = () => {
+                    wsOpened++;
+                };
+                api.prepare = () => makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`resume-prep-${realm}`));
+                await assert.rejects(() => api.resume(), new RegExp(`resume-prep-${realm}`), `resume/prepare/${realm}/rej`);
+                assert.equal(wsOpened, 0, `resume/prepare/${realm}/rej: ws not opened`);
+                assert.equal(reported.length, 1, `resume/prepare/${realm}/rej: reported once`);
+
+                const apiFalse = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiFalse.latestResumptionHandle = "h1";
+                let wsOpenedFalse = 0;
+                apiFalse.setupWebSocketToService = () => {
+                    wsOpenedFalse++;
+                };
+                apiFalse.prepare = () => makeNullThenPromise(PromiseCtor, "resolve", false);
+                await apiFalse.resume();
+                assert.equal(wsOpenedFalse, 0, `resume/prepare/${realm}/resolve-false: ws not opened`);
+
+                const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiSup.latestResumptionHandle = "h1";
+                apiSup.webSocket = { readyState: 1, close() {}, onclose: null };
+                let thenReads = 0;
+                let thenCalls = 0;
+                let wsOpenedSup = 0;
+                apiSup.setupWebSocketToService = () => {
+                    wsOpenedSup++;
+                };
+                apiSup.prepare = () => {
+                    apiSup.disconnect();
+                    return {
+                        get then() {
+                            thenReads++;
+                            return (onF) => {
+                                thenCalls++;
+                                onF(true);
+                            };
+                        },
+                    };
+                };
+                await apiSup.resume();
+                assert.equal(wsOpenedSup, 0, `resume/prepare/${realm}/sup: ws not opened`);
+                assert.equal(thenReads, 0, `resume/prepare/${realm}/sup: .then never read`);
+                assert.equal(thenCalls, 0, `resume/prepare/${realm}/sup: .then never called`);
+            }
+
+            // 5. initBackendService() -> postWithRetry(): null-.then reject/fulfill, superseded custom thenable,
+            //    and synchronously aborted native rejection still abandons session when abortedInFlight is true.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                api.postWithRetry = () =>
+                    makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`init-postretry-${realm}`));
+                await assert.rejects(
+                    () => api.initBackendService("s1", () => true),
+                    new RegExp(`init-postretry-${realm}`),
+                    `initBackend/postWithRetry/${realm}/rej`
+                );
+
+                const apiFul = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiFul.postWithRetry = () => makeNullThenPromise(PromiseCtor, "resolve", { project_id: "p-ok" });
+                assert.deepEqual(
+                    plain(await apiFul.initBackendService("s-ful", () => true)),
+                    { project_id: "p-ok" },
+                    `initBackend/postWithRetry/${realm}/fulfill`
+                );
+
+                const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let current = true;
+                let thenReads = 0;
+                let thenCalls = 0;
+                apiSup.postWithRetry = () => {
+                    current = false;
+                    return {
+                        get then() {
+                            thenReads++;
+                            return (onF) => {
+                                thenCalls++;
+                                onF({ project_id: "stale" });
+                            };
+                        },
+                    };
+                };
+                await apiSup.initBackendService("s-sup", () => current);
+                assert.equal(thenReads, 0, `initBackend/postWithRetry/${realm}/sup: .then never read`);
+                assert.equal(thenCalls, 0, `initBackend/postWithRetry/${realm}/sup: .then never called`);
+
+                const apiAbort = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const ac = new AbortController();
+                const abandoned = [];
+                apiAbort.abandonSession = (id) => abandoned.push(id);
+                apiAbort.postWithRetry = () => {
+                    ac.abort();
+                    return makeNullThenPromise(
+                        PromiseCtor,
+                        "reject",
+                        Object.assign(new ErrorCtor("cancelled"), { cancelled: true, abortedInFlight: true })
+                    );
+                };
+                await assert.rejects(
+                    () => apiAbort.initBackendService("s-ab", () => true, ac.signal),
+                    /cancelled/,
+                    `initBackend/postWithRetry/${realm}/aborted-in-flight`
+                );
+                assert.deepEqual(abandoned, ["s-ab"], `initBackend/postWithRetry/${realm}/aborted-in-flight: abandoned`);
+            }
+
+            // 6. setupFuncDeclarationToService() -> sendPostRequest(): null-.then reject & superseded custom thenable.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                api.setFunctionCall([{ name: "fn1", description: "d" }]);
+                api.sendPostRequest = () =>
+                    makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`setupfc-sendpost-${realm}`));
+                await assert.rejects(
+                    () => api.setupFuncDeclarationToService("s1"),
+                    new RegExp(`setupfc-sendpost-${realm}`),
+                    `setupFc/sendPost/${realm}/rej`
+                );
+
+                const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const ac = new AbortController();
+                let thenReads = 0;
+                let thenCalls = 0;
+                apiSup.setFunctionCall([{ name: "fn1", description: "d" }]);
+                apiSup.sendPostRequest = () => {
+                    ac.abort();
+                    return {
+                        get then() {
+                            thenReads++;
+                            return (onF) => {
+                                thenCalls++;
+                                onF({});
+                            };
+                        },
+                    };
+                };
+                await apiSup.setupFuncDeclarationToService("s2", ac.signal);
+                assert.equal(thenReads, 0, `setupFc/sendPost/${realm}/sup: .then never read`);
+                assert.equal(thenCalls, 0, `setupFc/sendPost/${realm}/sup: .then never called`);
+            }
+
+            // 7. sendPostRequest() -> fetchJson(): both fast path (no signal/timeout) and bridged path.
+            {
+                // Fast path (no options)
+                const apiFast = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiFast.fetchJson = () =>
+                    makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`sendpost-fast-rej-${realm}`));
+                await assert.rejects(
+                    () => apiFast.sendPostRequest("/api/control", {}),
+                    new RegExp(`sendpost-fast-rej-${realm}`),
+                    `sendPost/fast/${realm}/rej`
+                );
+                apiFast.fetchJson = () => makeNullThenPromise(PromiseCtor, "resolve", { ok: `fast-${realm}` });
+                assert.deepEqual(
+                    plain(await apiFast.sendPostRequest("/api/control", {})),
+                    { ok: `fast-${realm}` },
+                    `sendPost/fast/${realm}/fulfill`
+                );
+
+                // Bridged path (with signal / timeoutMs)
+                const apiBr = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const ac = new AbortController();
+                apiBr.fetchJson = () =>
+                    makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`sendpost-br-rej-${realm}`));
+                await assert.rejects(
+                    () => apiBr.sendPostRequest("/api/control", {}, { signal: ac.signal, timeoutMs: 5000 }),
+                    new RegExp(`sendpost-br-rej-${realm}`),
+                    `sendPost/bridged/${realm}/rej`
+                );
+                apiBr.fetchJson = () => makeNullThenPromise(PromiseCtor, "resolve", { ok: `br-${realm}` });
+                assert.deepEqual(
+                    plain(await apiBr.sendPostRequest("/api/control", {}, { signal: ac.signal, timeoutMs: 5000 })),
+                    { ok: `br-${realm}` },
+                    `sendPost/bridged/${realm}/fulfill`
+                );
+
+                // Bridged path: synchronously aborted custom thenable skips .then reads/calls.
+                const acSup = new AbortController();
+                let thenReads = 0;
+                let thenCalls = 0;
+                apiBr.fetchJson = () => {
+                    acSup.abort();
+                    return {
+                        get then() {
+                            thenReads++;
+                            return (onF) => {
+                                thenCalls++;
+                                onF({ stale: true });
+                            };
+                        },
+                    };
+                };
+                await apiBr.sendPostRequest("/api/control", {}, { signal: acSup.signal });
+                assert.equal(thenReads, 0, `sendPost/bridged/${realm}/sup: .then never read`);
+                assert.equal(thenCalls, 0, `sendPost/bridged/${realm}/sup: .then never called`);
+
+                // Bridged path: synchronous timeout firing during custom thenable still rejects with timeout: true.
+                let timerCb = null;
+                const ctxTimeout = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    AbortController,
+                    setTimeout: (fn) => {
+                        timerCb = fn;
+                        return 1;
+                    },
+                    clearTimeout: () => {},
+                });
+                const apiTo = new ctxTimeout.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let toThenReads = 0;
+                apiTo.fetchJson = () => {
+                    timerCb();
+                    return {
+                        get then() {
+                            toThenReads++;
+                            return (onF) => onF({ stale: true });
+                        },
+                    };
+                };
+                await assert.rejects(
+                    () => apiTo.sendPostRequest("/api/control", {}, { timeoutMs: 1000 }),
+                    (err) => err && err.timeout === true,
+                    `sendPost/bridged/${realm}/sync-timeout`
+                );
+                assert.equal(toThenReads, 0, `sendPost/bridged/${realm}/sync-timeout: .then never read`);
+            }
+
+            // 8. postWithRetry() -> sendPostRequest(): null-.then reject/fulfill and superseded custom thenable.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                api.sendPostRequest = () =>
+                    makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`postretry-rej-${realm}`));
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", {}, { attempts: 1 }),
+                    new RegExp(`postretry-rej-${realm}`),
+                    `postWithRetry/${realm}/rej`
+                );
+
+                api.sendPostRequest = () => makeNullThenPromise(PromiseCtor, "resolve", { ok: `retry-${realm}` });
+                assert.deepEqual(
+                    plain(await api.postWithRetry("/api/control", {}, { attempts: 1 })),
+                    { ok: `retry-${realm}` },
+                    `postWithRetry/${realm}/fulfill`
+                );
+
+                const acSup = new AbortController();
+                let thenReads = 0;
+                let thenCalls = 0;
+                api.sendPostRequest = () => {
+                    acSup.abort();
+                    return {
+                        get then() {
+                            thenReads++;
+                            return (onF) => {
+                                thenCalls++;
+                                onF({ stale: true });
+                            };
+                        },
+                    };
+                };
+                await api.postWithRetry("/api/control", {}, { attempts: 1, signal: acSup.signal });
+                assert.equal(thenReads, 0, `postWithRetry/${realm}/sup: .then never read`);
+                assert.equal(thenCalls, 0, `postWithRetry/${realm}/sup: .then never called`);
+
+                // Throwing isCurrent() inside awaitOwnedApiValue() does not trigger a spurious TypeError retry.
+                let attemptsSeen = 0;
+                let throwCurrent = false;
+                api.sendPostRequest = () => {
+                    attemptsSeen++;
+                    throwCurrent = true;
+                    return {
+                        then(onF) {
+                            onF({ ok: true });
+                        },
+                    };
+                };
+                await api.postWithRetry("/api/control", {}, {
+                    attempts: 3,
+                    isCurrent: () => {
+                        if (throwCurrent) throw new TypeError("isCurrent boom");
+                        return true;
+                    },
+                });
+                assert.equal(attemptsSeen, 1, `postWithRetry/${realm}/throwing-isCurrent: no spurious retry`);
+            }
+
+            // 9. setupWebSocketToService() onopen -> sendInitialSetupMessages(): null-.then reject,
+            //    superseded custom thenable (disconnect and webSocket swap), and pending native Promise.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const reported = [];
+                api.onErrorMessage = (m) => reported.push(m);
+                api.sendInitialSetupMessages = () =>
+                    makeNullThenPromise(PromiseCtor, "reject", new ErrorCtor(`onopen-setup-${realm}`));
+                api.setupWebSocketToService();
+                await createdWs.onopen();
+                assert.equal(reported.length, 1, `onopen/${realm}/rej: reported once`);
+                assert.match(reported[0], new RegExp(`onopen-setup-${realm}`), `onopen/${realm}/rej: msg`);
+                api.disconnect();
+
+                for (const mode of ["disconnect", "ws-swap", "pending-native"]) {
+                    const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const supReported = [];
+                    let thenReads = 0;
+                    let thenCalls = 0;
+                    apiSup.onErrorMessage = (m) => supReported.push(m);
+                    apiSup.sendInitialSetupMessages = () => {
+                        if (mode === "ws-swap") apiSup.webSocket = { readyState: 1, close() {} };
+                        else apiSup.disconnect();
+                        if (mode === "pending-native") return new PromiseCtor(() => {});
+                        return {
+                            get then() {
+                                thenReads++;
+                                return (onF) => {
+                                    thenCalls++;
+                                    onF();
+                                };
+                            },
+                        };
+                    };
+                    apiSup.setupWebSocketToService();
+                    await createdWs.onopen();
+                    assert.deepEqual(supReported, [], `onopen/${realm}/${mode}: no error reported`);
+                    assert.equal(thenReads, 0, `onopen/${realm}/${mode}: .then never read`);
+                    assert.equal(thenCalls, 0, `onopen/${realm}/${mode}: .then never called`);
+                    apiSup.disconnect();
+                }
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

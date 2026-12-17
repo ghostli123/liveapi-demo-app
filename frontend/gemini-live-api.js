@@ -658,7 +658,11 @@ function listenForAbort(signal, onAbort) {
 function suppressApiNativePromiseRejection(value) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) return false;
     try {
-        Promise.prototype.then.call(value, undefined, () => {});
+        Promise.prototype.then.call(
+            value,
+            () => {},
+            () => {}
+        );
         return true;
     } catch {
         // Non-Promise thenable or hostile constructor: skip stale invocation.
@@ -2363,6 +2367,16 @@ class GeminiLiveAPI {
             const current = readConnectAttempt();
             return current.ok && current.value !== targetAttempt;
         };
+        const isDataConnectAttemptChanged = () => {
+            if (!hasAttempt) return false;
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "connectAttempt");
+                return Boolean(desc && "value" in desc && desc.value !== targetAttempt);
+            } catch {
+                return false;
+            }
+        };
+        const isPrepareAwaitSuperseded = () => isCancelledByCounter() || isDataConnectAttemptChanged();
         /** @type {AbortController | null} */
         let controller = null;
         /** @type {AbortSignal | null} */
@@ -2445,7 +2459,13 @@ class GeminiLiveAPI {
             if (typeof initBackendService !== "function") {
                 throw new TypeError("initBackendService is not a function");
             }
-            const control = await initBackendService.call(this, sessionId, isCurrent, signal);
+            const initPromise = initBackendService.call(this, sessionId, isCurrent, signal);
+            const control = (
+                await awaitOwnedApiValue(initPromise, () => !isPrepareAwaitSuperseded(), {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                })
+            ).value;
             created = true;
             if (!isCurrent()) {
                 abortNextController();
@@ -2504,7 +2524,10 @@ class GeminiLiveAPI {
             if (typeof setupFuncDeclarationToService !== "function") {
                 throw new TypeError("setupFuncDeclarationToService is not a function");
             }
-            await setupFuncDeclarationToService.call(this, sessionId, signal);
+            const setupFcPromise = setupFuncDeclarationToService.call(this, sessionId, signal);
+            await awaitOwnedApiValue(setupFcPromise, () => !isPrepareAwaitSuperseded(), {
+                fallbackNativePromise: true,
+            });
         } catch (error) {
             if (created) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
@@ -3408,7 +3431,14 @@ class GeminiLiveAPI {
                     throw new TypeError("prepare is not a function");
                 }
                 invokingPrepare = true;
-                if (!(await prepareFn.call(this, attempt))) return; // Cancelled by disconnect().
+                const preparePromise = prepareFn.call(this, attempt);
+                const ready = (
+                    await awaitOwnedApiValue(preparePromise, () => !isPrepareSuperseded(true), {
+                        fallbackNativePromise: true,
+                        settleSupersededNativePromise: true,
+                    })
+                ).value;
+                if (!ready) return; // Cancelled by disconnect().
             } catch (error) {
                 if (getApiCounter(supersededErrorCounts, this) !== supersededBeforePrepare) {
                     return;
@@ -4320,7 +4350,22 @@ class GeminiLiveAPI {
                     throw new TypeError("prepare is not a function");
                 }
                 invokingPrepare = true;
-                [, ready] = await Promise.all([closed, prepareFn.call(this, attempt)]);
+                const preparePromise = prepareFn.call(this, attempt);
+                const ownedPrepare = awaitOwnedApiValue(
+                    preparePromise,
+                    () => {
+                        if (isResumePrepareSuperseded(true)) {
+                            finishClose();
+                            return false;
+                        }
+                        return true;
+                    },
+                    {
+                        fallbackNativePromise: true,
+                        settleSupersededNativePromise: true,
+                    }
+                );
+                [, { value: ready }] = await Promise.all([closed, ownedPrepare]);
             } catch (error) {
                 finishClose();
                 if (getApiCounter(supersededErrorCounts, this) !== supersededBeforePrepare) {
@@ -4654,10 +4699,18 @@ class GeminiLiveAPI {
             if (isSuperseded()) {
                 throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts: 0 });
             }
-            return await postWithRetryFn.call(this, controlUrl, postRequestBody, {
+            const postPromise = postWithRetryFn.call(this, controlUrl, postRequestBody, {
                 isCurrent: () => !isLifecycleSuperseded() && checkCurrent(),
                 signal,
             });
+            return /** @type {Object} */ (
+                (
+                    await awaitOwnedApiValue(postPromise, () => !isSuperseded(), {
+                        fallbackNativePromise: true,
+                        settleSupersededNativePromise: true,
+                    })
+                ).value
+            );
         } catch (error) {
             const abortedBeforeErrorCheck = isSignalAborted(signal) || isLifecycleSuperseded();
             const errorCancelled = Boolean(readErrorProp(error, "cancelled"));
@@ -4750,9 +4803,13 @@ class GeminiLiveAPI {
             if (isSuperseded()) {
                 throw Object.assign(new Error("cancelled"), { cancelled: true });
             }
-            await sendPost.call(this, frUrl, funcDeclarationMessage, {
+            const sendPromise = sendPost.call(this, frUrl, funcDeclarationMessage, {
                 signal,
                 timeoutMs: CONTROL_TIMEOUT_MS,
+            });
+            await awaitOwnedApiValue(sendPromise, () => !isSuperseded(), {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
             });
         } catch (error) {
             const abortedBeforeErrorCheck = isSignalAborted(signal) || isLifecycleSuperseded();
@@ -6150,50 +6207,37 @@ class GeminiLiveAPI {
             };
 
             webSocket.onopen = async () => {
-                if (
-                    isSetupSuperseded() ||
-                    readErrorProp(this, "webSocket") !== webSocket ||
-                    isSetupSuperseded()
-                ) {
+                const isOpenOwned = () =>
+                    !isSetupSuperseded() &&
+                    readErrorProp(this, "webSocket") === webSocket &&
+                    !isSetupSuperseded();
+                if (!isOpenOwned()) {
                     return; // Superseded by disconnect() or resume().
                 }
                 opened = true;
                 logApiQuietly("websocket open");
-                if (
-                    isSetupSuperseded() ||
-                    readErrorProp(this, "webSocket") !== webSocket ||
-                    isSetupSuperseded()
-                ) {
+                if (!isOpenOwned()) {
                     return; // Superseded by disconnect() or resume().
                 }
                 try {
                     // onConnectionStarted() runs when the server confirms setup.
                     const sendInitialSetupMessages = this.sendInitialSetupMessages;
-                    if (
-                        isSetupSuperseded() ||
-                        readErrorProp(this, "webSocket") !== webSocket ||
-                        isSetupSuperseded()
-                    ) {
+                    if (!isOpenOwned()) {
                         return;
                     }
                     if (typeof sendInitialSetupMessages !== "function") {
                         throw new TypeError("sendInitialSetupMessages is not a function");
                     }
-                    await sendInitialSetupMessages.call(this, webSocket);
+                    const setupPromise = sendInitialSetupMessages.call(this, webSocket);
+                    await awaitOwnedApiValue(setupPromise, isOpenOwned, {
+                        fallbackNativePromise: true,
+                    });
                 } catch (err) {
-                    if (
-                        isSetupSuperseded() ||
-                        readErrorProp(this, "webSocket") !== webSocket ||
-                        isSetupSuperseded()
-                    ) {
+                    if (!isOpenOwned()) {
                         return; // Cancelled meanwhile.
                     }
                     errorApiQuietly("Failed during initial setup:", err);
-                    if (
-                        isSetupSuperseded() ||
-                        readErrorProp(this, "webSocket") !== webSocket ||
-                        isSetupSuperseded()
-                    ) {
+                    if (!isOpenOwned()) {
                         return; // Cancelled meanwhile.
                     }
                     runGeminiErrorTeardownAndReport(
@@ -7418,7 +7462,18 @@ class GeminiLiveAPI {
         const timeoutMs = readErrorProp(options, "timeoutMs") ?? 0;
         const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
         if (!hasTimeout && (signal === undefined || signal === null)) {
-            return this.fetchJson(url, data, undefined);
+            const fetchJson = this.fetchJson;
+            if (typeof fetchJson !== "function") {
+                throw new TypeError("fetchJson is not a function");
+            }
+            const fetchPromise = fetchJson.call(this, url, data, undefined);
+            return /** @type {Object} */ (
+                (
+                    await awaitOwnedApiValue(fetchPromise, () => true, {
+                        fallbackNativePromise: true,
+                    })
+                ).value
+            );
         }
         const effectiveTimeoutMs = hasTimeout ? Math.min(timeoutMs, MAX_TIMEOUT_MS) : 0;
         // AbortSignal.any() and AbortSignal.timeout() would do this, but
@@ -7522,7 +7577,26 @@ class GeminiLiveAPI {
             if (typeof fetchJson !== "function") {
                 throw new TypeError("fetchJson is not a function");
             }
-            return await fetchJson.call(this, url, data, controller.signal);
+            const fetchPromise = fetchJson.call(this, url, data, controller.signal);
+            const response = (
+                await awaitOwnedApiValue(
+                    fetchPromise,
+                    () => !callerAborted && !timedOut && !isSignalAborted(signal),
+                    {
+                        fallbackNativePromise: true,
+                        settleSupersededNativePromise: true,
+                    }
+                )
+            ).value;
+            if (timedOut) {
+                throw Object.assign(
+                    new Error(`the server didn't answer within ${effectiveTimeoutMs / 1000} s`),
+                    {
+                        timeout: true,
+                    }
+                );
+            }
+            return /** @type {Object} */ (response);
         } catch (error) {
             if (timedOut) {
                 throw Object.assign(
@@ -7800,10 +7874,29 @@ class GeminiLiveAPI {
                 });
             }
             try {
-                return await sendPostRequest.call(this, url, data, {
+                const sendPromise = sendPostRequest.call(this, url, data, {
                     signal,
                     timeoutMs: CONTROL_TIMEOUT_MS,
                 });
+                return /** @type {Object} */ (
+                    (
+                        await awaitOwnedApiValue(
+                            sendPromise,
+                            () => {
+                                if (isSignalAborted(signal)) return false;
+                                try {
+                                    return Boolean(checkCurrent());
+                                } catch {
+                                    return false;
+                                }
+                            },
+                            {
+                                fallbackNativePromise: true,
+                                settleSupersededNativePromise: true,
+                            }
+                        )
+                    ).value
+                );
             } catch (error) {
                 if (readErrorProp(error, "cancelled")) {
                     throw withTimeouts(error, { cancelled: true });
