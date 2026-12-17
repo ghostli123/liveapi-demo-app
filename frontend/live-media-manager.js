@@ -308,6 +308,19 @@ function awaitOwnedMediaValue(value, isOwned, options) {
     }
     const onSupersededValue = options && typeof options.onSupersededValue === "function" ? options.onSupersededValue : null;
     /**
+     * Best-effort invocation of `onSupersededValue` for an abandoned non-Promise
+     * value resolved from a custom thenable.
+     * @param {unknown} resolved
+     */
+    const cleanupNonNativeResolved = (resolved) => {
+        if (!onSupersededValue) return;
+        try {
+            onSupersededValue(resolved);
+        } catch {
+            // Best effort cleanup for abandoned resolved value.
+        }
+    };
+    /**
      * Awaits a native Promise directly via `Promise.prototype.then` without
      * reading own or prototype `.then` getters. Returns `null` for non-Promise
      * objects or hostile constructors.
@@ -348,11 +361,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 const chained = Promise.prototype.then.call(
                     target,
                     (resolved) => {
-                        try {
-                            onSupersededValue(resolved);
-                        } catch {
-                            // Best effort cleanup for abandoned native Promise resolution.
-                        }
+                        cleanupNonNativeResolved(resolved);
                     },
                     () => {}
                 );
@@ -364,86 +373,182 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         }
         return suppressNativePromiseRejection(target);
     };
-    const settleSuperseded = () => {
+    /**
+     * @param {unknown} current
+     * @param {boolean} cleanupNonNative
+     * @returns {Promise<{value: unknown}>}
+     */
+    const settleSuperseded = (current, cleanupNonNative) => {
         if (options && options.settleSupersededNativePromise) {
-            const nativePromise = awaitNativePromise(value);
+            const nativePromise = awaitNativePromise(current);
             if (nativePromise) {
                 return nativePromise;
             }
         }
-        cleanupAbandonedNative(value);
+        if (!cleanupAbandonedNative(current) && cleanupNonNative) {
+            cleanupNonNativeResolved(current);
+        }
         return Promise.resolve({ value: undefined });
     };
-    let owned;
-    try {
-        owned = isOwned();
-    } catch (error) {
-        cleanupAbandonedNative(value);
-        return Promise.reject(error);
-    }
-    if (!owned) {
-        return settleSuperseded();
-    }
-    let then;
-    try {
-        then = /** @type {{then?: unknown}} */ (value).then;
-    } catch (error) {
-        cleanupAbandonedNative(value);
-        return Promise.reject(error);
-    }
-    try {
-        owned = isOwned();
-    } catch (error) {
-        cleanupAbandonedNative(value);
-        return Promise.reject(error);
-    }
-    if (!owned) {
-        return settleSuperseded();
-    }
-    if (typeof then !== "function") {
-        if (options && options.fallbackNativePromise) {
-            const nativePromise = awaitNativePromise(value);
-            if (nativePromise) {
-                return nativePromise;
-            }
+    /**
+     * @param {unknown} current
+     * @param {Set<unknown> | null} seen
+     * @param {boolean} fromFinish
+     * @returns {Promise<{value: unknown}>}
+     */
+    const awaitValue = (current, seen, fromFinish) => {
+        if (!current || (typeof current !== "object" && typeof current !== "function")) {
+            return Promise.resolve({ value: current });
         }
-        const isNativePromise = suppressNativePromiseRejection(value);
-        return Promise.resolve({ value: isNativePromise ? undefined : value });
-    }
-    return new Promise((resolve, reject) => {
-        let settled = false;
-        let isNativeReceiver = then === Promise.prototype.then;
-        /** @param {unknown} resolved */
-        const finish = (resolved) => {
-            if (settled) return;
-            settled = true;
-            if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
-                try {
-                    Promise.resolve(resolved).then((unwrapped) => resolve({ value: unwrapped }), reject);
-                } catch (error) {
-                    reject(error);
-                }
-                return;
-            }
-            resolve({ value: resolved });
-        };
-        /** @param {unknown} error */
-        const fail = (error) => {
-            if (settled) return;
-            settled = true;
-            reject(error);
-        };
+        let owned;
         try {
-            const chained = then.call(value, finish, fail);
-            if (!isNativeReceiver) {
-                isNativeReceiver = suppressNativePromiseRejection(value);
-            }
-            suppressNativePromiseRejection(chained);
+            owned = isOwned();
         } catch (error) {
-            cleanupAbandonedNative(value);
-            fail(error);
+            if (!cleanupAbandonedNative(current) && fromFinish) {
+                cleanupNonNativeResolved(current);
+            }
+            return Promise.reject(error);
         }
-    });
+        if (!owned) {
+            return settleSuperseded(current, fromFinish);
+        }
+        let then;
+        try {
+            then = /** @type {{then?: unknown}} */ (current).then;
+        } catch (error) {
+            cleanupAbandonedNative(current);
+            return Promise.reject(error);
+        }
+        try {
+            owned = isOwned();
+        } catch (error) {
+            if (!cleanupAbandonedNative(current) && fromFinish && typeof then !== "function") {
+                cleanupNonNativeResolved(current);
+            }
+            return Promise.reject(error);
+        }
+        if (!owned) {
+            return settleSuperseded(current, fromFinish && typeof then !== "function");
+        }
+        if (typeof then !== "function") {
+            if (options && options.fallbackNativePromise) {
+                const nativePromise = awaitNativePromise(current);
+                if (nativePromise) {
+                    return nativePromise;
+                }
+            }
+            const isNativePromise = cleanupAbandonedNative(current);
+            return Promise.resolve({ value: isNativePromise ? undefined : current });
+        }
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            let failed = false;
+            let handedToCaller = false;
+            /** @type {unknown} */
+            let handedValue;
+            let isNativeReceiver = then === Promise.prototype.then;
+            /**
+             * Watches a native Promise whose own `.then` was shadowed so late
+             * native fulfillment still runs `onSupersededValue` whenever the
+             * shadowed `.then` rejected, resolved to a different value, or was
+             * superseded, while leaving active streams from delegating spies
+             * untouched.
+             * @param {unknown} target
+             * @returns {boolean}
+             */
+            const watchAbandonedNative = (target) => {
+                if (!onSupersededValue) {
+                    return suppressNativePromiseRejection(target);
+                }
+                try {
+                    const chained = Promise.prototype.then.call(
+                        target,
+                        (nativeResolved) => {
+                            let shouldCleanup = failed;
+                            if (!shouldCleanup) {
+                                if (settled) {
+                                    shouldCleanup = !handedToCaller || handedValue !== nativeResolved;
+                                } else {
+                                    try {
+                                        shouldCleanup = !isOwned();
+                                    } catch {
+                                        shouldCleanup = true;
+                                    }
+                                }
+                            }
+                            if (shouldCleanup) {
+                                cleanupNonNativeResolved(nativeResolved);
+                            }
+                        },
+                        () => {}
+                    );
+                    suppressNativePromiseRejection(chained);
+                    return true;
+                } catch {
+                    // Non-Promise thenable or hostile constructor: fall through.
+                    return suppressNativePromiseRejection(target);
+                }
+            };
+            /** @param {unknown} resolved */
+            const finish = (resolved) => {
+                if (settled) return;
+                settled = true;
+                if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
+                    if (resolved === current || (seen && seen.has(resolved))) {
+                        failed = true;
+                        reject(new TypeError("Chaining cycle detected for thenable"));
+                        return;
+                    }
+                    const nextSeen = seen ? new Set(seen) : new Set([current]);
+                    nextSeen.add(resolved);
+                    try {
+                        const nested = awaitValue(resolved, nextSeen, true);
+                        const chainedNested = Promise.prototype.then.call(
+                            nested,
+                            (wrapped) => {
+                                handedToCaller = true;
+                                handedValue = wrapped && typeof wrapped === "object" ? wrapped.value : undefined;
+                                resolve(wrapped);
+                            },
+                            (error) => {
+                                failed = true;
+                                reject(error);
+                            }
+                        );
+                        suppressNativePromiseRejection(chainedNested);
+                    } catch (error) {
+                        failed = true;
+                        if (!cleanupAbandonedNative(resolved)) {
+                            cleanupNonNativeResolved(resolved);
+                        }
+                        reject(error);
+                    }
+                    return;
+                }
+                handedToCaller = true;
+                handedValue = resolved;
+                resolve({ value: resolved });
+            };
+            /** @param {unknown} error */
+            const fail = (error) => {
+                if (settled) return;
+                settled = true;
+                failed = true;
+                reject(error);
+            };
+            try {
+                const chained = then.call(current, finish, fail);
+                if (!isNativeReceiver) {
+                    isNativeReceiver = watchAbandonedNative(current);
+                }
+                suppressNativePromiseRejection(chained);
+            } catch (error) {
+                cleanupAbandonedNative(current);
+                fail(error);
+            }
+        });
+    };
+    return awaitValue(value, null, false);
 }
 
 /**
@@ -1411,9 +1516,7 @@ class LiveAudioOutputManager {
                         }
                         errorMediaQuietly("Error playing audio chunk:", error);
                     });
-                    if (catchFn !== Promise.prototype.catch) {
-                        suppressNativePromiseRejection(chained);
-                    }
+                    suppressNativePromiseRejection(chained);
                     suppressNativePromiseRejection(catchResult);
                 } else {
                     suppressNativePromiseRejection(chained);
@@ -6974,6 +7077,31 @@ function bumpVideoOutputQueuedBytesVersion(manager) {
 }
 
 /**
+ * Reads `manager.queuedBytes` without triggering an extra getter call when
+ * no re-entrant `queuedBytes` mutation happened since `expectedVersion`.
+ * @param {LiveVideoOutputManager} manager
+ * @param {number} fallback
+ * @param {number} expectedVersion
+ * @returns {number}
+ */
+function readCurrentVideoQueuedBytes(manager, fallback, expectedVersion) {
+    if (isWeakKey(manager)) {
+        try {
+            const desc = Object.getOwnPropertyDescriptor(manager, "queuedBytes");
+            if (desc && "value" in desc) {
+                return normalizeByteCount(desc.value);
+            }
+        } catch {
+            // Fall through to versioned getter read.
+        }
+    }
+    if ((videoOutputQueuedBytesVersions.get(manager) || 0) !== expectedVersion) {
+        return normalizeByteCount(manager.queuedBytes);
+    }
+    return fallback;
+}
+
+/**
  * Tracks LiveVideoOutputManager instances currently running
  * attachVideoListeners() so a re-entrant call inside video.addEventListener
  * does not bind duplicate listeners before videoListenersAttached is set.
@@ -7260,6 +7388,7 @@ class LiveVideoOutputManager {
                 this.chunkQueue = [];
             },
             () => {
+                bumpVideoOutputQueuedBytesVersion(this);
                 this.queuedBytes = 0;
             },
             () => {
@@ -7925,6 +8054,7 @@ class LiveVideoOutputManager {
         }
         const maxQueuedBytes = parseByteLimit(this.maxQueuedBytes, MAX_QUEUED_VIDEO_BYTES);
         if (isSuperseded()) return;
+        const queuedBytesVersion = videoOutputQueuedBytesVersions.get(this) || 0;
         const queuedBytes = normalizeByteCount(this.queuedBytes);
         if (isSuperseded()) return;
         if (queuedBytes + byteLength > maxQueuedBytes) {
@@ -7958,13 +8088,20 @@ class LiveVideoOutputManager {
             this.chunkQueue = chunkQueue;
         }
         if (isSuperseded()) return;
-        const nextQueuedBytes = (queueLen === null ? 0 : queuedBytes) + byteLength;
-        bumpVideoOutputQueuedBytesVersion(this);
+        const baseQueuedBytes =
+            queueLen === null
+                ? (videoOutputQueuedBytesVersions.get(this) || 0) !== queuedBytesVersion
+                    ? readCurrentVideoQueuedBytes(this, 0, queuedBytesVersion)
+                    : 0
+                : readCurrentVideoQueuedBytes(this, queuedBytes, queuedBytesVersion);
+        if (isSuperseded()) return;
+        const nextQueuedBytes = baseQueuedBytes + byteLength;
+        const nextQueuedBytesVersion = bumpVideoOutputQueuedBytesVersion(this);
         this.queuedBytes = nextQueuedBytes;
         if (isSuperseded()) return;
         const processQueue = this.processQueue;
         if (isSuperseded()) return;
-        processQueue.call(this, chunkQueue, nextQueuedBytes);
+        processQueue.call(this, chunkQueue, nextQueuedBytes, nextQueuedBytesVersion);
     }
 
     /**
@@ -8034,6 +8171,7 @@ class LiveVideoOutputManager {
             }
         }
         if (isSuperseded()) return;
+        bumpVideoOutputQueuedBytesVersion(this);
         writeTeardownField(() => {
             this.queuedBytes = 0;
         });
@@ -8121,9 +8259,14 @@ class LiveVideoOutputManager {
      * Trims back buffer if needed and appends the next queued chunk.
      * @param {ArrayBuffer[] | null} [chunkQueue] - Already-read this.chunkQueue, if available.
      * @param {number | null} [queuedBytes] - Already-read/updated this.queuedBytes, if available.
+     * @param {number | null} [queuedBytesVersion] - videoOutputQueuedBytesVersions value for queuedBytes.
      */
-    processQueue(chunkQueue = null, queuedBytes = null) {
+    processQueue(chunkQueue = null, queuedBytes = null, queuedBytesVersion = null) {
         const isSuperseded = trackVideoOutputLifecycle(this);
+        const entryQueuedBytesVersion =
+            typeof queuedBytesVersion === "number"
+                ? queuedBytesVersion
+                : videoOutputQueuedBytesVersions.get(this) || 0;
         try {
             // mediaSource is set whenever sourceBuffer is.
             if (this.playbackFailed || isSuperseded()) return;
@@ -8167,7 +8310,7 @@ class LiveVideoOutputManager {
             if (queueLen > 0) {
                 const appendNextChunk = this.appendNextChunk;
                 if (isSuperseded()) return;
-                appendNextChunk.call(this, sourceBuffer, queue, queuedBytes);
+                appendNextChunk.call(this, sourceBuffer, queue, queuedBytes, entryQueuedBytesVersion);
             }
         } catch (e) {
             if (isSuperseded()) return;
@@ -8187,25 +8330,14 @@ class LiveVideoOutputManager {
      * @param {SourceBuffer} sourceBuffer - this.sourceBuffer.
      * @param {ArrayBuffer[] | null} [chunkQueue] - Already-read this.chunkQueue, if available.
      * @param {number | null} [queuedBytes] - Already-read/updated this.queuedBytes, if available.
+     * @param {number | null} [queuedBytesVersion] - videoOutputQueuedBytesVersions value for queuedBytes.
      */
-    appendNextChunk(sourceBuffer, chunkQueue = null, queuedBytes = null) {
+    appendNextChunk(sourceBuffer, chunkQueue = null, queuedBytes = null, queuedBytesVersion = null) {
         const isSuperseded = trackVideoOutputLifecycle(this);
-        const readCurrentQueuedBytes = (fallback, expectedVersion) => {
-            if (isWeakKey(this)) {
-                try {
-                    const desc = Object.getOwnPropertyDescriptor(this, "queuedBytes");
-                    if (desc && "value" in desc) {
-                        return normalizeByteCount(desc.value);
-                    }
-                } catch {
-                    // Fall through to versioned getter read.
-                }
-            }
-            if ((videoOutputQueuedBytesVersions.get(this) || 0) !== expectedVersion) {
-                return normalizeByteCount(this.queuedBytes);
-            }
-            return fallback;
-        };
+        const entryQueuedBytesVersion =
+            typeof queuedBytesVersion === "number"
+                ? queuedBytesVersion
+                : videoOutputQueuedBytesVersions.get(this) || 0;
         let queue = chunkQueue || this.chunkQueue;
         if (isSuperseded()) return;
         const queueLen = isArrayValue(queue) ? readArrayLength(queue) : null;
@@ -8234,7 +8366,10 @@ class LiveVideoOutputManager {
         if (isSuperseded() || !chunk) return;
         const chunkBytes = normalizeByteCount(chunk.byteLength);
         if (isSuperseded()) return;
-        const currentQueuedBytes = normalizeByteCount(typeof queuedBytes === "number" ? queuedBytes : this.queuedBytes);
+        const currentQueuedBytes =
+            typeof queuedBytes === "number"
+                ? readCurrentVideoQueuedBytes(this, normalizeByteCount(queuedBytes), entryQueuedBytesVersion)
+                : normalizeByteCount(this.queuedBytes);
         if (isSuperseded()) return;
         const remainingQueuedBytes = Math.max(0, currentQueuedBytes - chunkBytes);
         const remainingQueuedVersion = bumpVideoOutputQueuedBytesVersion(this);
@@ -8263,7 +8398,11 @@ class LiveVideoOutputManager {
                 this.chunkQueue = queue;
             }
             if (isSuperseded()) return;
-            const baseQueuedBytesBeforeRestore = readCurrentQueuedBytes(remainingQueuedBytes, remainingQueuedVersion);
+            const baseQueuedBytesBeforeRestore = readCurrentVideoQueuedBytes(
+                this,
+                remainingQueuedBytes,
+                remainingQueuedVersion
+            );
             if (isSuperseded()) return;
             const restoredQueuedBytes = baseQueuedBytesBeforeRestore + chunkBytes;
             const restoredQueuedVersion = bumpVideoOutputQueuedBytesVersion(this);
@@ -8298,7 +8437,11 @@ class LiveVideoOutputManager {
             if (dropped) {
                 const droppedBytes = dropped === chunk ? chunkBytes : normalizeByteCount(dropped.byteLength);
                 if (isSuperseded()) return;
-                const baseQueuedBytesBeforeDrop = readCurrentQueuedBytes(restoredQueuedBytes, restoredQueuedVersion);
+                const baseQueuedBytesBeforeDrop = readCurrentVideoQueuedBytes(
+                    this,
+                    restoredQueuedBytes,
+                    restoredQueuedVersion
+                );
                 if (isSuperseded()) return;
                 bumpVideoOutputQueuedBytesVersion(this);
                 this.queuedBytes = Math.max(0, baseQueuedBytesBeforeDrop - droppedBytes);
@@ -8668,6 +8811,7 @@ class LiveVideoOutputManager {
                 this.chunkQueue = [];
             },
             () => {
+                bumpVideoOutputQueuedBytesVersion(this);
                 this.queuedBytes = 0;
             },
         ];

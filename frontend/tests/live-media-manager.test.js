@@ -67145,3 +67145,440 @@ test("updateAudioInterval, _replaceTrack, and WebRTC _replaceTrack callers guard
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedMediaValue(), playAudioChunk() chained.catch, and LiveVideoOutputManager queuedBytes close Cycle 840 audit findings (840-F1..F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => {
+        unhandled.push(err && err.message ? err.message : String(err));
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+    const makeTrack = (kind) => ({
+        kind,
+        readyState: "live",
+        stopped: 0,
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+        removeEventListener() {},
+    });
+    const makeStream = (kind) => {
+        const track = makeTrack(kind);
+        return {
+            track,
+            getTracks: () => [track],
+            getVideoTracks: () => (kind === "video" ? [track] : []),
+            getAudioTracks: () => (kind === "audio" ? [track] : []),
+        };
+    };
+
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. 840-F1a: custom thenable superseding caller inside .then() skips nested custom thenable .then,
+        //    cleans up a superseded plain MediaStream, and unwraps an owned nested custom thenable.
+        {
+            let nextGum = null;
+            let gumCalls = 0;
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoManager", "Promise"], {
+                console: { log() {}, warn() {}, error() {} },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => {
+                            gumCalls++;
+                            return nextGum();
+                        },
+                    },
+                },
+                setInterval: () => 1,
+                clearInterval: () => {},
+            });
+
+            // 1a-i. Superseded nested custom thenable never reads or invokes nested.then.
+            {
+                const mgr = new ctx.LiveVideoManager(null, null);
+                let outerCalls = 0;
+                let nestedReads = 0;
+                let nestedCalls = 0;
+                nextGum = () => ({
+                    then(resolve) {
+                        outerCalls++;
+                        mgr.stopWebcam();
+                        const nested = {};
+                        Object.defineProperty(nested, "then", {
+                            get() {
+                                nestedReads++;
+                                return (res) => {
+                                    nestedCalls++;
+                                    res(makeStream("video"));
+                                };
+                            },
+                        });
+                        resolve(nested);
+                    },
+                });
+                const started = await mgr.startWebcam({ sendFrames: false });
+                assert.equal(started, false);
+                assert.equal(outerCalls, 1, "outer custom .then ran");
+                assert.equal(nestedReads, 0, "840-F1a: superseded nested .then getter was not read");
+                assert.equal(nestedCalls, 0, "840-F1a: superseded nested .then was not invoked");
+            }
+
+            // 1a-ii. Superseded plain MediaStream resolved from custom thenable is still stopped.
+            {
+                const mgr = new ctx.LiveVideoManager(null, null);
+                const stream = makeStream("video");
+                let outerCalls = 0;
+                nextGum = () => ({
+                    then(resolve) {
+                        outerCalls++;
+                        mgr.stopWebcam();
+                        resolve(stream);
+                    },
+                });
+                const started = await mgr.startWebcam({ sendFrames: false });
+                assert.equal(started, false);
+                assert.equal(outerCalls, 1, "outer custom .then ran");
+                assert.equal(stream.track.stopped, 1, "superseded plain MediaStream track was stopped");
+            }
+
+            // 1a-iii. Owned nested custom thenable unwraps normally; self-resolving cycle rejects cleanly.
+            {
+                const mgr = new ctx.LiveVideoManager(null, null);
+                const okStream = makeStream("video");
+                let nestedCalls = 0;
+                nextGum = () => ({
+                    then(resolve) {
+                        resolve({
+                            then(res2) {
+                                nestedCalls++;
+                                res2(okStream);
+                            },
+                        });
+                    },
+                });
+                const started = await mgr.startWebcam({ sendFrames: false });
+                assert.equal(started, true);
+                assert.equal(nestedCalls, 1, "owned nested custom .then ran");
+                mgr.stopWebcam();
+                assert.equal(okStream.track.stopped, 1);
+
+                const cyclic = {
+                    then(resolve) {
+                        resolve(cyclic);
+                    },
+                };
+                nextGum = () => cyclic;
+                await assert.rejects(() => mgr.startWebcam({ sendFrames: false }), /Chaining cycle/);
+            }
+
+            // 2. 840-F1b: custom thenable resolving to a rejected or fulfilled null-.then native Promise
+            //    (both VM and outer realms) surfaces the real settlement with zero unhandled rejections.
+            for (const [realm, PromiseCtor] of [
+                ["vm", ctx.Promise],
+                ["outer", Promise],
+            ]) {
+                const mgr = new ctx.LiveVideoManager(null, null);
+                let outerCalls = 0;
+                nextGum = () => ({
+                    then(resolve) {
+                        outerCalls++;
+                        const p = PromiseCtor.reject(new Error(`nested-null-then-${realm}-boom`));
+                        Object.defineProperty(p, "then", { value: null, configurable: true });
+                        resolve(p);
+                    },
+                });
+                await assert.rejects(
+                    () => mgr.startWebcam({ sendFrames: false }),
+                    new RegExp(`nested-null-then-${realm}-boom`)
+                );
+                assert.equal(outerCalls, 1, `840-F1b (${realm}): outer .then ran`);
+
+                const okStream = makeStream("video");
+                nextGum = () => ({
+                    then(resolve) {
+                        const p = PromiseCtor.resolve(okStream);
+                        Object.defineProperty(p, "then", { value: null, configurable: true });
+                        resolve(p);
+                    },
+                });
+                assert.equal(await mgr.startWebcam({ sendFrames: false }), true);
+                mgr.stopWebcam();
+                assert.equal(okStream.track.stopped, 1);
+            }
+
+            // 3. 840-F1c: native getUserMedia() Promise with shadowed .then calling onRejected (sync or async)
+            //    or resolving to another value stops late-resolved MediaStream tracks, while a delegating spy
+            //    .then leaves the active stream alive.
+            for (const mode of ["sync-reject", "async-reject", "different-value"]) {
+                const mgr = new ctx.LiveVideoManager(null, null);
+                let resolveLate;
+                let shadowedCalls = 0;
+                const lateStream = makeStream("video");
+                const altStream = makeStream("video");
+                nextGum = () => {
+                    const p = new ctx.Promise((r) => {
+                        resolveLate = r;
+                    });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        value(onFulfilled, onRejected) {
+                            shadowedCalls++;
+                            if (mode === "sync-reject") {
+                                onRejected(new Error("shadowed-sync-reject"));
+                            } else if (mode === "async-reject") {
+                                Promise.resolve().then(() => onRejected(new Error("shadowed-async-reject")));
+                            } else {
+                                onFulfilled(altStream);
+                            }
+                        },
+                    });
+                    return p;
+                };
+                if (mode === "different-value") {
+                    assert.equal(await mgr.startWebcam({ sendFrames: false }), true);
+                } else {
+                    await assert.rejects(() => mgr.startWebcam({ sendFrames: false }), /shadowed-(sync|async)-reject/);
+                }
+                assert.equal(shadowedCalls, 1, `840-F1c (${mode}): shadowed .then ran`);
+                resolveLate(lateStream);
+                await settle();
+                assert.equal(lateStream.track.stopped, 1, `840-F1c (${mode}): late native MediaStream track stopped`);
+                assert.equal(lateStream.track.readyState, "ended");
+                if (mode === "different-value") {
+                    assert.equal(altStream.track.stopped, 0, "returned stream stays active until stopWebcam()");
+                    mgr.stopWebcam();
+                    assert.equal(altStream.track.stopped, 1);
+                }
+            }
+
+            // Delegating spy .then on a native Promise preserves the active camera stream.
+            {
+                const mgr = new ctx.LiveVideoManager(null, null);
+                let resolveStream;
+                let spyCalls = 0;
+                const liveStream = makeStream("video");
+                nextGum = () => {
+                    const p = new ctx.Promise((r) => {
+                        resolveStream = r;
+                    });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        value(onF, onR) {
+                            spyCalls++;
+                            return ctx.Promise.prototype.then.call(this, onF, onR);
+                        },
+                    });
+                    return p;
+                };
+                const startP = mgr.startWebcam({ sendFrames: false });
+                resolveStream(liveStream);
+                assert.equal(await startP, true);
+                await settle();
+                assert.equal(spyCalls, 1, "delegating spy .then ran");
+                assert.equal(liveStream.track.stopped, 0, "active stream was NOT stopped by native watcher");
+                assert.equal(liveStream.track.readyState, "live");
+                mgr.stopWebcam();
+                assert.equal(liveStream.track.stopped, 1);
+            }
+            assert.ok(gumCalls >= 10);
+        }
+
+        // 4. 840-F2: LiveAudioOutputManager.playAudioChunk() suppresses rejected native Promise `chained`
+        //    even when `chained.catch === Promise.prototype.catch` and `chained.then` is shadowed non-delegating.
+        {
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                atob,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            for (const [realm, PromiseCtor] of [
+                ["vm", ctx.Promise],
+                ["outer", Promise],
+            ]) {
+                const out = new ctx.LiveAudioOutputManager();
+                let initCalls = 0;
+                let readyThenCalls = 0;
+                let shadowedChainedThenCalls = 0;
+                const chained = PromiseCtor.reject(new Error(`chained-shadowed-then-${realm}-boom`));
+                Object.defineProperty(chained, "then", {
+                    configurable: true,
+                    value() {
+                        shadowedChainedThenCalls++;
+                        return undefined;
+                    },
+                });
+                out._initializeAudioContext = () => {
+                    initCalls++;
+                    return {
+                        audioContext: { state: "running" },
+                        ready: {
+                            then() {
+                                readyThenCalls++;
+                                return chained;
+                            },
+                        },
+                    };
+                };
+                out.playAudioChunk(Buffer.alloc(4).toString("base64"));
+                assert.equal(initCalls, 1, `840-F2 (${realm}): _initializeAudioContext ran`);
+                assert.equal(readyThenCalls, 1, `840-F2 (${realm}): ready.then ran`);
+                assert.equal(shadowedChainedThenCalls, 1, `840-F2 (${realm}): chained.catch called shadowed .then`);
+            }
+        }
+
+        // 5. 840-F3: LiveVideoOutputManager refreshes queuedBytes across re-entrant playVideoChunk()
+        //    inside trimBufferIfLarge() / queue.shift (F3a) and chunkQueue.push getter (F3b) for both
+        //    plain data and accessor queuedBytes, preserving MAX_QUEUED_VIDEO_BYTES enforcement.
+        {
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                atob,
+                console: { log() {}, warn() {}, error() {} },
+                document: { getElementById: () => null },
+            });
+            const chunk100 = Buffer.alloc(100).toString("base64");
+            const chunk500 = Buffer.alloc(500).toString("base64");
+            const chunk200 = Buffer.alloc(200).toString("base64");
+
+            // 5a. F3a: re-entrant playVideoChunk() inside trimBufferIfLarge() (plain data + accessor queuedBytes).
+            for (const mode of ["data", "accessor"]) {
+                const mgr = new ctx.LiveVideoOutputManager();
+                let backingQueued = 0;
+                if (mode === "accessor") {
+                    Object.defineProperty(mgr, "queuedBytes", {
+                        configurable: true,
+                        get() {
+                            return backingQueued;
+                        },
+                        set(v) {
+                            backingQueued = v;
+                        },
+                    });
+                }
+                mgr.maxQueuedBytes = 650;
+                mgr.initialized = true;
+                mgr.mediaSource = { readyState: "open" };
+                let updating = false;
+                let appendCalls = 0;
+                mgr.sourceBuffer = {
+                    get updating() {
+                        return updating;
+                    },
+                    appendBuffer() {
+                        appendCalls++;
+                        updating = true;
+                    },
+                };
+                let trimCalls = 0;
+                mgr.trimBufferIfLarge = function () {
+                    trimCalls++;
+                    if (trimCalls === 1) {
+                        updating = true;
+                        this.playVideoChunk(chunk500, "video/mp4");
+                        updating = false;
+                    }
+                    return false;
+                };
+                mgr.playVideoChunk(chunk100, "video/mp4");
+                assert.equal(trimCalls, 1, `840-F3a (${mode}): trimBufferIfLarge ran`);
+                assert.equal(appendCalls, 1, `840-F3a (${mode}): appendBuffer ran`);
+                assert.equal(mgr.chunkQueue.length, 1);
+                assert.equal(mgr.chunkQueue[0].byteLength, 500);
+                assert.equal(mgr.queuedBytes, 500, `840-F3a (${mode}): queuedBytes reflects remaining 500-byte chunk`);
+
+                // Next 200-byte chunk pushes 500 + 200 = 700 > maxQueuedBytes (650) -> failPlayback runs.
+                mgr.playVideoChunk(chunk200, "video/mp4");
+                assert.equal(mgr.playbackFailed, true, `840-F3a (${mode}): maxQueuedBytes enforced after refresh`);
+                assert.equal(mgr.queuedBytes, 0);
+            }
+
+            // 5a-ii. Re-entrant playVideoChunk() inside this.processQueue getter with accessor queuedBytes.
+            {
+                const mgr = new ctx.LiveVideoOutputManager();
+                let backingQueued = 0;
+                Object.defineProperty(mgr, "queuedBytes", {
+                    configurable: true,
+                    get() {
+                        return backingQueued;
+                    },
+                    set(v) {
+                        backingQueued = v;
+                    },
+                });
+                mgr.initialized = true;
+                mgr.mediaSource = { readyState: "open" };
+                let updating = false;
+                let appendCalls = 0;
+                mgr.sourceBuffer = {
+                    get updating() {
+                        return updating;
+                    },
+                    buffered: { length: 0 },
+                    appendBuffer() {
+                        appendCalls++;
+                        updating = true;
+                    },
+                };
+                let pqGetterCalls = 0;
+                const origProcessQueue = ctx.LiveVideoOutputManager.prototype.processQueue;
+                Object.defineProperty(mgr, "processQueue", {
+                    configurable: true,
+                    get() {
+                        pqGetterCalls++;
+                        if (pqGetterCalls === 1) {
+                            updating = true;
+                            mgr.playVideoChunk(chunk500, "video/mp4");
+                            updating = false;
+                        }
+                        return origProcessQueue;
+                    },
+                });
+                mgr.playVideoChunk(chunk100, "video/mp4");
+                assert.equal(pqGetterCalls, 2, "processQueue getter ran for outer and re-entrant calls");
+                assert.equal(appendCalls, 1, "appendBuffer ran once");
+                assert.equal(mgr.chunkQueue.length, 1);
+                assert.equal(mgr.chunkQueue[0].byteLength, 500);
+                assert.equal(backingQueued, 500, "queuedBytesVersion handoff catches re-entrant enqueue in processQueue getter");
+            }
+
+            // 5b. F3b: re-entrant playVideoChunk() inside chunkQueue.push getter (plain data + accessor queuedBytes).
+            for (const mode of ["data", "accessor"]) {
+                const mgr = new ctx.LiveVideoOutputManager();
+                let backingQueued = 0;
+                if (mode === "accessor") {
+                    Object.defineProperty(mgr, "queuedBytes", {
+                        configurable: true,
+                        get() {
+                            return backingQueued;
+                        },
+                        set(v) {
+                            backingQueued = v;
+                        },
+                    });
+                }
+                mgr.initialized = false;
+                let pushGetterCalls = 0;
+                const q = mgr.chunkQueue;
+                Object.defineProperty(q, "push", {
+                    configurable: true,
+                    get() {
+                        pushGetterCalls++;
+                        if (pushGetterCalls === 1) {
+                            mgr.playVideoChunk(chunk500, "video/mp4");
+                        }
+                        return Array.prototype.push;
+                    },
+                });
+                mgr.playVideoChunk(chunk100, "video/mp4");
+                assert.equal(pushGetterCalls, 2, `840-F3b (${mode}): push getter ran for outer and re-entrant calls`);
+                assert.equal(mgr.chunkQueue.length, 2);
+                assert.equal(mgr.queuedBytes, 600, `840-F3b (${mode}): queuedBytes accounts for both chunks (600)`);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

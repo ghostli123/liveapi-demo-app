@@ -721,86 +721,110 @@ function awaitOwnedApiValue(value, isOwned, options) {
             return null;
         }
     };
-    const settleSuperseded = () => {
+    /**
+     * @param {unknown} current
+     * @returns {Promise<{value: unknown}>}
+     */
+    const settleSuperseded = (current) => {
         if (options && options.settleSupersededNativePromise) {
-            const nativePromise = awaitNativePromise(value);
+            const nativePromise = awaitNativePromise(current);
             if (nativePromise) {
                 return nativePromise;
             }
         }
-        suppressApiNativePromiseRejection(value);
+        suppressApiNativePromiseRejection(current);
         return Promise.resolve({ value: undefined });
     };
-    let owned;
-    try {
-        owned = isOwned();
-    } catch (error) {
-        suppressApiNativePromiseRejection(value);
-        return Promise.reject(error);
-    }
-    if (!owned) {
-        return settleSuperseded();
-    }
-    let then;
-    try {
-        then = /** @type {{then?: unknown}} */ (value).then;
-    } catch (error) {
-        suppressApiNativePromiseRejection(value);
-        return Promise.reject(error);
-    }
-    try {
-        owned = isOwned();
-    } catch (error) {
-        suppressApiNativePromiseRejection(value);
-        return Promise.reject(error);
-    }
-    if (!owned) {
-        return settleSuperseded();
-    }
-    if (typeof then !== "function") {
-        if (options && options.fallbackNativePromise) {
-            const nativePromise = awaitNativePromise(value);
-            if (nativePromise) {
-                return nativePromise;
-            }
+    /**
+     * @param {unknown} current
+     * @param {Set<unknown> | null} seen
+     * @returns {Promise<{value: unknown}>}
+     */
+    const awaitValue = (current, seen) => {
+        if (!current || (typeof current !== "object" && typeof current !== "function")) {
+            return Promise.resolve({ value: current });
         }
-        const isNativePromise = suppressApiNativePromiseRejection(value);
-        return Promise.resolve({ value: isNativePromise ? undefined : value });
-    }
-    return new Promise((resolve, reject) => {
-        let settled = false;
-        let isNativeReceiver = then === Promise.prototype.then;
-        /** @param {unknown} resolved */
-        const finish = (resolved) => {
-            if (settled) return;
-            settled = true;
-            if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
-                try {
-                    Promise.resolve(resolved).then((unwrapped) => resolve({ value: unwrapped }), reject);
-                } catch (error) {
-                    reject(error);
-                }
-                return;
-            }
-            resolve({ value: resolved });
-        };
-        /** @param {unknown} error */
-        const fail = (error) => {
-            if (settled) return;
-            settled = true;
-            reject(error);
-        };
+        let owned;
         try {
-            const chained = then.call(value, finish, fail);
-            if (!isNativeReceiver) {
-                isNativeReceiver = suppressApiNativePromiseRejection(value);
-            }
-            suppressApiNativePromiseRejection(chained);
+            owned = isOwned();
         } catch (error) {
-            suppressApiNativePromiseRejection(value);
-            fail(error);
+            suppressApiNativePromiseRejection(current);
+            return Promise.reject(error);
         }
-    });
+        if (!owned) {
+            return settleSuperseded(current);
+        }
+        let then;
+        try {
+            then = /** @type {{then?: unknown}} */ (current).then;
+        } catch (error) {
+            suppressApiNativePromiseRejection(current);
+            return Promise.reject(error);
+        }
+        try {
+            owned = isOwned();
+        } catch (error) {
+            suppressApiNativePromiseRejection(current);
+            return Promise.reject(error);
+        }
+        if (!owned) {
+            return settleSuperseded(current);
+        }
+        if (typeof then !== "function") {
+            if (options && options.fallbackNativePromise) {
+                const nativePromise = awaitNativePromise(current);
+                if (nativePromise) {
+                    return nativePromise;
+                }
+            }
+            const isNativePromise = suppressApiNativePromiseRejection(current);
+            return Promise.resolve({ value: isNativePromise ? undefined : current });
+        }
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            let isNativeReceiver = then === Promise.prototype.then;
+            /** @param {unknown} resolved */
+            const finish = (resolved) => {
+                if (settled) return;
+                settled = true;
+                if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
+                    if (resolved === current || (seen && seen.has(resolved))) {
+                        reject(new TypeError("Chaining cycle detected for thenable"));
+                        return;
+                    }
+                    const nextSeen = seen ? new Set(seen) : new Set([current]);
+                    nextSeen.add(resolved);
+                    try {
+                        const nested = awaitValue(resolved, nextSeen);
+                        const chainedNested = Promise.prototype.then.call(nested, resolve, reject);
+                        suppressApiNativePromiseRejection(chainedNested);
+                    } catch (error) {
+                        suppressApiNativePromiseRejection(resolved);
+                        reject(error);
+                    }
+                    return;
+                }
+                resolve({ value: resolved });
+            };
+            /** @param {unknown} error */
+            const fail = (error) => {
+                if (settled) return;
+                settled = true;
+                reject(error);
+            };
+            try {
+                const chained = then.call(current, finish, fail);
+                if (!isNativeReceiver) {
+                    isNativeReceiver = suppressApiNativePromiseRejection(current);
+                }
+                suppressApiNativePromiseRejection(chained);
+            } catch (error) {
+                suppressApiNativePromiseRejection(current);
+                fail(error);
+            }
+        });
+    };
+    return awaitValue(value, null);
 }
 
 /**

@@ -37272,3 +37272,120 @@ test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedApiValue() guards superseded nested custom thenables, nested null-.then native Promises, and thenable cycles", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => {
+        unhandled.push(err && err.message ? err.message : String(err));
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
+            console: { log() {}, warn() {}, error() {} },
+            setTimeout,
+            clearTimeout,
+            AbortController,
+            AbortSignal,
+        });
+
+        // 1. Custom thenable superseding caller inside .then() skips reading/invoking nested custom thenable .then.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            let outerCalls = 0;
+            let nestedReads = 0;
+            let nestedCalls = 0;
+            api.initBackendService = () => ({
+                then(resolve) {
+                    outerCalls++;
+                    api.disconnect();
+                    const nested = {};
+                    Object.defineProperty(nested, "then", {
+                        get() {
+                            nestedReads++;
+                            return (res) => {
+                                nestedCalls++;
+                                res({ session_id: "stale" });
+                            };
+                        },
+                    });
+                    resolve(nested);
+                },
+            });
+            const prepared = await api.prepare();
+            assert.equal(prepared, false);
+            assert.equal(outerCalls, 1, "outer custom .then ran");
+            assert.equal(nestedReads, 0, "superseded nested .then getter was not read");
+            assert.equal(nestedCalls, 0, "superseded nested .then was not invoked");
+        }
+
+        // 2. Custom thenable resolving to a rejected or fulfilled null-.then native Promise
+        //    (both VM and outer realms) surfaces real settlement with zero unhandled rejections.
+        for (const [realm, PromiseCtor, ErrorCtor] of [
+            ["vm", ctx.Promise, ctx.Error],
+            ["outer", Promise, Error],
+        ]) {
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            let outerCalls = 0;
+            api.sendPostRequest = () => ({
+                then(resolve) {
+                    outerCalls++;
+                    const p = PromiseCtor.reject(new ErrorCtor(`api-nested-null-then-${realm}-boom`));
+                    Object.defineProperty(p, "then", { value: null, configurable: true });
+                    resolve(p);
+                },
+            });
+            await assert.rejects(
+                () => api.postWithRetry("/api/control", {}, { attempts: 1 }),
+                new RegExp(`api-nested-null-then-${realm}-boom`)
+            );
+            assert.equal(outerCalls, 1, `nested null-.then reject (${realm}): outer .then ran`);
+
+            api.sendPostRequest = () => ({
+                then(resolve) {
+                    const p = PromiseCtor.resolve({ ok: true, realm });
+                    Object.defineProperty(p, "then", { value: null, configurable: true });
+                    resolve(p);
+                },
+            });
+            const res = await api.postWithRetry("/api/control", {}, { attempts: 1 });
+            assert.deepEqual(JSON.parse(JSON.stringify(res)), { ok: true, realm });
+        }
+
+        // 3. Owned nested custom thenable unwraps cleanly; self-resolving cycle rejects with TypeError.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            let nestedCalls = 0;
+            api.sendPostRequest = () => ({
+                then(resolve) {
+                    resolve({
+                        then(res2) {
+                            nestedCalls++;
+                            res2({ ok: "nested" });
+                        },
+                    });
+                },
+            });
+            const res = await api.postWithRetry("/api/control", {}, { attempts: 1 });
+            assert.equal(nestedCalls, 1, "owned nested custom .then ran");
+            assert.deepEqual(JSON.parse(JSON.stringify(res)), { ok: "nested" });
+
+            const cyclic = {
+                then(resolve) {
+                    resolve(cyclic);
+                },
+            };
+            api.sendPostRequest = () => cyclic;
+            await assert.rejects(
+                () => api.postWithRetry("/api/control", {}, { attempts: 1 }),
+                /Chaining cycle/
+            );
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
