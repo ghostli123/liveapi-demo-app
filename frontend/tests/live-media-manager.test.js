@@ -68387,3 +68387,195 @@ test("startStatsPolling() PC retention, closeAudioContext/_clearSenderTrack owne
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager._applyVideoSenderMaxFramerate() routes setParameters() through awaitOwnedMediaValue()", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Custom thenable whose .then getter synchronously aborts via close(), shouldAbort(), or onSendersDropped
+        //    never invokes the returned .then function and always cleans up onSendersDropped.
+        for (const abortVia of ["close", "shouldAbort", "dropped"]) {
+            const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+            });
+            const mgr = new ctx.G3RtcWebRtcManager();
+            const droppedSet = new Set();
+            mgr.onSendersDropped = droppedSet;
+            let shouldAbortFlag = false;
+            let setParamsCalls = 0;
+            let thenGetterReads = 0;
+            let supersededThenCalls = 0;
+            const sender = {
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters() {
+                    setParamsCalls++;
+                    return {
+                        get then() {
+                            thenGetterReads++;
+                            if (abortVia === "close") {
+                                mgr.close();
+                            } else if (abortVia === "shouldAbort") {
+                                shouldAbortFlag = true;
+                            } else {
+                                for (const fn of [...droppedSet]) fn();
+                            }
+                            return (onFulfilled) => {
+                                supersededThenCalls++;
+                                onFulfilled();
+                            };
+                        },
+                    };
+                },
+            };
+            await mgr._applyVideoSenderMaxFramerate(sender, 1, () => shouldAbortFlag);
+            assert.equal(setParamsCalls, 1, `${abortVia}: setParameters() ran`);
+            assert.equal(thenGetterReads, 1, `${abortVia}: .then getter ran once`);
+            assert.equal(supersededThenCalls, 0, `${abortVia}: superseded .then function was not invoked`);
+            assert.equal(droppedSet.size, 0, `${abortVia}: onSendersDropped listener removed`);
+        }
+
+        // 2. Throwing .then getter and nested custom thenable superseded before inner unwrap are guarded cleanly.
+        {
+            const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgrThrow = new ctx.G3RtcWebRtcManager();
+            const droppedSet = new Set();
+            mgrThrow.onSendersDropped = droppedSet;
+            let throwGetterReads = 0;
+            await mgrThrow._applyVideoSenderMaxFramerate({
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters: () => ({
+                    get then() {
+                        throwGetterReads++;
+                        throw new Error("hostile setParameters .then getter");
+                    },
+                }),
+            });
+            assert.equal(throwGetterReads, 1, "throwing .then getter ran");
+            assert.equal(droppedSet.size, 0, "throwing .then getter cleaned up onSendersDropped");
+
+            const mgrNested = new ctx.G3RtcWebRtcManager();
+            let innerReads = 0;
+            let innerCalls = 0;
+            const innerThenable = {
+                get then() {
+                    innerReads++;
+                    return (onFulfilled) => {
+                        innerCalls++;
+                        onFulfilled();
+                    };
+                },
+            };
+            let outerCalls = 0;
+            await mgrNested._applyVideoSenderMaxFramerate({
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters: () => ({
+                    then(onFulfilled) {
+                        outerCalls++;
+                        mgrNested.close();
+                        onFulfilled(innerThenable);
+                    },
+                }),
+            });
+            assert.equal(outerCalls, 1, "outer custom thenable ran");
+            assert.equal(innerReads, 0, "superseded nested .then was not read");
+            assert.equal(innerCalls, 0, "superseded nested .then was not invoked");
+        }
+
+        // 3. Pending null-.then native Promise waits for real settlement or unblocks on close() without leaking
+        //    late rejections, across both host and VM realms.
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "globalThis"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+            const makeDeferredNullThen = () => {
+                let resolve;
+                let reject;
+                const promise = new PromiseCtor((res, rej) => {
+                    resolve = res;
+                    reject = rej;
+                });
+                Object.defineProperty(promise, "then", { value: null, configurable: true });
+                return { promise, resolve, reject };
+            };
+
+            // 3a. Waits for pending null-.then native Promise to fulfill.
+            const mgrWait = new ctx.G3RtcWebRtcManager();
+            const dWait = makeDeferredNullThen();
+            let settled = false;
+            const runWait = mgrWait
+                ._applyVideoSenderMaxFramerate({
+                    getParameters: () => ({ encodings: [{}] }),
+                    setParameters: () => dWait.promise,
+                })
+                .then(() => {
+                    settled = true;
+                });
+            await settle();
+            assert.equal(settled, false, `pending null-.then (${realm}) still awaiting setParameters()`);
+            dWait.resolve(undefined);
+            await runWait;
+            assert.equal(settled, true, `pending null-.then (${realm}) finished after resolve`);
+
+            // 3b. Unblocks on close() and suppresses late rejection of pending null-.then native Promise.
+            const mgrDrop = new ctx.G3RtcWebRtcManager();
+            const dDrop = makeDeferredNullThen();
+            const runDrop = mgrDrop._applyVideoSenderMaxFramerate({
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters: () => dDrop.promise,
+            });
+            await settle();
+            mgrDrop.close();
+            await runDrop;
+            dDrop.reject(new Error(`late null-then reject (${realm})`));
+            await settle();
+        }
+
+        // 4. Native Promise resolving to one-shot .then object or post-resolution revoked Proxy never re-reads .then
+        //    or leaks unhandledRejections across host and VM realms.
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "globalThis"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+            let thenReads = 0;
+            const oneShot = { ok: true };
+            Object.defineProperty(oneShot, "then", {
+                get() {
+                    thenReads++;
+                    if (thenReads > 1) throw new Error("second-.then-read");
+                    return undefined;
+                },
+            });
+            const mgr1 = new ctx.G3RtcWebRtcManager();
+            await mgr1._applyVideoSenderMaxFramerate({
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters: () => PromiseCtor.resolve(oneShot),
+            });
+            assert.equal(thenReads, 1, `one-shot .then (${realm}) read only once`);
+
+            const pair = Proxy.revocable({ ok: true }, {});
+            const revokedPromise = PromiseCtor.resolve(pair.proxy);
+            pair.revoke();
+            const mgr2 = new ctx.G3RtcWebRtcManager();
+            await mgr2._applyVideoSenderMaxFramerate({
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters: () => revokedPromise,
+            });
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

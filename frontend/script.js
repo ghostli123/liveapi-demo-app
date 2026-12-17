@@ -1193,7 +1193,7 @@ async function restoreSettings() {
                 let defined;
                 try {
                     defined = activeWhenDefined.call(activeRegistry, name);
-                    await awaitOwnedThenable(defined, isStillOwned);
+                    await awaitOwnedValue(defined, isStillOwned);
                 } catch (error) {
                     suppressScriptNativePromiseRejection(defined);
                     if (!isStillOwned()) return;
@@ -1296,7 +1296,7 @@ async function restoreSettings() {
         let updateComplete;
         try {
             updateComplete = element.updateComplete;
-            await awaitOwnedThenable(updateComplete, isStillOwned);
+            await awaitOwnedValue(updateComplete, isStillOwned);
             if (!isStillOwned()) return;
             const value = saved[id];
             if (!isStillOwned()) return;
@@ -3014,7 +3014,9 @@ async function handleFcFileInputChange(event) {
                 suppressScriptNativePromiseRejection(textPromise);
                 return;
             }
-            text = /** @type {string} */ (await awaitOwnedThenable(textPromise, isFcNotStale));
+            text = /** @type {string} */ (
+                (await awaitOwnedValue(textPromise, isFcNotStale, { fallbackNativePromise: true })).value
+            );
         } catch (error) {
             suppressScriptNativePromiseRejection(textPromise);
             if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
@@ -3290,7 +3292,11 @@ function suppressScriptNativePromiseRejection(value) {
         return false;
     }
     try {
-        Promise.prototype.then.call(value, undefined, () => {});
+        Promise.prototype.then.call(
+            value,
+            () => {},
+            () => {}
+        );
         return true;
     } catch {
         // Non-Promise thenable or hostile constructor: skip stale invocation.
@@ -3352,87 +3358,127 @@ function awaitOwnedValue(value, isOwned, options) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
         return Promise.resolve({ value });
     }
-    let owned;
-    try {
-        owned = isOwned();
-    } catch (error) {
-        suppressScriptNativePromiseRejection(value);
-        return Promise.reject(error);
-    }
-    if (!owned) {
-        suppressScriptNativePromiseRejection(value);
-        return Promise.resolve({ value: undefined });
-    }
-    let then;
-    try {
-        then = /** @type {{then?: unknown}} */ (value).then;
-    } catch (error) {
-        suppressScriptNativePromiseRejection(value);
-        return Promise.reject(error);
-    }
-    try {
-        owned = isOwned();
-    } catch (error) {
-        suppressScriptNativePromiseRejection(value);
-        return Promise.reject(error);
-    }
-    if (!owned) {
-        suppressScriptNativePromiseRejection(value);
-        return Promise.resolve({ value: undefined });
-    }
-    if (typeof then !== "function") {
-        if (options && options.fallbackNativePromise) {
-            /** @type {((res: {value: unknown}) => void) | undefined} */
-            let resolveNative;
-            /** @type {((err: unknown) => void) | undefined} */
-            let rejectNative;
-            const nativePromise = new Promise((resolve, reject) => {
-                resolveNative = resolve;
-                rejectNative = reject;
-            });
-            let isNative = false;
-            try {
-                const chained = Promise.prototype.then.call(
-                    value,
-                    (resolved) => resolveNative && resolveNative({ value: resolved }),
-                    (err) => rejectNative && rejectNative(err)
-                );
-                suppressScriptNativePromiseRejection(chained);
-                isNative = true;
-            } catch {
-                // Non-Promise object or hostile constructor: fall through.
-            }
-            if (isNative) {
-                return nativePromise;
-            }
-        }
-        const isNativePromise = suppressScriptNativePromiseRejection(value);
-        return Promise.resolve({ value: isNativePromise ? undefined : value });
-    }
-    return new Promise((resolve, reject) => {
+    /**
+     * Awaits a native Promise directly via `Promise.prototype.then` without
+     * reading own or prototype `.then` getters. Returns `null` for non-Promise
+     * objects or hostile constructors.
+     * @param {unknown} target
+     * @returns {Promise<{value: unknown}> | null}
+     */
+    const awaitNativePromise = (target) => {
+        /** @type {((res: {value: unknown}) => void) | undefined} */
+        let resolveNative;
+        /** @type {((err: unknown) => void) | undefined} */
+        let rejectNative;
+        const nativePromise = new Promise((resolve, reject) => {
+            resolveNative = resolve;
+            rejectNative = reject;
+        });
         try {
-            const chained = then.call(value, resolve, reject);
-            if (then !== Promise.prototype.then) {
-                suppressScriptNativePromiseRejection(value);
-            }
+            const chained = Promise.prototype.then.call(
+                target,
+                (resolved) => resolveNative && resolveNative({ value: resolved }),
+                (err) => rejectNative && rejectNative(err)
+            );
             suppressScriptNativePromiseRejection(chained);
-        } catch (error) {
-            suppressScriptNativePromiseRejection(value);
-            reject(error);
+            return nativePromise;
+        } catch {
+            // Non-Promise object or hostile constructor: fall through.
+            return null;
         }
-    }).then((resolved) => ({ value: resolved }));
-}
-
-/**
- * Awaits a thenable only while the caller still owns the operation, without
- * reading `.then` after supersession or leaking native Promise rejections
- * when `.then` is missing, throwing, or superseded.
- * @param {unknown} value
- * @param {() => boolean} isOwned
- * @returns {Promise<unknown>}
- */
-function awaitOwnedThenable(value, isOwned) {
-    return awaitOwnedValue(value, isOwned).then((result) => result.value);
+    };
+    /**
+     * @param {unknown} current
+     * @param {Set<unknown> | null} seen
+     * @returns {Promise<{value: unknown}>}
+     */
+    const awaitValue = (current, seen) => {
+        if (!current || (typeof current !== "object" && typeof current !== "function")) {
+            return Promise.resolve({ value: current });
+        }
+        let owned;
+        try {
+            owned = isOwned();
+        } catch (error) {
+            suppressScriptNativePromiseRejection(current);
+            return Promise.reject(error);
+        }
+        if (!owned) {
+            suppressScriptNativePromiseRejection(current);
+            return Promise.resolve({ value: undefined });
+        }
+        let then;
+        try {
+            then = /** @type {{then?: unknown}} */ (current).then;
+        } catch (error) {
+            suppressScriptNativePromiseRejection(current);
+            return Promise.reject(error);
+        }
+        try {
+            owned = isOwned();
+        } catch (error) {
+            suppressScriptNativePromiseRejection(current);
+            return Promise.reject(error);
+        }
+        if (!owned) {
+            suppressScriptNativePromiseRejection(current);
+            return Promise.resolve({ value: undefined });
+        }
+        if (typeof then !== "function") {
+            if (options && options.fallbackNativePromise) {
+                const nativePromise = awaitNativePromise(current);
+                if (nativePromise) {
+                    return nativePromise;
+                }
+            }
+            const isNativePromise = suppressScriptNativePromiseRejection(current);
+            return Promise.resolve({ value: isNativePromise ? undefined : current });
+        }
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            let isNativeReceiver = then === Promise.prototype.then;
+            /** @param {unknown} resolved */
+            const finish = (resolved) => {
+                if (settled) return;
+                settled = true;
+                if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
+                    if (resolved === current || (seen && seen.has(resolved))) {
+                        reject(new TypeError("Chaining cycle detected for thenable"));
+                        return;
+                    }
+                    const nextSeen = seen ? new Set(seen) : new Set([current]);
+                    nextSeen.add(resolved);
+                    try {
+                        const nested = awaitValue(resolved, nextSeen);
+                        const chainedNested = Promise.prototype.then.call(nested, resolve, reject);
+                        suppressScriptNativePromiseRejection(chainedNested);
+                    } catch (error) {
+                        suppressScriptNativePromiseRejection(resolved);
+                        reject(error);
+                    }
+                    return;
+                }
+                resolve({ value: resolved });
+            };
+            /** @param {unknown} error */
+            const fail = (error) => {
+                if (settled) return;
+                settled = true;
+                reject(error);
+            };
+            try {
+                const chained = then.call(current, finish, fail);
+                if (!isNativeReceiver) {
+                    isNativeReceiver = suppressScriptNativePromiseRejection(current);
+                }
+                suppressScriptNativePromiseRejection(chained);
+            } catch (error) {
+                suppressScriptNativePromiseRejection(current);
+                fail(error);
+            }
+        });
+    };
+    return awaitValue(value, null);
 }
 
 /**

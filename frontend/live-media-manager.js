@@ -10986,8 +10986,14 @@ class G3RtcWebRtcManager {
                 suppressNativePromiseRejection(pending);
                 return;
             }
-            suppressNativePromiseRejection(pending);
-            await Promise.race([pending, dropped]);
+            const ownedPending = awaitOwnedMediaValue(pending, () => !isAborted(), {
+                fallbackNativePromise: true,
+            });
+            suppressNativePromiseRejection(ownedPending);
+            if (isAborted()) {
+                return;
+            }
+            await Promise.race([dropped, ownedPending]);
         } catch {
             // Best effort; never break video streaming if a browser rejects maxFramerate.
         } finally {

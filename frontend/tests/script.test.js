@@ -55385,7 +55385,7 @@ test("restoreSettings() updateComplete and handleFcFileInputChange() file.text()
             await new Promise((resolve) => setTimeout(resolve, 10));
             if (mode === "superseded") {
                 assert.deepEqual(modals, [], "superseded file.text() suppresses modal");
-            } else if (mode === "nullCatch" || mode === "throwingCatch") {
+            } else if (mode === "nullCatch" || mode === "throwingCatch" || mode === "nullThen") {
                 assert.equal(modals.length, 1, `${mode}: shows read-error modal`);
                 assert.match(modals[0], /the file can't be read \(read failed/);
             } else {
@@ -60778,6 +60778,340 @@ test("handleSessionResumptionReconnect(), startAudioInput(), toVoiceSample(), us
                 assert.equal(app.context.AppState.isRecording, false);
                 assert.deepEqual(dialogs, []);
             }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("awaitOwnedValue() wraps native receivers directly, delegates nested thenables safely, and handleFcFileInputChange() passes fallbackNativePromise", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeNullThenResolve = (PromiseCtor, value) => {
+        const p = PromiseCtor.resolve(value);
+        Object.defineProperty(p, "then", { value: null, configurable: true });
+        return p;
+    };
+    const makeNullThenReject = (PromiseCtor, message) => {
+        const p = PromiseCtor.reject(new Error(message));
+        Object.defineProperty(p, "then", { value: null, configurable: true });
+        return p;
+    };
+    const makeDeferredNullThen = (PromiseCtor) => {
+        let resolve;
+        let reject;
+        const promise = new PromiseCtor((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        Object.defineProperty(promise, "then", { value: null, configurable: true });
+        return { promise, resolve, reject };
+    };
+
+    try {
+        // 1. awaitOwnedValue() + suppressScriptNativePromiseRejection(): native Promises resolving to one-shot .then
+        //    objects or post-resolution revoked Proxies never re-read .then or leak unhandledRejections across realms.
+        for (const realm of ["host", "vm"]) {
+            const app = loadApp();
+            const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+
+            let thenReads = 0;
+            const oneShot = { ok: true };
+            Object.defineProperty(oneShot, "then", {
+                get() {
+                    thenReads++;
+                    if (thenReads > 1) throw new Error("second-.then-read");
+                    return undefined;
+                },
+            });
+            const pOneShot = PromiseCtor.resolve(oneShot);
+            const resOneShot = await app.context.awaitOwnedValue(pOneShot, () => true, {
+                fallbackNativePromise: true,
+            });
+            assert.equal(resOneShot.value, oneShot, `one-shot (${realm}) returned payload`);
+            assert.equal(thenReads, 1, `one-shot (${realm}) read .then once`);
+
+            const pair = Proxy.revocable({ ok: true }, {});
+            const pRevoked = PromiseCtor.resolve(pair.proxy);
+            pair.revoke();
+            const resRevoked = await app.context.awaitOwnedValue(pRevoked, () => true, {
+                fallbackNativePromise: true,
+            });
+            assert.equal(resRevoked.value, pair.proxy, `revoked Proxy (${realm}) returned without re-reading .then`);
+
+            // Direct suppressScriptNativePromiseRejection() on fulfilled revoked Proxy / one-shot .then leaks nothing.
+            let warnCount = 0;
+            const pair2 = Proxy.revocable({ ok: true }, {});
+            const pRevoked2 = PromiseCtor.resolve(pair2.proxy);
+            pair2.revoke();
+            const appWarn = loadApp({
+                console: {
+                    log() {},
+                    error() {},
+                    warn() {
+                        warnCount++;
+                        return pRevoked2;
+                    },
+                },
+            });
+            appWarn.context.warnScriptQuietly("test-warn");
+            assert.equal(warnCount, 1, `warnScriptQuietly (${realm}) invoked console.warn`);
+        }
+
+        // 2. awaitOwnedValue() recursive nested custom thenables: unwraps owned, skips superseded, rejects cycles,
+        //    respects fallbackNativePromise on nested null-.then native Promises, and ignores duplicate settlements.
+        {
+            const app = loadApp();
+
+            // 2a. Owned nested custom thenable + plain object inner result (read .then once).
+            let plainReads = 0;
+            const plainObj = { done: 42 };
+            Object.defineProperty(plainObj, "then", {
+                get() {
+                    plainReads++;
+                    if (plainReads > 1) throw new Error("nested-plain-second-read");
+                    return undefined;
+                },
+            });
+            let innerCalls = 0;
+            const inner = {
+                then(onFulfilled) {
+                    innerCalls++;
+                    onFulfilled(plainObj);
+                    onFulfilled({ ignored: true });
+                },
+            };
+            const outer = {
+                then(onFulfilled, onRejected) {
+                    onFulfilled(inner);
+                    onRejected(new Error("duplicate reject ignored"));
+                },
+            };
+            const res = await app.context.awaitOwnedValue(outer, () => true);
+            assert.equal(res.value, plainObj);
+            assert.equal(innerCalls, 1);
+            assert.equal(plainReads, 1);
+
+            // 2b. Superseded before nested thenable unwraps: never reads/invokes inner .then and suppresses native reject.
+            let owned = true;
+            let staleReads = 0;
+            let staleCalls = 0;
+            const staleInner = {
+                get then() {
+                    staleReads++;
+                    return (onFulfilled) => {
+                        staleCalls++;
+                        onFulfilled("nope");
+                    };
+                },
+            };
+            const resSuperseded = await app.context.awaitOwnedValue(
+                {
+                    then(onFulfilled) {
+                        owned = false;
+                        onFulfilled(staleInner);
+                    },
+                },
+                () => owned
+            );
+            assert.equal(resSuperseded.value, undefined);
+            assert.equal(staleReads, 0, "superseded nested .then not read");
+            assert.equal(staleCalls, 0, "superseded nested .then not invoked");
+
+            let ownedNative = true;
+            const rejectedInner = Promise.reject(new Error("superseded nested native reject"));
+            Object.defineProperty(rejectedInner, "then", {
+                configurable: true,
+                get() {
+                    staleReads++;
+                    return () => {};
+                },
+            });
+            const resSupersededNative = await app.context.awaitOwnedValue(
+                {
+                    then(onFulfilled) {
+                        ownedNative = false;
+                        onFulfilled(rejectedInner);
+                    },
+                },
+                () => ownedNative
+            );
+            assert.equal(resSupersededNative.value, undefined);
+            assert.equal(staleReads, 0, "superseded nested native Promise .then not read");
+
+            // 2c. Self-cycle and 2-hop cycle reject with TypeError.
+            const selfCycle = {
+                then(onFulfilled) {
+                    onFulfilled(selfCycle);
+                },
+            };
+            await assert.rejects(
+                () => app.context.awaitOwnedValue(selfCycle, () => true),
+                (err) => err instanceof app.context.globalThis.TypeError && /Chaining cycle/.test(err.message)
+            );
+            const hopB = {
+                then(onFulfilled) {
+                    onFulfilled(hopA);
+                },
+            };
+            const hopA = {
+                then(onFulfilled) {
+                    onFulfilled(hopB);
+                },
+            };
+            await assert.rejects(
+                () => app.context.awaitOwnedValue(hopA, () => true),
+                (err) => err instanceof app.context.globalThis.TypeError && /Chaining cycle/.test(err.message)
+            );
+
+            // 2d. Nested null-.then native Promise honors fallbackNativePromise true vs default.
+            const nestedNullOk = {
+                then(onFulfilled) {
+                    onFulfilled(makeNullThenResolve(Promise, "nested-ok"));
+                },
+            };
+            assert.equal(
+                (await app.context.awaitOwnedValue(nestedNullOk, () => true, { fallbackNativePromise: true })).value,
+                "nested-ok"
+            );
+            assert.equal((await app.context.awaitOwnedValue(nestedNullOk, () => true)).value, undefined);
+            const nestedNullRej = {
+                then(onFulfilled) {
+                    onFulfilled(makeNullThenReject(Promise, "nested-null-boom"));
+                },
+            };
+            await assert.rejects(
+                () => app.context.awaitOwnedValue(nestedNullRej, () => true, { fallbackNativePromise: true }),
+                /nested-null-boom/
+            );
+            assert.equal(
+                (await app.context.awaitOwnedValue(
+                    {
+                        then(onFulfilled) {
+                            onFulfilled(makeNullThenReject(Promise, "nested-null-silent"));
+                        },
+                    },
+                    () => true
+                )).value,
+                undefined
+            );
+        }
+
+        // 3. restoreSettings() awaits whenDefined and updateComplete directly via awaitOwnedValue() without
+        //    re-reading .then on resolved objects or revoked Proxies across both realms.
+        for (const realm of ["host", "vm"]) {
+            const warnings = [];
+            let whenDefinedReads = 0;
+            let app;
+            app = loadApp({
+                console: { log() {}, error() {}, warn: (...args) => warnings.push(args) },
+                localStorage: fakeStorage(
+                    new Map([["liveapi-demo-settings", JSON.stringify({ liveApiModel: "gemini-3.8-live" })]])
+                ),
+                customElements: {
+                    whenDefined() {
+                        const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                        const ctor = {};
+                        Object.defineProperty(ctor, "then", {
+                            get() {
+                                whenDefinedReads++;
+                                if (whenDefinedReads > 4) throw new Error("whenDefined-second-.then-read");
+                                return undefined;
+                            },
+                        });
+                        return PromiseCtor.resolve(ctor);
+                    },
+                },
+            });
+            const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+            const pair = Proxy.revocable({ ok: true }, {});
+            const revokedUpdate = PromiseCtor.resolve(pair.proxy);
+            pair.revoke();
+            app.element("liveApiModel").updateComplete = revokedUpdate;
+            app.element("liveApiModel").options = [{ value: "gemini-3.8-live" }];
+            await app.context.restoreSettings();
+            assert.equal(whenDefinedReads, 4, `restoreSettings whenDefined (${realm}) read .then once per tag`);
+            assert.deepEqual(warnings, [], `restoreSettings (${realm}) logged zero warnings`);
+            assert.equal(app.element("liveApiModel").value, "gemini-3.8-live");
+        }
+
+        // 4. handleFcFileInputChange() passes fallbackNativePromise to awaitOwnedValue() across host and VM realms.
+        for (const realm of ["host", "vm"]) {
+            const app = loadApp({
+                GeminiLiveAPI: class {
+                    static toFunctionDeclarations(parsed) {
+                        return Array.isArray(parsed) ? parsed : [];
+                    }
+                },
+            });
+            const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+            const dialogs = recordDialogs(app.context);
+
+            // 4a. Rejected null-.then file.text() surfaces real read error (not '"undefined" is not valid JSON').
+            await app.context.handleFcFileInputChange({
+                target: {
+                    value: "fc-err.json",
+                    files: [
+                        {
+                            name: "fc-err.json",
+                            size: 20,
+                            text: () => makeNullThenReject(PromiseCtor, `disk-io-real-${realm}`),
+                        },
+                    ],
+                },
+            });
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], new RegExp(`the file can't be read \\(disk-io-real-${realm}\\)`));
+
+            // 4b. Fulfilled null-.then file.text() loads valid JSON declarations.
+            dialogs.length = 0;
+            const validJson = JSON.stringify([{ name: `get_weather_${realm}` }]);
+            await app.context.handleFcFileInputChange({
+                target: {
+                    value: "fc-ok.json",
+                    files: [
+                        {
+                            name: "fc-ok.json",
+                            size: validJson.length,
+                            text: () => makeNullThenResolve(PromiseCtor, validJson),
+                        },
+                    ],
+                },
+            });
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /Loaded 1 function declaration\(s\) from "fc-ok\.json"/);
+            assert.equal(app.context.AppState.functionCallDefinition.length, 1);
+            assert.equal(app.context.AppState.functionCallDefinition[0].name, `get_weather_${realm}`);
+
+            // 4c. Pending null-.then file.text() waits for settlement and drops late result when superseded.
+            dialogs.length = 0;
+            const deferredText = makeDeferredNullThen(PromiseCtor);
+            let done = false;
+            const pendingLoad = app.context
+                .handleFcFileInputChange({
+                    target: {
+                        value: "fc-pending.json",
+                        files: [{ name: "fc-pending.json", size: 30, text: () => deferredText.promise }],
+                    },
+                })
+                .then(() => {
+                    done = true;
+                });
+            await settle();
+            assert.equal(done, false, `pending null-.then file.text() (${realm}) still awaiting`);
+            app.context.removeFunctionDeclarations();
+            deferredText.resolve(JSON.stringify([{ name: "stale_tool" }]));
+            await pendingLoad;
+            assert.equal(done, true);
+            assert.deepEqual(dialogs, [], `superseded null-.then file.text() (${realm}) suppressed modal`);
+            assert.equal(app.context.AppState.functionCallDefinition, null);
         }
 
         await settle();
