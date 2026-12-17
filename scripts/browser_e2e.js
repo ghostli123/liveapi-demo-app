@@ -49,27 +49,44 @@ if (!["chromium", "firefox"].includes(BROWSER)) {
 }
 const FC_DEFINITION = require(path.join(__dirname, "..", "fc_definition.json"));
 
+const MAX_PAGE_LOAD_ATTEMPTS = 3;
+
+function isTimeoutError(error) {
+    return Boolean(error && (error.name === "TimeoutError" || /Timeout \d+ms exceeded/.test(String(error.message))));
+}
+
 async function newPage(browser, pages) {
-    const page = await browser.newPage();
-    pages.push(page); // Closed by the runner, which ends a session a failed check left running.
-    page.errors = [];
-    page.on("console", (m) => {
-        // Retried requests log while a server restarts; everything else is a bug.
-        if (m.type() === "error" && !/ERR_CONNECTION_REFUSED/.test(m.text())) {
-            page.errors.push(m.text().slice(0, 200));
+    for (let attempt = 1; attempt <= MAX_PAGE_LOAD_ATTEMPTS; attempt++) {
+        const page = await browser.newPage();
+        pages.push(page); // Closed by the runner, which ends a session a failed check left running.
+        page.errors = [];
+        page.on("console", (m) => {
+            // Retried requests log while a server restarts; everything else is a bug.
+            if (m.type() === "error" && !/ERR_CONNECTION_REFUSED/.test(m.text())) {
+                page.errors.push(m.text().slice(0, 200));
+            }
+        });
+        page.on("pageerror", (e) => page.errors.push(e.message));
+        // Not every browser logs a Content-Security-Policy violation as an error.
+        await page.addInitScript(() =>
+            document.addEventListener("securitypolicyviolation", (e) =>
+                console.error(`CSP violation: ${e.effectiveDirective} ${e.blockedURI}`)
+            )
+        );
+        try {
+            await page.goto(`${SERVER}/`);
+            await page.waitForFunction(() => customElements.get("md-outlined-select"));
+            await page.evaluate(() => localStorage.clear());
+            return page;
+        } catch (error) {
+            if (!isTimeoutError(error) || attempt === MAX_PAGE_LOAD_ATTEMPTS) {
+                throw error;
+            }
+            const idx = pages.indexOf(page);
+            if (idx !== -1) pages.splice(idx, 1);
+            await page.close().catch(() => {});
         }
-    });
-    page.on("pageerror", (e) => page.errors.push(e.message));
-    // Not every browser logs a Content-Security-Policy violation as an error.
-    await page.addInitScript(() =>
-        document.addEventListener("securitypolicyviolation", (e) =>
-            console.error(`CSP violation: ${e.effectiveDirective} ${e.blockedURI}`)
-        )
-    );
-    await page.goto(`${SERVER}/`);
-    await page.waitForFunction(() => customElements.get("md-outlined-select"));
-    await page.evaluate(() => localStorage.clear());
-    return page;
+    }
 }
 
 // Selects a value, first adding an option for it if the page has none: the
