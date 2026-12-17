@@ -157,6 +157,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "openModal",
         "closeModal",
         "loadSavedSettings",
+        "saveSettings",
         "restoreSettings",
         "offersValue",
         "handleEnvironmentChange",
@@ -58079,6 +58080,733 @@ test("script.js guards throwing console.error in handleAudioFileInputChange, set
             assert.equal(focused, 1, "openModal still focuses #newVoiceName");
             assert.equal(element("recordButton").disabled, false, "openModal still resets record button");
             assert.ok(logged.some((m) => m.includes("Failed to clear voice name input:")));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("script.js guards throwing console calls in simulateFunctionResponse and handleFunctionCallRequest", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingConsole = (logged) => ({
+        log(...args) {
+            logged.push(["log", String(args[0])]);
+            throw new Error("console.log boom");
+        },
+        warn(...args) {
+            logged.push(["warn", String(args[0])]);
+            throw new Error("console.warn boom");
+        },
+        error(...args) {
+            logged.push(["error", String(args[0])]);
+            throw new Error("console.error boom");
+        },
+    });
+
+    const noopTimers = { setTimeout: () => 1, clearTimeout() {} };
+
+    try {
+        // 1. simulateFunctionResponse(): throwing console.error in timeout abort catch does not throw.
+        {
+            const logged = [];
+            const timers = [];
+            const { context } = loadApp({
+                console: makeThrowingConsole(logged),
+                setTimeout(cb) {
+                    timers.push(cb);
+                    return timers.length;
+                },
+                clearTimeout() {},
+            });
+            const api = context.AppState.geminiLiveApi;
+            api.webSocket = {};
+            api.sessionId = "s1";
+            api.frUrl = "/fr";
+            let resolvePost;
+            api.sendPostRequest = () =>
+                new Promise((resolve) => {
+                    resolvePost = resolve;
+                });
+            const controller = {
+                signal: { aborted: false, reason: undefined },
+                abort() {
+                    throw new Error("abort boom");
+                },
+            };
+            const p = context.simulateFunctionResponse(
+                { name: "f1", args: {} },
+                "s1",
+                api.webSocket,
+                { controller, cancelled: false }
+            );
+            assert.equal(timers.length, 1);
+            assert.doesNotThrow(() => timers[0]());
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes('Failed to abort timed-out function call "f1":')));
+            resolvePost({ ok: true });
+            assert.deepEqual(JSON.parse(JSON.stringify(await p)), { result: { ok: true } });
+        }
+
+        // 2. simulateFunctionResponse(): throwing console.error in main catch and session-state verification catch
+        //    still posts chat error (when same session) and resolves to { error }.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ ...noopTimers, console: makeThrowingConsole(logged) });
+            const chatMessages = [];
+            element("text-chat").appendChild = (node) => chatMessages.push(node.textContent);
+            const api = context.AppState.geminiLiveApi;
+            const ws = {};
+            api.webSocket = ws;
+            api.sessionId = "s1";
+            api.frUrl = "/fr";
+            api.sendPostRequest = async () => {
+                throw new Error("sim down");
+            };
+            const resA = await context.simulateFunctionResponse(
+                { name: "f1", args: {} },
+                "s1",
+                ws,
+                { controller: new AbortController(), cancelled: false }
+            );
+            assert.deepEqual(JSON.parse(JSON.stringify(resA)), { error: "sim down" });
+            assert.ok(chatMessages.some((m) => m.includes("Function f1 failed: sim down")));
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Simulating f1 failed:")));
+
+            // Throwing api.webSocket getter inside catch still resolves to { error }.
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    throw new Error("ws getter boom");
+                },
+            });
+            const resB = await context.simulateFunctionResponse(
+                { name: "f2", args: {} },
+                "s1",
+                ws,
+                { controller: new AbortController(), cancelled: false }
+            );
+            assert.deepEqual(JSON.parse(JSON.stringify(resB)), { error: "sim down" });
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to verify function call session state:"))
+            );
+        }
+
+        // 3. handleFunctionCallRequest(): throwing console.error on malformed entry + throwing console.log on
+        //    valid calls still executes valid calls and sends toolResponse.
+        {
+            const logged = [];
+            const sent = [];
+            const { context } = loadApp({ ...noopTimers, console: makeThrowingConsole(logged) });
+            const api = context.AppState.geminiLiveApi;
+            api.webSocket = {};
+            api.sessionId = "s1";
+            api.frUrl = "/fr";
+            api.sendPostRequest = async () => ({ answer: 42 });
+            api.sendMessage = (m) => {
+                sent.push(m);
+                return true;
+            };
+            const badEntry = {};
+            Object.defineProperty(badEntry, "name", {
+                get() {
+                    throw new Error("bad entry boom");
+                },
+            });
+            await assert.doesNotReject(() =>
+                context.handleFunctionCallRequest([badEntry, { name: "f2", id: "id2", args: { x: 1 } }])
+            );
+            assert.equal(sent.length, 1);
+            assert.deepEqual(JSON.parse(JSON.stringify(sent[0])), {
+                toolResponse: {
+                    functionResponses: [{ id: "id2", name: "f2", response: { result: { answer: 42 } } }],
+                },
+            });
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Skipping malformed function call entry:")));
+            assert.ok(logged.some(([m, s]) => m === "log" && s.includes("Function call requested:")));
+        }
+
+        // 4. handleFunctionCallRequest(): throwing console.error on session metadata read does not reject.
+        {
+            const logged = [];
+            const { context } = loadApp({ ...noopTimers, console: makeThrowingConsole(logged) });
+            const api = context.AppState.geminiLiveApi;
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    throw new Error("meta ws boom");
+                },
+            });
+            await assert.doesNotReject(() =>
+                context.handleFunctionCallRequest([{ name: "f1", id: "1", args: {} }])
+            );
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to read session metadata for function call:"))
+            );
+        }
+
+        // 5a. handleFunctionCallRequest(): throwing console.error on loop connection-state check does not reject.
+        {
+            const logged = [];
+            const { context } = loadApp({ ...noopTimers, console: makeThrowingConsole(logged) });
+            const api = context.AppState.geminiLiveApi;
+            const ws = {};
+            let wsReads = 0;
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    wsReads++;
+                    if (wsReads === 2) throw new Error("loop ws boom");
+                    return ws;
+                },
+            });
+            api.sessionId = "s1";
+            await assert.doesNotReject(() =>
+                context.handleFunctionCallRequest([{ name: "f1", id: "1", args: {} }])
+            );
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to check function call connection state:"))
+            );
+        }
+
+        // 5b. handleFunctionCallRequest(): throwing AbortController + throwing console.error still sends error response.
+        {
+            const logged = [];
+            const sent = [];
+            const { context } = loadApp({
+                ...noopTimers,
+                console: makeThrowingConsole(logged),
+                AbortController: class {
+                    constructor() {
+                        throw new Error("ac unavailable");
+                    }
+                },
+            });
+            const api = context.AppState.geminiLiveApi;
+            api.webSocket = {};
+            api.sessionId = "s1";
+            api.sendMessage = (m) => {
+                sent.push(m);
+                return true;
+            };
+            await assert.doesNotReject(() =>
+                context.handleFunctionCallRequest([{ name: "f1", id: "1", args: {} }])
+            );
+            assert.equal(sent.length, 1);
+            assert.deepEqual(JSON.parse(JSON.stringify(sent[0])), {
+                toolResponse: {
+                    functionResponses: [{ id: "1", name: "f1", response: { error: "ac unavailable" } }],
+                },
+            });
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Simulating f1 failed:")));
+        }
+
+        // 5c. handleFunctionCallRequest(): throwing pre-send webSocket check + throwing console.error/warn
+        //     still reports replaced connection notice in chat.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ ...noopTimers, console: makeThrowingConsole(logged) });
+            const chatMessages = [];
+            element("text-chat").appendChild = (node) => chatMessages.push(node.textContent);
+            element("disconnected").hidden = true;
+            const api = context.AppState.geminiLiveApi;
+            const ws = {};
+            let wsReads = 0;
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    wsReads++;
+                    if (wsReads === 3) throw new Error("presend ws boom");
+                    return ws;
+                },
+            });
+            api.sessionId = "s1";
+            api.frUrl = "/fr";
+            api.sendPostRequest = async () => ({ ok: true });
+            await assert.doesNotReject(() =>
+                context.handleFunctionCallRequest([{ name: "f1", id: "1", args: {} }])
+            );
+            assert.ok(
+                logged.some(
+                    ([m, s]) => m === "error" && s.includes("Failed to verify function call connection before sending response:")
+                )
+            );
+            assert.ok(
+                logged.some(([m, s]) => m === "warn" && s.includes("Dropping responses to calls from a previous connection."))
+            );
+            assert.ok(
+                chatMessages.some((m) => m.includes("The connection was replaced while function calls were running"))
+            );
+        }
+
+        // 5d. handleFunctionCallRequest(): replaced webSocket + throwing console.warn still posts replaced-connection notice.
+        {
+            const logged = [];
+            const { context, element } = loadApp({ ...noopTimers, console: makeThrowingConsole(logged) });
+            const chatMessages = [];
+            element("text-chat").appendChild = (node) => chatMessages.push(node.textContent);
+            element("disconnected").hidden = true;
+            const api = context.AppState.geminiLiveApi;
+            api.webSocket = { id: "ws1" };
+            api.sessionId = "s1";
+            api.frUrl = "/fr";
+            api.sendPostRequest = async () => {
+                api.webSocket = { id: "ws2" };
+                return { ok: true };
+            };
+            await assert.doesNotReject(() =>
+                context.handleFunctionCallRequest([{ name: "f1", id: "1", args: {} }])
+            );
+            assert.ok(
+                logged.some(([m, s]) => m === "warn" && s.includes("Dropping responses to calls from a previous connection."))
+            );
+            assert.ok(
+                chatMessages.some((m) => m.includes("The connection was replaced while function calls were running"))
+            );
+        }
+
+        // 6. handleFunctionCallRequest(): throwing api.sendMessage + throwing console.error does not reject.
+        {
+            const logged = [];
+            const { context } = loadApp({ ...noopTimers, console: makeThrowingConsole(logged) });
+            const api = context.AppState.geminiLiveApi;
+            api.webSocket = {};
+            api.sessionId = "s1";
+            api.frUrl = "/fr";
+            api.sendPostRequest = async () => ({ ok: true });
+            api.sendMessage = () => {
+                throw new Error("send boom");
+            };
+            await assert.doesNotReject(() =>
+                context.handleFunctionCallRequest([{ name: "f1", id: "1", args: {} }])
+            );
+            assert.ok(
+                logged.some(([m, s]) => m === "error" && s.includes("Failed to handle function call request:"))
+            );
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("script.js guards throwing console.warn calls in saveSettings and restoreSettings", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingWarnConsole = (logged) => ({
+        log() {},
+        error() {},
+        warn(...args) {
+            logged.push(String(args[0]));
+            throw new Error("console.warn boom");
+        },
+    });
+
+    try {
+        // 1. saveSettings(): all 5 console.warn sites survive throwing console.warn and persist remaining settings.
+        {
+            const logged = [];
+            let savedRaw = null;
+            const storage = {
+                getItem: () => null,
+                setItem(_k, v) {
+                    savedRaw = v;
+                },
+                removeItem() {},
+            };
+            const { context, element } = loadApp({
+                localStorage: storage,
+                console: makeThrowingWarnConsole(logged),
+            });
+            Object.defineProperty(element("liveApiModel"), "value", {
+                configurable: true,
+                get() {
+                    throw new Error("model read boom");
+                },
+            });
+            element("systemInstructions").value = "persist-me";
+            Object.defineProperty(element("enableGoogleSearch"), "checked", {
+                configurable: true,
+                get() {
+                    throw new Error("checkbox read boom");
+                },
+            });
+            element("inputTranscript").checked = true;
+            context.globalThis.getSelectedResponseModality = () => {
+                throw new Error("modality boom");
+            };
+            Object.defineProperty(context.AppState, "preferredTransport", {
+                configurable: true,
+                get() {
+                    throw new Error("transport boom");
+                },
+            });
+
+            assert.doesNotThrow(() => context.saveSettings());
+            assert.notEqual(savedRaw, null, "saveSettings still writes remaining settings to localStorage");
+            const parsed = JSON.parse(savedRaw);
+            assert.equal(parsed.systemInstructions, "persist-me");
+            assert.equal(parsed.inputTranscript, true);
+            assert.ok(logged.some((m) => m.includes('Could not read setting "liveApiModel":')));
+            assert.ok(logged.some((m) => m.includes('Could not read setting "enableGoogleSearch":')));
+            assert.ok(logged.some((m) => m.includes("Could not read response modality:")));
+            assert.ok(logged.some((m) => m.includes("Could not read preferred transport:")));
+
+            // 5th site: localStorage.setItem throws.
+            storage.setItem = () => {
+                throw new Error("quota boom");
+            };
+            assert.doesNotThrow(() => context.saveSettings());
+            assert.ok(logged.some((m) => m.includes("Could not save settings:")));
+        }
+
+        // 2a. restoreSettings(): throwing customElements getter + throwing console.warn still restores settings.
+        {
+            const logged = [];
+            const { context, element } = loadApp({
+                localStorage: fakeStorage(
+                    new Map([
+                        [
+                            "liveapi-demo-settings",
+                            JSON.stringify({
+                                enableGoogleSearch: true,
+                                systemInstructions: "restored-a",
+                            }),
+                        ],
+                    ])
+                ),
+                console: makeThrowingWarnConsole(logged),
+            });
+            Object.defineProperty(context.globalThis, "customElements", {
+                configurable: true,
+                get() {
+                    throw new Error("ce getter boom");
+                },
+            });
+            await assert.doesNotReject(() => context.restoreSettings());
+            assert.equal(element("enableGoogleSearch").checked, true);
+            assert.equal(element("systemInstructions").value, "restored-a");
+            assert.ok(logged.some((m) => m.includes("Could not inspect customElements:")));
+        }
+
+        // 2b. restoreSettings(): rejecting whenDefined, throwing checkbox/radio/field/listener/preferredTransport
+        //     sites all survive throwing console.warn and restore remaining controls.
+        {
+            const logged = [];
+            const badRadio = fakeElement("r0");
+            Object.defineProperty(badRadio, "value", {
+                configurable: true,
+                get() {
+                    throw new Error("radio val boom");
+                },
+            });
+            const throwingCheckRadio = fakeElement("r1");
+            throwingCheckRadio.value = "AUDIO";
+            Object.defineProperty(throwingCheckRadio, "checked", {
+                configurable: true,
+                get: () => false,
+                set() {
+                    throw new Error("radio set boom");
+                },
+            });
+            throwingCheckRadio.addEventListener = () => {
+                throw new Error("radio listen boom");
+            };
+            const goodRadio = fakeElement("r2");
+            goodRadio.value = "TEXT";
+
+            const { context, element } = loadApp(
+                {
+                    localStorage: fakeStorage(
+                        new Map([
+                            [
+                                "liveapi-demo-settings",
+                                JSON.stringify({
+                                    enableGoogleSearch: true,
+                                    inputTranscript: true,
+                                    responseModality: "TEXT",
+                                    liveApiModel: "m1",
+                                    systemInstructions: "restored-b",
+                                    preferredTransport: "websocket",
+                                }),
+                            ],
+                        ])
+                    ),
+                    customElements: {
+                        whenDefined: (name) =>
+                            name === "md-outlined-select"
+                                ? Promise.reject(new Error("define boom"))
+                                : Promise.resolve(),
+                    },
+                    console: makeThrowingWarnConsole(logged),
+                },
+                { radios: [badRadio, throwingCheckRadio, goodRadio] }
+            );
+            Object.defineProperty(element("enableGoogleSearch"), "checked", {
+                configurable: true,
+                get: () => false,
+                set() {
+                    throw new Error("cb restore boom");
+                },
+            });
+            element("enableGoogleSearch").addEventListener = () => {
+                throw new Error("cb listen boom");
+            };
+            Object.defineProperty(element("liveApiModel"), "value", {
+                configurable: true,
+                get: () => "",
+                set() {
+                    throw new Error("field restore boom");
+                },
+            });
+            element("liveApiModel").addEventListener = () => {
+                throw new Error("field listen boom");
+            };
+            Object.defineProperty(element("transportMode"), "value", {
+                configurable: true,
+                get() {
+                    throw new Error("transport read boom");
+                },
+                set() {},
+            });
+
+            await assert.doesNotReject(() => context.restoreSettings());
+            assert.equal(element("inputTranscript").checked, true, "remaining checkbox still restored");
+            assert.ok((element("inputTranscript").listeners.change || []).length > 0, "remaining checkbox still wired");
+            assert.equal(goodRadio.checked, true, "remaining radio still checked");
+            assert.ok((goodRadio.listeners.change || []).length > 0, "remaining radio still wired");
+            assert.equal(element("systemInstructions").value, "restored-b", "remaining field still restored");
+            assert.ok((element("systemInstructions").listeners.input || []).length > 0, "remaining field still wired");
+            assert.ok(logged.some((m) => m.includes('Waiting for custom element "md-outlined-select" failed:')));
+            assert.ok(logged.some((m) => m.includes('Could not restore setting "enableGoogleSearch":')));
+            assert.ok(logged.some((m) => m.includes('Could not listen for changes on "enableGoogleSearch":')));
+            assert.ok(logged.some((m) => m.includes("Could not read responseModality radio value:")));
+            assert.ok(logged.some((m) => m.includes('Could not restore setting "responseModality":')));
+            assert.ok(logged.some((m) => m.includes('Could not listen for changes on "responseModality":')));
+            assert.ok(logged.some((m) => m.includes('Could not restore setting "liveApiModel":')));
+            assert.ok(logged.some((m) => m.includes('Could not listen for changes on "liveApiModel":')));
+            assert.ok(logged.some((m) => m.includes('Could not restore setting "preferredTransport":')));
+        }
+
+        // 2c. restoreSettings(): throwing saved.responseModality getter survives throwing console.warn.
+        {
+            const logged = [];
+            const hostileSaved = { systemInstructions: "restored-c" };
+            Object.defineProperty(hostileSaved, "responseModality", {
+                configurable: true,
+                get() {
+                    throw new Error("saved modality getter boom");
+                },
+            });
+            const { context, element } = loadApp({
+                localStorage: fakeStorage(new Map([["liveapi-demo-settings", "{}"]])),
+                JSON: {
+                    parse: () => hostileSaved,
+                    stringify: JSON.stringify,
+                },
+                console: makeThrowingWarnConsole(logged),
+            });
+            await assert.doesNotReject(() => context.restoreSettings());
+            assert.equal(element("systemInstructions").value, "restored-c");
+            assert.ok(logged.some((m) => m.includes('Could not restore setting "responseModality":')));
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("script.js guards throwing console calls in window load, addElementListener, and initDOMEventListeners", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeThrowingConsole = (logged) => ({
+        log(...args) {
+            logged.push(["log", String(args[0])]);
+            throw new Error("console.log boom");
+        },
+        warn(...args) {
+            logged.push(["warn", String(args[0])]);
+            throw new Error("console.warn boom");
+        },
+        error(...args) {
+            logged.push(["error", String(args[0])]);
+            throw new Error("console.error boom");
+        },
+    });
+
+    try {
+        // 1a. window load: throwing console.log, insecure-context showModal throw, restoreSettings rejection,
+        //     and mediaDevices.addEventListener throw all survive throwing console.* and still wire page controls.
+        {
+            const logged = [];
+            let loadHandler = null;
+            const { context, element, document } = loadApp({
+                window: {
+                    location: { protocol: "http:", host: "10.0.0.5:8080" },
+                    isSecureContext: false,
+                    addEventListener(type, fn) {
+                        if (type === "load") loadHandler = fn;
+                    },
+                },
+                customElements: null,
+                navigator: {
+                    mediaDevices: {
+                        addEventListener() {
+                            throw new Error("devicechange boom");
+                        },
+                        enumerateDevices: async () => [],
+                    },
+                },
+                console: makeThrowingConsole(logged),
+            });
+            document.querySelector = (sel) => {
+                if (sel === "#connectBtn") return element("connectBtn");
+                if (sel === "#disconnectBtn") return element("disconnectBtn");
+                return null;
+            };
+            context.AppUI.showModal = () => {
+                throw new Error("showModal boom");
+            };
+            context.globalThis.restoreSettings = () => Promise.reject(new Error("restore reject boom"));
+            assert.equal(typeof loadHandler, "function");
+            assert.doesNotThrow(() => loadHandler());
+            await settle();
+            await settle();
+            assert.ok((element("connectBtn").listeners.click || []).length > 0, "connectBtn still wired after throwing console.log");
+            assert.ok((element("disconnectBtn").listeners.click || []).length > 0, "disconnectBtn still wired");
+            assert.ok(logged.some(([m, s]) => m === "log" && s.includes("Hello Gemini Realtime Demo!")));
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not show insecure-context notice:")));
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not restore settings:")));
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not listen for media device changes:")));
+        }
+
+        // 1b. window load: rejecting customElements.whenDefined("md-dialog") + throwing console.warn leaks no rejection.
+        {
+            const logged = [];
+            let loadHandler = null;
+            loadApp({
+                window: {
+                    location: { protocol: "http:", host: "10.0.0.5:8080" },
+                    isSecureContext: false,
+                    addEventListener(type, fn) {
+                        if (type === "load") loadHandler = fn;
+                    },
+                },
+                customElements: {
+                    whenDefined: (name) =>
+                        name === "md-dialog" ? Promise.reject(new Error("dialog define reject")) : Promise.resolve(),
+                },
+                console: makeThrowingConsole(logged),
+            });
+            assert.doesNotThrow(() => loadHandler());
+            await settle();
+            await settle();
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not wait for md-dialog:")));
+        }
+
+        // 1c. window load: sync-throwing customElements.whenDefined("md-dialog") + throwing console.warn still shows notice and wires controls.
+        {
+            const logged = [];
+            let loadHandler = null;
+            let modalShown = 0;
+            const { context, element, document } = loadApp({
+                window: {
+                    location: { protocol: "http:", host: "10.0.0.5:8080" },
+                    isSecureContext: false,
+                    addEventListener(type, fn) {
+                        if (type === "load") loadHandler = fn;
+                    },
+                },
+                customElements: {
+                    whenDefined: (name) => {
+                        if (name === "md-dialog") throw new Error("dialog define sync boom");
+                        return Promise.resolve();
+                    },
+                },
+                console: makeThrowingConsole(logged),
+            });
+            document.querySelector = (sel) => (sel === "#connectBtn" ? element("connectBtn") : null);
+            context.AppUI.showModal = () => {
+                modalShown++;
+            };
+            assert.doesNotThrow(() => loadHandler());
+            await settle();
+            assert.equal(modalShown, 1, "falls back to showInsecureNotice after sync whenDefined throw");
+            assert.ok((element("connectBtn").listeners.click || []).length > 0, "connectBtn still wired");
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not wait for md-dialog:")));
+        }
+
+        // 2a. addElementListener(): throwing addEventListener + throwing console.warn does not throw.
+        {
+            const logged = [];
+            const { context } = loadApp({ console: makeThrowingConsole(logged) });
+            const badEl = {
+                addEventListener() {
+                    throw new Error("listen boom");
+                },
+            };
+            assert.doesNotThrow(() => context.addElementListener(badEl, "click", () => {}));
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not register click listener:")));
+        }
+
+        // 2b. initDOMEventListeners(): throwing document.querySelector getter + throwing console.warn still wires getElement controls.
+        {
+            const logged = [];
+            const { context, element, document } = loadApp({ console: makeThrowingConsole(logged) });
+            Object.defineProperty(document, "querySelector", {
+                configurable: true,
+                get() {
+                    throw new Error("qs getter boom");
+                },
+            });
+            assert.doesNotThrow(() => context.initDOMEventListeners());
+            assert.ok((element("audioFileInput").listeners.change || []).length > 0, "audioFileInput still wired");
+            assert.ok((element("createVoiceBtn").listeners.click || []).length > 0, "createVoiceBtn still wired");
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not access document.querySelector:")));
+        }
+
+        // 2c. initDOMEventListeners(): querySelector throw, missing element, throwing addElementListener,
+        //     and clickToOpen throw all survive throwing console.warn and still wire later controls.
+        {
+            const logged = [];
+            const { context, element, document } = loadApp({ console: makeThrowingConsole(logged) });
+            element("connectBtn").addEventListener = () => {
+                throw new Error("connect listen boom");
+            };
+            element("audioFileInput").click = () => {
+                throw new Error("picker boom");
+            };
+            document.querySelector = (sel) => {
+                if (sel === "#cameraSource") throw new Error("qs call boom");
+                if (sel === "#audioSource") return null;
+                if (sel === "#connectBtn") return element("connectBtn");
+                if (sel === "#disconnectBtn") return element("disconnectBtn");
+                if (sel === "#audioUploadBtn") return element("audioUploadBtn");
+                return null;
+            };
+            assert.doesNotThrow(() => context.initDOMEventListeners());
+            assert.ok((element("disconnectBtn").listeners.click || []).length > 0, "disconnectBtn still wired after earlier failures");
+            assert.ok((element("audioUploadBtn").listeners.click || []).length > 0, "audioUploadBtn still wired");
+            assert.doesNotThrow(() => element("audioUploadBtn").listeners.click[0]());
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not query #cameraSource:")));
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("No element for #audioSource")));
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not register click listener:")));
+            assert.ok(logged.some(([m, s]) => m === "warn" && s.includes("Could not open file picker for #audioFileInput:")));
         }
 
         await settle();

@@ -1102,7 +1102,7 @@ function saveSettings() {
             if (typeof value === "string") settings[id] = value;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.warn(`Could not read setting "${id}":`, error);
+            warnScriptQuietly(`Could not read setting "${id}":`, error);
         }
     }
     for (const id of PERSISTED_CHECKBOXES) {
@@ -1116,7 +1116,7 @@ function saveSettings() {
             if (typeof checked === "boolean") settings[id] = checked;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.warn(`Could not read setting "${id}":`, error);
+            warnScriptQuietly(`Could not read setting "${id}":`, error);
         }
     }
     if (!isStillOwned()) return;
@@ -1126,7 +1126,7 @@ function saveSettings() {
         settings.responseModality = modality;
     } catch (error) {
         if (!isStillOwned()) return;
-        console.warn("Could not read response modality:", error);
+        warnScriptQuietly("Could not read response modality:", error);
     }
     // Kept apart from transportMode, which a WebSocket-only environment overrides.
     if (!isStillOwned()) return;
@@ -1140,7 +1140,7 @@ function saveSettings() {
         }
     } catch (error) {
         if (!isStillOwned()) return;
-        console.warn("Could not read preferred transport:", error);
+        warnScriptQuietly("Could not read preferred transport:", error);
     }
     if (!isStillOwned()) return;
     try {
@@ -1155,7 +1155,7 @@ function saveSettings() {
         }
     } catch (error) {
         if (!isStillOwned()) return;
-        console.warn("Could not save settings:", error);
+        warnScriptQuietly("Could not save settings:", error);
     }
 }
 
@@ -1181,7 +1181,7 @@ async function restoreSettings() {
         }
     } catch (error) {
         if (!isStillOwned()) return;
-        console.warn("Could not inspect customElements:", error);
+        warnScriptQuietly("Could not inspect customElements:", error);
     }
     if (!isStillOwned()) return;
     if (registry && whenDefined) {
@@ -1197,7 +1197,7 @@ async function restoreSettings() {
                 } catch (error) {
                     suppressScriptNativePromiseRejection(defined);
                     if (!isStillOwned()) return;
-                    console.warn(`Waiting for custom element "${name}" failed:`, error);
+                    warnScriptQuietly(`Waiting for custom element "${name}" failed:`, error);
                 }
             })
         );
@@ -1214,7 +1214,7 @@ async function restoreSettings() {
             if (typeof value === "boolean") element.checked = value;
         } catch (error) {
             if (!isStillOwned()) return;
-            console.warn(`Could not restore setting "${id}":`, error);
+            warnScriptQuietly(`Could not restore setting "${id}":`, error);
         }
         if (!isStillOwned()) return;
         try {
@@ -1225,7 +1225,7 @@ async function restoreSettings() {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            console.warn(`Could not listen for changes on "${id}":`, error);
+            warnScriptQuietly(`Could not listen for changes on "${id}":`, error);
         }
         if (!isStillOwned()) return;
     }
@@ -1242,7 +1242,7 @@ async function restoreSettings() {
         }
     } catch (error) {
         if (!isStillOwned()) return;
-        console.warn('Could not restore setting "responseModality":', error);
+        warnScriptQuietly('Could not restore setting "responseModality":', error);
     }
     if (!isStillOwned()) return;
     const unreadableRadio = Symbol("unreadable-radio");
@@ -1255,7 +1255,7 @@ async function restoreSettings() {
                 radioValues.push(radio.value);
             } catch (error) {
                 if (!isStillOwned()) return;
-                console.warn("Could not read responseModality radio value:", error);
+                warnScriptQuietly("Could not read responseModality radio value:", error);
                 radioValues.push(unreadableRadio);
             }
             if (!isStillOwned()) return;
@@ -1270,7 +1270,7 @@ async function restoreSettings() {
                 radio.checked = radioValues[i] === savedModality;
             } catch (error) {
                 if (!isStillOwned()) return;
-                console.warn('Could not restore setting "responseModality":', error);
+                warnScriptQuietly('Could not restore setting "responseModality":', error);
             }
             if (!isStillOwned()) return;
         }
@@ -1282,7 +1282,7 @@ async function restoreSettings() {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            console.warn('Could not listen for changes on "responseModality":', error);
+            warnScriptQuietly('Could not listen for changes on "responseModality":', error);
         }
         if (!isStillOwned()) return;
     }
@@ -1308,7 +1308,7 @@ async function restoreSettings() {
         } catch (error) {
             suppressScriptNativePromiseRejection(updateComplete);
             if (!isStillOwned()) return;
-            console.warn(`Could not restore setting "${id}":`, error);
+            warnScriptQuietly(`Could not restore setting "${id}":`, error);
         }
         if (!isStillOwned()) return;
         try {
@@ -1321,7 +1321,7 @@ async function restoreSettings() {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            console.warn(`Could not listen for changes on "${id}":`, error);
+            warnScriptQuietly(`Could not listen for changes on "${id}":`, error);
         }
         if (!isStillOwned()) return;
     }
@@ -1348,7 +1348,7 @@ async function restoreSettings() {
             );
         } catch (error) {
             if (!isStillOwned()) return;
-            console.warn('Could not restore setting "preferredTransport":', error);
+            warnScriptQuietly('Could not restore setting "preferredTransport":', error);
         }
         if (!isStillOwned()) return;
     }
@@ -1438,7 +1438,7 @@ function isInsecureContext() {
 
 // --- Page Load Event Initialization ---
 window.addEventListener("load", () => {
-    console.log("Hello Gemini Realtime Demo!");
+    logScriptQuietly("Hello Gemini Realtime Demo!");
 
     if (isInsecureContext()) {
         const modalOpenAtStart = modalOpenAttemptCount;
@@ -1456,7 +1456,7 @@ window.addEventListener("load", () => {
                 showModal.call(AppUI, INSECURE_PAGE_MESSAGE);
             } catch (error) {
                 if (isInsecureNoticeOwned()) {
-                    console.warn("Could not show insecure-context notice:", error);
+                    warnScriptQuietly("Could not show insecure-context notice:", error);
                 }
             }
         };
@@ -1494,7 +1494,7 @@ window.addEventListener("load", () => {
                                     .then(showInsecureNotice)
                                     .catch((error) => {
                                         if (isInsecureNoticeOwned()) {
-                                            console.warn("Could not wait for md-dialog:", error);
+                                            warnScriptQuietly("Could not wait for md-dialog:", error);
                                         }
                                     });
                             } else {
@@ -1507,7 +1507,7 @@ window.addEventListener("load", () => {
         } catch (error) {
             suppressScriptNativePromiseRejection(defined);
             if (isInsecureNoticeOwned()) {
-                console.warn("Could not wait for md-dialog:", error);
+                warnScriptQuietly("Could not wait for md-dialog:", error);
             }
         }
         if (!waitingForDialog) {
@@ -1516,7 +1516,7 @@ window.addEventListener("load", () => {
     }
 
     initDOMEventListeners();
-    restoreSettings().catch((error) => console.warn("Could not restore settings:", error));
+    restoreSettings().catch((error) => warnScriptQuietly("Could not restore settings:", error));
     refreshDeviceListsSafely();
     try {
         const nav = globalThis.navigator;
@@ -1526,7 +1526,7 @@ window.addEventListener("load", () => {
             addListener.call(mediaDevices, "devicechange", refreshDeviceListsSafely);
         }
     } catch (error) {
-        console.warn("Could not listen for media device changes:", error);
+        warnScriptQuietly("Could not listen for media device changes:", error);
     }
     toggleAvatarMode();
 });
@@ -1550,7 +1550,7 @@ function addElementListener(element, type, handler, options) {
             }
         }
     } catch (error) {
-        console.warn(`Could not register ${typeof type === "string" ? type : "event"} listener:`, error);
+        warnScriptQuietly(`Could not register ${typeof type === "string" ? type : "event"} listener:`, error);
     }
 }
 
@@ -1571,7 +1571,7 @@ function initDOMEventListeners() {
                 click.call(input);
             }
         } catch (error) {
-            console.warn(`Could not open file picker for #${inputId}:`, error);
+            warnScriptQuietly(`Could not open file picker for #${inputId}:`, error);
         }
     };
     /** @type {[string, string, (event: any) => void][]} */
@@ -1669,7 +1669,7 @@ function initDOMEventListeners() {
             }
         }
     } catch (error) {
-        console.warn("Could not access document.querySelector:", error);
+        warnScriptQuietly("Could not access document.querySelector:", error);
     }
     if (doc && querySelector) {
         for (const [selector, type, handler] of listeners) {
@@ -1677,13 +1677,13 @@ function initDOMEventListeners() {
             try {
                 element = querySelector.call(doc, selector);
             } catch (error) {
-                console.warn(`Could not query ${selector}:`, error);
+                warnScriptQuietly(`Could not query ${selector}:`, error);
                 continue;
             }
             if (element) {
                 addElementListener(element, type, handler);
             } else {
-                console.warn(`No element for ${selector}`);
+                warnScriptQuietly(`No element for ${selector}`);
             }
         }
     }
@@ -4638,7 +4638,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 if (!readCancelState(signal).cancelled) {
                     const funcName = formatFunctionCallName(readProp(funcCall, "name"));
                     if (!readCancelState(signal).cancelled) {
-                        console.error(`Failed to abort timed-out function call "${funcName}":`, error);
+                        errorScriptQuietly(`Failed to abort timed-out function call "${funcName}":`, error);
                     }
                 }
             }
@@ -4697,7 +4697,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         if (readCancelState(activeSignal).cancelled) {
             return null;
         }
-        console.error(`Simulating ${funcName} failed:`, error);
+        errorScriptQuietly(`Simulating ${funcName} failed:`, error);
         if (readCancelState(activeSignal).cancelled) {
             return null;
         }
@@ -4724,7 +4724,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 if (readCancelState(activeSignal).cancelled) {
                     return null;
                 }
-                console.error("Failed to verify function call session state:", sessionError);
+                errorScriptQuietly("Failed to verify function call session state:", sessionError);
             }
         }
         if (readCancelState(activeSignal).cancelled) {
@@ -4781,7 +4781,7 @@ async function handleFunctionCallRequest(functionCalls) {
             if (!isBatchActive()) return;
         } catch (error) {
             if (!isBatchActive()) return;
-            console.error("Skipping malformed function call entry:", error);
+            errorScriptQuietly("Skipping malformed function call entry:", error);
             if (!isBatchActive()) return;
             continue;
         }
@@ -4790,7 +4790,7 @@ async function handleFunctionCallRequest(functionCalls) {
     if (!validCalls.length || !isBatchActive()) return;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!api || !isBatchActive()) return;
-    console.log("Function call requested: ", validCalls);
+    logScriptQuietly("Function call requested: ", validCalls);
     if (!isBatchActive()) return;
     let webSocket;
     let sessionId;
@@ -4800,7 +4800,7 @@ async function handleFunctionCallRequest(functionCalls) {
         sessionId = api.sessionId;
     } catch (error) {
         if (isBatchActive()) {
-            console.error("Failed to read session metadata for function call:", error);
+            errorScriptQuietly("Failed to read session metadata for function call:", error);
         }
         return;
     }
@@ -4873,7 +4873,7 @@ async function handleFunctionCallRequest(functionCalls) {
                     stillSameSocket = api.webSocket === webSocket && isBatchActive();
                 } catch (error) {
                     if (isBatchActive()) {
-                        console.error("Failed to check function call connection state:", error);
+                        errorScriptQuietly("Failed to check function call connection state:", error);
                     }
                 }
             }
@@ -4896,7 +4896,7 @@ async function handleFunctionCallRequest(functionCalls) {
                 const message = errorReason(calls[i].controllerError);
                 if (!isBatchActive()) break;
                 if (calls[i].cancelled) continue;
-                console.error(`Simulating ${funcCall.name} failed:`, calls[i].controllerError);
+                errorScriptQuietly(`Simulating ${funcCall.name} failed:`, calls[i].controllerError);
                 if (!isBatchActive()) break;
                 if (calls[i].cancelled) continue;
                 runCleanupStep(
@@ -4953,7 +4953,7 @@ async function handleFunctionCallRequest(functionCalls) {
             sameConnection = currentApi.webSocket === webSocket && isBatchActive();
         } catch (error) {
             if (isBatchActive()) {
-                console.error("Failed to verify function call connection before sending response:", error);
+                errorScriptQuietly("Failed to verify function call connection before sending response:", error);
             }
         }
     }
@@ -4963,7 +4963,7 @@ async function handleFunctionCallRequest(functionCalls) {
         const disconnected = endSessionCount !== endCount;
         const allCancelled = calls.every((c) => c.cancelled);
         if (!disconnected && !allCancelled) {
-            console.warn("Dropping responses to calls from a previous connection.");
+            warnScriptQuietly("Dropping responses to calls from a previous connection.");
             if (endSessionCount === endCount && AppUI.isHidden("disconnected") && endSessionCount === endCount) {
                 runCleanupStep(
                     "report dropped function calls in chat",
@@ -5017,7 +5017,7 @@ async function handleFunctionCallRequest(functionCalls) {
         }
     } catch (error) {
         if (isCurrentApiStillOwned()) {
-            console.error("Failed to handle function call request:", error);
+            errorScriptQuietly("Failed to handle function call request:", error);
         }
     }
 }
