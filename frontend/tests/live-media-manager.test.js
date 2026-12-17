@@ -64702,3 +64702,575 @@ test("LiveAudioOutputManager.playAudioChunk() skips superseded custom ready.then
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveVideoOutputManager, DOM/URL helpers, MicLevelMeter.stop, and method-fallback runners isolate throwing console loggers", () => {
+    const counts = { log: 0, warn: 0, error: 0 };
+    const throwingConsole = {
+        log() {
+            counts.log++;
+            throw new Error("console.log boom");
+        },
+        warn() {
+            counts.warn++;
+            throw new Error("console.warn boom");
+        },
+        error() {
+            counts.error++;
+            throw new Error("console.error boom");
+        },
+    };
+
+    // 1. LiveVideoOutputManager.resetPlayer() + hideAvatarFrame() + getDocumentElementById() + revokeObjectUrl() + readVideoCurrentTime()
+    {
+        let revoked = 0;
+        let removedSrc = 0;
+        let imgStyleThrows = 0;
+        let imgAttrThrows = 0;
+        const avatarImg = {
+            get style() {
+                imgStyleThrows++;
+                throw new Error("img style boom");
+            },
+            removeAttribute() {
+                imgAttrThrows++;
+                throw new Error("img attr boom");
+            },
+        };
+        const videoEl = {
+            style: { display: "none" },
+            get currentTime() {
+                throw new Error("currentTime boom");
+            },
+            getAttribute: () => "blob:v1",
+            pause() {},
+            removeAttribute(k) {
+                if (k === "src") removedSrc++;
+            },
+            load() {},
+        };
+        const bitrateEl = { textContent: "1000" };
+        let lookupBoom = false;
+        let revokeBoom = false;
+        const {
+            LiveVideoOutputManager,
+            getDocumentElementById,
+            revokeObjectUrl,
+            readVideoCurrentTime,
+        } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoOutputManager", "getDocumentElementById", "revokeObjectUrl", "readVideoCurrentTime"],
+            {
+                console: throwingConsole,
+                document: {
+                    getElementById(id) {
+                        if (lookupBoom) throw new Error("getElementById boom");
+                        if (id === "video_player") return videoEl;
+                        if (id === "avatar_frame_img") return avatarImg;
+                        if (id === "recommended-video-bitrate") return bitrateEl;
+                        return null;
+                    },
+                },
+                URL: {
+                    revokeObjectURL() {
+                        if (revokeBoom) throw new Error("revoke boom");
+                        revoked++;
+                    },
+                },
+            }
+        );
+
+        const mgr = new LiveVideoOutputManager();
+        mgr.mediaSource = {
+            readyState: "open",
+            endOfStream() {
+                throw new Error("eos boom");
+            },
+        };
+        mgr.objectUrl = "blob:v1";
+        assert.doesNotThrow(() => mgr.resetPlayer(), "resetPlayer isolates throwing console.warn");
+        assert.equal(removedSrc, 1, "resetPlayer still removed video src");
+        assert.equal(revoked, 1, "resetPlayer still revoked objectUrl");
+        assert.equal(bitrateEl.textContent, "--", "resetPlayer still reset bitrate label");
+        assert.equal(imgStyleThrows, 1, "hideAvatarFrame hit throwing style");
+        assert.equal(imgAttrThrows, 1, "hideAvatarFrame hit throwing removeAttribute");
+
+        assert.equal(readVideoCurrentTime(videoEl), null, "readVideoCurrentTime isolates throwing console.warn");
+        lookupBoom = true;
+        assert.equal(getDocumentElementById("video_player"), null, "getDocumentElementById isolates throwing console.warn");
+        revokeBoom = true;
+        assert.doesNotThrow(() => revokeObjectUrl("blob:v2"), "revokeObjectUrl isolates throwing console.warn");
+    }
+
+    // 2. LiveVideoOutputManager failPlayback(), markUnplayable(), playVideoChunk(), buffer helpers, and _finishRecording()
+    {
+        const errorsReported = [];
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: throwingConsole,
+            document: {
+                getElementById: () => null,
+            },
+            Blob: class {
+                constructor() {
+                    throw new Error("Blob boom");
+                }
+            },
+        });
+        const mgr = new LiveVideoOutputManager();
+        mgr.onPlaybackError = (msg) => errorsReported.push(msg);
+        assert.doesNotThrow(() => mgr.failPlayback("bad stream", "Video failed"));
+        assert.deepEqual(errorsReported, ["Video failed"], "failPlayback still invokes onPlaybackError when console.error throws");
+
+        const mgr2 = new LiveVideoOutputManager();
+        Object.defineProperty(mgr2, "unplayableDetail", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("readonly detail");
+            },
+        });
+        assert.doesNotThrow(() => mgr2.markUnplayable("unsupported codec"));
+        assert.doesNotThrow(() => mgr2.playVideoChunk("!!!not-base64!!!", "video/mp4"));
+
+        const mgr3 = new LiveVideoOutputManager();
+        mgr3.recordedChunks = [new Uint8Array([1, 2])];
+        assert.equal(mgr3._finishRecording(), null, "_finishRecording isolates throwing console.error");
+        assert.equal(
+            mgr3._removeBufferRange(
+                {
+                    remove() {
+                        throw new Error("remove boom");
+                    },
+                },
+                0,
+                5
+            ),
+            false,
+            "_removeBufferRange isolates throwing console.warn"
+        );
+        mgr3.chunkQueue = [new Uint8Array([1, 2, 3])];
+        mgr3.queuedBytes = 3;
+        mgr3.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        mgr3.mediaSource = { readyState: "open" };
+        assert.doesNotThrow(
+            () => mgr3.appendNextChunk(mgr3.sourceBuffer),
+            "appendNextChunk isolates throwing console.error on full buffer"
+        );
+        assert.equal(mgr3.chunkQueue.length, 0, "appendNextChunk still dropped chunk when console.error threw");
+    }
+
+    // 3. MicLevelMeter.stop(): throwing console.error on _emitLevel override still runs prototype _emitLevel(0) fallback
+    {
+        const levels = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: throwingConsole,
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        meter._emitLevel = () => {
+            throw new Error("override emit boom");
+        };
+        assert.doesNotThrow(() => meter.stop(), "MicLevelMeter.stop isolates throwing console.error");
+        assert.deepEqual(levels, [0], "MicLevelMeter.stop still emits 0 via prototype fallback");
+
+        const meter2 = new MicLevelMeter(() => {
+            throw new Error("onLevel boom");
+        });
+        meter2._emitLevel = () => {
+            throw new Error("override emit boom 2");
+        };
+        assert.doesNotThrow(() => meter2.stop(), "MicLevelMeter.stop isolates throwing fallback console.error");
+    }
+
+    // 4. runVideoOutputMethod() + runWebRtcTeardownMethod() + LiveFrameSource
+    {
+        const {
+            LiveVideoOutputManager,
+            runVideoOutputMethod,
+            G3RtcWebRtcManager,
+            runWebRtcTeardownMethod,
+            LiveFrameSource,
+        } = loadScript(
+            "live-media-manager.js",
+            [
+                "LiveVideoOutputManager",
+                "runVideoOutputMethod",
+                "G3RtcWebRtcManager",
+                "runWebRtcTeardownMethod",
+                "LiveFrameSource",
+            ],
+            {
+                console: throwingConsole,
+            }
+        );
+
+        const vMgr = new LiveVideoOutputManager();
+        vMgr.recordedChunks = [new Uint8Array(4)];
+        vMgr.clearRecordedChunks = () => {
+            throw new Error("override clear boom");
+        };
+        assert.doesNotThrow(() =>
+            runVideoOutputMethod(vMgr, "clearRecordedChunks", { errorLabel: "clear err:" })
+        );
+        assert.equal(vMgr.recordedChunks.length, 0, "runVideoOutputMethod still ran prototype fallback");
+
+        const wMgr = new G3RtcWebRtcManager(null);
+        wMgr.statsInterval = 42;
+        wMgr.stopStatsPolling = () => {
+            throw new Error("override stats boom");
+        };
+        assert.doesNotThrow(() =>
+            runWebRtcTeardownMethod(wMgr, "stopStatsPolling", { warnLabel: "stats warn:" })
+        );
+        assert.equal(wMgr.statsInterval, null, "runWebRtcTeardownMethod still ran prototype fallback");
+
+        const badCanvas = {
+            getContext() {
+                throw new Error("getContext boom");
+            },
+        };
+        let frameSrc;
+        assert.doesNotThrow(() => {
+            frameSrc = new LiveFrameSource(null, badCanvas);
+        }, "LiveFrameSource constructor isolates throwing console.warn");
+        frameSrc.captureFrameB64 = () => {
+            throw new Error("capture boom");
+        };
+        assert.doesNotThrow(() => frameSrc.newFrame(), "LiveFrameSource.newFrame isolates throwing console.error");
+    }
+
+    assert.ok(counts.log >= 1, "throwing console.log was attempted");
+    assert.ok(counts.warn >= 6, "throwing console.warn was attempted");
+    assert.ok(counts.error >= 6, "throwing console.error was attempted");
+});
+
+test("G3RtcWebRtcManager, LiveAudioInputManager, and audio-output helpers isolate throwing, missing, and async-rejecting console loggers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason && reason.message ? reason.message : String(reason));
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+    try {
+        const counts = { log: 0, warn: 0, error: 0 };
+        const throwingConsole = {
+            log() {
+                counts.log++;
+                throw new Error("console.log boom");
+            },
+            warn() {
+                counts.warn++;
+                throw new Error("console.warn boom");
+            },
+            error() {
+                counts.error++;
+                throw new Error("console.error boom");
+            },
+        };
+
+        // 1. G3RtcWebRtcManager.close() + _setElementText()
+        {
+            const els = {
+                "webrtc-fps": { textContent: "30" },
+                "webrtc-packet-loss": { textContent: "5" },
+                "webrtc-state": { textContent: "connected" },
+            };
+            const videoEl = { srcObject: { id: "remote" } };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: throwingConsole,
+                document: { getElementById: (id) => els[id] || null },
+            });
+            const mgr = new G3RtcWebRtcManager(videoEl);
+            let cb2Called = 0;
+            mgr.onSendersDropped.add(() => {
+                throw new Error("cb1 boom");
+            });
+            mgr.onSendersDropped.add(() => {
+                cb2Called++;
+            });
+            assert.doesNotThrow(() => mgr.close(), "G3RtcWebRtcManager.close isolates throwing console.warn");
+            assert.equal(cb2Called, 1, "remaining onSendersDropped callbacks still run");
+            assert.equal(videoEl.srcObject, null, "close still clears videoEl.srcObject");
+            assert.equal(els["webrtc-fps"].textContent, "--", "close still resets fps");
+            assert.equal(els["webrtc-packet-loss"].textContent, "0", "close still resets packet loss");
+            assert.equal(els["webrtc-state"].textContent, "closed", "close still updates state");
+        }
+
+        // 2. G3RtcWebRtcManager.startStatsPolling() (822-F5a), pc.onconnectionstatechange (822-F5b),
+        //    and completeSession() (autoplay + connect timeout)
+        {
+            let tickFn = null;
+            let timeoutFn = null;
+            const createdPcs = [];
+            class FakePC {
+                constructor() {
+                    this.connectionState = "new";
+                    this.iceGatheringState = "complete";
+                    this.localDescription = { sdp: "v=0\r\n" };
+                    createdPcs.push(this);
+                }
+                createDataChannel() {
+                    return { close() {} };
+                }
+                addTransceiver() {
+                    return {
+                        sender: { replaceTrack: async () => {} },
+                        receiver: {
+                            track: {
+                                kind: "audio",
+                                readyState: "live",
+                                stop() {},
+                                addEventListener() {},
+                                removeEventListener() {},
+                            },
+                        },
+                        mid: "0",
+                    };
+                }
+                async setLocalDescription() {}
+                async setRemoteDescription() {}
+                getStats() {
+                    return Promise.reject(new Error("stats failed"));
+                }
+                addEventListener() {}
+                removeEventListener() {}
+                close() {}
+            }
+            let autoplayBlockedCalls = 0;
+            const videoEl = {
+                srcObject: null,
+                removeAttribute() {
+                    throw new Error("removeAttribute boom");
+                },
+                play() {
+                    const err = new Error("autoplay blocked");
+                    err.name = "NotAllowedError";
+                    return Promise.reject(err);
+                },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                RTCPeerConnection: FakePC,
+                randomId: () => "id-rtc-console",
+                MediaStream: class {
+                    addTrack() {}
+                },
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                setInterval: (fn) => {
+                    tickFn = fn;
+                    return 7;
+                },
+                clearInterval() {},
+                setTimeout: (fn) => {
+                    timeoutFn = fn;
+                    return 9;
+                },
+                clearTimeout() {},
+                console: throwingConsole,
+            });
+            const rtc = new G3RtcWebRtcManager(videoEl);
+            rtc.onAutoplayBlocked = () => {
+                autoplayBlockedCalls++;
+            };
+            await rtc.initiateSession({ wantsVideo: false });
+            await rtc.completeSession("v=0\r\n");
+            assert.equal(typeof tickFn, "function", "stats interval armed");
+            assert.equal(typeof timeoutFn, "function", "connect timeout armed");
+            tickFn();
+            await settle();
+            assert.equal(autoplayBlockedCalls, 1, "completeSession still calls onAutoplayBlocked when console.warn throws");
+
+            let clearTimerCalls = 0;
+            let failCalls = 0;
+            rtc.clearConnectTimer = () => {
+                clearTimerCalls++;
+            };
+            rtc._failConnection = () => {
+                failCalls++;
+            };
+            timeoutFn();
+            assert.equal(failCalls, 1, "connect timeout still calls _failConnection when console.warn throws");
+
+            createdPcs[0].connectionState = "failed";
+            assert.doesNotThrow(
+                () => createdPcs[0].onconnectionstatechange(),
+                "pc.onconnectionstatechange isolates throwing console.log"
+            );
+            assert.equal(clearTimerCalls, 1, "onconnectionstatechange still calls clearConnectTimer");
+            assert.equal(failCalls, 2, "onconnectionstatechange still calls _failConnection");
+        }
+
+        // 3. LiveAudioInputManager (822-F5b onprocessorerror + onmessage + default callback),
+        //    readStreamTracksSafe(), and LiveAudioOutputManager.playAudioChunk() decode catch
+        {
+            const nodes = [];
+            let micFailedCalls = 0;
+            const { LiveAudioInputManager, LiveAudioOutputManager, readStreamTracksSafe } = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioInputManager", "LiveAudioOutputManager", "readStreamTracksSafe"],
+                {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: async () => {
+                                const t = {
+                                    kind: "audio",
+                                    readyState: "live",
+                                    stop() {},
+                                    addEventListener() {},
+                                    removeEventListener() {},
+                                };
+                                return { getTracks: () => [t], getAudioTracks: () => [t] };
+                            },
+                        },
+                    },
+                    window: {
+                        AudioContext: class {
+                            constructor() {
+                                this.state = "running";
+                                this.audioWorklet = { addModule: async () => {} };
+                            }
+                            createMediaStreamSource() {
+                                return { connect() {} };
+                            }
+                            close() {
+                                return Promise.resolve();
+                            }
+                        },
+                    },
+                    AudioWorkletNode: class {
+                        constructor() {
+                            this.port = {};
+                            nodes.push(this);
+                        }
+                        disconnect() {}
+                    },
+                    setInterval: () => 1,
+                    clearInterval() {},
+                    console: throwingConsole,
+                }
+            );
+            const input = new LiveAudioInputManager();
+            assert.doesNotThrow(() => input.onNewAudioRecordingChunk("AAAA"), "default callback isolates throwing console.log");
+            input.onMicrophoneFailed = () => {
+                micFailedCalls++;
+            };
+            await input.connectMicrophone();
+            assert.equal(nodes.length, 1);
+            assert.doesNotThrow(() =>
+                nodes[0].port.onmessage({
+                    get data() {
+                        throw new Error("bad chunk");
+                    },
+                })
+            );
+            assert.doesNotThrow(() => nodes[0].onprocessorerror({ type: "processorerror" }));
+            assert.equal(micFailedCalls, 1, "onprocessorerror still calls onMicrophoneFailed when console.error throws");
+
+            assert.deepEqual(
+                Array.from(
+                    readStreamTracksSafe(
+                        {
+                            getTracks() {
+                                throw new Error("tracks boom");
+                            },
+                        },
+                        "getTracks",
+                        "mic"
+                    )
+                ),
+                [],
+                "readStreamTracksSafe isolates throwing console.warn"
+            );
+
+            const out = new LiveAudioOutputManager();
+            assert.doesNotThrow(
+                () => out.playAudioChunk("!!!bad-base64!!!"),
+                "playAudioChunk decode catch isolates throwing console.error"
+            );
+        }
+
+        // 4. Missing console, non-object console, async-rejecting console, and normal console receiver binding
+        {
+            const ctxMissing = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: undefined,
+            });
+            const outMissing = new ctxMissing.LiveAudioOutputManager();
+            assert.doesNotThrow(() => outMissing.playAudioChunk("!!!bad!!!"));
+
+            const ctxPrimitive = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: 42,
+            });
+            const outPrimitive = new ctxPrimitive.LiveAudioOutputManager();
+            assert.doesNotThrow(() => outPrimitive.playAudioChunk("!!!bad!!!"));
+
+            let asyncErrorCalls = 0;
+            const ctxAsync = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: {
+                    async log() {
+                        throw new Error("async log boom");
+                    },
+                    async warn() {
+                        throw new Error("async warn boom");
+                    },
+                    async error() {
+                        asyncErrorCalls++;
+                        throw new Error("async error boom");
+                    },
+                },
+            });
+            const outAsync = new ctxAsync.LiveAudioOutputManager();
+            assert.doesNotThrow(() => outAsync.playAudioChunk("!!!bad!!!"));
+            assert.equal(asyncErrorCalls, 1, "async rejecting console.error ran");
+
+            const received = [];
+            const boundConsole = {
+                tag: "ok",
+                log(...args) {
+                    assert.equal(this, boundConsole);
+                    received.push(["log", ...args]);
+                },
+                warn(...args) {
+                    assert.equal(this, boundConsole);
+                    received.push(["warn", ...args]);
+                },
+                error(...args) {
+                    assert.equal(this, boundConsole);
+                    received.push(["error", ...args]);
+                },
+            };
+            const ctxOk = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "readStreamTracksSafe"], {
+                console: boundConsole,
+            });
+            new ctxOk.LiveAudioOutputManager().playAudioChunk("!!!bad!!!");
+            ctxOk.readStreamTracksSafe(
+                {
+                    getTracks() {
+                        throw new Error("track read fail");
+                    },
+                },
+                "getTracks",
+                "camera"
+            );
+            assert.ok(received.some(([m, a]) => m === "log" && String(a).includes("loaded live-media-manager.js")));
+            assert.ok(received.some(([m, a]) => m === "error" && String(a).includes("Error decoding audio chunk:")));
+            assert.ok(
+                received.some(([m, a]) => m === "warn" && String(a).includes("Ignoring unreadable camera stream tracks:"))
+            );
+        }
+
+        assert.ok(counts.log >= 3, "throwing console.log was attempted");
+        assert.ok(counts.warn >= 6, "throwing console.warn was attempted");
+        assert.ok(counts.error >= 2, "throwing console.error was attempted");
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

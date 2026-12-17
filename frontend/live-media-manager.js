@@ -277,6 +277,42 @@ function toSafePromise(value) {
 }
 
 /**
+ * Calls `console[method](...args)` on a best-effort basis without letting a
+ * missing, non-object, or throwing `console` / method abort callers or teardown.
+ * @param {"log" | "warn" | "error"} method
+ * @param {...unknown} args
+ */
+function callMediaConsoleQuietly(method, ...args) {
+    try {
+        const consoleObj = console;
+        if (!consoleObj || (typeof consoleObj !== "object" && typeof consoleObj !== "function")) {
+            return;
+        }
+        const fn = consoleObj[method];
+        if (typeof fn === "function") {
+            suppressNativePromiseRejection(fn.apply(consoleObj, args));
+        }
+    } catch {
+        // Best effort; ignore missing or throwing console methods.
+    }
+}
+
+/** @param {...unknown} args */
+function logMediaQuietly(...args) {
+    callMediaConsoleQuietly("log", ...args);
+}
+
+/** @param {...unknown} args */
+function warnMediaQuietly(...args) {
+    callMediaConsoleQuietly("warn", ...args);
+}
+
+/** @param {...unknown} args */
+function errorMediaQuietly(...args) {
+    callMediaConsoleQuietly("error", ...args);
+}
+
+/**
  * Best-effort close of an AudioContext. Tolerates throwing `.state` getters,
  * missing/throwing `close()`, non-Promise return values, and rejections.
  * @param {AudioContext | null | undefined} audioContext
@@ -292,11 +328,7 @@ function closeAudioContext(audioContext, errorMessage, isStillOwned = null) {
         closeResult = close.call(audioContext);
     } catch (error) {
         if (errorMessage && isOwnedForLog(isStillOwned)) {
-            try {
-                console.error(errorMessage, error);
-            } catch {
-                // Best effort; ignore throwing console.error.
-            }
+            errorMediaQuietly(errorMessage, error);
         }
         return;
     }
@@ -318,11 +350,7 @@ function disconnectAudioWorkletNode(workletNode, isStillOwned = null) {
         }
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            try {
-                console.error("Error disconnecting audio output node:", error);
-            } catch {
-                // Best effort; ignore throwing console.error.
-            }
+            errorMediaQuietly("Error disconnecting audio output node:", error);
         }
     }
 }
@@ -340,11 +368,7 @@ function releaseAudioWorkletNode(workletNode, isStillOwned = null) {
         workletNode.onprocessorerror = null;
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            try {
-                console.error("Error clearing audio output error handler:", error);
-            } catch {
-                // Best effort; ignore throwing console.error.
-            }
+            errorMediaQuietly("Error clearing audio output error handler:", error);
         }
     }
     disconnectAudioWorkletNode(workletNode, isStillOwned);
@@ -549,7 +573,7 @@ function readVideoCurrentTime(video, isStillOwned = null) {
         return typeof currentTime === "number" && Number.isFinite(currentTime) ? currentTime : null;
     } catch (e) {
         if (isOwnedForLog(isStillOwned)) {
-            console.warn("Error reading video currentTime:", e);
+            warnMediaQuietly("Error reading video currentTime:", e);
         }
         return null;
     }
@@ -1056,7 +1080,7 @@ class LiveAudioOutputManager {
             if (isFailureSuperseded() || (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry) return;
         } catch (error) {
             if (!isFailureSuperseded() && (audioOutputInitCounts.get(this) || 0) === initBeforeEntry) {
-                console.error("Error decoding audio chunk:", error);
+                errorMediaQuietly("Error decoding audio chunk:", error);
             }
             return;
         }
@@ -1215,11 +1239,7 @@ class LiveAudioOutputManager {
                         ) {
                             return;
                         }
-                        try {
-                            console.error("Error playing audio chunk:", error);
-                        } catch {
-                            // Best effort; ignore throwing console.error.
-                        }
+                        errorMediaQuietly("Error playing audio chunk:", error);
                     });
                     if (catchFn !== Promise.prototype.catch) {
                         suppressNativePromiseRejection(chained);
@@ -1246,11 +1266,7 @@ class LiveAudioOutputManager {
             }
             if (!isCatchSuperseded()) {
                 const initBeforeLog = audioOutputInitCounts.get(this) || 0;
-                try {
-                    console.error("Error playing audio chunk:", error);
-                } catch {
-                    // Best effort; still report failure below if owned.
-                }
+                errorMediaQuietly("Error playing audio chunk:", error);
                 if (
                     !isCatchSuperseded() &&
                     (audioOutputInitCounts.get(this) || 0) === initBeforeLog
@@ -1459,11 +1475,7 @@ class LiveAudioOutputManager {
                     workletNode.onprocessorerror = null;
                 } catch (error) {
                     if (!isSuperseded()) {
-                        try {
-                            console.error("Error clearing audio output error handler:", error);
-                        } catch {
-                            // Best effort; ignore throwing console.error.
-                        }
+                        errorMediaQuietly("Error clearing audio output error handler:", error);
                     }
                 }
                 if (audioContext && readAudioContextState(audioContext) !== "closed") {
@@ -1484,11 +1496,7 @@ class LiveAudioOutputManager {
                     }
                 } catch (error) {
                     if (!isSuperseded()) {
-                        try {
-                            console.error("Error disconnecting audio output node:", error);
-                        } catch {
-                            // Best effort; ignore throwing console.error.
-                        }
+                        errorMediaQuietly("Error disconnecting audio output node:", error);
                     }
                 }
             }
@@ -1689,11 +1697,7 @@ class LiveAudioOutputManager {
             const warnOnce = (error) => {
                 if (warned || isSuperseded()) return;
                 warned = true;
-                try {
-                    console.warn("Could not resume audio playback:", error);
-                } catch {
-                    // Best effort; ignore throwing console.warn.
-                }
+                warnMediaQuietly("Could not resume audio playback:", error);
             };
             let result;
             try {
@@ -1777,11 +1781,7 @@ class LiveAudioOutputManager {
                   (audioOutputResumeContextCounts.get(this) || 0) !== resumeContextCount
                 : isEntrySuperseded();
             if (!superseded) {
-                try {
-                    console.error("Could not start the audio player:", error);
-                } catch {
-                    // Best effort; Connect goes on without sound.
-                }
+                errorMediaQuietly("Could not start the audio player:", error);
             }
             return;
         }
@@ -2030,11 +2030,7 @@ class LiveAudioOutputManager {
             // so Connect still opens the session.
             let wasSuperseded = isSuperseded();
             if (!wasSuperseded) {
-                try {
-                    console.error("Could not create the audio player:", error);
-                } catch {
-                    // Best effort; still back off below if owned.
-                }
+                errorMediaQuietly("Could not create the audio player:", error);
                 wasSuperseded = isSuperseded();
             }
             aborted = true;
@@ -2113,11 +2109,7 @@ class LiveAudioOutputManager {
             suppressNativePromiseRejection(moduleResult);
             const wasSupersededBeforeLog = isSuperseded();
             if (!wasSupersededBeforeLog) {
-                try {
-                    console.error("Could not load the audio player:", error);
-                } catch {
-                    // Best effort; still clean up and back off below.
-                }
+                errorMediaQuietly("Could not load the audio player:", error);
             }
             const wasSuperseded = wasSupersededBeforeLog || isSuperseded();
             aborted = true;
@@ -2356,11 +2348,7 @@ class LiveAudioOutputManager {
                     return;
                 }
                 if (isSuperseded() || currentGeneration !== generation) return;
-                try {
-                    console.error("Could not load the audio player:", error);
-                } catch {
-                    // Best effort; continue cleanup below.
-                }
+                errorMediaQuietly("Could not load the audio player:", error);
                 if (isSuperseded()) return;
                 // Chrome and Firefox remember a failed module fetch per
                 // context and reject a retry without fetching, so the next
@@ -2470,11 +2458,7 @@ class LiveAudioOutputManager {
             (audioOutputCrashCounts.get(this) || 0) === crashCount &&
             (audioOutputBackOffCounts.get(this) || 0) === backOffCount &&
             wasResetByCloseOrResume();
-        try {
-            console.error("The audio player stopped:", event);
-        } catch {
-            // Best effort; continue crash cleanup even if console.error throws.
-        }
+        errorMediaQuietly("The audio player stopped:", event);
         if (isSuperseded()) return;
         writeTeardownField(() => {
             this.generation++;
@@ -2789,7 +2773,7 @@ function readStreamTracksSafe(stream, methodName, label, isStillOwned = null) {
         return readStreamTracks(stream, methodName);
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            console.warn(`Ignoring unreadable ${label} stream tracks:`, error);
+            warnMediaQuietly(`Ignoring unreadable ${label} stream tracks:`, error);
         }
         return [];
     }
@@ -2866,11 +2850,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
         tracks = getTracks.call(stream);
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            try {
-                console.error(`Error reading ${label} stream tracks:`, error);
-            } catch {
-                // Best effort; ignore throwing console.error.
-            }
+            errorMediaQuietly(`Error reading ${label} stream tracks:`, error);
         }
         return;
     }
@@ -2882,11 +2862,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
         iterator = getIterator.call(tracks);
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            try {
-                console.error(`Error iterating ${label} stream tracks:`, error);
-            } catch {
-                // Best effort; ignore throwing console.error.
-            }
+            errorMediaQuietly(`Error iterating ${label} stream tracks:`, error);
         }
         return;
     }
@@ -2897,11 +2873,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
         if (typeof next !== "function") return;
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            try {
-                console.error(`Error iterating ${label} stream tracks:`, error);
-            } catch {
-                // Best effort; ignore throwing console.error.
-            }
+            errorMediaQuietly(`Error iterating ${label} stream tracks:`, error);
         }
         return;
     }
@@ -2913,11 +2885,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
             track = step.value;
         } catch (error) {
             if (isOwnedForLog(isStillOwned)) {
-                try {
-                    console.error(`Error iterating ${label} stream tracks:`, error);
-                } catch {
-                    // Best effort; ignore throwing console.error.
-                }
+                errorMediaQuietly(`Error iterating ${label} stream tracks:`, error);
             }
             return;
         }
@@ -2929,11 +2897,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
             }
         } catch (error) {
             if (isOwnedForLog(isStillOwned)) {
-                try {
-                    console.error(`Error stopping ${label} track:`, error);
-                } catch {
-                    // Best effort; ignore throwing console.error.
-                }
+                errorMediaQuietly(`Error stopping ${label} track:`, error);
             }
         }
     }
@@ -3231,7 +3195,7 @@ class LiveAudioInputManager {
 
         /** @type {(b64AudioData: string) => void} */
         this.onNewAudioRecordingChunk = () => {
-            console.log("New audio recording ");
+            logMediaQuietly("New audio recording ");
         };
         // Called when the microphone stops on its own (unplugged, access revoked).
         this.onMicrophoneEnded = () => {};
@@ -3294,11 +3258,7 @@ class LiveAudioInputManager {
                 if (port) port.onmessage = null;
             } catch (error) {
                 if (isOwnedForLog(isStillOwned)) {
-                    try {
-                        console.error("Error clearing microphone processor message handler", error);
-                    } catch {
-                        // Best effort; ignore throwing console.error.
-                    }
+                    errorMediaQuietly("Error clearing microphone processor message handler", error);
                 }
             }
             try {
@@ -3308,11 +3268,7 @@ class LiveAudioInputManager {
                 }
             } catch (error) {
                 if (isOwnedForLog(isStillOwned)) {
-                    try {
-                        console.error("Error disconnecting microphone processor", error);
-                    } catch {
-                        // Best effort; ignore throwing console.error.
-                    }
+                    errorMediaQuietly("Error disconnecting microphone processor", error);
                 }
             }
         };
@@ -3877,7 +3833,7 @@ class LiveAudioInputManager {
                 if (!isProcessorOwned()) {
                     return;
                 }
-                console.error("The microphone's audio processor stopped:", event);
+                errorMediaQuietly("The microphone's audio processor stopped:", event);
                 invokeMediaCallbackIf(this, "onMicrophoneFailed", isProcessorOwned);
             };
             if (isDisconnected()) {
@@ -3934,7 +3890,7 @@ class LiveAudioInputManager {
                     }
                 } catch (error) {
                     if (!isProcessorOwned()) return;
-                    console.warn("Ignoring unreadable microphone audio chunk:", error);
+                    warnMediaQuietly("Ignoring unreadable microphone audio chunk:", error);
                     return;
                 }
                 if (!isProcessorOwned()) return;
@@ -3952,7 +3908,7 @@ class LiveAudioInputManager {
                     }
                 } catch (error) {
                     if (!isProcessorOwned()) return;
-                    console.error("Error sending buffered microphone audio chunk:", error);
+                    errorMediaQuietly("Error sending buffered microphone audio chunk:", error);
                 }
             };
             if (isDisconnected()) {
@@ -4145,7 +4101,7 @@ class LiveAudioInputManager {
                 });
             }
             if (!isSuperseded()) {
-                console.error("Error allocating microphone audio buffer:", error);
+                errorMediaQuietly("Error allocating microphone audio buffer:", error);
             }
             return;
         }
@@ -4366,11 +4322,7 @@ class LiveAudioInputManager {
                 if (port) port.onmessage = null;
             } catch (error) {
                 if (!isSuperseded()) {
-                    try {
-                        console.error("Error clearing microphone processor message handler", error);
-                    } catch {
-                        // Best effort; ignore throwing console.error.
-                    }
+                    errorMediaQuietly("Error clearing microphone processor message handler", error);
                 }
             }
             try {
@@ -4380,11 +4332,7 @@ class LiveAudioInputManager {
                 }
             } catch (error) {
                 if (!isSuperseded()) {
-                    try {
-                        console.error("Error disconnecting microphone processor", error);
-                    } catch {
-                        // Best effort; ignore throwing console.error.
-                    }
+                    errorMediaQuietly("Error disconnecting microphone processor", error);
                 }
             }
         }
@@ -4821,11 +4769,7 @@ class MicLevelMeter {
                     currentContext = this.context;
                 } catch (error) {
                     if (!isStartCurrent()) return;
-                    try {
-                        console.error("Error in MicLevelMeter tick:", error);
-                    } catch {
-                        // Best effort; still stop meter below if owned.
-                    }
+                    errorMediaQuietly("Error in MicLevelMeter tick:", error);
                     if (!isFrameContextCurrent()) return;
                     runMicLevelMeterStop(this, isStartCurrent);
                     if (!closedMicLevelContexts.has(context)) {
@@ -4842,11 +4786,7 @@ class MicLevelMeter {
                     runTick();
                 } catch (error) {
                     if (isFrameContextCurrent()) {
-                        try {
-                            console.error("Error in MicLevelMeter tick:", error);
-                        } catch {
-                            // Best effort; still stop meter below if owned.
-                        }
+                        errorMediaQuietly("Error in MicLevelMeter tick:", error);
                         if (isFrameContextCurrent()) {
                             runMicLevelMeterStop(this, isStartCurrent);
                             if (!closedMicLevelContexts.has(context)) {
@@ -4983,7 +4923,7 @@ class MicLevelMeter {
             }
         } catch (error) {
             if (!isRestarted()) {
-                console.error("Error in MicLevelMeter stop:", error);
+                errorMediaQuietly("Error in MicLevelMeter stop:", error);
             }
             if (
                 !isRestarted() &&
@@ -4995,7 +4935,7 @@ class MicLevelMeter {
                     fallbackEmitLevel.call(this, 0, shouldEmitStop);
                 } catch (fallbackError) {
                     if (!isRestarted()) {
-                        console.error("Error in MicLevelMeter stop:", fallbackError);
+                        errorMediaQuietly("Error in MicLevelMeter stop:", fallbackError);
                     }
                 }
             }
@@ -5104,11 +5044,7 @@ function clearPreviewSrcObject(previewVideoElement, stream, clearOnReadError = f
         shouldClear = previewVideoElement.srcObject === stream;
     } catch (error) {
         if (shouldClearAfterRead && !shouldClearAfterRead()) return;
-        try {
-            console.warn("Error clearing preview video srcObject:", error);
-        } catch {
-            // Best effort; ignore throwing console.warn.
-        }
+        warnMediaQuietly("Error clearing preview video srcObject:", error);
         shouldClear = Boolean(clearOnReadError);
     }
     if (shouldClear && shouldClearAfterRead && !shouldClearAfterRead()) {
@@ -5119,11 +5055,7 @@ function clearPreviewSrcObject(previewVideoElement, stream, clearOnReadError = f
             previewVideoElement.srcObject = null;
         } catch (error) {
             if (shouldClearAfterRead && !shouldClearAfterRead()) return;
-            try {
-                console.warn("Error clearing preview video srcObject:", error);
-            } catch {
-                // Best effort; ignore throwing console.warn.
-            }
+            warnMediaQuietly("Error clearing preview video srcObject:", error);
         }
     }
 }
@@ -5380,7 +5312,7 @@ class LiveFrameSource {
                     this.ctx = getContext.call(canvas, "2d") || null;
                 }
             } catch (error) {
-                console.warn("Error initializing preview canvas context:", error);
+                warnMediaQuietly("Error initializing preview canvas context:", error);
             }
         }
         this.stream = null;
@@ -5911,7 +5843,7 @@ class LiveFrameSource {
             return comma === -1 ? "" : dataUrl.slice(comma + 1).trim();
         } catch (error) {
             if (isSuperseded()) return "";
-            console.error("Error capturing video frame:", error);
+            errorMediaQuietly("Error capturing video frame:", error);
             return "";
         }
     }
@@ -5929,7 +5861,7 @@ class LiveFrameSource {
             frameData = captureFrame.call(this);
         } catch (error) {
             if (isSuperseded()) return;
-            console.error("Error capturing video frame:", error);
+            errorMediaQuietly("Error capturing video frame:", error);
             return;
         }
         if (typeof frameData === "string") {
@@ -5952,11 +5884,7 @@ class LiveFrameSource {
                 if (typeof then === "function") {
                     const chained = then.call(frameData, undefined, (error) => {
                         if (isSuperseded()) return;
-                        try {
-                            console.error("Error capturing video frame:", error);
-                        } catch {
-                            // Best effort; ignore throwing console.error.
-                        }
+                        errorMediaQuietly("Error capturing video frame:", error);
                     });
                     if (then !== Promise.prototype.then) {
                         suppressNativePromiseRejection(frameData);
@@ -5968,7 +5896,7 @@ class LiveFrameSource {
             } catch (error) {
                 suppressNativePromiseRejection(frameData);
                 if (isSuperseded()) return;
-                console.error("Error capturing video frame:", error);
+                errorMediaQuietly("Error capturing video frame:", error);
             }
         }
     }
@@ -6367,11 +6295,7 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
     const logOnce = (error) => {
         if (handled) return;
         handled = true;
-        try {
-            console.error(`Error in ${propertyName} callback:`, error);
-        } catch {
-            // Best effort; ignore throwing console.error.
-        }
+        errorMediaQuietly(`Error in ${propertyName} callback:`, error);
     };
     let invoked = false;
     let result;
@@ -6500,7 +6424,7 @@ function getDocumentElementById(id, isStillOwned = null) {
         return getById.call(doc, id) ?? null;
     } catch (e) {
         if (isOwnedForLog(isStillOwned)) {
-            console.warn(`Error looking up #${id}:`, e);
+            warnMediaQuietly(`Error looking up #${id}:`, e);
         }
         return null;
     }
@@ -6538,7 +6462,7 @@ function revokeObjectUrl(url, isStillOwned = null) {
         revoke.call(urlApi, url);
     } catch (e) {
         if (isOwnedForLog(isStillOwned)) {
-            console.warn("Error revoking object URL:", e);
+            warnMediaQuietly("Error revoking object URL:", e);
         }
     }
 }
@@ -6568,11 +6492,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
                 : video.src === objectUrl;
     } catch (e) {
         if (shouldClear && !shouldClear()) return;
-        try {
-            console.warn(`${logPrefix} video src check warning:`, e);
-        } catch {
-            // Best effort; ignore throwing console.warn.
-        }
+        warnMediaQuietly(`${logPrefix} video src check warning:`, e);
     }
     if (!hasMatchingSrc || (shouldClear && !shouldClear())) return;
     try {
@@ -6581,11 +6501,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
         if (typeof pause === "function") pause.call(video);
     } catch (e) {
         if (shouldClear && !shouldClear()) return;
-        try {
-            console.warn(`${logPrefix} video pause warning:`, e);
-        } catch {
-            // Best effort; ignore throwing console.warn.
-        }
+        warnMediaQuietly(`${logPrefix} video pause warning:`, e);
     }
     if (shouldClear && !shouldClear()) return;
     try {
@@ -6595,11 +6511,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
         if (typeof removeAttribute === "function") removeAttribute.call(video, "src");
     } catch (e) {
         if (shouldClear && !shouldClear()) return;
-        try {
-            console.warn(`${logPrefix} video removeAttribute warning:`, e);
-        } catch {
-            // Best effort; ignore throwing console.warn.
-        }
+        warnMediaQuietly(`${logPrefix} video removeAttribute warning:`, e);
     }
     if (shouldClear && !shouldClear()) return;
     try {
@@ -6608,11 +6520,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
         if (typeof load === "function") load.call(video);
     } catch (e) {
         if (shouldClear && !shouldClear()) return;
-        try {
-            console.warn(`${logPrefix} video load warning:`, e);
-        } catch {
-            // Best effort; ignore throwing console.warn.
-        }
+        warnMediaQuietly(`${logPrefix} video load warning:`, e);
     }
 }
 
@@ -6927,7 +6835,7 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
             return undefined;
         }
         if (errorLabel) {
-            console.error(errorLabel, error);
+            errorMediaQuietly(errorLabel, error);
             if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) {
                 return undefined;
             }
@@ -6941,7 +6849,7 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
                 return fallbackResult;
             } catch (fallbackError) {
                 if (errorLabel && !otherLifecycleChanged() && (!shouldRun || shouldRun())) {
-                    console.error(errorLabel, fallbackError);
+                    errorMediaQuietly(errorLabel, fallbackError);
                 }
             }
         }
@@ -7012,7 +6920,7 @@ class LiveVideoOutputManager {
             if (style && !isHideSuperseded()) style.display = "none";
         } catch (e) {
             if (!isHideSuperseded()) {
-                console.warn("hideAvatarFrame style warning:", e);
+                warnMediaQuietly("hideAvatarFrame style warning:", e);
             }
         }
         if (isHideSuperseded()) return;
@@ -7024,7 +6932,7 @@ class LiveVideoOutputManager {
             }
         } catch (e) {
             if (!isHideSuperseded()) {
-                console.warn("hideAvatarFrame removeAttribute warning:", e);
+                warnMediaQuietly("hideAvatarFrame removeAttribute warning:", e);
             }
         }
     }
@@ -7111,7 +7019,7 @@ class LiveVideoOutputManager {
                 }
             } catch (e) {
                 if (isStreamSuperseded()) return;
-                console.warn("MediaSource.isTypeSupported warning:", e);
+                warnMediaQuietly("MediaSource.isTypeSupported warning:", e);
             }
         }
         if (isStreamSuperseded()) return;
@@ -7191,7 +7099,7 @@ class LiveVideoOutputManager {
                     }
                 } catch (e) {
                     if (!isStreamSuperseded()) {
-                        console.warn("sourceopen state check warning:", e);
+                        warnMediaQuietly("sourceopen state check warning:", e);
                     }
                     return;
                 }
@@ -7236,7 +7144,7 @@ class LiveVideoOutputManager {
                             processQueue.call(this);
                         } catch (e) {
                             if (isSourceBufferOwned()) {
-                                console.warn("updateend processQueue warning:", e);
+                                warnMediaQuietly("updateend processQueue warning:", e);
                             }
                         }
                     });
@@ -7307,7 +7215,7 @@ class LiveVideoOutputManager {
                 if (isStreamSuperseded()) return;
                 if (readTeardownField(() => this.mediaSource) !== mediaSource) return;
                 if (isStreamSuperseded()) return;
-                console.error('MediaSource error', e);
+                errorMediaQuietly('MediaSource error', e);
             });
             if (isStreamSuperseded()) {
                 rollbackInit();
@@ -7325,7 +7233,7 @@ class LiveVideoOutputManager {
                 }
             } catch (e) {
                 if (!isStreamSuperseded()) {
-                    console.warn("initMediaSource video style warning:", e);
+                    warnMediaQuietly("initMediaSource video style warning:", e);
                 }
             }
             if (isStreamSuperseded()) {
@@ -7362,7 +7270,7 @@ class LiveVideoOutputManager {
                 if (this.mediaSource !== mediaSource || this.playbackFailed) return false;
             } catch (readErr) {
                 if (!isStreamSuperseded()) {
-                    console.warn("playVideoElement state check warning:", readErr);
+                    warnMediaQuietly("playVideoElement state check warning:", readErr);
                 }
                 return false;
             }
@@ -7395,7 +7303,7 @@ class LiveVideoOutputManager {
             }
         } catch (e) {
             if (!isSuperseded()) {
-                console.warn("attachVideoListeners addEventListener warning:", e);
+                warnMediaQuietly("attachVideoListeners addEventListener warning:", e);
             }
             return;
         }
@@ -7414,7 +7322,7 @@ class LiveVideoOutputManager {
                 attached = true;
             } catch (e) {
                 if (!isSuperseded()) {
-                    console.warn(`attachVideoListeners ${type} listener warning:`, e);
+                    warnMediaQuietly(`attachVideoListeners ${type} listener warning:`, e);
                 }
             }
         };
@@ -7440,7 +7348,7 @@ class LiveVideoOutputManager {
                         rawDownloadKBps = Number(downloadSpeedElement.textContent);
                     } catch (e) {
                         if (isWaitingActive()) {
-                            console.warn("waiting download-speed read warning:", e);
+                            warnMediaQuietly("waiting download-speed read warning:", e);
                         }
                     }
                 }
@@ -7459,7 +7367,7 @@ class LiveVideoOutputManager {
                         recommendedBitrateElement.textContent = bitrate.toFixed(2);
                     } catch (e) {
                         if (isWaitingActive()) {
-                            console.warn("waiting bitrate element warning:", e);
+                            warnMediaQuietly("waiting bitrate element warning:", e);
                         }
                     }
                 }
@@ -7486,7 +7394,7 @@ class LiveVideoOutputManager {
                         recommendedBitrateElement.textContent = "0";
                     } catch (e) {
                         if (isPlayingActive()) {
-                            console.warn("playing bitrate element warning:", e);
+                            warnMediaQuietly("playing bitrate element warning:", e);
                         }
                     }
                 }
@@ -7567,7 +7475,7 @@ class LiveVideoOutputManager {
                     parentElement = video.parentElement;
                 } catch (e) {
                     if (isFrameSuperseded()) return;
-                    console.warn("playVideoChunk video parentElement warning:", e);
+                    warnMediaQuietly("playVideoChunk video parentElement warning:", e);
                 }
                 if (isFrameSuperseded()) return;
             }
@@ -7584,7 +7492,7 @@ class LiveVideoOutputManager {
                     }
                 } catch (e) {
                     if (isFrameSuperseded()) return;
-                    console.warn("playVideoChunk image append warning:", e);
+                    warnMediaQuietly("playVideoChunk image append warning:", e);
                 }
                 if (isFrameSuperseded()) return;
                 if (appendChild) {
@@ -7600,7 +7508,7 @@ class LiveVideoOutputManager {
                         }
                     } catch (e) {
                         if (isFrameSuperseded()) return;
-                        console.warn("playVideoChunk image create warning:", e);
+                        warnMediaQuietly("playVideoChunk image create warning:", e);
                         imgEl = null;
                     }
                     if (isFrameSuperseded()) return;
@@ -7609,7 +7517,7 @@ class LiveVideoOutputManager {
                             imgEl.id = "avatar_frame_img";
                         } catch (e) {
                             if (isFrameSuperseded()) return;
-                            console.warn("playVideoChunk image id init warning:", e);
+                            warnMediaQuietly("playVideoChunk image id init warning:", e);
                         }
                         if (isFrameSuperseded()) return;
                         try {
@@ -7623,14 +7531,14 @@ class LiveVideoOutputManager {
                             }
                         } catch (e) {
                             if (isFrameSuperseded()) return;
-                            console.warn("playVideoChunk image style init warning:", e);
+                            warnMediaQuietly("playVideoChunk image style init warning:", e);
                         }
                         if (isFrameSuperseded()) return;
                         try {
                             appendChild.call(parentElement, imgEl);
                         } catch (e) {
                             if (isFrameSuperseded()) return;
-                            console.warn("playVideoChunk image append warning:", e);
+                            warnMediaQuietly("playVideoChunk image append warning:", e);
                             imgEl = null;
                             imgStyle = null;
                         }
@@ -7644,7 +7552,7 @@ class LiveVideoOutputManager {
                     if (style && !isFrameSuperseded()) style.display = "none";
                 } catch (e) {
                     if (isFrameSuperseded()) return;
-                    console.warn("playVideoChunk video style warning:", e);
+                    warnMediaQuietly("playVideoChunk video style warning:", e);
                 }
                 if (isFrameSuperseded()) return;
             }
@@ -7655,14 +7563,14 @@ class LiveVideoOutputManager {
                     if (style && !isFrameSuperseded()) style.display = "block";
                 } catch (e) {
                     if (isFrameSuperseded()) return;
-                    console.warn("playVideoChunk image style warning:", e);
+                    warnMediaQuietly("playVideoChunk image style warning:", e);
                 }
                 if (isFrameSuperseded()) return;
                 try {
                     imgEl.src = `data:${frameMime};base64,${trimmedChunk}`;
                 } catch (e) {
                     if (isFrameSuperseded()) return;
-                    console.warn("playVideoChunk image src warning:", e);
+                    warnMediaQuietly("playVideoChunk image src warning:", e);
                 }
             }
             return;
@@ -7680,7 +7588,7 @@ class LiveVideoOutputManager {
             arrayBuffer = LiveVideoOutputManager.base64ToArrayBuffer(trimmedChunk);
         } catch (error) {
             if (!isSuperseded()) {
-                console.error("Error decoding video chunk:", error);
+                errorMediaQuietly("Error decoding video chunk:", error);
             }
             return;
         }
@@ -7701,7 +7609,7 @@ class LiveVideoOutputManager {
             }
         } catch (error) {
             if (!isRecordSuperseded()) {
-                console.warn("Error recording video chunk:", error);
+                warnMediaQuietly("Error recording video chunk:", error);
             }
         }
         if (isSuperseded()) return;
@@ -7787,7 +7695,7 @@ class LiveVideoOutputManager {
             });
             if (isSuperseded()) return;
             if (!wroteDetail) {
-                console.error(detail);
+                errorMediaQuietly(detail);
             }
             return;
         }
@@ -7796,7 +7704,7 @@ class LiveVideoOutputManager {
             return;
         }
         if (!wroteDetail) {
-            console.error(detail);
+            errorMediaQuietly(detail);
         }
     }
 
@@ -7847,7 +7755,7 @@ class LiveVideoOutputManager {
             }
             return;
         }
-        console.error(detail);
+        errorMediaQuietly(detail);
         if (userMessage) {
             invokeMediaCallbackIf(this, "onPlaybackError", () => !isSuperseded(), userMessage);
         }
@@ -7872,7 +7780,7 @@ class LiveVideoOutputManager {
             return true;
         } catch (e) {
             if (isSuperseded()) return false;
-            console.warn("Error trimming video buffer:", e);
+            warnMediaQuietly("Error trimming video buffer:", e);
             return false;
         }
     }
@@ -8066,7 +7974,7 @@ class LiveVideoOutputManager {
             if (isSuperseded()) return;
             const droppedStale = dropStaleBuffer.call(this, sourceBuffer);
             if (isSuperseded() || droppedStale) return;
-            console.error("Video buffer full and nothing to trim; dropping chunk.");
+            errorMediaQuietly("Video buffer full and nothing to trim; dropping chunk.");
             if (isSuperseded()) return;
             let dropped;
             try {
@@ -8131,7 +8039,7 @@ class LiveVideoOutputManager {
             remove.call(sb, bufferStart, removeEnd);
         } catch (e) {
             if (isSuperseded()) return false;
-            console.warn("Error dropping stale video:", e);
+            warnMediaQuietly("Error dropping stale video:", e);
             return false;
         }
         if (isSuperseded()) return false;
@@ -8142,7 +8050,7 @@ class LiveVideoOutputManager {
             }
         } catch (e) {
             if (!isSuperseded()) {
-                console.warn("Error seeking video to live edge:", e);
+                warnMediaQuietly("Error seeking video to live edge:", e);
             }
         }
         return true;
@@ -8352,7 +8260,7 @@ class LiveVideoOutputManager {
             return finishedRecordings;
         } catch (error) {
             if (isFinishSuperseded()) return null;
-            console.error("Error finalizing avatar video recording:", error);
+            errorMediaQuietly("Error finalizing avatar video recording:", error);
             return null;
         }
     }
@@ -8481,7 +8389,7 @@ class LiveVideoOutputManager {
                 }
             } catch (e) {
                 if (!isPlayerReplaced()) {
-                    console.warn("resetPlayer endOfStream warning:", e);
+                    warnMediaQuietly("resetPlayer endOfStream warning:", e);
                 }
             }
         }
@@ -8499,7 +8407,7 @@ class LiveVideoOutputManager {
                         if (style && !isFrameOrPlayerReplaced()) style.display = "block";
                     } catch (e) {
                         if (!isFrameOrPlayerReplaced()) {
-                            console.warn("resetPlayer video style warning:", e);
+                            warnMediaQuietly("resetPlayer video style warning:", e);
                         }
                     }
                 }
@@ -8522,7 +8430,7 @@ class LiveVideoOutputManager {
                     recommendedBitrateElement.textContent = "--";
                 } catch (e) {
                     if (!isFrameOrPlayerReplaced()) {
-                        console.warn("resetPlayer bitrate element warning:", e);
+                        warnMediaQuietly("resetPlayer bitrate element warning:", e);
                     }
                 }
             }
@@ -8762,7 +8670,7 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
             return false;
         }
         if (warnLabel) {
-            console.warn(warnLabel, error);
+            warnMediaQuietly(warnLabel, error);
             if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
                 return false;
             }
@@ -8773,7 +8681,7 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
                 return true;
             } catch (fallbackError) {
                 if (warnLabel && (!shouldRun || shouldRun())) {
-                    console.warn(warnLabel, fallbackError);
+                    warnMediaQuietly(warnLabel, fallbackError);
                 }
             }
         }
@@ -8969,7 +8877,7 @@ class G3RtcWebRtcManager {
                 if (!isPcOwned()) return; // A newer session replaced this one.
                 const state = readPeerConnectionState(pc);
                 if (!state || !isPcOwned()) return;
-                console.log("[WebRTC] connectionState:", state);
+                logMediaQuietly("[WebRTC] connectionState:", state);
                 if (!isPcOwned()) return; // A newer session replaced this one.
                 if (state === "failed") {
                     failed = true;
@@ -9426,11 +9334,7 @@ class G3RtcWebRtcManager {
                         }
                     } catch (error) {
                         if (!isFinishSuperseded()) {
-                            try {
-                                console.warn("[WebRTC] Error removing sender-dropped listener:", error);
-                            } catch {
-                                // Best effort; continue listener cleanup and resolve.
-                            }
+                            warnMediaQuietly("[WebRTC] Error removing sender-dropped listener:", error);
                         }
                     }
                 }
@@ -9441,11 +9345,7 @@ class G3RtcWebRtcManager {
                     }
                 } catch (error) {
                     if (!isFinishSuperseded()) {
-                        try {
-                            console.warn("[WebRTC] Error removing icegatheringstatechange listener:", error);
-                        } catch {
-                            // Best effort; always resolve in finally.
-                        }
+                        warnMediaQuietly("[WebRTC] Error removing icegatheringstatechange listener:", error);
                     }
                 } finally {
                     resolve();
@@ -9460,11 +9360,7 @@ class G3RtcWebRtcManager {
                 addEventListener.call(pc, "icegatheringstatechange", checkState);
             } catch (error) {
                 if (!isClosedOrCompleted()) {
-                    try {
-                        console.warn("[WebRTC] Error listening for icegatheringstatechange:", error);
-                    } catch {
-                        // Best effort; always resolve.
-                    }
+                    warnMediaQuietly("[WebRTC] Error listening for icegatheringstatechange:", error);
                 }
                 resolve();
                 return;
@@ -9478,11 +9374,7 @@ class G3RtcWebRtcManager {
                 timer = setTimeout(finish, effectiveTimeoutMs);
             } catch (error) {
                 if (!isClosedOrCompleted()) {
-                    try {
-                        console.warn("[WebRTC] Error scheduling ICE gathering timeout:", error);
-                    } catch {
-                        // Best effort; always clean up and resolve.
-                    }
+                    warnMediaQuietly("[WebRTC] Error scheduling ICE gathering timeout:", error);
                 }
                 finish();
                 return;
@@ -9531,11 +9423,7 @@ class G3RtcWebRtcManager {
                             }
                         } catch (error) {
                             if (!isClosed() && !isPcSwapped()) {
-                                try {
-                                    console.warn("[WebRTC] Error removing sender-dropped listener:", error);
-                                } catch {
-                                    // Best effort.
-                                }
+                                warnMediaQuietly("[WebRTC] Error removing sender-dropped listener:", error);
                             }
                         }
                     } else {
@@ -9547,11 +9435,7 @@ class G3RtcWebRtcManager {
                 }
             } catch (error) {
                 if (!isClosedOrCompleted()) {
-                    try {
-                        console.warn("[WebRTC] Error registering sender-dropped listener:", error);
-                    } catch {
-                        // Best effort; continue cleanup below.
-                    }
+                    warnMediaQuietly("[WebRTC] Error registering sender-dropped listener:", error);
                 }
                 if (addCalled && sendersDroppedCandidate && !registeredSendersDropped) {
                     if (settled) {
@@ -9562,11 +9446,7 @@ class G3RtcWebRtcManager {
                             }
                         } catch (removeError) {
                             if (!isClosed() && !isPcSwapped()) {
-                                try {
-                                    console.warn("[WebRTC] Error removing sender-dropped listener:", removeError);
-                                } catch {
-                                    // Best effort.
-                                }
+                                warnMediaQuietly("[WebRTC] Error removing sender-dropped listener:", removeError);
                             }
                         }
                     } else {
@@ -9616,7 +9496,7 @@ class G3RtcWebRtcManager {
                 );
         } catch (error) {
             if (!isSessionStillOwned()) return;
-            console.warn("[WebRTC] Error looking up video_player:", error);
+            warnMediaQuietly("[WebRTC] Error looking up video_player:", error);
         }
         /** @type {MediaStream | null} */
         let remoteStream = null;
@@ -9625,7 +9505,7 @@ class G3RtcWebRtcManager {
                 remoteStream = this.remoteStream;
             } catch (error) {
                 if (!isSessionStillOwned()) return;
-                console.warn("[WebRTC] Error reading remoteStream:", error);
+                warnMediaQuietly("[WebRTC] Error reading remoteStream:", error);
             }
         }
         if (!isSessionStillOwned()) return;
@@ -9641,7 +9521,7 @@ class G3RtcWebRtcManager {
                 }
             } catch (error) {
                 if (!isSessionStillOwned()) return;
-                console.warn("[WebRTC] Error removing video src attribute:", error);
+                warnMediaQuietly("[WebRTC] Error removing video src attribute:", error);
             }
             if (!isSessionStillOwned()) return;
             let attachedStream = false;
@@ -9650,7 +9530,7 @@ class G3RtcWebRtcManager {
                 attachedStream = true;
             } catch (error) {
                 if (!isSessionStillOwned()) return;
-                console.warn("[WebRTC] Error setting video srcObject:", error);
+                warnMediaQuietly("[WebRTC] Error setting video srcObject:", error);
             }
             if (!isSessionStillOwned()) return;
             if (attachedStream) {
@@ -9663,7 +9543,7 @@ class G3RtcWebRtcManager {
                         if (!isSessionStillOwned()) {
                             return;
                         }
-                        console.warn("[WebRTC] Auto-play warning on video_player:", err);
+                        warnMediaQuietly("[WebRTC] Auto-play warning on video_player:", err);
                         if (!isSessionStillOwned()) {
                             return;
                         }
@@ -9711,7 +9591,7 @@ class G3RtcWebRtcManager {
             connectionState = pc.connectionState ?? null;
         } catch (error) {
             if (!isSessionStillOwned()) return;
-            console.warn("[WebRTC] Error reading connectionState:", error);
+            warnMediaQuietly("[WebRTC] Error reading connectionState:", error);
             if (isSessionStillOwned()) {
                 stopOwnedStatsPolling();
             }
@@ -9743,7 +9623,7 @@ class G3RtcWebRtcManager {
             startStatsPolling = this.startStatsPolling;
         } catch (error) {
             if (!isSessionStillOwned()) return;
-            console.warn("[WebRTC] Could not start stats polling:", error);
+            warnMediaQuietly("[WebRTC] Could not start stats polling:", error);
         }
         if (!isSessionStillOwned()) {
             return;
@@ -9756,7 +9636,7 @@ class G3RtcWebRtcManager {
             }
         } catch (error) {
             if (isSessionStillOwned()) {
-                console.warn("[WebRTC] Could not start stats polling:", error);
+                warnMediaQuietly("[WebRTC] Could not start stats polling:", error);
             }
         }
 
@@ -9912,7 +9792,7 @@ class G3RtcWebRtcManager {
                                 (hasCurrentPc ? cachedCurrentPc : this.pc) === pc;
                         } catch (err) {
                             if (!isTimerSuperseded()) {
-                                console.warn("[WebRTC] connect timeout check error:", err);
+                                warnMediaQuietly("[WebRTC] connect timeout check error:", err);
                             }
                             return;
                         }
@@ -9926,7 +9806,7 @@ class G3RtcWebRtcManager {
                         } catch {
                             pcDescBeforeWarn = null;
                         }
-                        console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
+                        warnMediaQuietly("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
                         const isTimeoutStillOwned = () => {
                             if (isTimerSuperseded()) {
                                 return false;
@@ -10417,11 +10297,7 @@ class G3RtcWebRtcManager {
             }
         } catch (error) {
             if (!isAborted()) {
-                try {
-                    console.warn("[WebRTC] Error registering sender-dropped listener:", error);
-                } catch {
-                    // Best effort; proceed with finally cleanup.
-                }
+                warnMediaQuietly("[WebRTC] Error registering sender-dropped listener:", error);
             }
         }
         try {
@@ -10448,11 +10324,7 @@ class G3RtcWebRtcManager {
                     }
                 } catch (error) {
                     if (!isAborted()) {
-                        try {
-                            console.warn("[WebRTC] Error removing sender-dropped listener:", error);
-                        } catch {
-                            // Best effort cleanup.
-                        }
+                        warnMediaQuietly("[WebRTC] Error removing sender-dropped listener:", error);
                     }
                 }
             }
@@ -11128,7 +11000,7 @@ class G3RtcWebRtcManager {
                                     }
                                 } catch (reportErr) {
                                     if (isTickStillOwned()) {
-                                        console.warn("[WebRTC] stats report error:", reportErr);
+                                        warnMediaQuietly("[WebRTC] stats report error:", reportErr);
                                     }
                                 }
                             });
@@ -11210,13 +11082,13 @@ class G3RtcWebRtcManager {
                         );
                     } catch (err) {
                         if (isTickStillOwned()) {
-                            console.warn("[WebRTC] stats polling error:", err);
+                            warnMediaQuietly("[WebRTC] stats polling error:", err);
                         }
                     }
                 }, 2000);
             } catch (error) {
                 if (isOwned()) {
-                    console.warn("[WebRTC] Could not start stats polling:", error);
+                    warnMediaQuietly("[WebRTC] Could not start stats polling:", error);
                 }
                 return;
             }
@@ -11464,7 +11336,7 @@ class G3RtcWebRtcManager {
             onSendersDropped = this.onSendersDropped;
         } catch (error) {
             if (!isSuperseded()) {
-                console.warn("[WebRTC] Error reading onSendersDropped:", error);
+                warnMediaQuietly("[WebRTC] Error reading onSendersDropped:", error);
             }
         }
         if (isSuperseded()) return;
@@ -11501,7 +11373,7 @@ class G3RtcWebRtcManager {
                 }
             } catch (error) {
                 if (!isSuperseded()) {
-                    console.warn("[WebRTC] Error reading sender-dropped callbacks:", error);
+                    warnMediaQuietly("[WebRTC] Error reading sender-dropped callbacks:", error);
                 }
             }
             if (!isSuperseded()) {
@@ -11512,7 +11384,7 @@ class G3RtcWebRtcManager {
                     }
                 } catch (error) {
                     if (!isSuperseded()) {
-                        console.warn("[WebRTC] Error clearing onSendersDropped:", error);
+                        warnMediaQuietly("[WebRTC] Error clearing onSendersDropped:", error);
                     }
                 }
             }
@@ -11527,7 +11399,7 @@ class G3RtcWebRtcManager {
                 if (typeof markDropped === "function") markDropped();
             } catch (error) {
                 if (!isSuperseded()) {
-                    console.warn("[WebRTC] Error in sender-dropped callback:", error);
+                    warnMediaQuietly("[WebRTC] Error in sender-dropped callback:", error);
                 }
             }
         }
@@ -11545,7 +11417,7 @@ class G3RtcWebRtcManager {
             }
         } catch (error) {
             if (!isSuperseded()) {
-                console.warn("[WebRTC] Error clearing video srcObject:", error);
+                warnMediaQuietly("[WebRTC] Error clearing video srcObject:", error);
             }
         }
         if (isSuperseded()) return;
@@ -11604,7 +11476,7 @@ class G3RtcWebRtcManager {
                 }
             }
             if (logError) {
-                console.warn(`[WebRTC] Error updating #${id}:`, error);
+                warnMediaQuietly(`[WebRTC] Error updating #${id}:`, error);
             }
         }
     }
@@ -11619,5 +11491,5 @@ class G3RtcWebRtcManager {
     }
 }
 
-console.log("loaded live-media-manager.js");
+logMediaQuietly("loaded live-media-manager.js");
 
