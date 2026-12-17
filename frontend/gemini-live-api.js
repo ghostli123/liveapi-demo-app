@@ -8038,6 +8038,13 @@ class GeminiLiveAPI {
         const isCurrent = readErrorProp(options, "isCurrent");
         const signal = readErrorProp(options, "signal");
         const checkCurrent = typeof isCurrent === "function" ? isCurrent : () => true;
+        const isStillCurrent = () => {
+            try {
+                return Boolean(checkCurrent());
+            } catch {
+                return false;
+            }
+        };
         const maxAttempts = parseRetryAttempts(attempts);
         let timeouts = 0;
         const withTimeouts = (error, meta = {}) => {
@@ -8071,7 +8078,7 @@ class GeminiLiveAPI {
             });
         };
         for (let attempt = 1; ; attempt++) {
-            if (!checkCurrent() || isSignalAborted(signal)) {
+            if (!isStillCurrent() || isSignalAborted(signal)) {
                 throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
             }
             /** @type {unknown} */
@@ -8079,12 +8086,12 @@ class GeminiLiveAPI {
             try {
                 sendPostRequest = this.sendPostRequest;
             } catch (error) {
-                if (!checkCurrent() || isSignalAborted(signal)) {
+                if (!isStillCurrent() || isSignalAborted(signal)) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 throw withTimeouts(error, { cancelled: false });
             }
-            if (!checkCurrent() || isSignalAborted(signal)) {
+            if (!isStillCurrent() || isSignalAborted(signal)) {
                 throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
             }
             if (typeof sendPostRequest !== "function") {
@@ -8109,12 +8116,7 @@ class GeminiLiveAPI {
                                 abortedDuringSend = true;
                                 return false;
                             }
-                            try {
-                                if (!checkCurrent()) {
-                                    supersededDuringSend = true;
-                                    return false;
-                                }
-                            } catch {
+                            if (!isStillCurrent()) {
                                 supersededDuringSend = true;
                                 return false;
                             }
@@ -8152,7 +8154,7 @@ class GeminiLiveAPI {
                     // Proxy with throwing getPrototypeOf trap.
                 }
                 if (isTimeout) timeouts++;
-                if (abortedDuringSend || isSignalAborted(signal)) {
+                const makeAbortedError = () => {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
                     // A caller can also pass a TypeError to AbortController.abort(),
@@ -8166,11 +8168,24 @@ class GeminiLiveAPI {
                         !status &&
                         !isSerializationError &&
                         (isPostFetch || isAbortReason || !isTypeError);
-                    throw Object.assign(new Error("cancelled"), {
+                    return Object.assign(new Error("cancelled"), {
                         cancelled: true,
                         abortedInFlight,
                         timeouts,
                     });
+                };
+                if (abortedDuringSend || isSignalAborted(signal)) {
+                    throw makeAbortedError();
+                }
+                if (supersededDuringSend) {
+                    throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                }
+                const stillCurrent = isStillCurrent();
+                if (isSignalAborted(signal)) {
+                    throw makeAbortedError();
+                }
+                if (!stillCurrent) {
+                    throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 const transient =
                     (!isSerializationError && !isPostFetch && isTypeError) ||
@@ -8183,9 +8198,6 @@ class GeminiLiveAPI {
                         serializationError: isSerializationError,
                     });
                 }
-                if (supersededDuringSend || !checkCurrent() || isSignalAborted(signal)) {
-                    throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
-                }
                 const reason = formatErrorReason(error);
                 let urlText;
                 try {
@@ -8193,17 +8205,19 @@ class GeminiLiveAPI {
                 } catch {
                     urlText = "request";
                 }
-                if (!checkCurrent() || isSignalAborted(signal)) {
+                if (!isStillCurrent() || isSignalAborted(signal)) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 warnApiQuietly(`POST ${urlText} failed (${reason}); retrying...`);
-                if (!checkCurrent() || isSignalAborted(signal)) {
+                if (!isStillCurrent() || isSignalAborted(signal)) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 let backoffFailed = false;
+                let backoffAborted = false;
                 await /** @type {Promise<void>} */ (
                     new Promise((resolve) => {
                         if (isSignalAborted(signal)) {
+                            backoffAborted = true;
                             resolve();
                             return;
                         }
@@ -8227,7 +8241,10 @@ class GeminiLiveAPI {
                             removeAbortListener();
                             resolve();
                         };
-                        const onAbort = () => settle(true);
+                        const onAbort = () => {
+                            backoffAborted = true;
+                            settle(true);
+                        };
                         try {
                             timer = setTimeout(() => settle(false), retryBackoffMs(attempt));
                         } catch {
@@ -8244,8 +8261,11 @@ class GeminiLiveAPI {
                         }
                     })
                 );
+                if (backoffAborted) {
+                    throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                }
                 if (backoffFailed) {
-                    if (!checkCurrent() || isSignalAborted(signal)) {
+                    if (!isStillCurrent() || isSignalAborted(signal)) {
                         throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                     }
                     throw withTimeouts(error, {
@@ -8266,12 +8286,7 @@ class GeminiLiveAPI {
             if (supersededDuringSend) {
                 throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
             }
-            let stillCurrent = false;
-            try {
-                stillCurrent = Boolean(checkCurrent());
-            } catch {
-                // Treat throwing isCurrent as superseded.
-            }
+            const stillCurrent = isStillCurrent();
             if (isSignalAborted(signal)) {
                 throw Object.assign(new Error("cancelled"), {
                     cancelled: true,

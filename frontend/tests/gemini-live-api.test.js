@@ -39361,3 +39361,379 @@ test("sendPostRequest() checks callerAborted after awaitOwnedApiValue() and time
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("postWithRetry() guards throwing isCurrent() at every site, cancels superseded non-transient failures, and latches non-sticky backoff aborts", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
+                console: { log() {}, warn() {}, error() {} },
+                AbortController,
+                DOMException,
+                setTimeout,
+                clearTimeout,
+            });
+            const PromiseCtor = realm === "vm" ? ctx.Promise : Promise;
+            const ErrorCtor = realm === "vm" ? ctx.Error : Error;
+
+            // 1. Throwing options.isCurrent at every call site rejects { cancelled: true, timeouts }.
+            for (const site of [
+                "entry",
+                "getter-catch",
+                "post-getter",
+                "catch-transient",
+                "catch-non-transient",
+                "post-reason",
+                "post-warn",
+                "backoff-failed",
+                "attempt-2-entry",
+            ]) {
+                let throwCurrent = site === "entry";
+                let sendGetterReads = 0;
+                let sendCalls = 0;
+                let warnCount = 0;
+                let timerArms = 0;
+                const ctxSite = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    console: {
+                        log() {},
+                        warn() {
+                            warnCount++;
+                            if (site === "post-warn") throwCurrent = true;
+                        },
+                        error() {},
+                    },
+                    AbortController,
+                    setTimeout: (fn) => {
+                        timerArms++;
+                        if (site === "backoff-failed") {
+                            throwCurrent = true;
+                            throw new ErrorCtor("backoff-setTimeout-boom");
+                        }
+                        if (site === "attempt-2-entry") {
+                            throwCurrent = true;
+                        }
+                        setImmediate(fn);
+                        return timerArms;
+                    },
+                    clearTimeout() {},
+                });
+                const api = new ctxSite.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                Object.defineProperty(api, "sendPostRequest", {
+                    configurable: true,
+                    get() {
+                        sendGetterReads++;
+                        if (site === "getter-catch") {
+                            throwCurrent = true;
+                            throw new ErrorCtor("sendPostRequest-getter-boom");
+                        }
+                        if (site === "post-getter") {
+                            throwCurrent = true;
+                        }
+                        return () => {
+                            sendCalls++;
+                            if (site === "catch-non-transient") {
+                                return new PromiseCtor((_res, rej) => {
+                                    setImmediate(() => {
+                                        throwCurrent = true;
+                                        rej(Object.assign(new ErrorCtor("HTTP 500"), { status: 500 }));
+                                    });
+                                });
+                            }
+                            if (site === "catch-transient") {
+                                return new PromiseCtor((_res, rej) => {
+                                    setImmediate(() => {
+                                        throwCurrent = true;
+                                        rej(Object.assign(new ErrorCtor("HTTP 503"), { status: 503 }));
+                                    });
+                                });
+                            }
+                            if (site === "backoff-failed" || site === "attempt-2-entry") {
+                                return PromiseCtor.reject(Object.assign(new ErrorCtor("timed out"), { timeout: true }));
+                            }
+                            return PromiseCtor.reject(Object.assign(new ErrorCtor("HTTP 503"), { status: 503 }));
+                        };
+                    },
+                });
+                const urlArg =
+                    site === "post-reason"
+                        ? {
+                              toString() {
+                                  throwCurrent = true;
+                                  return "/api/control";
+                              },
+                          }
+                        : "/api/control";
+                const expectedTimeouts = site === "backoff-failed" || site === "attempt-2-entry" ? 1 : 0;
+                await assert.rejects(
+                    () =>
+                        api.postWithRetry(urlArg, {}, {
+                            attempts: 3,
+                            isCurrent() {
+                                if (throwCurrent) throw new ErrorCtor(`isCurrent-${site}-boom`);
+                                return true;
+                            },
+                        }),
+                    (err) =>
+                        err &&
+                        err.message === "cancelled" &&
+                        err.cancelled === true &&
+                        !err.abortedInFlight &&
+                        err.status === undefined &&
+                        err.timeouts === expectedTimeouts,
+                    `throwing-isCurrent/${site}/${realm}`
+                );
+                if (site === "entry") {
+                    assert.equal(sendGetterReads, 0, `throwing-isCurrent/${site}/${realm}: getter skipped`);
+                    assert.equal(sendCalls, 0, `throwing-isCurrent/${site}/${realm}: send skipped`);
+                } else if (site === "getter-catch" || site === "post-getter") {
+                    assert.equal(sendGetterReads, 1, `throwing-isCurrent/${site}/${realm}: getter read once`);
+                    assert.equal(sendCalls, 0, `throwing-isCurrent/${site}/${realm}: send skipped`);
+                } else {
+                    assert.equal(sendCalls, 1, `throwing-isCurrent/${site}/${realm}: single attempt`);
+                }
+                if (site === "catch-transient" || site === "catch-non-transient" || site === "post-reason") {
+                    assert.equal(warnCount, 0, `throwing-isCurrent/${site}/${realm}: stale warning suppressed`);
+                    assert.equal(timerArms, 0, `throwing-isCurrent/${site}/${realm}: no backoff timer`);
+                } else if (site === "post-warn") {
+                    assert.equal(warnCount, 1, `throwing-isCurrent/${site}/${realm}: warning ran once`);
+                    assert.equal(timerArms, 0, `throwing-isCurrent/${site}/${realm}: no backoff timer`);
+                }
+            }
+
+            // 2. Non-transient and final-attempt failures after isCurrent() flips false reject { cancelled: true }.
+            for (const mode of [
+                "non-transient-500-sync",
+                "non-transient-500-async",
+                "final-attempt-503",
+                "final-attempt-timeout",
+            ]) {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let current = true;
+                let sendCalls = 0;
+                api.sendPostRequest = () => {
+                    sendCalls++;
+                    if (mode === "non-transient-500-sync") {
+                        current = false;
+                        return PromiseCtor.reject(Object.assign(new ErrorCtor("HTTP 500"), { status: 500 }));
+                    }
+                    if (mode === "non-transient-500-async") {
+                        return new PromiseCtor((_res, rej) => {
+                            setImmediate(() => {
+                                current = false;
+                                rej(Object.assign(new ErrorCtor("HTTP 500"), { status: 500 }));
+                            });
+                        });
+                    }
+                    current = false;
+                    if (mode === "final-attempt-timeout") {
+                        return PromiseCtor.reject(Object.assign(new ErrorCtor("timed out"), { timeout: true }));
+                    }
+                    return PromiseCtor.reject(Object.assign(new ErrorCtor("HTTP 503"), { status: 503 }));
+                };
+                const expectedTimeouts = mode === "final-attempt-timeout" ? 1 : 0;
+                await assert.rejects(
+                    () =>
+                        api.postWithRetry("/api/control", {}, {
+                            attempts: mode.startsWith("final-attempt") ? 1 : 3,
+                            isCurrent: () => current,
+                        }),
+                    (err) =>
+                        err &&
+                        err.message === "cancelled" &&
+                        err.cancelled === true &&
+                        !err.abortedInFlight &&
+                        err.status === undefined &&
+                        err.timeouts === expectedTimeouts,
+                    `superseded-catch/${mode}/${realm}`
+                );
+                assert.equal(sendCalls, 1, `superseded-catch/${mode}/${realm}: single attempt`);
+            }
+
+            // 2b. In catch, isCurrent() aborting signal (while returning true or throwing) reports abortedInFlight: true.
+            for (const outcome of ["return-true", "throw"]) {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const ac = new AbortController();
+                let abortOnNextCurrent = false;
+                api.sendPostRequest = () =>
+                    new PromiseCtor((_res, rej) => {
+                        setImmediate(() => {
+                            abortOnNextCurrent = true;
+                            rej(new ErrorCtor("connection reset"));
+                        });
+                    });
+                await assert.rejects(
+                    () =>
+                        api.postWithRetry("/api/control", {}, {
+                            attempts: 2,
+                            signal: ac.signal,
+                            isCurrent() {
+                                if (abortOnNextCurrent) {
+                                    ac.abort(new ErrorCtor("aborted-in-catch-isCurrent"));
+                                    if (outcome === "throw") throw new ErrorCtor("isCurrent-throw-after-abort");
+                                }
+                                return true;
+                            },
+                        }),
+                    (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                    `catch-isCurrent-aborts/${outcome}/${realm}`
+                );
+            }
+
+            // 3. Non-sticky EventTarget signal firing "abort" during retry backoff latches backoffAborted
+            //    and rejects { cancelled: true, timeouts } without starting attempt 2.
+            for (const mode of [
+                "async-503",
+                "async-timeout",
+                "sync-addEventListener",
+                "sync-timer-and-abort",
+                "oneshot-pre-backoff",
+            ]) {
+                let onAbort = null;
+                let attempts = 0;
+                let added = 0;
+                let removed = 0;
+                let timerArms = 0;
+                const cleared = [];
+                let warnCount = 0;
+                let postWarnAbortedReads = 0;
+                const nonStickySignal =
+                    mode === "oneshot-pre-backoff"
+                        ? {
+                              get aborted() {
+                                  if (warnCount === 1) {
+                                      postWarnAbortedReads++;
+                                      // Read 1 after warn is the post-warn check; read 2 is the pre-backoff check.
+                                      return postWarnAbortedReads === 2;
+                                  }
+                                  return false;
+                              },
+                          }
+                        : {
+                              aborted: false,
+                              addEventListener(ev, fn) {
+                                  if (ev === "abort") {
+                                      added++;
+                                      onAbort = fn;
+                                      if (mode === "sync-addEventListener" || mode === "sync-timer-and-abort") {
+                                          fn();
+                                      }
+                                  }
+                              },
+                              removeEventListener(ev, fn) {
+                                  if (ev === "abort" && fn === onAbort) removed++;
+                              },
+                          };
+                const ctxBackoff = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    console: {
+                        log() {},
+                        warn() {
+                            warnCount++;
+                        },
+                        error() {},
+                    },
+                    AbortController,
+                    setTimeout: (fn) => {
+                        timerArms++;
+                        if (mode === "sync-timer-and-abort") {
+                            fn();
+                        } else if (mode === "async-503" || mode === "async-timeout") {
+                            queueMicrotask(() => onAbort && onAbort());
+                        }
+                        return 70 + timerArms;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new ctxBackoff.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                api.sendPostRequest = () => {
+                    attempts++;
+                    if (attempts === 1) {
+                        if (mode === "async-timeout") {
+                            return PromiseCtor.reject(Object.assign(new ErrorCtor("timed out"), { timeout: true }));
+                        }
+                        return PromiseCtor.reject(Object.assign(new ErrorCtor("HTTP 503"), { status: 503 }));
+                    }
+                    return PromiseCtor.resolve({ session_id: "stale-attempt-2" });
+                };
+                const expectedTimeouts = mode === "async-timeout" ? 1 : 0;
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", {}, { attempts: 3, signal: nonStickySignal }),
+                    (err) =>
+                        err &&
+                        err.message === "cancelled" &&
+                        err.cancelled === true &&
+                        !err.abortedInFlight &&
+                        err.timeouts === expectedTimeouts,
+                    `backoff-non-sticky-abort/${mode}/${realm}`
+                );
+                assert.equal(attempts, 1, `backoff-non-sticky-abort/${mode}/${realm}: attempt 2 skipped`);
+                if (mode === "oneshot-pre-backoff") {
+                    assert.equal(warnCount, 1, `backoff-non-sticky-abort/${mode}/${realm}: reached retry warning`);
+                    assert.equal(
+                        postWarnAbortedReads,
+                        2,
+                        `backoff-non-sticky-abort/${mode}/${realm}: hit pre-backoff aborted check`
+                    );
+                    assert.equal(timerArms, 0, `backoff-non-sticky-abort/${mode}/${realm}: timer not armed`);
+                } else {
+                    assert.equal(added, 1, `backoff-non-sticky-abort/${mode}/${realm}: listener added once`);
+                    assert.equal(removed, 1, `backoff-non-sticky-abort/${mode}/${realm}: listener detached`);
+                    if (mode === "sync-timer-and-abort") {
+                        assert.deepEqual(cleared, [], `backoff-non-sticky-abort/${mode}/${realm}: timer already fired`);
+                    } else {
+                        assert.deepEqual(
+                            cleared,
+                            [71],
+                            `backoff-non-sticky-abort/${mode}/${realm}: backoff timer cleared`
+                        );
+                    }
+                }
+            }
+
+            // 4. Positive controls: current non-aborted transient 503 retries and resolves; non-transient 500 keeps status.
+            {
+                let attempts = 0;
+                const ctxOk = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    console: { log() {}, warn() {}, error() {} },
+                    AbortController,
+                    setTimeout: (fn) => {
+                        setImmediate(fn);
+                        return 1;
+                    },
+                    clearTimeout() {},
+                });
+                const api = new ctxOk.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                api.sendPostRequest = () => {
+                    attempts++;
+                    if (attempts === 1) {
+                        return PromiseCtor.reject(Object.assign(new ErrorCtor("HTTP 503"), { status: 503 }));
+                    }
+                    return PromiseCtor.resolve({ session_id: `ok-${realm}` });
+                };
+                assert.deepEqual(
+                    plain(await api.postWithRetry("/api/control", {}, { attempts: 2, isCurrent: () => true })),
+                    { session_id: `ok-${realm}` },
+                    `control-retry-ok/${realm}`
+                );
+                assert.equal(attempts, 2, `control-retry-ok/${realm}: retried once`);
+
+                api.sendPostRequest = () =>
+                    PromiseCtor.reject(Object.assign(new ErrorCtor("HTTP 500"), { status: 500 }));
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", {}, { attempts: 3, isCurrent: () => true }),
+                    (err) => err && !err.cancelled && err.status === 500 && err.timeouts === 0,
+                    `control-500/${realm}`
+                );
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
