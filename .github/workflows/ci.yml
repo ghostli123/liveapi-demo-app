@@ -100,8 +100,14 @@ jobs:
         # server's last warning and error lines (absl "W/E<date>") are repeated
         # as annotations.
         run: |
-          cat server.log mock.log
-          grep -E '^[EW][0-9]{4} ' server.log | tail -n 5 | sed 's/%/%25/g; s/^/::warning title=server.log::/' || true
+          for log in server.log mock.log; do
+            if [ -f "$log" ]; then
+              cat "$log"
+            fi
+          done
+          if [ -f server.log ]; then
+            grep -E '^[EW][0-9]{4} ' server.log | tail -n 5 | sed 's/%/%25/g; s/\r/%0D/g; s/^/::warning title=server.log::/' || true
+          fi
 
   docker:
     runs-on: ubuntu-latest
@@ -117,7 +123,7 @@ jobs:
             fi
             cat /tmp/docker-build.log
             if [ "$attempt" -eq 3 ]; then
-              tail -n 10 /tmp/docker-build.log | sed 's/%/%25/g; s/^/::warning title=docker-build::/' || true
+              tail -n 10 /tmp/docker-build.log | sed 's/%/%25/g; s/\r/%0D/g; s/^/::warning title=docker-build::/' || true
               exit 1
             fi
             echo "docker build failed (attempt $attempt); retrying..."
