@@ -1782,10 +1782,11 @@ class LiveAudioOutputManager {
             suppressNativePromiseRejection(ready);
             return;
         }
-        if (isSuperseded() || typeof then !== "function") {
+        if (isSuperseded()) {
             suppressNativePromiseRejection(ready);
             return;
         }
+        const attachThen = typeof then === "function" ? then : Promise.prototype.then;
         const audioContext = readTeardownField(() => this.audioContext);
         if (isSuperseded() || readAudioContextState(audioContext) === "closed" || isSuperseded()) {
             suppressNativePromiseRejection(ready);
@@ -1804,7 +1805,7 @@ class LiveAudioOutputManager {
         }
         let result;
         try {
-            result = then.call(
+            result = attachThen.call(
                 ready,
                 (workletNode) => {
                     const isClearStale = () => {
@@ -1836,12 +1837,12 @@ class LiveAudioOutputManager {
                 },
                 () => {} // The worklet failed to load; nothing to clear.
             );
-            if (then !== Promise.prototype.then) {
+            if (attachThen !== Promise.prototype.then) {
                 suppressNativePromiseRejection(ready);
             }
             suppressPromiseRejection(result, () => !isSuperseded());
         } catch {
-            // Best effort; ignore throwing thenables during clear.
+            // Best effort; ignore throwing thenables or non-Promise receivers during clear.
             suppressNativePromiseRejection(ready);
             suppressNativePromiseRejection(result);
         }
@@ -2205,7 +2206,13 @@ class LiveAudioOutputManager {
                         }
                         suppressNativePromiseRejection(chained);
                     } else {
-                        suppressNativePromiseRejection(result);
+                        try {
+                            const chained = Promise.prototype.then.call(result, () => {}, warnOnce);
+                            suppressNativePromiseRejection(chained);
+                        } catch {
+                            // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                            suppressNativePromiseRejection(result);
+                        }
                     }
                 } catch (error) {
                     suppressNativePromiseRejection(result);
@@ -6438,21 +6445,25 @@ class LiveFrameSource {
                     suppressNativePromiseRejection(frameData);
                     return;
                 }
+                /** @param {unknown} error */
+                const logFrameError = (error) => {
+                    if (isSuperseded()) return;
+                    errorMediaQuietly("Error capturing video frame:", error);
+                };
                 if (typeof then === "function") {
-                    const chained = then.call(
-                        frameData,
-                        () => {},
-                        (error) => {
-                            if (isSuperseded()) return;
-                            errorMediaQuietly("Error capturing video frame:", error);
-                        }
-                    );
+                    const chained = then.call(frameData, () => {}, logFrameError);
                     if (then !== Promise.prototype.then) {
                         suppressNativePromiseRejection(frameData);
                     }
                     suppressNativePromiseRejection(chained);
                 } else {
-                    suppressNativePromiseRejection(frameData);
+                    try {
+                        const chained = Promise.prototype.then.call(frameData, () => {}, logFrameError);
+                        suppressNativePromiseRejection(chained);
+                    } catch {
+                        // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                        suppressNativePromiseRejection(frameData);
+                    }
                 }
             } catch (error) {
                 suppressNativePromiseRejection(frameData);
@@ -6927,21 +6938,25 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
                 suppressNativePromiseRejection(result);
                 return;
             }
+            /** @param {unknown} error */
+            const handleRejection = (error) => {
+                if (!isCurrent()) return;
+                logOnce(error);
+            };
             if (typeof then === "function") {
-                const chained = then.call(
-                    result,
-                    () => {},
-                    (error) => {
-                        if (!isCurrent()) return;
-                        logOnce(error);
-                    }
-                );
+                const chained = then.call(result, () => {}, handleRejection);
                 if (then !== Promise.prototype.then) {
                     suppressNativePromiseRejection(result);
                 }
                 suppressNativePromiseRejection(chained);
             } else {
-                suppressNativePromiseRejection(result);
+                try {
+                    const chained = Promise.prototype.then.call(result, () => {}, handleRejection);
+                    suppressNativePromiseRejection(chained);
+                } catch {
+                    // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                    suppressNativePromiseRejection(result);
+                }
             }
         } catch (error) {
             suppressNativePromiseRejection(result);
@@ -7011,7 +7026,13 @@ function playVideoElement(video, onError, isStillOwned = null) {
                 }
                 suppressNativePromiseRejection(chained);
             } else {
-                suppressNativePromiseRejection(result);
+                try {
+                    const chained = Promise.prototype.then.call(result, () => {}, handleOnce);
+                    suppressNativePromiseRejection(chained);
+                } catch {
+                    // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                    suppressNativePromiseRejection(result);
+                }
             }
         } catch (error) {
             suppressNativePromiseRejection(result);

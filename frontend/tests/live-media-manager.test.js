@@ -61046,7 +61046,10 @@ test("G3RtcWebRtcManager.completeSession() connect timeout guards post-warn and 
     }
 });
 
-test("media helpers suppress rejected native Promises whose .then is shadowed by a non-function", async () => {
+test("media helpers handle rejected native Promises whose .then is shadowed by a non-function via Promise.prototype.then", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
     const makeRejectedNullThen = (PromiseCtor, label) => {
         const p = PromiseCtor.reject(new Error(label));
         Object.defineProperty(p, "then", { value: null });
@@ -61070,108 +61073,140 @@ test("media helpers suppress rejected native Promises whose .then is shadowed by
             },
             restore() {
                 PromiseCtor.prototype.then = orig;
-                for (const p of held) orig.call(p, undefined, () => {});
+                for (const p of held) orig.call(p, () => {}, () => {});
             },
         };
     };
 
-    // 1. LiveAudioOutputManager._resumeAudioContext()
-    {
-        let resumeCalls = 0;
-        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
-            console: { log() {}, warn() {}, error() {} },
-        });
-        const spy = spyProtoThen(ctx.Promise);
-        try {
-            const mgr = new ctx.LiveAudioOutputManager();
-            mgr._resumeAudioContext({
-                state: "suspended",
-                resume: () => {
-                    resumeCalls++;
-                    return spy.track(makeRejectedNullThen(ctx.Promise, "resume null-then"));
-                },
+    try {
+        // 1. LiveAudioOutputManager._resumeAudioContext()
+        {
+            let resumeCalls = 0;
+            const warns = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
             });
-            assert.equal(resumeCalls, 1, "_resumeAudioContext: called resume()");
-            assert.equal(spy.calls, 1, "_resumeAudioContext: suppressed null-.then native Promise");
-        } finally {
-            spy.restore();
+            const spy = spyProtoThen(ctx.Promise);
+            try {
+                const mgr = new ctx.LiveAudioOutputManager();
+                mgr._resumeAudioContext({
+                    state: "suspended",
+                    resume: () => {
+                        resumeCalls++;
+                        return spy.track(makeRejectedNullThen(ctx.Promise, "resume null-then"));
+                    },
+                });
+                assert.equal(resumeCalls, 1, "_resumeAudioContext: called resume()");
+                assert.ok(spy.calls >= 1, "_resumeAudioContext: attached handler via Promise.prototype.then");
+            } finally {
+                spy.restore();
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.equal(warns.length, 1, "_resumeAudioContext: logged warning for null-.then native Promise");
+            assert.match(warns[0], /Could not resume audio playback:.*resume null-then/);
         }
-    }
 
-    // 2. LiveFrameSource.newFrame()
-    {
-        let captureCalls = 0;
-        const ctx = loadScript("live-media-manager.js", ["LiveVideoManager", "Promise"], {
-            console: { log() {}, warn() {}, error() {} },
-        });
-        const spy = spyProtoThen(ctx.Promise);
-        try {
-            const mgr = new ctx.LiveVideoManager({}, {});
-            mgr.captureFrameB64 = () => {
-                captureCalls++;
-                return spy.track(makeRejectedNullThen(ctx.Promise, "newFrame null-then"));
+        // 2. LiveFrameSource.newFrame()
+        {
+            let captureCalls = 0;
+            const errors = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoManager", "Promise"], {
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            });
+            const spy = spyProtoThen(ctx.Promise);
+            try {
+                const mgr = new ctx.LiveVideoManager({}, {});
+                mgr.captureFrameB64 = () => {
+                    captureCalls++;
+                    return spy.track(makeRejectedNullThen(ctx.Promise, "newFrame null-then"));
+                };
+                mgr.newFrame();
+                assert.equal(captureCalls, 1, "LiveFrameSource.newFrame: called captureFrameB64()");
+                assert.ok(spy.calls >= 1, "LiveFrameSource.newFrame: attached handler via Promise.prototype.then");
+            } finally {
+                spy.restore();
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.equal(errors.length, 1, "LiveFrameSource.newFrame: logged error for null-.then native Promise");
+            assert.match(errors[0], /Error capturing video frame:.*newFrame null-then/);
+        }
+
+        // 3. invokeMediaCallbackIf() via LiveVideoOutputManager.failPlayback()
+        {
+            let cbCalls = 0;
+            const errors = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "Promise"], {
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            });
+            const spy = spyProtoThen(ctx.Promise);
+            try {
+                const mgr = new ctx.LiveVideoOutputManager();
+                mgr.onPlaybackError = () => {
+                    cbCalls++;
+                    return spy.track(makeRejectedNullThen(ctx.Promise, "mediaCb null-then"));
+                };
+                mgr.failPlayback("detail", "msg");
+                assert.equal(cbCalls, 1, "invokeMediaCallbackIf: invoked onPlaybackError");
+                assert.ok(spy.calls >= 1, "invokeMediaCallbackIf: attached handler via Promise.prototype.then");
+            } finally {
+                spy.restore();
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            const cbErrors = errors.filter((e) => e.includes("Error in onPlaybackError callback:"));
+            assert.equal(cbErrors.length, 1, "invokeMediaCallbackIf: logged error for null-.then native Promise");
+            assert.match(cbErrors[0], /Error in onPlaybackError callback:.*mediaCb null-then/);
+        }
+
+        // 4. playVideoElement() via LiveVideoOutputManager.initMediaSource()
+        {
+            let playCalls = 0;
+            let autoplayBlocked = 0;
+            const video = {
+                style: {},
+                addEventListener() {},
+                removeEventListener() {},
+                play: () => {
+                    playCalls++;
+                    const err = Object.assign(new Error("playVideo null-then"), { name: "NotAllowedError" });
+                    const p = ctx.Promise.reject(err);
+                    Object.defineProperty(p, "then", { value: null });
+                    return spy.track(p);
+                },
             };
-            mgr.newFrame();
-            assert.equal(captureCalls, 1, "LiveFrameSource.newFrame: called captureFrameB64()");
-            assert.equal(spy.calls, 1, "LiveFrameSource.newFrame: suppressed null-.then native Promise");
-        } finally {
-            spy.restore();
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "Promise"], {
+                console: { log() {}, warn() {}, error() {} },
+                document: { getElementById: (id) => (id === "video_player" ? video : null) },
+                MediaSource: class {
+                    static isTypeSupported() {
+                        return true;
+                    }
+                    addEventListener() {}
+                },
+                URL: { createObjectURL: () => "blob:x", revokeObjectURL() {} },
+            });
+            const spy = spyProtoThen(ctx.Promise);
+            try {
+                const mgr = new ctx.LiveVideoOutputManager();
+                mgr.onAutoplayBlocked = () => {
+                    autoplayBlocked++;
+                };
+                mgr.initMediaSource();
+                assert.equal(playCalls, 1, "playVideoElement: called video.play()");
+                assert.ok(spy.calls >= 1, "playVideoElement: attached handler via Promise.prototype.then");
+            } finally {
+                spy.restore();
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.equal(
+                autoplayBlocked,
+                1,
+                "playVideoElement: invoked onAutoplayBlocked for NotAllowedError null-.then native Promise"
+            );
         }
-    }
 
-    // 3. invokeMediaCallbackIf() via LiveVideoOutputManager.failPlayback()
-    {
-        let cbCalls = 0;
-        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "Promise"], {
-            console: { log() {}, warn() {}, error() {} },
-        });
-        const spy = spyProtoThen(ctx.Promise);
-        try {
-            const mgr = new ctx.LiveVideoOutputManager();
-            mgr.onPlaybackError = () => {
-                cbCalls++;
-                return spy.track(makeRejectedNullThen(ctx.Promise, "mediaCb null-then"));
-            };
-            mgr.failPlayback("detail", "msg");
-            assert.equal(cbCalls, 1, "invokeMediaCallbackIf: invoked onPlaybackError");
-            assert.equal(spy.calls, 1, "invokeMediaCallbackIf: suppressed null-.then native Promise");
-        } finally {
-            spy.restore();
-        }
-    }
-
-    // 4. playVideoElement() via LiveVideoOutputManager.initMediaSource()
-    {
-        let playCalls = 0;
-        const video = {
-            style: {},
-            addEventListener() {},
-            removeEventListener() {},
-            play: () => {
-                playCalls++;
-                return spy.track(makeRejectedNullThen(ctx.Promise, "playVideo null-then"));
-            },
-        };
-        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "Promise"], {
-            console: { log() {}, warn() {}, error() {} },
-            document: { getElementById: (id) => (id === "video_player" ? video : null) },
-            MediaSource: class {
-                static isTypeSupported() {
-                    return true;
-                }
-                addEventListener() {}
-            },
-            URL: { createObjectURL: () => "blob:x", revokeObjectURL() {} },
-        });
-        const spy = spyProtoThen(ctx.Promise);
-        try {
-            const mgr = new ctx.LiveVideoOutputManager();
-            mgr.initMediaSource();
-            assert.equal(playCalls, 1, "playVideoElement: called video.play()");
-            assert.equal(spy.calls, 1, "playVideoElement: suppressed null-.then native Promise");
-        } finally {
-            spy.restore();
-        }
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
     }
 });
 
@@ -69751,6 +69786,432 @@ test("toSafePromise() awaits non-native thenables and isolates hostile options w
                     });
                 });
                 await assert.rejects(() => pOpts, new RegExp(`opts-boom-${realm}`));
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("media helpers invoke handlers via Promise.prototype.then for native Promises with non-function .then across host and VM realms", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            const warns = [];
+            const errors = [];
+            const ctx = loadScript(
+                "live-media-manager.js",
+                [
+                    "LiveAudioOutputManager",
+                    "LiveFrameSource",
+                    "invokeMediaCallbackIf",
+                    "playVideoElement",
+                    "Promise",
+                    "Error",
+                ],
+                {
+                    console: {
+                        log() {},
+                        warn: (...a) => warns.push(a.join(" ")),
+                        error: (...a) => errors.push(a.join(" ")),
+                    },
+                }
+            );
+            const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+            const ErrorCtor = realm === "host" ? Error : ctx.Error;
+
+            const makeNullThenReject = (msg, thenVal = null) => {
+                const p = PromiseCtor.reject(new ErrorCtor(msg));
+                Object.defineProperty(p, "then", { configurable: true, value: thenVal });
+                return p;
+            };
+            const makeNullThenResolve = (val, thenVal = null) => {
+                const p = PromiseCtor.resolve(val);
+                Object.defineProperty(p, "then", { configurable: true, value: thenVal });
+                return p;
+            };
+            const makeOneShotThrowingCtorReject = (msg) => {
+                const p = makeNullThenReject(msg, null);
+                let reads = 0;
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === 1) throw new ErrorCtor(`ctor-boom-${msg}`);
+                        return PromiseCtor;
+                    },
+                });
+                return p;
+            };
+            const makeOneShotThenFulfilled = () => {
+                let reads = 0;
+                const payload = {};
+                Object.defineProperty(payload, "then", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads > 1) throw new ErrorCtor("re-read fulfilled .then");
+                        return undefined;
+                    },
+                });
+                return { p: makeNullThenResolve(payload, null), getReads: () => reads };
+            };
+            const makeRejectingSpeciesNullThen = (msg) => {
+                class RejectingSpeciesPromise extends PromiseCtor {
+                    static get [Symbol.species]() {
+                        return PromiseCtor;
+                    }
+                    constructor(executor) {
+                        super((resolve, reject) => {
+                            executor(resolve, reject);
+                            reject(new ErrorCtor(`species-chained-${msg}`));
+                        });
+                    }
+                }
+                const p = makeNullThenReject(msg, null);
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    value: { [Symbol.species]: RejectingSpeciesPromise },
+                });
+                return p;
+            };
+
+            // 1. LiveAudioOutputManager.clear()
+            {
+                for (const thenVal of [null, 42]) {
+                    const posted = [];
+                    const out = new ctx.LiveAudioOutputManager();
+                    out.audioContext = { state: "running" };
+                    out.ready = makeNullThenResolve(
+                        { port: { postMessage: (msg) => posted.push(msg) } },
+                        thenVal
+                    );
+                    out.clear();
+                    await settle();
+                    assert.deepEqual(
+                        posted,
+                        ["clear"],
+                        `${realm}: clear() posts 'clear' for fulfilled native Promise with .then=${String(thenVal)}`
+                    );
+                }
+
+                // Rejected chained Promise from custom [Symbol.species] is suppressed.
+                const outSpecies = new ctx.LiveAudioOutputManager();
+                outSpecies.audioContext = { state: "running" };
+                outSpecies.ready = makeRejectingSpeciesNullThen(`clear-species-${realm}`);
+                assert.doesNotThrow(() => outSpecies.clear());
+
+                // Rejected null-.then native Promise does not throw or post and emits 0 unhandledRejections.
+                const outRej = new ctx.LiveAudioOutputManager();
+                outRej.audioContext = { state: "running" };
+                outRej.ready = makeNullThenReject(`clear-rej-${realm}`);
+                assert.doesNotThrow(() => outRej.clear());
+
+                // Superseded by close() / generation++ / closed audioContext before microtask settles.
+                for (const supersedeKind of ["close", "generation", "closed-ctx"]) {
+                    const posted = [];
+                    const outSup = new ctx.LiveAudioOutputManager();
+                    const ac = { state: "running", close: () => PromiseCtor.resolve() };
+                    outSup.audioContext = ac;
+                    outSup.ready = makeNullThenResolve({ port: { postMessage: (msg) => posted.push(msg) } });
+                    outSup.clear();
+                    if (supersedeKind === "close") outSup.close();
+                    else if (supersedeKind === "generation") outSup.generation++;
+                    else ac.state = "closed";
+                    await settle();
+                    assert.deepEqual(
+                        posted,
+                        [],
+                        `${realm}: clear() skips posting after ${supersedeKind} supersession`
+                    );
+                }
+
+                // Closed audioContext or throwing generation at entry skips clear() and suppresses rejection.
+                const outClosedEntry = new ctx.LiveAudioOutputManager();
+                outClosedEntry.audioContext = { state: "closed" };
+                outClosedEntry.ready = makeNullThenReject(`clear-closed-entry-${realm}`);
+                assert.doesNotThrow(() => outClosedEntry.clear());
+
+                const outThrowGenEntry = new ctx.LiveAudioOutputManager();
+                outThrowGenEntry.audioContext = { state: "running" };
+                outThrowGenEntry.ready = makeNullThenReject(`clear-throwgen-entry-${realm}`);
+                Object.defineProperty(outThrowGenEntry, "generation", {
+                    configurable: true,
+                    get() {
+                        throw new ErrorCtor("gen-boom");
+                    },
+                });
+                assert.doesNotThrow(() => outThrowGenEntry.clear());
+
+                // Plain non-Promise object and one-shot throwing constructor on rejected null-.then Promise.
+                const outPlain = new ctx.LiveAudioOutputManager();
+                outPlain.audioContext = { state: "running" };
+                outPlain.ready = { then: null };
+                assert.doesNotThrow(() => outPlain.clear());
+
+                const outBadCtor = new ctx.LiveAudioOutputManager();
+                outBadCtor.audioContext = { state: "running" };
+                outBadCtor.ready = makeOneShotThrowingCtorReject(`clear-ctor-${realm}`);
+                assert.doesNotThrow(() => outBadCtor.clear());
+            }
+
+            // 2. LiveAudioOutputManager._resumeAudioContext()
+            {
+                const beforeWarns = warns.length;
+                const out = new ctx.LiveAudioOutputManager();
+                let resumeCalls = 0;
+                const ac = {
+                    state: "suspended",
+                    resume() {
+                        resumeCalls++;
+                        return makeNullThenReject(`resume-null-then-${realm}`, 123);
+                    },
+                };
+                out.audioContext = ac;
+                out._resumeAudioContext(ac);
+                await settle();
+                assert.equal(resumeCalls, 1, `${realm}: _resumeAudioContext called resume()`);
+                assert.equal(warns.length, beforeWarns + 1, `${realm}: _resumeAudioContext warned once`);
+                assert.match(
+                    warns[warns.length - 1],
+                    new RegExp(`Could not resume audio playback:.*resume-null-then-${realm}`)
+                );
+
+                // Rejected chained Promise from custom [Symbol.species] is suppressed.
+                const speciesWarns = warns.length;
+                const outSpecies = new ctx.LiveAudioOutputManager();
+                const acSpecies = {
+                    state: "suspended",
+                    resume: () => makeRejectingSpeciesNullThen(`resume-species-${realm}`),
+                };
+                outSpecies.audioContext = acSpecies;
+                outSpecies._resumeAudioContext(acSpecies);
+                await settle();
+                assert.equal(warns.length, speciesWarns + 1, `${realm}: _resumeAudioContext warned for species Promise`);
+
+                // Superseded before rejection settles: 0 warnings.
+                const supWarns = warns.length;
+                const outSup = new ctx.LiveAudioOutputManager();
+                const acSup = {
+                    state: "suspended",
+                    close: () => PromiseCtor.resolve(),
+                    resume: () => makeNullThenReject(`resume-sup-${realm}`),
+                };
+                outSup.audioContext = acSup;
+                outSup._resumeAudioContext(acSup);
+                outSup.close();
+                await settle();
+                assert.equal(warns.length, supWarns, `${realm}: _resumeAudioContext skipped warning after close()`);
+
+                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 warnings.
+                const cleanWarns = warns.length;
+                const fulfilled = makeOneShotThenFulfilled();
+                for (const ret of [{ then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`resume-ctor-${realm}`)]) {
+                    const outCase = new ctx.LiveAudioOutputManager();
+                    const acCase = { state: "suspended", resume: () => ret };
+                    outCase.audioContext = acCase;
+                    outCase._resumeAudioContext(acCase);
+                }
+                await settle();
+                assert.equal(warns.length, cleanWarns, `${realm}: _resumeAudioContext produced no spurious warnings`);
+                assert.equal(
+                    fulfilled.getReads(),
+                    1,
+                    `${realm}: _resumeAudioContext did not re-read fulfilled payload .then`
+                );
+            }
+
+            // 3. LiveFrameSource.newFrame()
+            {
+                const beforeErrors = errors.length;
+                const src = new ctx.LiveFrameSource(null, null);
+                let captureCalls = 0;
+                src.captureFrameB64 = () => {
+                    captureCalls++;
+                    return makeNullThenReject(`frame-null-then-${realm}`, {});
+                };
+                src.newFrame();
+                await settle();
+                assert.equal(captureCalls, 1, `${realm}: newFrame called captureFrameB64()`);
+                assert.equal(errors.length, beforeErrors + 1, `${realm}: newFrame logged rejection error`);
+                assert.match(
+                    errors[errors.length - 1],
+                    new RegExp(`Error capturing video frame:.*frame-null-then-${realm}`)
+                );
+
+                // Rejected chained Promise from custom [Symbol.species] is suppressed.
+                const speciesErrors = errors.length;
+                const srcSpecies = new ctx.LiveFrameSource(null, null);
+                srcSpecies.captureFrameB64 = () => makeRejectingSpeciesNullThen(`frame-species-${realm}`);
+                srcSpecies.newFrame();
+                await settle();
+                assert.equal(errors.length, speciesErrors + 1, `${realm}: newFrame logged error for species Promise`);
+
+                // Superseded by _detach() before rejection settles: 0 errors.
+                const supErrors = errors.length;
+                const srcSup = new ctx.LiveFrameSource(null, null);
+                srcSup.captureFrameB64 = () => makeNullThenReject(`frame-sup-${realm}`);
+                srcSup.newFrame();
+                srcSup._detach();
+                await settle();
+                assert.equal(errors.length, supErrors, `${realm}: newFrame skipped error after _detach()`);
+
+                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 errors.
+                const cleanErrors = errors.length;
+                const fulfilled = makeOneShotThenFulfilled();
+                for (const ret of [{ then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`frame-ctor-${realm}`)]) {
+                    const srcCase = new ctx.LiveFrameSource(null, null);
+                    srcCase.captureFrameB64 = () => ret;
+                    srcCase.newFrame();
+                }
+                await settle();
+                assert.equal(errors.length, cleanErrors, `${realm}: newFrame produced no spurious errors`);
+                assert.equal(fulfilled.getReads(), 1, `${realm}: newFrame did not re-read fulfilled payload .then`);
+            }
+
+            // 4. invokeMediaCallbackIf()
+            {
+                const beforeErrors = errors.length;
+                let cbCalls = 0;
+                const recv = {
+                    onPlaybackError() {
+                        cbCalls++;
+                        return makeNullThenReject(`media-cb-null-then-${realm}`, null);
+                    },
+                };
+                ctx.invokeMediaCallbackIf(recv, "onPlaybackError", () => true);
+                await settle();
+                assert.equal(cbCalls, 1, `${realm}: invokeMediaCallbackIf invoked callback`);
+                assert.equal(errors.length, beforeErrors + 1, `${realm}: invokeMediaCallbackIf logged rejection error`);
+                assert.match(
+                    errors[errors.length - 1],
+                    new RegExp(`Error in onPlaybackError callback:.*media-cb-null-then-${realm}`)
+                );
+
+                // Rejected chained Promise from custom [Symbol.species] is suppressed.
+                const speciesErrors = errors.length;
+                ctx.invokeMediaCallbackIf(
+                    { onPlaybackError: () => makeRejectingSpeciesNullThen(`media-cb-species-${realm}`) },
+                    "onPlaybackError",
+                    () => true
+                );
+                await settle();
+                assert.equal(
+                    errors.length,
+                    speciesErrors + 1,
+                    `${realm}: invokeMediaCallbackIf logged error for species Promise`
+                );
+
+                // Superseded before rejection settles: 0 errors.
+                const supErrors = errors.length;
+                let owned = true;
+                ctx.invokeMediaCallbackIf(
+                    { onPlaybackError: () => makeNullThenReject(`media-cb-sup-${realm}`) },
+                    "onPlaybackError",
+                    () => owned
+                );
+                owned = false;
+                await settle();
+                assert.equal(errors.length, supErrors, `${realm}: invokeMediaCallbackIf skipped error once superseded`);
+
+                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 errors.
+                const cleanErrors = errors.length;
+                const fulfilled = makeOneShotThenFulfilled();
+                for (const ret of [
+                    { then: null },
+                    fulfilled.p,
+                    makeOneShotThrowingCtorReject(`media-cb-ctor-${realm}`),
+                ]) {
+                    ctx.invokeMediaCallbackIf({ onPlaybackError: () => ret }, "onPlaybackError", () => true);
+                }
+                await settle();
+                assert.equal(errors.length, cleanErrors, `${realm}: invokeMediaCallbackIf produced no spurious errors`);
+                assert.equal(
+                    fulfilled.getReads(),
+                    1,
+                    `${realm}: invokeMediaCallbackIf did not re-read fulfilled payload .then`
+                );
+            }
+
+            // 5. playVideoElement()
+            {
+                const onErrors = [];
+                let playCalls = 0;
+                ctx.playVideoElement(
+                    {
+                        play() {
+                            playCalls++;
+                            return makeNullThenReject(`play-null-then-${realm}`, null);
+                        },
+                    },
+                    (err) => onErrors.push(err)
+                );
+                await settle();
+                assert.equal(playCalls, 1, `${realm}: playVideoElement called video.play()`);
+                assert.equal(onErrors.length, 1, `${realm}: playVideoElement invoked onError`);
+                assert.match(String(onErrors[0]), new RegExp(`play-null-then-${realm}`));
+
+                // Rejected chained Promise from custom [Symbol.species] is suppressed.
+                const speciesOnErrors = [];
+                ctx.playVideoElement(
+                    { play: () => makeRejectingSpeciesNullThen(`play-species-${realm}`) },
+                    (err) => speciesOnErrors.push(err)
+                );
+                await settle();
+                assert.equal(
+                    speciesOnErrors.length,
+                    1,
+                    `${realm}: playVideoElement invoked onError for species Promise`
+                );
+
+                // Superseded before rejection settles: skips onError.
+                const supOnErrors = [];
+                let owned = true;
+                ctx.playVideoElement(
+                    { play: () => makeNullThenReject(`play-sup-${realm}`) },
+                    (err) => supOnErrors.push(err),
+                    () => owned
+                );
+                owned = false;
+                await settle();
+                assert.deepEqual(supOnErrors, [], `${realm}: playVideoElement skipped onError once superseded`);
+
+                // Throwing and async-rejecting onError callbacks are isolated.
+                ctx.playVideoElement(
+                    { play: () => makeNullThenReject(`play-throw-handler-${realm}`) },
+                    () => {
+                        throw new ErrorCtor("onError sync throw");
+                    }
+                );
+                ctx.playVideoElement(
+                    { play: () => makeNullThenReject(`play-async-handler-${realm}`) },
+                    () => PromiseCtor.reject(new ErrorCtor("onError async reject"))
+                );
+
+                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 onError calls.
+                const cleanOnErrors = [];
+                const fulfilled = makeOneShotThenFulfilled();
+                for (const ret of [{ then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`play-ctor-${realm}`)]) {
+                    ctx.playVideoElement({ play: () => ret }, (err) => cleanOnErrors.push(err));
+                }
+                await settle();
+                assert.deepEqual(cleanOnErrors, [], `${realm}: playVideoElement produced no spurious onError calls`);
+                assert.equal(
+                    fulfilled.getReads(),
+                    1,
+                    `${realm}: playVideoElement did not re-read fulfilled payload .then`
+                );
             }
         }
 

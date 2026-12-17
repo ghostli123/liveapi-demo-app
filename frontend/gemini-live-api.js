@@ -964,21 +964,25 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
                 suppressApiNativePromiseRejection(result);
                 return !handled;
             }
+            /** @param {unknown} error */
+            const handleRejection = (error) => {
+                if (!isOwned()) return;
+                handleOnce(error);
+            };
             if (typeof then === "function") {
-                const chained = then.call(
-                    result,
-                    () => {},
-                    (error) => {
-                        if (!isOwned()) return;
-                        handleOnce(error);
-                    }
-                );
+                const chained = then.call(result, () => {}, handleRejection);
                 if (then !== Promise.prototype.then) {
                     suppressApiNativePromiseRejection(result);
                 }
                 suppressApiNativePromiseRejection(chained);
             } else {
-                suppressApiNativePromiseRejection(result);
+                try {
+                    const chained = Promise.prototype.then.call(result, () => {}, handleRejection);
+                    suppressApiNativePromiseRejection(chained);
+                } catch {
+                    // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                    suppressApiNativePromiseRejection(result);
+                }
             }
         } catch (error) {
             suppressApiNativePromiseRejection(result);
@@ -2754,7 +2758,19 @@ class GeminiLiveAPI {
                         }
                         suppressApiNativePromiseRejection(chained);
                     } else {
-                        suppressNative();
+                        try {
+                            const chained = Promise.prototype.then.call(
+                                request,
+                                () => {},
+                                (error) => {
+                                    warnReleaseFailure(error);
+                                }
+                            );
+                            suppressApiNativePromiseRejection(chained);
+                        } catch {
+                            // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                            suppressNative();
+                        }
                     }
                 } catch (error) {
                     if (!attachedRejectionHandler) {

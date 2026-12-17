@@ -32381,7 +32381,7 @@ test("GeminiLiveAPI.abandonSession() guards superseded and hostile .then thenabl
             assert.deepEqual(warns, [], `${mode}: suppressed stale warning`);
         }
 
-        // 4. Rejected native Promise with non-function .then (null) suppresses unhandledRejection cleanly.
+        // 4. Rejected native Promise with non-function .then (null) reports release failure via Promise.prototype.then.
         for (const realm of ["outer", "vm"]) {
             const warns = [];
             const { api, VmPromise } = makeApi(warns);
@@ -32396,7 +32396,8 @@ test("GeminiLiveAPI.abandonSession() guards superseded and hostile .then thenabl
             };
             api.abandonSession(`null-then-${realm}`);
             await new Promise((resolve) => setTimeout(resolve, 10));
-            assert.deepEqual(warns, [], `${realm}: non-function .then should not throw`);
+            assert.equal(warns.length, 1, `${realm}: non-function .then native Promise logs release warning`);
+            assert.match(warns[0], new RegExp(`Could not release session: null-then-${realm}.*null-then ${realm} boom`));
         }
 
         // 5. Owned control: normal rejection still logs warning once.
@@ -33216,8 +33217,9 @@ test("runWithErrorHandler(), setupFuncDeclarationToService(), initBackendService
         const onUnhandled = (reason) => unhandled.push(reason);
         process.on("unhandledRejection", onUnhandled);
         try {
+            const errors = [];
             const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
-                console: { log() {}, warn() {}, error() {} },
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
             });
             const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
             const origProtoThen = ctx.Promise.prototype.then;
@@ -33237,7 +33239,9 @@ test("runWithErrorHandler(), setupFuncDeclarationToService(), initBackendService
                 ctx.Promise.prototype.then = origProtoThen;
             }
             await new Promise((resolve) => setTimeout(resolve, 20));
-            assert.equal(protoThenCalls, 1, "called Promise.prototype.then to suppress native rejection");
+            assert.ok(protoThenCalls >= 1, "called Promise.prototype.then to attach rejection handler");
+            assert.equal(errors.length, 1, "logged null-then callback rejection error");
+            assert.match(errors[0], /Error in onErrorMessage callback:.*hostile null-then rejection/);
             assert.deepEqual(unhandled, [], "emitted zero unhandledRejection events");
         } finally {
             process.off("unhandledRejection", onUnhandled);
@@ -38391,6 +38395,241 @@ test("awaitOwnedApiValue() unwraps shadowed-.then native Promises without breaki
                     `${realm}: sendPostRequest rejects with inner error`
                 );
                 assert.equal(fetchCalls, 1, `${realm}: fetchJson ran`);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("runWithErrorHandler(), invokeApiCallbackIf(), and abandonSession() handle non-function .then native Promises via Promise.prototype.then", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            const warns = [];
+            const errors = [];
+            const ctx = loadScript(
+                "gemini-live-api.js",
+                ["GeminiLiveAPI", "runWithErrorHandler", "invokeApiCallbackIf", "Promise", "Error"],
+                {
+                    console: {
+                        log() {},
+                        warn: (...a) => warns.push(a.join(" ")),
+                        error: (...a) => errors.push(a.join(" ")),
+                    },
+                }
+            );
+            const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+            const ErrorCtor = realm === "host" ? Error : ctx.Error;
+
+            const makeNullThenReject = (msg, thenVal = null) => {
+                const p = PromiseCtor.reject(new ErrorCtor(msg));
+                Object.defineProperty(p, "then", { configurable: true, value: thenVal });
+                return p;
+            };
+            const makeOneShotThrowingCtorReject = (msg) => {
+                const p = makeNullThenReject(msg, null);
+                let reads = 0;
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === 1) throw new ErrorCtor(`ctor-boom-${msg}`);
+                        return PromiseCtor;
+                    },
+                });
+                return p;
+            };
+            const makeOneShotThenFulfilled = () => {
+                let reads = 0;
+                const payload = {};
+                Object.defineProperty(payload, "then", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads > 1) throw new ErrorCtor("re-read fulfilled .then");
+                        return undefined;
+                    },
+                });
+                const p = PromiseCtor.resolve(payload);
+                Object.defineProperty(p, "then", { configurable: true, value: null });
+                return { p, getReads: () => reads };
+            };
+            const makeRejectingSpeciesNullThen = (msg) => {
+                class RejectingSpeciesPromise extends PromiseCtor {
+                    static get [Symbol.species]() {
+                        return PromiseCtor;
+                    }
+                    constructor(executor) {
+                        super((resolve, reject) => {
+                            executor(resolve, reject);
+                            reject(new ErrorCtor(`species-chained-${msg}`));
+                        });
+                    }
+                }
+                const p = makeNullThenReject(msg, null);
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    value: { [Symbol.species]: RejectingSpeciesPromise },
+                });
+                return p;
+            };
+
+            // 1. runWithErrorHandler()
+            {
+                for (const thenVal of [null, 42, {}]) {
+                    const seen = [];
+                    const ok = ctx.runWithErrorHandler(
+                        () => makeNullThenReject(`rweh-${realm}-${typeof thenVal}`, thenVal),
+                        (err) => seen.push(err)
+                    );
+                    assert.equal(ok, true, `${realm}: runWithErrorHandler returns true for async rejection`);
+                    await settle();
+                    assert.equal(seen.length, 1, `${realm}: runWithErrorHandler invoked onError for .then=${typeof thenVal}`);
+                    assert.match(String(seen[0]), new RegExp(`rweh-${realm}-${typeof thenVal}`));
+                }
+
+                // Rejected chained Promise from custom [Symbol.species] is suppressed.
+                const speciesSeen = [];
+                ctx.runWithErrorHandler(
+                    () => makeRejectingSpeciesNullThen(`rweh-species-${realm}`),
+                    (err) => speciesSeen.push(err)
+                );
+                await settle();
+                assert.equal(speciesSeen.length, 1, `${realm}: runWithErrorHandler invoked onError for species Promise`);
+
+                // Superseded before rejection settles: skips onError, 0 unhandledRejections.
+                let owned = true;
+                const supSeen = [];
+                ctx.runWithErrorHandler(
+                    () => makeNullThenReject(`rweh-sup-${realm}`),
+                    (err) => supSeen.push(err),
+                    () => owned
+                );
+                owned = false;
+                await settle();
+                assert.deepEqual(supSeen, [], `${realm}: runWithErrorHandler skipped onError once superseded`);
+
+                // Throwing & async-rejecting onError handlers are isolated.
+                ctx.runWithErrorHandler(
+                    () => makeNullThenReject(`rweh-throw-handler-${realm}`),
+                    () => {
+                        throw new ErrorCtor("onError sync throw");
+                    }
+                );
+                ctx.runWithErrorHandler(
+                    () => makeNullThenReject(`rweh-async-handler-${realm}`),
+                    () => PromiseCtor.reject(new ErrorCtor("onError async reject"))
+                );
+
+                // Plain non-Promise object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 onError calls.
+                const cleanSeen = [];
+                const fulfilled = makeOneShotThenFulfilled();
+                for (const ret of [{}, { then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`rweh-ctor-${realm}`)]) {
+                    const ok = ctx.runWithErrorHandler(
+                        () => ret,
+                        (err) => cleanSeen.push(err)
+                    );
+                    assert.equal(ok, true);
+                }
+                await settle();
+                assert.deepEqual(cleanSeen, [], `${realm}: runWithErrorHandler produced no spurious onError calls`);
+                assert.equal(fulfilled.getReads(), 1, `${realm}: runWithErrorHandler did not re-read fulfilled payload .then`);
+            }
+
+            // 2. invokeApiCallbackIf()
+            {
+                const beforeErrors = errors.length;
+                let cbCalls = 0;
+                ctx.invokeApiCallbackIf(
+                    {
+                        onReceiveMessage() {
+                            cbCalls++;
+                            return makeNullThenReject(`api-cb-null-then-${realm}`, null);
+                        },
+                    },
+                    "onReceiveMessage",
+                    () => true
+                );
+                await settle();
+                assert.equal(cbCalls, 1, `${realm}: invokeApiCallbackIf invoked callback`);
+                assert.equal(errors.length, beforeErrors + 1, `${realm}: invokeApiCallbackIf logged rejection error`);
+                assert.match(
+                    errors[errors.length - 1],
+                    new RegExp(`Error in onReceiveMessage callback:.*api-cb-null-then-${realm}`)
+                );
+
+                // Superseded before rejection settles and plain object return: 0 errors.
+                const supErrors = errors.length;
+                let owned = true;
+                ctx.invokeApiCallbackIf(
+                    { onReceiveMessage: () => makeNullThenReject(`api-cb-sup-${realm}`) },
+                    "onReceiveMessage",
+                    () => owned
+                );
+                owned = false;
+                ctx.invokeApiCallbackIf({ onReceiveMessage: () => ({ then: null }) }, "onReceiveMessage", () => true);
+                await settle();
+                assert.equal(errors.length, supErrors, `${realm}: invokeApiCallbackIf logged no stale or plain-object errors`);
+            }
+
+            // 3. GeminiLiveAPI.abandonSession()
+            {
+                const beforeWarns = warns.length;
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let postCalls = 0;
+                api.sendPostRequest = () => {
+                    postCalls++;
+                    return makeNullThenReject(`abandon-null-then-${realm}`, 123);
+                };
+                api.abandonSession(`sess-null-${realm}`);
+                await settle();
+                assert.equal(postCalls, 1, `${realm}: abandonSession called sendPostRequest()`);
+                assert.equal(warns.length, beforeWarns + 1, `${realm}: abandonSession warned once`);
+                assert.match(
+                    warns[warns.length - 1],
+                    new RegExp(`Could not release session: sess-null-${realm}.*abandon-null-then-${realm}`)
+                );
+
+                // Rejected chained Promise from custom [Symbol.species] is suppressed.
+                const speciesWarns = warns.length;
+                const apiSpecies = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiSpecies.sendPostRequest = () => makeRejectingSpeciesNullThen(`abandon-species-${realm}`);
+                apiSpecies.abandonSession(`sess-species-${realm}`);
+                await settle();
+                assert.equal(warns.length, speciesWarns + 1, `${realm}: abandonSession warned once for species Promise`);
+
+                // Superseded by disconnect() before rejection settles: 0 warnings.
+                const supWarns = warns.length;
+                const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiSup.sendPostRequest = () => makeNullThenReject(`abandon-sup-${realm}`);
+                apiSup.abandonSession(`sess-sup-${realm}`);
+                apiSup.disconnect();
+                await settle();
+                assert.equal(warns.length, supWarns, `${realm}: abandonSession skipped warning after disconnect()`);
+
+                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 warnings.
+                const cleanWarns = warns.length;
+                const fulfilled = makeOneShotThenFulfilled();
+                for (const ret of [{ then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`abandon-ctor-${realm}`)]) {
+                    const apiCase = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    apiCase.sendPostRequest = () => ret;
+                    apiCase.abandonSession(`sess-clean-${realm}`);
+                }
+                await settle();
+                assert.equal(warns.length, cleanWarns, `${realm}: abandonSession produced no spurious warnings`);
+                assert.equal(fulfilled.getReads(), 1, `${realm}: abandonSession did not re-read fulfilled payload .then`);
             }
         }
 
