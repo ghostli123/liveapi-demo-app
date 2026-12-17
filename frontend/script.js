@@ -3533,14 +3533,18 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
             return;
         }
         if (typeof then === "function") {
-            const chained = then.call(result, undefined, (error) => {
-                if (typeof onRejected !== "function") return;
-                try {
-                    suppressScriptNativePromiseRejection(onRejected(error));
-                } catch {
-                    // Best effort; ignore throwing rejection handlers.
+            const chained = then.call(
+                result,
+                () => {},
+                (error) => {
+                    if (typeof onRejected !== "function") return;
+                    try {
+                        suppressScriptNativePromiseRejection(onRejected(error));
+                    } catch {
+                        // Best effort; ignore throwing rejection handlers.
+                    }
                 }
-            });
+            );
             if (then !== Promise.prototype.then) {
                 suppressScriptNativePromiseRejection(result);
             }

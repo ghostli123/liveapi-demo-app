@@ -37389,3 +37389,277 @@ test("awaitOwnedApiValue() guards superseded nested custom thenables, nested nul
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("runWithErrorHandler(), abandonSession(), and prepare() guard no-op onFulfilled and deleted/setter-only connectAttempt", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+
+    try {
+        const warns = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "runWithErrorHandler", "Promise", "Error"], {
+            console: {
+                log() {},
+                warn(...args) {
+                    warns.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+            fetch: () => ctx.Promise.resolve({ ok: true, json: () => ctx.Promise.resolve({}) }),
+        });
+
+        for (const [realm, PromiseCtor, ErrorCtor] of [
+            ["vm", ctx.Promise, ctx.Error],
+            ["outer", Promise, Error],
+        ]) {
+            // 1. runWithErrorHandler(): native Promise resolving to a one-shot .then object or post-resolution
+            //    revoked Proxy never re-reads/invokes .then or leaks unhandledRejection.
+            {
+                let cbThenReads = 0;
+                let cbThenCalls = 0;
+                const payload = {};
+                const p = PromiseCtor.resolve(payload);
+                Object.defineProperty(payload, "then", {
+                    configurable: true,
+                    get() {
+                        cbThenReads++;
+                        return () => {
+                            cbThenCalls++;
+                        };
+                    },
+                });
+                const errors = [];
+                assert.equal(
+                    ctx.runWithErrorHandler(
+                        () => p,
+                        (err) => errors.push(err),
+                        () => true
+                    ),
+                    true
+                );
+
+                const pair = Proxy.revocable({}, {});
+                const revokedP = PromiseCtor.resolve(pair.proxy);
+                pair.revoke();
+                assert.equal(
+                    ctx.runWithErrorHandler(
+                        () => revokedP,
+                        (err) => errors.push(err),
+                        () => true
+                    ),
+                    true
+                );
+
+                await settle();
+                assert.equal(cbThenReads, 0, `runWithErrorHandler (${realm}): payload.then not read`);
+                assert.equal(cbThenCalls, 0, `runWithErrorHandler (${realm}): payload.then not called`);
+                assert.deepEqual(errors, [], `runWithErrorHandler (${realm}): no onError on fulfillment`);
+
+                // Real rejection still reaches onError once when owned.
+                ctx.runWithErrorHandler(
+                    () => PromiseCtor.reject(new ErrorCtor(`rweh-reject-${realm}`)),
+                    (err) => errors.push(err && err.message),
+                    () => true
+                );
+                await settle();
+                assert.deepEqual(errors, [`rweh-reject-${realm}`], `runWithErrorHandler (${realm}): rejection handled`);
+            }
+
+            // 2. abandonSession(): native Promise resolving to a one-shot .then object or post-resolution
+            //    revoked Proxy never re-reads/invokes .then or leaks unhandledRejection.
+            {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let abThenReads = 0;
+                let abThenCalls = 0;
+                const payload = {};
+                const p = PromiseCtor.resolve(payload);
+                Object.defineProperty(payload, "then", {
+                    configurable: true,
+                    get() {
+                        abThenReads++;
+                        return () => {
+                            abThenCalls++;
+                        };
+                    },
+                });
+                let sendCalls = 0;
+                api.sendPostRequest = () => {
+                    sendCalls++;
+                    return p;
+                };
+                api.abandonSession(`sid-payload-${realm}`);
+                assert.equal(sendCalls, 1, `abandonSession (${realm}): sendPostRequest ran for payload`);
+
+                const pair = Proxy.revocable({}, {});
+                const revokedP = PromiseCtor.resolve(pair.proxy);
+                pair.revoke();
+                api.sendPostRequest = () => {
+                    sendCalls++;
+                    return revokedP;
+                };
+                api.abandonSession(`sid-revoked-${realm}`);
+                assert.equal(sendCalls, 2, `abandonSession (${realm}): sendPostRequest ran for revoked Proxy`);
+
+                await settle();
+                assert.equal(abThenReads, 0, `abandonSession (${realm}): payload.then not read`);
+                assert.equal(abThenCalls, 0, `abandonSession (${realm}): payload.then not called`);
+                assert.deepEqual(warns, [], `abandonSession (${realm}): no warnings on fulfillment`);
+
+                // Real rejection still logs warning.
+                api.sendPostRequest = () => PromiseCtor.reject(new ErrorCtor(`abandon-fail-${realm}`));
+                api.abandonSession(`sid-reject-${realm}`);
+                await settle();
+                assert.equal(warns.length, 1, `abandonSession (${realm}): rejection logged warning`);
+                assert.match(warns[0], new RegExp(`abandon-fail-${realm}`));
+                warns.length = 0;
+            }
+        }
+
+        // 1b & 2b. Custom thenables receive a function (not undefined) as onFulfilled.
+        {
+            const rwehTypes = [];
+            ctx.runWithErrorHandler(
+                () => ({
+                    then(onFulfilled) {
+                        rwehTypes.push(typeof onFulfilled);
+                    },
+                }),
+                () => {},
+                () => true
+            );
+            assert.deepEqual(rwehTypes, ["function"], "runWithErrorHandler passes function onFulfilled");
+
+            const abTypes = [];
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sendPostRequest = () => ({
+                then(onFulfilled) {
+                    abTypes.push(typeof onFulfilled);
+                },
+            });
+            api.abandonSession("sid-custom");
+            assert.deepEqual(abTypes, ["function"], "abandonSession passes function onFulfilled");
+        }
+
+        // 3. prepare() isDataConnectAttemptChanged(): detects delete and setter-only redefinitions of
+        //    this.connectAttempt during both initBackendService() and setupFuncDeclarationToService(),
+        //    for both explicit and omitted attempt arguments, without extra custom-getter reads.
+        for (const step of ["initBackendService", "setupFuncDeclarationToService"]) {
+            for (const mode of ["delete", "setterOnly"]) {
+                for (const passAttempt of [true, false]) {
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    api.connectAttempt = 1;
+                    api.setFunctionCall([{ name: "demo_fn", description: "demo" }]);
+                    let thenReads = 0;
+                    let thenCalls = 0;
+                    const makeTrackedThenable = (resolveVal) => {
+                        const t = {};
+                        Object.defineProperty(t, "then", {
+                            configurable: true,
+                            get() {
+                                thenReads++;
+                                return (res) => {
+                                    thenCalls++;
+                                    res(resolveVal);
+                                };
+                            },
+                        });
+                        return t;
+                    };
+                    const mutateConnectAttempt = () => {
+                        if (mode === "delete") {
+                            delete api.connectAttempt;
+                        } else {
+                            Object.defineProperty(api, "connectAttempt", { configurable: true, set() {} });
+                        }
+                    };
+                    let stepCalls = 0;
+                    if (step === "initBackendService") {
+                        api.initBackendService = () => {
+                            stepCalls++;
+                            mutateConnectAttempt();
+                            return makeTrackedThenable("sid-init");
+                        };
+                    } else {
+                        api.initBackendService = () => ctx.Promise.resolve({ session_id: "sid-fc" });
+                        api.setupFuncDeclarationToService = () => {
+                            stepCalls++;
+                            mutateConnectAttempt();
+                            return makeTrackedThenable(undefined);
+                        };
+                    }
+                    const ready = await (passAttempt ? api.prepare(1) : api.prepare());
+                    assert.equal(stepCalls, 1, `prepare (${step}/${mode}/attempt=${passAttempt}): step ran`);
+                    assert.equal(ready, false, `prepare (${step}/${mode}/attempt=${passAttempt}): returned false`);
+                    assert.equal(thenReads, 0, `prepare (${step}/${mode}/attempt=${passAttempt}): .then not read`);
+                    assert.equal(thenCalls, 0, `prepare (${step}/${mode}/attempt=${passAttempt}): .then not called`);
+                }
+            }
+        }
+
+        // 3b. prepare() still suppresses rejected native Promises when connectAttempt is deleted or setter-only,
+        //     and preserves zero extra getter reads when connectAttempt is a custom getter or on prototype.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.connectAttempt = 1;
+            api.initBackendService = () => {
+                delete api.connectAttempt;
+                return ctx.Promise.reject(new ctx.Error("deleted-connectAttempt-reject"));
+            };
+            const ready = await api.prepare(1);
+            assert.equal(ready, false, "prepare returns false on deleted connectAttempt + rejected native Promise");
+
+            const protoApi = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            delete protoApi.connectAttempt;
+            const proto = Object.create(Object.getPrototypeOf(protoApi));
+            proto.connectAttempt = 7;
+            Object.setPrototypeOf(protoApi, proto);
+            let protoInitCalls = 0;
+            let protoThenCalls = 0;
+            protoApi.initBackendService = () => {
+                protoInitCalls++;
+                return {
+                    then(resolve) {
+                        protoThenCalls++;
+                        resolve({ project_id: "proj-proto" });
+                    },
+                };
+            };
+            const protoReady = await protoApi.prepare(7);
+            assert.equal(protoInitCalls, 1, "prototype connectAttempt init ran");
+            assert.equal(protoThenCalls, 1, "prototype connectAttempt awaits custom thenable");
+            assert.equal(protoApi.projectId, "proj-proto", "prototype connectAttempt preserves control payload");
+            assert.equal(protoReady, true, "prototype connectAttempt is not falsely treated as deleted");
+
+            const getterApi = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            let getterReads = 0;
+            Object.defineProperty(getterApi, "connectAttempt", {
+                configurable: true,
+                get() {
+                    getterReads++;
+                    return 3;
+                },
+            });
+            let readsBeforeInit = 0;
+            let readsDuringAwait = 0;
+            getterApi.initBackendService = () => {
+                readsBeforeInit = getterReads;
+                return {
+                    then(resolve) {
+                        readsDuringAwait = getterReads - readsBeforeInit;
+                        resolve({ session_id: "sid-getter" });
+                    },
+                };
+            };
+            const getterReady = await getterApi.prepare(3);
+            assert.equal(getterReady, true, "custom-getter connectAttempt succeeds");
+            assert.equal(readsDuringAwait, 0, "isDataConnectAttemptChanged does not invoke custom getter");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

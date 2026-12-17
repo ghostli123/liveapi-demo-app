@@ -61308,3 +61308,84 @@ test("window load customElements.whenDefined('md-dialog') awaits null-.then nati
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("attachOwnedRejectionHandler() passes no-op onFulfilled so fulfilled payloads and revoked Proxies never re-read .then", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+
+    try {
+        const app = loadApp();
+        for (const [realm, PromiseCtor, ErrorCtor] of [
+            ["vm", app.context.globalThis.Promise, app.context.globalThis.Error],
+            ["outer", Promise, Error],
+        ]) {
+            let thenReads = 0;
+            let thenCalls = 0;
+            const payload = {};
+            const p = PromiseCtor.resolve(payload);
+            Object.defineProperty(payload, "then", {
+                configurable: true,
+                get() {
+                    thenReads++;
+                    return () => {
+                        thenCalls++;
+                    };
+                },
+            });
+            const rejected = [];
+            app.context.attachOwnedRejectionHandler(
+                p,
+                () => true,
+                (err) => rejected.push(err)
+            );
+
+            const pair = Proxy.revocable({}, {});
+            const revokedP = PromiseCtor.resolve(pair.proxy);
+            pair.revoke();
+            app.context.attachOwnedRejectionHandler(
+                revokedP,
+                () => true,
+                (err) => rejected.push(err)
+            );
+
+            await settle();
+            assert.equal(thenReads, 0, `attachOwnedRejectionHandler (${realm}): payload.then not read`);
+            assert.equal(thenCalls, 0, `attachOwnedRejectionHandler (${realm}): payload.then not called`);
+            assert.deepEqual(rejected, [], `attachOwnedRejectionHandler (${realm}): onRejected not called on fulfill`);
+
+            // Real rejection still reaches onRejected once when owned.
+            app.context.attachOwnedRejectionHandler(
+                PromiseCtor.reject(new ErrorCtor(`aorh-reject-${realm}`)),
+                () => true,
+                (err) => rejected.push(err && err.message)
+            );
+            await settle();
+            assert.deepEqual(
+                rejected,
+                [`aorh-reject-${realm}`],
+                `attachOwnedRejectionHandler (${realm}): real rejection handled`
+            );
+        }
+
+        // Custom thenable receives a function (not undefined) as onFulfilled.
+        const onFulfilledTypes = [];
+        app.context.attachOwnedRejectionHandler(
+            {
+                then(onFulfilled) {
+                    onFulfilledTypes.push(typeof onFulfilled);
+                },
+            },
+            () => true,
+            () => {}
+        );
+        assert.deepEqual(onFulfilledTypes, ["function"], "attachOwnedRejectionHandler passes function onFulfilled");
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});

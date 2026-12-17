@@ -649,6 +649,53 @@ function listenForAbort(signal, onAbort) {
 }
 
 /**
+ * Checks whether an object currently defines an own data property `fieldName`
+ * without invoking any getter.
+ * @param {unknown} target
+ * @param {string} fieldName
+ * @returns {boolean}
+ */
+function hasOwnApiDataProperty(target, fieldName) {
+    if (!target || (typeof target !== "object" && typeof target !== "function")) return false;
+    try {
+        const desc = Object.getOwnPropertyDescriptor(target, fieldName);
+        return Boolean(desc && "value" in desc);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Checks without invoking any property getter whether `target[fieldName]`
+ * changed away from `expectedValue`. When `hadOwnData` is true, also detects
+ * deleting the own property; own setter-only redefinitions are always detected
+ * when `expectedValue !== undefined`.
+ * @param {unknown} target
+ * @param {string} fieldName
+ * @param {unknown} expectedValue
+ * @param {boolean} hadOwnData
+ * @returns {boolean}
+ */
+function isOwnApiDataFieldChanged(target, fieldName, expectedValue, hadOwnData) {
+    try {
+        const desc = Object.getOwnPropertyDescriptor(target, fieldName);
+        if (desc) {
+            if ("value" in desc) {
+                return desc.value !== expectedValue;
+            }
+            if (typeof desc.get !== "function") {
+                return expectedValue !== undefined;
+            }
+            return false;
+        }
+        return hadOwnData && expectedValue !== undefined;
+    } catch {
+        // Ignore descriptor lookup errors; explicit checks still guard below.
+        return false;
+    }
+}
+
+/**
  * Suppresses unhandled rejections on a native Promise without reading
  * own or prototype `.then`/`.catch` getters on the value. Returns `true` when
  * handled as a native Promise.
@@ -880,10 +927,14 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
                 return !handled;
             }
             if (typeof then === "function") {
-                const chained = then.call(result, undefined, (error) => {
-                    if (!isOwned()) return;
-                    handleOnce(error);
-                });
+                const chained = then.call(
+                    result,
+                    () => {},
+                    (error) => {
+                        if (!isOwned()) return;
+                        handleOnce(error);
+                    }
+                );
                 if (then !== Promise.prototype.then) {
                     suppressApiNativePromiseRejection(result);
                 }
@@ -2358,6 +2409,7 @@ class GeminiLiveAPI {
         // (which would end the next attempt's session) nor touch its state.
         let targetAttempt = attempt;
         let hasAttempt = attempt !== undefined;
+        let connectAttemptHadOwnData = hasAttempt ? hasOwnApiDataProperty(this, "connectAttempt") : false;
         const cancelBefore = getApiCounter(cancelPrepareCounts, this);
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
         const disconnectBefore = getApiCounter(disconnectCounts, this);
@@ -2391,15 +2443,8 @@ class GeminiLiveAPI {
             const current = readConnectAttempt();
             return current.ok && current.value !== targetAttempt;
         };
-        const isDataConnectAttemptChanged = () => {
-            if (!hasAttempt) return false;
-            try {
-                const desc = Object.getOwnPropertyDescriptor(this, "connectAttempt");
-                return Boolean(desc && "value" in desc && desc.value !== targetAttempt);
-            } catch {
-                return false;
-            }
-        };
+        const isDataConnectAttemptChanged = () =>
+            hasAttempt && isOwnApiDataFieldChanged(this, "connectAttempt", targetAttempt, connectAttemptHadOwnData);
         const isPrepareAwaitSuperseded = () => isCancelledByCounter() || isDataConnectAttemptChanged();
         /** @type {AbortController | null} */
         let controller = null;
@@ -2438,6 +2483,7 @@ class GeminiLiveAPI {
             if (!hasAttempt) {
                 targetAttempt = this.connectAttempt;
                 hasAttempt = true;
+                connectAttemptHadOwnData = hasOwnApiDataProperty(this, "connectAttempt");
             }
             const nextController = new AbortController();
             controller = nextController;
@@ -2657,9 +2703,13 @@ class GeminiLiveAPI {
                         return;
                     }
                     if (typeof then === "function") {
-                        const chained = then.call(request, undefined, (error) => {
-                            warnReleaseFailure(error);
-                        });
+                        const chained = then.call(
+                            request,
+                            () => {},
+                            (error) => {
+                                warnReleaseFailure(error);
+                            }
+                        );
                         attachedRejectionHandler = true;
                         if (then !== Promise.prototype.then) {
                             suppressNative();
