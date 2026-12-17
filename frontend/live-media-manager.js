@@ -246,10 +246,63 @@ function suppressPromiseRejection(value, isStillOwned = null) {
         const thenFn = /** @type {{ then?: unknown }} */ (value).then;
         if (!stillOwned()) return;
         if (typeof thenFn === "function") {
-            suppressNativePromiseRejection(thenFn.call(value, undefined, () => {}));
+            suppressNativePromiseRejection(
+                thenFn.call(
+                    value,
+                    () => {},
+                    () => {}
+                )
+            );
         }
     } catch {
         // Best effort; ignore throwing thenables.
+    }
+}
+
+/**
+ * Checks whether an object currently defines an own data property `fieldName`
+ * without invoking any getter.
+ * @param {unknown} target
+ * @param {string} fieldName
+ * @returns {boolean}
+ */
+function hasOwnDataProperty(target, fieldName) {
+    if (!target || (typeof target !== "object" && typeof target !== "function")) return false;
+    try {
+        const desc = Object.getOwnPropertyDescriptor(target, fieldName);
+        return Boolean(desc && "value" in desc);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Checks without invoking any property getter whether `target[fieldName]`
+ * changed away from `expectedValue`. When `hadOwnData` is true, also detects
+ * deleting the own property; own setter-only redefinitions are always detected
+ * when `expectedValue !== undefined`.
+ * @param {unknown} target
+ * @param {string} fieldName
+ * @param {unknown} expectedValue
+ * @param {boolean} hadOwnData
+ * @returns {boolean}
+ */
+function isOwnDataFieldChanged(target, fieldName, expectedValue, hadOwnData) {
+    try {
+        const desc = Object.getOwnPropertyDescriptor(target, fieldName);
+        if (desc) {
+            if ("value" in desc) {
+                return desc.value !== expectedValue;
+            }
+            if (typeof desc.get !== "function") {
+                return expectedValue !== undefined;
+            }
+            return false;
+        }
+        return hadOwnData && expectedValue !== undefined;
+    } catch {
+        // Ignore descriptor lookup errors; explicit checks still guard below.
+        return false;
     }
 }
 
@@ -607,7 +660,7 @@ function closeAudioContext(audioContext, errorMessage, isStillOwned = null) {
         }
         return;
     }
-    suppressPromiseRejection(closeResult);
+    suppressPromiseRejection(closeResult, isStillOwned);
 }
 
 /**
@@ -1383,7 +1436,13 @@ class LiveAudioOutputManager {
                       : /** @type {{ then?: unknown }} */ (targetReady).then;
                 if (isSupersededCheck && isSupersededCheck()) return;
                 if (typeof fn === "function") {
-                    suppressNativePromiseRejection(fn.call(targetReady, undefined, () => {}));
+                    suppressNativePromiseRejection(
+                        fn.call(
+                            targetReady,
+                            () => {},
+                            () => {}
+                        )
+                    );
                 }
             } catch {
                 // Best effort; suppress unhandled rejection on ready.
@@ -1994,7 +2053,7 @@ class LiveAudioOutputManager {
                         return;
                     }
                     if (typeof then === "function") {
-                        const chained = then.call(result, undefined, warnOnce);
+                        const chained = then.call(result, () => {}, warnOnce);
                         if (then !== Promise.prototype.then) {
                             suppressNativePromiseRejection(result);
                         }
@@ -3524,6 +3583,7 @@ class LiveAudioInputManager {
             (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount || isReplacedByNewerConnect();
         const generation = this.generation;
         if (isDisconnected()) return;
+        const generationHadOwnData = hasOwnDataProperty(this, "generation");
         /** @returns {{ ok: true, value: number } | { ok: false, error: unknown }} */
         const readGeneration = () => {
             try {
@@ -3532,17 +3592,8 @@ class LiveAudioInputManager {
                 return { ok: false, error };
             }
         };
-        const isDataGenerationChanged = () => {
-            try {
-                const desc = Object.getOwnPropertyDescriptor(this, "generation");
-                if (desc && "value" in desc) {
-                    return desc.value !== generation;
-                }
-            } catch {
-                // Ignore descriptor lookup errors; explicit generation reads still guard below.
-            }
-            return false;
-        };
+        const isDataGenerationChanged = () =>
+            isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
         const AudioContextCtor = getAudioContextConstructor();
         if (isDisconnected()) return;
         if (!AudioContextCtor) {
@@ -5234,7 +5285,7 @@ class MicLevelMeter {
         }
         if (context && (!isWeakKey(context) || !closedMicLevelContexts.has(context))) {
             if (isWeakKey(context)) closedMicLevelContexts.add(context);
-            closeAudioContext(context);
+            closeAudioContext(context, undefined, () => !isSuperseded());
         }
         if (isSuperseded()) return;
         if (stoppingMicLevelMeters.has(this) || readTeardownField(() => this.stopping)) return;
@@ -6226,10 +6277,14 @@ class LiveFrameSource {
                     return;
                 }
                 if (typeof then === "function") {
-                    const chained = then.call(frameData, undefined, (error) => {
-                        if (isSuperseded()) return;
-                        errorMediaQuietly("Error capturing video frame:", error);
-                    });
+                    const chained = then.call(
+                        frameData,
+                        () => {},
+                        (error) => {
+                            if (isSuperseded()) return;
+                            errorMediaQuietly("Error capturing video frame:", error);
+                        }
+                    );
                     if (then !== Promise.prototype.then) {
                         suppressNativePromiseRejection(frameData);
                     }
@@ -6279,17 +6334,9 @@ class LiveVideoManager extends LiveFrameSource {
         if (isSupersededByLifecycle()) {
             return false;
         }
-        const isDataGenerationChanged = () => {
-            try {
-                const desc = Object.getOwnPropertyDescriptor(this, "generation");
-                if (desc && "value" in desc) {
-                    return desc.value !== generation;
-                }
-            } catch {
-                // Ignore descriptor lookup errors; explicit generation reads still guard below.
-            }
-            return false;
-        };
+        const generationHadOwnData = hasOwnDataProperty(this, "generation");
+        const isDataGenerationChanged = () =>
+            isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
         let stream;
         let streamPromise;
         try {
@@ -6417,17 +6464,9 @@ class LiveScreenManager extends LiveFrameSource {
         if (isSupersededByLifecycle()) {
             return false;
         }
-        const isDataGenerationChanged = () => {
-            try {
-                const desc = Object.getOwnPropertyDescriptor(this, "generation");
-                if (desc && "value" in desc) {
-                    return desc.value !== generation;
-                }
-            } catch {
-                // Ignore descriptor lookup errors; explicit generation reads still guard below.
-            }
-            return false;
-        };
+        const generationHadOwnData = hasOwnDataProperty(this, "generation");
+        const isDataGenerationChanged = () =>
+            isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
         let stream;
         let streamPromise;
         try {
@@ -6727,10 +6766,14 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
                 return;
             }
             if (typeof then === "function") {
-                const chained = then.call(result, undefined, (error) => {
-                    if (!isCurrent()) return;
-                    logOnce(error);
-                });
+                const chained = then.call(
+                    result,
+                    () => {},
+                    (error) => {
+                        if (!isCurrent()) return;
+                        logOnce(error);
+                    }
+                );
                 if (then !== Promise.prototype.then) {
                     suppressNativePromiseRejection(result);
                 }
@@ -6800,7 +6843,7 @@ function playVideoElement(video, onError, isStillOwned = null) {
                 return;
             }
             if (typeof then === "function") {
-                const chained = then.call(result, undefined, handleOnce);
+                const chained = then.call(result, () => {}, handleOnce);
                 if (then !== Promise.prototype.then) {
                     suppressNativePromiseRejection(result);
                 }
@@ -9272,17 +9315,8 @@ class G3RtcWebRtcManager {
         const isSuperseded = () =>
             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
             (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
-        const isDataPcChanged = () => {
-            try {
-                const desc = Object.getOwnPropertyDescriptor(this, "pc");
-                if (desc && "value" in desc) {
-                    return desc.value !== pc;
-                }
-            } catch {
-                // Ignore descriptor lookup errors; explicit ensureOpen() checks still guard below.
-            }
-            return false;
-        };
+        let pcHadOwnData = false;
+        const isDataPcChanged = () => isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData);
         const isSessionOpen = () => !isSuperseded() && !isDataPcChanged();
         // close() (e.g. Disconnect) or a newer initiateSession() may run while
         // this sets up or awaits; stop then instead of touching the newer connection.
@@ -9327,6 +9361,7 @@ class G3RtcWebRtcManager {
             this.pc = pc;
             ensureOpen();
             pcAssigned = true;
+            pcHadOwnData = hasOwnDataProperty(this, "pc");
             // close() above showed "closed"; this connection is still being set up.
             G3RtcWebRtcManager.showState("negotiating", () => !isSuperseded());
             ensureOpen();
@@ -10372,6 +10407,7 @@ class G3RtcWebRtcManager {
         if (isStopped() || isNewerStart()) {
             return;
         }
+        const micGenerationHadOwnData = hasOwnDataProperty(this, "micGeneration");
         const micStartToken = (readTeardownField(() => this._micStartToken) || 0) + 1;
         let micStartTokenStored = false;
         try {
@@ -10398,17 +10434,8 @@ class G3RtcWebRtcManager {
             }
             return isStopped() || isSupersededByNewerStart();
         };
-        const isDataMicGenerationChanged = () => {
-            try {
-                const desc = Object.getOwnPropertyDescriptor(this, "micGeneration");
-                if (desc && "value" in desc) {
-                    return desc.value !== generation;
-                }
-            } catch {
-                // Ignore descriptor lookup errors; explicit generation reads still guard below.
-            }
-            return false;
-        };
+        const isDataMicGenerationChanged = () =>
+            isOwnDataFieldChanged(this, "micGeneration", generation, micGenerationHadOwnData);
         if (isStopped() || isSupersededByNewerStart()) {
             return;
         }
@@ -10983,17 +11010,36 @@ class G3RtcWebRtcManager {
      * @param {RTCRtpSender | null} sender
      */
     _clearSenderTrack(sender) {
-        g3RtcClearSenderTrackCounts.set(this, (g3RtcClearSenderTrackCounts.get(this) || 0) + 1);
+        const trackSelf = isWeakKey(this);
+        const clearCount = trackSelf ? (g3RtcClearSenderTrackCounts.get(this) || 0) + 1 : 0;
+        if (trackSelf) {
+            g3RtcClearSenderTrackCounts.set(this, clearCount);
+        }
+        const closeCount = trackSelf ? g3RtcCloseCounts.get(this) || 0 : 0;
+        const initiateCount = trackSelf ? g3RtcInitiateCounts.get(this) || 0 : 0;
+        const micStartCount = trackSelf ? g3RtcMicStartCounts.get(this) || 0 : 0;
+        const micStopCount = trackSelf ? g3RtcMicStopCounts.get(this) || 0 : 0;
+        const videoAttachCount = trackSelf ? g3RtcVideoAttachCounts.get(this) || 0 : 0;
+        const videoDetachCount = trackSelf ? g3RtcVideoDetachCounts.get(this) || 0 : 0;
+        const isStillOwned = () =>
+            !trackSelf ||
+            ((g3RtcClearSenderTrackCounts.get(this) || 0) === clearCount &&
+                (g3RtcCloseCounts.get(this) || 0) === closeCount &&
+                (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
+                (g3RtcMicStartCounts.get(this) || 0) === micStartCount &&
+                (g3RtcMicStopCounts.get(this) || 0) === micStopCount &&
+                (g3RtcVideoAttachCounts.get(this) || 0) === videoAttachCount &&
+                (g3RtcVideoDetachCounts.get(this) || 0) === videoDetachCount);
         if (!sender) return;
         let result;
         try {
             const replaceTrack = sender.replaceTrack;
-            if (typeof replaceTrack !== "function") return;
+            if (!isStillOwned() || typeof replaceTrack !== "function") return;
             result = replaceTrack.call(sender, null);
         } catch {
             // Clearing is best effort; the sender is detached or dropped either way.
         }
-        suppressPromiseRejection(result);
+        suppressPromiseRejection(result, isStillOwned);
     }
 
     stopMicrophone() {
@@ -11054,6 +11100,7 @@ class G3RtcWebRtcManager {
         if (isDetached() || isNewerAttach()) {
             return;
         }
+        const videoGenerationHadOwnData = hasOwnDataProperty(this, "videoGeneration");
         const attachToken = (readTeardownField(() => this._videoAttachToken) || 0) + 1;
         let attachTokenStored = false;
         try {
@@ -11080,17 +11127,8 @@ class G3RtcWebRtcManager {
             }
             return isDetached() || isSupersededByNewerAttach();
         };
-        const isDataVideoGenerationChanged = () => {
-            try {
-                const desc = Object.getOwnPropertyDescriptor(this, "videoGeneration");
-                if (desc && "value" in desc) {
-                    return desc.value !== generation;
-                }
-            } catch {
-                // Ignore descriptor lookup errors; explicit generation reads still guard below.
-            }
-            return false;
-        };
+        const isDataVideoGenerationChanged = () =>
+            isOwnDataFieldChanged(this, "videoGeneration", generation, videoGenerationHadOwnData);
         if (isDetached() || isSupersededByNewerAttach()) {
             return;
         }
@@ -11380,7 +11418,7 @@ class G3RtcWebRtcManager {
             // Direct callers may install a throwing pc getter; rely on lifecycle counters.
         }
         if (!isPollOwned()) return;
-        g3RtcStatsOwnerPcs.set(this, { hasPc: hasInitialPc, pc: initialPc });
+        g3RtcStatsOwnerPcs.delete(this);
         const isPcChanged = () => {
             if (!hasInitialPc || !initialPc) return false;
             try {
@@ -11643,6 +11681,8 @@ class G3RtcWebRtcManager {
             }
             if (!isOwned()) {
                 rollbackInterval(statsInterval);
+            } else {
+                g3RtcStatsOwnerPcs.set(this, { hasPc: hasInitialPc, pc: initialPc });
             }
         } finally {
             const idx = activeG3RtcStatsArms.lastIndexOf(armRecord);
