@@ -1732,7 +1732,13 @@ class LiveAudioOutputManager {
                     chained = Promise.prototype.then.call(ready, onReadyFulfilled, onReadyRejected);
                     thenReturned = true;
                 } catch (attachError) {
-                    if (attachError instanceof TypeError && !isFailureSuperseded()) {
+                    let isTypeError = false;
+                    try {
+                        isTypeError = attachError instanceof TypeError;
+                    } catch {
+                        // Proxy with throwing getPrototypeOf trap.
+                    }
+                    if (isTypeError && !isFailureSuperseded()) {
                         readySuppressed = true;
                         if (!suppressNativePromiseRejection(ready)) {
                             throw new TypeError("Audio player ready value is not thenable", { cause: attachError });

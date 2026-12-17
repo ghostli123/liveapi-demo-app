@@ -71033,3 +71033,126 @@ test("LiveAudioOutputManager.playAudioChunk() invokes chunk-error logger via Pro
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager.playAudioChunk() guards instanceof TypeError on hostile Proxy attachError", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => {
+        unhandled.push(err && err.message ? err.message : String(err));
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 25));
+    const AUDIO_CHUNK = Buffer.alloc(4).toString("base64");
+
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const loggedArgs = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "globalThis"], {
+            atob,
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => loggedArgs.push(args),
+            },
+        });
+
+        for (const [realm, PromiseCtor, ProxyCtor] of [
+            ["host", Promise, Proxy],
+            ["vm", ctx.globalThis.Promise, ctx.globalThis.Proxy],
+        ]) {
+            for (const supersedeInTrap of [false, true]) {
+                loggedArgs.length = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                let reportCalls = 0;
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                const ready = PromiseCtor.reject(new Error(`ready-proxy-reject-${realm}-${supersedeInTrap}`));
+                Object.defineProperty(ready, "then", { configurable: true, value: null });
+                let trapCalls = 0;
+                const hostileProxy = new ProxyCtor(
+                    { message: `original-attach-proxy-${realm}-${supersedeInTrap}` },
+                    {
+                        getPrototypeOf() {
+                            trapCalls++;
+                            if (supersedeInTrap) out.close();
+                            throw new Error(`getPrototypeOf-trap-boom-${realm}-${supersedeInTrap}`);
+                        },
+                    }
+                );
+                let ctorReads = 0;
+                Object.defineProperty(ready, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        if (ctorReads === 1) throw hostileProxy;
+                        return PromiseCtor;
+                    },
+                });
+                out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+
+                assert.equal(ctorReads, 2, `${realm}/sup=${supersedeInTrap}: constructor read twice (attach + suppress)`);
+                assert.equal(trapCalls, 1, `${realm}/sup=${supersedeInTrap}: getPrototypeOf trap ran once`);
+                if (supersedeInTrap) {
+                    assert.deepEqual(loggedArgs, [], `${realm}/sup=true: superseded trap skips stale error log`);
+                    assert.equal(reportCalls, 0, `${realm}/sup=true: superseded trap skips reportFailure`);
+                } else {
+                    assert.equal(loggedArgs.length, 1, `${realm}/sup=false: logged error once`);
+                    assert.equal(loggedArgs[0][0], "Error playing audio chunk:");
+                    assert.equal(
+                        loggedArgs[0][1],
+                        hostileProxy,
+                        `${realm}/sup=false: preserved original hostile Proxy attachError`
+                    );
+                    assert.equal(reportCalls, 1, `${realm}/sup=false: called reportFailure once`);
+                }
+            }
+
+            // Unconditionally throwing .constructor returning hostileProxy preserves hostileProxy
+            // rather than wrapping it in "Audio player ready value is not thenable".
+            {
+                loggedArgs.length = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                let reportCalls = 0;
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                const ready = PromiseCtor.resolve({ port: { postMessage() {} } });
+                Object.defineProperty(ready, "then", { configurable: true, value: null });
+                const hostileProxy = new ProxyCtor(
+                    { message: `always-throw-attach-proxy-${realm}` },
+                    {
+                        getPrototypeOf() {
+                            throw new Error(`always-throw-getPrototypeOf-${realm}`);
+                        },
+                    }
+                );
+                let ctorReads = 0;
+                Object.defineProperty(ready, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        throw hostileProxy;
+                    },
+                });
+                out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+
+                assert.equal(ctorReads, 2, `${realm}/always-throw: constructor read twice (attach + suppress)`);
+                assert.equal(loggedArgs.length, 1, `${realm}/always-throw: logged error once`);
+                assert.equal(loggedArgs[0][0], "Error playing audio chunk:");
+                assert.equal(
+                    loggedArgs[0][1],
+                    hostileProxy,
+                    `${realm}/always-throw: kept original hostile Proxy instead of wrapping as not thenable`
+                );
+                assert.equal(reportCalls, 1, `${realm}/always-throw: called reportFailure once`);
+            }
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandledRejection leaked across hostile Proxy attachError tests");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
