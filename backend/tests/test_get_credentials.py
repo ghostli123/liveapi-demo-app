@@ -22,12 +22,15 @@ def _token(minutes_left, source="fake"):
 
 class GetAccessTokenTest(unittest.TestCase):
     def setUp(self):
-        get_credentials._cached_token = None
-        get_credentials._preferred_source = None
-        get_credentials._demoted_sources.clear()
-        get_credentials._source_by_tag.clear()
-        get_credentials._recent_invalidations.clear()
+        with get_credentials._cache_lock:
+            get_credentials._cached_token = None
+            get_credentials._adc_credentials = None
+            get_credentials._preferred_source = None
+            get_credentials._demoted_sources.clear()
+            get_credentials._source_by_tag.clear()
+            get_credentials._recent_invalidations.clear()
         self.addCleanup(setattr, get_credentials, "_cached_token", None)
+        self.addCleanup(setattr, get_credentials, "_adc_credentials", None)
         self.addCleanup(setattr, get_credentials, "_preferred_source", None)
         self.addCleanup(get_credentials._demoted_sources.clear)
         self.addCleanup(get_credentials._source_by_tag.clear)
@@ -1073,14 +1076,23 @@ class GetAccessTokenTest(unittest.TestCase):
             with self.subTest(missing=raw):
                 get_credentials._cached_token = None
                 adc = mock.Mock(token=raw, expiry=None)
-                with mock.patch.object(get_credentials, "_adc_credentials", adc):
+                with (
+                    mock.patch.object(get_credentials, "_adc_credentials", adc),
+                    mock.patch.object(
+                        get_credentials.google.auth,
+                        "default",
+                        return_value=(adc, "project"),
+                    ),
+                ):
                     with self.assertRaisesRegex(RuntimeError, "no token") as ctx:
                         get_credentials._token_from_adc()
+                    self.assertIsNone(get_credentials._adc_credentials)
                     self.assertNotIn("tok.secret", str(ctx.exception))
                     self.use_sources(
                         get_credentials._token_from_adc, lambda: _token(60, "gcloud")
                     )
                     token = get_credentials.get_access_token()
+                    self.assertIsNone(get_credentials._adc_credentials)
                 self.assertEqual(token.source, "gcloud")
                 self.assertEqual(get_credentials._cached_token, token)
 
@@ -1099,15 +1111,24 @@ class GetAccessTokenTest(unittest.TestCase):
             with self.subTest(malformed=raw):
                 get_credentials._cached_token = None
                 adc = mock.Mock(token=raw, expiry=None)
-                with mock.patch.object(get_credentials, "_adc_credentials", adc):
+                with (
+                    mock.patch.object(get_credentials, "_adc_credentials", adc),
+                    mock.patch.object(
+                        get_credentials.google.auth,
+                        "default",
+                        return_value=(adc, "project"),
+                    ),
+                ):
                     with self.assertRaisesRegex(RuntimeError, "malformed token") as ctx:
                         get_credentials._token_from_adc()
+                    self.assertIsNone(get_credentials._adc_credentials)
                     self.assertNotIn("tok.secret", str(ctx.exception))
                     self.assertNotIn("X-Injected", str(ctx.exception))
                     self.use_sources(
                         get_credentials._token_from_adc, lambda: _token(60, "gcloud")
                     )
                     token = get_credentials.get_access_token()
+                    self.assertIsNone(get_credentials._adc_credentials)
                 self.assertEqual(token.source, "gcloud")
                 self.assertEqual(get_credentials._cached_token, token)
 
@@ -1133,6 +1154,305 @@ class GetAccessTokenTest(unittest.TestCase):
         # The credentials object is created once and refreshed on each call.
         default.assert_called_once()
         self.assertEqual(adc.refresh.call_count, 2)
+
+    def test_adc_credentials_cleared_on_invalidate_and_reloaded(self):
+        future = get_credentials._utcnow() + datetime.timedelta(minutes=60)
+        acct_a = mock.Mock(token="tok-acct-a", expiry=future)
+        acct_b = mock.Mock(token="tok-acct-b", expiry=future)
+        default_mock = mock.Mock(
+            side_effect=[(acct_a, "proj-a"), (acct_a, "proj-a"), (acct_b, "proj-b")]
+        )
+
+        def failing_fallback():
+            raise RuntimeError("no gcloud/loas")
+
+        self.use_sources(get_credentials._token_from_adc, failing_fallback)
+        with mock.patch.object(get_credentials.google.auth, "default", default_mock):
+            first = get_credentials.get_access_token()
+            self.assertEqual((first.source, first.token), ("adc", "tok-acct-a"))
+            self.assertIs(get_credentials._adc_credentials, acct_a)
+
+            # Invalidating an unrelated (non-cached) token returns False and
+            # leaves _adc_credentials intact.
+            self.assertFalse(get_credentials.invalidate(_token(60, "adc")))
+            self.assertIs(get_credentials._adc_credentials, acct_a)
+
+            # Invalidating the cached ADC token clears _adc_credentials.
+            self.assertTrue(get_credentials.invalidate(first))
+            self.assertIsNone(get_credentials._adc_credentials)
+
+            # If a retry arrives before the user switches ADC on disk and still
+            # gets the same rejected token, _adc_credentials is cleared again
+            # instead of remaining wedged on acct_a while _cached_token is None.
+            still_stale = get_credentials.get_access_token()
+            self.assertEqual(still_stale.token, "tok-acct-a")
+            self.assertIsNone(get_credentials.cached_token())
+            self.assertIsNone(get_credentials._adc_credentials)
+            self.assertEqual(default_mock.call_count, 2)
+
+            # Once the user switches ADC on disk, the next fetch reloads acct_b,
+            # commits tok-acct-b, and caches acct_b for subsequent refreshes.
+            reloaded = get_credentials.get_access_token()
+            self.assertEqual((reloaded.source, reloaded.token), ("adc", "tok-acct-b"))
+            self.assertIs(get_credentials._adc_credentials, acct_b)
+            self.assertEqual(get_credentials.cached_token(), reloaded)
+            self.assertEqual(default_mock.call_count, 3)
+
+            # Subsequent refresh reuses acct_b without re-calling default().
+            get_credentials._cached_token = get_credentials.AccessToken(
+                "tok-acct-b",
+                get_credentials._utcnow() + datetime.timedelta(minutes=1),
+                "adc",
+            )
+            refreshed = get_credentials.get_access_token()
+            self.assertEqual(refreshed.token, "tok-acct-b")
+            self.assertEqual(default_mock.call_count, 3)
+            self.assertEqual(acct_b.refresh.call_count, 2)
+
+        # Invalidating a non-ADC source leaves _adc_credentials intact; if ADC
+        # later returns the same rejected token string (cross-source match),
+        # _adc_credentials is cleared so future retries reload from disk.
+        with get_credentials._cache_lock:
+            get_credentials._cached_token = None
+            get_credentials._adc_credentials = None
+            get_credentials._preferred_source = None
+            get_credentials._demoted_sources.clear()
+            get_credentials._source_by_tag.clear()
+            get_credentials._recent_invalidations.clear()
+
+        shared_creds = mock.Mock(token="shared-gcloud-adc-tok", expiry=future)
+        loas_tok = _token(60, "loas")
+        with get_credentials._cache_lock:
+            get_credentials._adc_credentials = shared_creds
+            get_credentials._cached_token = loas_tok
+        self.assertTrue(get_credentials.invalidate(loas_tok))
+        self.assertIs(get_credentials._adc_credentials, shared_creds)
+
+        with get_credentials._cache_lock:
+            get_credentials._adc_credentials = None
+            get_credentials._recent_invalidations.clear()
+
+        gcloud_shared = get_credentials.AccessToken(
+            "shared-gcloud-adc-tok", future, "gcloud"
+        )
+        self.use_sources(lambda: gcloud_shared, get_credentials._token_from_adc)
+        with mock.patch.object(
+            get_credentials.google.auth,
+            "default",
+            return_value=(shared_creds, "proj-a"),
+        ):
+            tok_g = get_credentials.get_access_token()
+            self.assertEqual(tok_g.source, "gcloud")
+            self.assertTrue(get_credentials.invalidate(tok_g))
+            retried = get_credentials.get_access_token()
+            self.assertEqual(retried.token, "shared-gcloud-adc-tok")
+            self.assertIsNone(get_credentials._adc_credentials)
+
+    def test_adc_credentials_cleared_on_refresh_or_validation_failure(self):
+        future = get_credentials._utcnow() + datetime.timedelta(minutes=60)
+        revoked_creds = mock.Mock(token="tok-old", expiry=future)
+        revoked_creds.refresh.side_effect = [
+            None,
+            RuntimeError("RefreshError: Token has been expired or revoked."),
+        ]
+        fresh_creds = mock.Mock(token="tok-reauthed", expiry=future)
+        default_mock = mock.Mock(side_effect=[(revoked_creds, "p"), (fresh_creds, "p")])
+
+        self.use_sources(get_credentials._token_from_adc)
+        with mock.patch.object(get_credentials.google.auth, "default", default_mock):
+            tok1 = get_credentials.get_access_token()
+            self.assertEqual(tok1.token, "tok-old")
+            self.assertIs(get_credentials._adc_credentials, revoked_creds)
+
+            # Expire cache so next fetch refreshes and fails.
+            get_credentials._cached_token = get_credentials.AccessToken(
+                "tok-old",
+                get_credentials._utcnow() - datetime.timedelta(minutes=1),
+                "adc",
+            )
+            with self.assertRaisesRegex(RuntimeError, "revoked"):
+                get_credentials.get_access_token()
+            self.assertIsNone(get_credentials._adc_credentials)
+
+            # Next fetch reloads via google.auth.default() and succeeds.
+            tok2 = get_credentials.get_access_token()
+            self.assertEqual(tok2.token, "tok-reauthed")
+            self.assertIs(get_credentials._adc_credentials, fresh_creds)
+            self.assertEqual(default_mock.call_count, 2)
+
+            # Cold-start refresh failure never caches the broken credentials.
+            with get_credentials._cache_lock:
+                get_credentials._adc_credentials = None
+            broken_cold = mock.Mock(token="tok-bad", expiry=future)
+            broken_cold.refresh.side_effect = RuntimeError("cold refresh failed")
+            with mock.patch.object(
+                get_credentials.google.auth,
+                "default",
+                return_value=(broken_cold, "p"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "cold refresh failed"):
+                    get_credentials._token_from_adc()
+            self.assertIsNone(get_credentials._adc_credentials)
+
+    def test_concurrent_invalidate_during_adc_fetch_does_not_recache_stale_credentials(
+        self,
+    ):
+        future = get_credentials._utcnow() + datetime.timedelta(minutes=60)
+
+        # Case 1: Cold load (loaded=True) races with concurrent invalidate().
+        entered_cold = threading.Event()
+        release_cold = threading.Event()
+        self.addCleanup(release_cold.set)
+
+        stale_cold = mock.Mock(token="tok-stale-cold", expiry=future)
+
+        def slow_cold_refresh(_req):
+            entered_cold.set()
+            self.assertTrue(release_cold.wait(5))
+
+        stale_cold.refresh.side_effect = slow_cold_refresh
+        fresh_cold = mock.Mock(token="tok-fresh-cold", expiry=future)
+        default_cold = mock.Mock(side_effect=[(stale_cold, "p"), (fresh_cold, "p")])
+
+        old_tok = get_credentials.AccessToken(
+            "tok-prev-cold",
+            get_credentials._utcnow() + datetime.timedelta(minutes=1),
+            "adc",
+        )
+        with get_credentials._cache_lock:
+            get_credentials._cached_token = old_tok
+            get_credentials._adc_credentials = None
+
+        self.use_sources(get_credentials._token_from_adc)
+        with mock.patch.object(get_credentials.google.auth, "default", default_cold):
+            out_cold: list[get_credentials.AccessToken] = []
+            worker = threading.Thread(
+                target=lambda: out_cold.append(get_credentials.get_access_token())
+            )
+            worker.start()
+            self.assertTrue(entered_cold.wait(5))
+            self.assertTrue(get_credentials.invalidate(old_tok))
+            release_cold.set()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(out_cold[0].token, "tok-stale-cold")
+            self.assertIsNone(get_credentials._adc_credentials)
+
+            # Next fetch reloads fresh_cold from google.auth.default().
+            with get_credentials._cache_lock:
+                get_credentials._cached_token = None
+            reloaded = get_credentials.get_access_token()
+            self.assertEqual(reloaded.token, "tok-fresh-cold")
+            self.assertIs(get_credentials._adc_credentials, fresh_cold)
+            self.assertEqual(default_cold.call_count, 2)
+
+        # Case 1b: Direct _token_from_adc() cold load racing with invalidate()
+        # does not store stale credentials via its own generation guard.
+        entered_direct = threading.Event()
+        release_direct = threading.Event()
+        self.addCleanup(release_direct.set)
+        stale_direct = mock.Mock(token="tok-stale-direct", expiry=future)
+
+        def slow_direct_refresh(_req):
+            entered_direct.set()
+            self.assertTrue(release_direct.wait(5))
+
+        stale_direct.refresh.side_effect = slow_direct_refresh
+        direct_old_tok = get_credentials.AccessToken("tok-direct-old", future, "adc")
+        with get_credentials._cache_lock:
+            get_credentials._cached_token = direct_old_tok
+            get_credentials._adc_credentials = None
+        with mock.patch.object(
+            get_credentials.google.auth,
+            "default",
+            return_value=(stale_direct, "p"),
+        ):
+            direct_out: list[get_credentials.AccessToken] = []
+            direct_worker = threading.Thread(
+                target=lambda: direct_out.append(get_credentials._token_from_adc())
+            )
+            direct_worker.start()
+            self.assertTrue(entered_direct.wait(5))
+            self.assertTrue(get_credentials.invalidate(direct_old_tok))
+            release_direct.set()
+            direct_worker.join(timeout=5)
+            self.assertFalse(direct_worker.is_alive())
+            self.assertEqual(direct_out[0].token, "tok-stale-direct")
+            self.assertIsNone(get_credentials._adc_credentials)
+
+        # Case 2: Warm refresh (loaded=False) races with concurrent invalidate().
+        with get_credentials._cache_lock:
+            get_credentials._cached_token = None
+            get_credentials._adc_credentials = None
+            get_credentials._preferred_source = None
+            get_credentials._demoted_sources.clear()
+            get_credentials._source_by_tag.clear()
+            get_credentials._recent_invalidations.clear()
+
+        entered_warm = threading.Event()
+        release_warm = threading.Event()
+        self.addCleanup(release_warm.set)
+
+        warm_calls = 0
+        stale_warm = mock.Mock(token="tok-stale-warm", expiry=future)
+
+        def warm_refresh(_req):
+            nonlocal warm_calls
+            warm_calls += 1
+            if warm_calls == 2:
+                entered_warm.set()
+                self.assertTrue(release_warm.wait(5))
+
+        stale_warm.refresh.side_effect = warm_refresh
+        fresh_warm = mock.Mock(token="tok-fresh-warm", expiry=future)
+        default_warm = mock.Mock(side_effect=[(stale_warm, "p"), (fresh_warm, "p")])
+
+        with mock.patch.object(get_credentials.google.auth, "default", default_warm):
+            first = get_credentials.get_access_token()
+            self.assertIs(get_credentials._adc_credentials, stale_warm)
+            expiring = get_credentials.AccessToken(
+                first.token,
+                get_credentials._utcnow() + datetime.timedelta(minutes=1),
+                "adc",
+            )
+            with get_credentials._cache_lock:
+                get_credentials._cached_token = expiring
+
+            out_warm: list[get_credentials.AccessToken] = []
+            worker2 = threading.Thread(
+                target=lambda: out_warm.append(get_credentials.get_access_token())
+            )
+            worker2.start()
+            self.assertTrue(entered_warm.wait(5))
+            self.assertTrue(get_credentials.invalidate(expiring))
+            self.assertIsNone(get_credentials._adc_credentials)
+            release_warm.set()
+            worker2.join(timeout=5)
+            self.assertFalse(worker2.is_alive())
+            self.assertEqual(out_warm[0].token, "tok-stale-warm")
+            self.assertIsNone(get_credentials._adc_credentials)
+
+            reloaded2 = get_credentials.get_access_token()
+            self.assertEqual(reloaded2.token, "tok-fresh-warm")
+            self.assertIs(get_credentials._adc_credentials, fresh_warm)
+            self.assertEqual(default_warm.call_count, 2)
+
+        # Case 3: Failure on an older credentials object does not clear a newer
+        # _adc_credentials replacement (identity check).
+        older = mock.Mock(token="tok-older", expiry=future)
+        newer = mock.Mock(token="tok-newer", expiry=future)
+
+        def fail_after_swap(_req):
+            with get_credentials._cache_lock:
+                get_credentials._adc_credentials = newer
+            raise RuntimeError("older failed")
+
+        older.refresh.side_effect = fail_after_swap
+        with get_credentials._cache_lock:
+            get_credentials._adc_credentials = older
+        with self.assertRaisesRegex(RuntimeError, "older failed"):
+            get_credentials._token_from_adc()
+        self.assertIs(get_credentials._adc_credentials, newer)
 
     def test_adc_requests_time_out_sooner_than_google_auth_default(self):
         session = mock.Mock()

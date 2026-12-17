@@ -69,14 +69,19 @@ class AccessToken:
 
 _lock = threading.Lock()
 _cached_token: AccessToken | None = None
-# Guards writes to _cached_token, which invalidate() makes from the event loop
-# while a fetch may hold _lock for many seconds.
+# Guards writes to _cached_token, _adc_credentials, and source-invalidation
+# state, which invalidate() updates from the event loop while a fetch may hold
+# _lock for many seconds.
 _cache_lock = threading.Lock()
 # Failed fetches so far, and the last one's error. Callers that waited on _lock
 # while a fetch failed get its error instead of each trying every source again.
 _failed_fetches = 0
 _last_failure = ""
 _adc_credentials: google.auth.credentials.Credentials | None = None
+# Monotonic generation bumped whenever _adc_credentials is cleared under
+# _cache_lock, so an in-flight _token_from_adc() cannot re-store credentials
+# loaded before a concurrent invalidate().
+_adc_credentials_gen = 0
 _SourceEntry = tuple[str, Callable[[], AccessToken]]
 # Last source that succeeded; tried first on future refreshes so environments
 # that rely on a fallback (e.g. LOAS helper when ADC/gcloud are restricted)
@@ -146,16 +151,45 @@ def _validate_token(raw: object, source: str) -> str:
     return token
 
 
+def _clear_adc_credentials_locked(
+    expected: google.auth.credentials.Credentials | None = None,
+) -> None:
+    """Clears cached ADC credentials (caller must hold _cache_lock).
+
+    When expected is provided, only clears if _adc_credentials is still that
+    same object. Always bumps _adc_credentials_gen when clearing (or when
+    clearing unconditionally) so an in-flight _token_from_adc() cannot cache
+    credentials loaded before the invalidation.
+    """
+    global _adc_credentials, _adc_credentials_gen
+    if expected is None or _adc_credentials is expected:
+        _adc_credentials = None
+        _adc_credentials_gen += 1
+
+
 def _token_from_adc() -> AccessToken:
     global _adc_credentials
-    credentials = _adc_credentials
+    with _cache_lock:
+        credentials = _adc_credentials
+        adc_gen = _adc_credentials_gen
+    loaded = credentials is None
     if credentials is None:
         credentials, _ = google.auth.default(scopes=list(_SCOPES))
-        _adc_credentials = credentials
-    # Only called when the cache is stale, so always refresh.
-    credentials.refresh(_TimedRequest())
-    token = _validate_token(credentials.token, "ADC refresh")
-    return AccessToken(token, _as_utc(credentials.expiry), "adc")
+    try:
+        # Only called when the cache is stale, so always refresh.
+        credentials.refresh(_TimedRequest())
+        token = _validate_token(credentials.token, "ADC refresh")
+        expiry = _as_utc(credentials.expiry)
+    except Exception:
+        if not loaded:
+            with _cache_lock:
+                _clear_adc_credentials_locked(expected=credentials)
+        raise
+    if loaded:
+        with _cache_lock:
+            if _adc_credentials_gen == adc_gen and _adc_credentials is None:
+                _adc_credentials = credentials
+    return AccessToken(token, expiry, "adc")
 
 
 def _token_from_gcloud() -> AccessToken:
@@ -343,6 +377,8 @@ def get_access_token() -> AccessToken:
                     _demoted_sources.add(source_entry)
                     if _preferred_source == source_entry:
                         _preferred_source = None
+                    if token.source == "adc" or source_entry[1] is _token_from_adc:
+                        _clear_adc_credentials_locked()
                     committed = False
                 else:
                     _cached_token = token
@@ -410,8 +446,10 @@ def invalidate(token: AccessToken) -> bool:
     a source whose lifetime was assumed): kept, it would fail every session
     until it expires. Also demotes that token's source (and the cached token's
     source, if a different source refreshed the same token value) so the next
-    fetch tries any alternative source before retrying a rejected one. A token
-    another caller already replaced stays replaced.
+    fetch tries any alternative source before retrying a rejected one, and
+    clears cached ADC credentials when ADC was invalidated so the next ADC
+    attempt reloads them via google.auth.default(). A token another caller
+    already replaced stays replaced.
     """
     global _cached_token, _preferred_source, _invalidation_gen
     with _cache_lock:
@@ -432,6 +470,10 @@ def invalidate(token: AccessToken) -> bool:
                 _demoted_sources.add(rejected_source)
                 if _preferred_source == rejected_source:
                     _preferred_source = None
+        if "adc" in tags or any(
+            src is not None and src[1] is _token_from_adc for _, src in rejected_sources
+        ):
+            _clear_adc_credentials_locked()
         _invalidation_gen += 1
         _recent_invalidations.append(
             (_invalidation_gen, token.token, tuple(rejected_sources))
