@@ -277,6 +277,150 @@ function toSafePromise(value) {
 }
 
 /**
+ * Awaits a value only while the caller still owns the operation, without
+ * reading `.then` after supersession or leaking native Promise rejections
+ * when `.then` is missing, throwing, or superseded. Resolves to `{ value }`
+ * so plain objects and revoked Proxies are never passed back through
+ * `Promise.resolve()` (which would re-read `.then` a second time).
+ * When `options.fallbackNativePromise` is true and a native Promise's own
+ * `.then` is not callable, awaits its real settlement via
+ * `Promise.prototype.then` instead of resolving to `{ value: undefined }`.
+ * When `options.onSupersededValue` is provided and an abandoned or superseded
+ * value is a native Promise, attaches a `Promise.prototype.then` handler
+ * (without reading `.then`) so any late-resolved resource (e.g. `MediaStream`)
+ * can still be released cleanly.
+ * @param {unknown} value
+ * @param {() => boolean} isOwned
+ * @param {{fallbackNativePromise?: boolean, onSupersededValue?: ((resolved: unknown) => void) | null}} [options]
+ * @returns {Promise<{value: unknown}>}
+ */
+function awaitOwnedMediaValue(value, isOwned, options) {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) {
+        return Promise.resolve({ value });
+    }
+    const onSupersededValue = options && typeof options.onSupersededValue === "function" ? options.onSupersededValue : null;
+    /**
+     * Suppresses rejections on a native Promise without reading `.then`, and
+     * forwards any late resolution to `onSupersededValue` when provided.
+     * @param {unknown} target
+     * @returns {boolean}
+     */
+    const cleanupAbandonedNative = (target) => {
+        if (onSupersededValue) {
+            try {
+                const chained = Promise.prototype.then.call(
+                    target,
+                    (resolved) => {
+                        try {
+                            onSupersededValue(resolved);
+                        } catch {
+                            // Best effort cleanup for abandoned native Promise resolution.
+                        }
+                    },
+                    () => {}
+                );
+                suppressNativePromiseRejection(chained);
+                return true;
+            } catch {
+                // Non-Promise thenable or hostile constructor: fall through.
+            }
+        }
+        return suppressNativePromiseRejection(target);
+    };
+    let owned;
+    try {
+        owned = isOwned();
+    } catch (error) {
+        cleanupAbandonedNative(value);
+        return Promise.reject(error);
+    }
+    if (!owned) {
+        cleanupAbandonedNative(value);
+        return Promise.resolve({ value: undefined });
+    }
+    let then;
+    try {
+        then = /** @type {{then?: unknown}} */ (value).then;
+    } catch (error) {
+        cleanupAbandonedNative(value);
+        return Promise.reject(error);
+    }
+    try {
+        owned = isOwned();
+    } catch (error) {
+        cleanupAbandonedNative(value);
+        return Promise.reject(error);
+    }
+    if (!owned) {
+        cleanupAbandonedNative(value);
+        return Promise.resolve({ value: undefined });
+    }
+    if (typeof then !== "function") {
+        if (options && options.fallbackNativePromise) {
+            /** @type {((res: {value: unknown}) => void) | undefined} */
+            let resolveNative;
+            /** @type {((err: unknown) => void) | undefined} */
+            let rejectNative;
+            const nativePromise = new Promise((resolve, reject) => {
+                resolveNative = resolve;
+                rejectNative = reject;
+            });
+            let isNative = false;
+            try {
+                const chained = Promise.prototype.then.call(
+                    value,
+                    (resolved) => resolveNative && resolveNative({ value: resolved }),
+                    (err) => rejectNative && rejectNative(err)
+                );
+                suppressNativePromiseRejection(chained);
+                isNative = true;
+            } catch {
+                // Non-Promise object or hostile constructor: fall through.
+            }
+            if (isNative) {
+                return nativePromise;
+            }
+        }
+        const isNativePromise = suppressNativePromiseRejection(value);
+        return Promise.resolve({ value: isNativePromise ? undefined : value });
+    }
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let isNativeReceiver = then === Promise.prototype.then;
+        /** @param {unknown} resolved */
+        const finish = (resolved) => {
+            if (settled) return;
+            settled = true;
+            if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
+                try {
+                    Promise.resolve(resolved).then((unwrapped) => resolve({ value: unwrapped }), reject);
+                } catch (error) {
+                    reject(error);
+                }
+                return;
+            }
+            resolve({ value: resolved });
+        };
+        /** @param {unknown} error */
+        const fail = (error) => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+        };
+        try {
+            const chained = then.call(value, finish, fail);
+            if (!isNativeReceiver) {
+                isNativeReceiver = suppressNativePromiseRejection(value);
+            }
+            suppressNativePromiseRejection(chained);
+        } catch (error) {
+            cleanupAbandonedNative(value);
+            fail(error);
+        }
+    });
+}
+
+/**
  * Calls `console[method](...args)` on a best-effort basis without letting a
  * missing, non-object, or throwing `console` / method abort callers or teardown.
  * @param {"log" | "warn" | "error"} method
@@ -3231,6 +3375,17 @@ class LiveAudioInputManager {
                 return { ok: false, error };
             }
         };
+        const isDataGenerationChanged = () => {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "generation");
+                if (desc && "value" in desc) {
+                    return desc.value !== generation;
+                }
+            } catch {
+                // Ignore descriptor lookup errors; explicit generation reads still guard below.
+            }
+            return false;
+        };
         const AudioContextCtor = getAudioContextConstructor();
         if (isDisconnected()) return;
         if (!AudioContextCtor) {
@@ -3535,6 +3690,7 @@ class LiveAudioInputManager {
             },
         };
 
+        let streamPromise;
         try {
             const deviceId = this.deviceId;
             if (isDisconnected()) {
@@ -3559,8 +3715,32 @@ class LiveAudioInputManager {
                 releasePreStreamResources(null);
                 return;
             }
-            stream = await getUserMedia.call(mediaDevices, constraints);
+            streamPromise = getUserMedia.call(mediaDevices, constraints);
+            stream = /** @type {MediaStream} */ (
+                (
+                    await awaitOwnedMediaValue(
+                        streamPromise,
+                        () => !isDisconnected() && !isDataGenerationChanged(),
+                        {
+                            fallbackNativePromise: true,
+                            onSupersededValue: (lateStream) => {
+                                if (!lateStream) return;
+                                if (isWeakKey(lateStream)) {
+                                    if (releasedAudioInputResources.has(lateStream)) return;
+                                    releasedAudioInputResources.add(lateStream);
+                                }
+                                stopStreamTracks(
+                                    /** @type {MediaStream} */ (lateStream),
+                                    "microphone",
+                                    () => false
+                                );
+                            },
+                        }
+                    )
+                ).value
+            );
         } catch (error) {
+            suppressNativePromiseRejection(streamPromise);
             const disconnectedSince = releasePreStreamResources(null);
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
@@ -3677,6 +3857,7 @@ class LiveAudioInputManager {
             }
             return;
         }
+        let addModulePromise;
         try {
             const audioWorklet = audioContext.audioWorklet;
             if (isDisconnected()) {
@@ -3688,8 +3869,14 @@ class LiveAudioInputManager {
                 releaseIfStillOwned();
                 return;
             }
-            await addModule.call(audioWorklet, "/frontend/input-processor.js");
+            addModulePromise = addModule.call(audioWorklet, "/frontend/input-processor.js");
+            await awaitOwnedMediaValue(
+                addModulePromise,
+                () => !isDisconnected() && !isDataGenerationChanged(),
+                { fallbackNativePromise: true }
+            );
         } catch (error) {
+            suppressNativePromiseRejection(addModulePromise);
             // Superseded: disconnectMicrophone() already released both, and
             // the fields may hold a newer connect's stream.
             if (isDisconnected()) {
@@ -5935,7 +6122,19 @@ class LiveVideoManager extends LiveFrameSource {
         if (isSupersededByLifecycle()) {
             return false;
         }
+        const isDataGenerationChanged = () => {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "generation");
+                if (desc && "value" in desc) {
+                    return desc.value !== generation;
+                }
+            } catch {
+                // Ignore descriptor lookup errors; explicit generation reads still guard below.
+            }
+            return false;
+        };
         let stream;
+        let streamPromise;
         try {
             const deviceId = this.deviceId;
             if (isSupersededByLifecycle() || generation !== this.generation || isSupersededByLifecycle()) {
@@ -5953,10 +6152,29 @@ class LiveVideoManager extends LiveFrameSource {
             if (isSupersededByLifecycle()) {
                 return false;
             }
-            stream = await getUserMedia.call(mediaDevices, {
+            streamPromise = getUserMedia.call(mediaDevices, {
                 video: deviceId ? { deviceId: { exact: deviceId } } : true,
             });
+            stream = /** @type {MediaStream} */ (
+                (
+                    await awaitOwnedMediaValue(
+                        streamPromise,
+                        () => !isSupersededByLifecycle() && !isDataGenerationChanged(),
+                        {
+                            fallbackNativePromise: true,
+                            onSupersededValue: (lateStream) => {
+                                stopStreamTracks(
+                                    /** @type {MediaStream | null | undefined} */ (lateStream),
+                                    "video",
+                                    () => false
+                                );
+                            },
+                        }
+                    )
+                ).value
+            );
         } catch (error) {
+            suppressNativePromiseRejection(streamPromise);
             // Abandoned (e.g. by a device change); the caller would stop the newer camera.
             if (isSupersededByLifecycle()) return false;
             let superseded = false;
@@ -6042,7 +6260,19 @@ class LiveScreenManager extends LiveFrameSource {
         if (isSupersededByLifecycle()) {
             return false;
         }
+        const isDataGenerationChanged = () => {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "generation");
+                if (desc && "value" in desc) {
+                    return desc.value !== generation;
+                }
+            } catch {
+                // Ignore descriptor lookup errors; explicit generation reads still guard below.
+            }
+            return false;
+        };
         let stream;
+        let streamPromise;
         try {
             const nav = navigator;
             if (isSupersededByLifecycle()) {
@@ -6056,8 +6286,27 @@ class LiveScreenManager extends LiveFrameSource {
             if (isSupersededByLifecycle()) {
                 return false;
             }
-            stream = await getDisplayMedia.call(mediaDevices);
+            streamPromise = getDisplayMedia.call(mediaDevices);
+            stream = /** @type {MediaStream} */ (
+                (
+                    await awaitOwnedMediaValue(
+                        streamPromise,
+                        () => !isSupersededByLifecycle() && !isDataGenerationChanged(),
+                        {
+                            fallbackNativePromise: true,
+                            onSupersededValue: (lateStream) => {
+                                stopStreamTracks(
+                                    /** @type {MediaStream | null | undefined} */ (lateStream),
+                                    "screen",
+                                    () => false
+                                );
+                            },
+                        }
+                    )
+                ).value
+            );
         } catch (error) {
+            suppressNativePromiseRejection(streamPromise);
             if (isSupersededByLifecycle()) return false;
             let superseded = false;
             try {
@@ -9936,6 +10185,7 @@ class G3RtcWebRtcManager {
             audioConstraints.deviceId = { exact: deviceId };
         }
         let stream;
+        let streamPromise;
         try {
             const nav = navigator;
             if (isStopped() || isSupersededByNewerStart()) {
@@ -9949,10 +10199,29 @@ class G3RtcWebRtcManager {
             if (isStopped() || isSupersededByNewerStart()) {
                 return;
             }
-            stream = await getUserMedia.call(mediaDevices, {
+            streamPromise = getUserMedia.call(mediaDevices, {
                 audio: audioConstraints,
             });
+            stream = /** @type {MediaStream} */ (
+                (
+                    await awaitOwnedMediaValue(
+                        streamPromise,
+                        () => !isStopped() && !isSupersededByNewerStart() && !isDataMicGenerationChanged(),
+                        {
+                            fallbackNativePromise: true,
+                            onSupersededValue: (lateStream) => {
+                                stopStreamTracks(
+                                    /** @type {MediaStream | null | undefined} */ (lateStream),
+                                    "microphone",
+                                    () => false
+                                );
+                            },
+                        }
+                    )
+                ).value
+            );
         } catch (error) {
+            suppressNativePromiseRejection(streamPromise);
             // Superseded while the prompt was open (see below); reporting the
             // refusal would make the caller turn off the newer mic.
             let superseded = isStopped() || isSupersededByNewerStart();

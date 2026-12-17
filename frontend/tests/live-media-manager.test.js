@@ -65274,3 +65274,572 @@ test("G3RtcWebRtcManager, LiveAudioInputManager, and audio-output helpers isolat
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("media/worklet host awaits guard null-then and throwing-then native Promises and skip superseded custom thenables", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeTrack = () => {
+        const track = {
+            kind: "audio",
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        return track;
+    };
+
+    const makeStream = (kind = "audio") => {
+        const track = makeTrack();
+        track.kind = kind;
+        return {
+            track,
+            getTracks: () => [track],
+            getAudioTracks: () => (kind === "audio" ? [track] : []),
+            getVideoTracks: () => (kind === "video" ? [track] : []),
+        };
+    };
+
+    const makeNullThenRejected = (PromiseCtor, message) => {
+        const p = PromiseCtor.reject(new Error(message));
+        p.then = null;
+        return p;
+    };
+
+    const makeNullThenResolved = (PromiseCtor, val) => {
+        const p = PromiseCtor.resolve(val);
+        p.then = null;
+        return p;
+    };
+
+    const makeThrowingThenPromise = (basePromise, getterMessage) => {
+        Object.defineProperty(basePromise, "then", {
+            configurable: true,
+            get() {
+                throw new Error(getterMessage);
+            },
+        });
+        return basePromise;
+    };
+
+    try {
+        // 1. LiveAudioInputManager.connectMicrophone(): getUserMedia + audioWorklet.addModule
+        {
+            let gumCalls = 0;
+            let addModuleCalls = 0;
+            let workletNodesCreated = 0;
+            let nextGum = null;
+            let nextAddModule = null;
+            const closedContexts = [];
+
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    this.audioWorklet = {
+                        addModule: () => {
+                            addModuleCalls++;
+                            return nextAddModule();
+                        },
+                    };
+                    closedContexts.push(this);
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            class FakeWorkletNode {
+                constructor() {
+                    workletNodesCreated++;
+                    this.port = { onmessage: null, postMessage() {} };
+                }
+                disconnect() {}
+            }
+
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioInputManager", "Promise"], {
+                AudioContext: FakeAudioContext,
+                AudioWorkletNode: FakeWorkletNode,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => {
+                            gumCalls++;
+                            return nextGum();
+                        },
+                    },
+                },
+                btoa,
+                setInterval: () => 1,
+                clearInterval: () => {},
+            });
+
+            for (const [realmLabel, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.Promise],
+            ]) {
+                // 1a. getUserMedia returns null-then rejected native Promise -> rejects with real error, closes AudioContext.
+                const mgrRej = new ctx.LiveAudioInputManager(() => {});
+                const gumBefore = gumCalls;
+                const ctxCountBefore = closedContexts.length;
+                nextGum = () => makeNullThenRejected(PromiseCtor, `in-gum-null-then-${realmLabel}`);
+                await assert.rejects(
+                    () => mgrRej.connectMicrophone(),
+                    new RegExp(`in-gum-null-then-${realmLabel}`),
+                    `LiveAudioInputManager getUserMedia (${realmLabel}) rejects with real error`
+                );
+                assert.equal(gumCalls, gumBefore + 1);
+                assert.equal(closedContexts[ctxCountBefore].closed, 1);
+                assert.equal(mgrRej.audioContext, null);
+
+                // 1b. getUserMedia returns null-then fulfilled native Promise -> attaches normally.
+                const mgrRes = new ctx.LiveAudioInputManager(() => {});
+                const sRes = makeStream("audio");
+                nextGum = () => makeNullThenResolved(PromiseCtor, sRes);
+                nextAddModule = () => makeNullThenResolved(PromiseCtor, undefined);
+                const workletBefore = workletNodesCreated;
+                await mgrRes.connectMicrophone();
+                assert.equal(mgrRes.stream, sRes);
+                assert.equal(workletNodesCreated, workletBefore + 1);
+                mgrRes.disconnectMicrophone();
+
+                // 1c. addModule returns null-then rejected native Promise -> rejects with real error, cleans up, never constructs worklet.
+                const mgrModRej = new ctx.LiveAudioInputManager(() => {});
+                const sMod = makeStream("audio");
+                const workletBeforeMod = workletNodesCreated;
+                const modCallsBefore = addModuleCalls;
+                nextGum = () => PromiseCtor.resolve(sMod);
+                nextAddModule = () => makeNullThenRejected(PromiseCtor, `in-addmod-null-then-${realmLabel}`);
+                await assert.rejects(
+                    () => mgrModRej.connectMicrophone(),
+                    new RegExp(`in-addmod-null-then-${realmLabel}`),
+                    `LiveAudioInputManager addModule (${realmLabel}) rejects with real error`
+                );
+                assert.equal(addModuleCalls, modCallsBefore + 1);
+                assert.equal(workletNodesCreated, workletBeforeMod);
+                assert.equal(sMod.track.stopped, 1);
+                assert.equal(mgrModRej.stream, null);
+                assert.equal(mgrModRej.audioContext, null);
+            }
+
+            // 1d. Throwing .then getter on rejected + fulfilled native Promises (getUserMedia and addModule).
+            {
+                const mgrThrowRej = new ctx.LiveAudioInputManager(() => {});
+                nextGum = () =>
+                    makeThrowingThenPromise(Promise.reject(new Error("hidden-gum-rej")), "gum-then-getter-boom");
+                await assert.rejects(() => mgrThrowRej.connectMicrophone(), /gum-then-getter-boom/);
+                assert.equal(mgrThrowRej.audioContext, null);
+
+                const mgrThrowRes = new ctx.LiveAudioInputManager(() => {});
+                const leaked = makeStream("audio");
+                nextGum = () => makeThrowingThenPromise(Promise.resolve(leaked), "gum-res-then-boom");
+                await assert.rejects(() => mgrThrowRes.connectMicrophone(), /gum-res-then-boom/);
+                await settle();
+                assert.equal(leaked.track.stopped, 1, "abandoned native getUserMedia stream is stopped");
+
+                const mgrModThrow = new ctx.LiveAudioInputManager(() => {});
+                const sOk = makeStream("audio");
+                nextGum = () => Promise.resolve(sOk);
+                nextAddModule = () =>
+                    makeThrowingThenPromise(Promise.reject(new Error("hidden-mod-rej")), "mod-then-getter-boom");
+                await assert.rejects(() => mgrModThrow.connectMicrophone(), /mod-then-getter-boom/);
+                assert.equal(sOk.track.stopped, 1);
+            }
+
+            // 1e. Synchronously superseded custom thenable (disconnectMicrophone + direct generation++ + getter supersession)
+            //     never reads/invokes .then; synchronously superseded native Promise still stops leaked stream and suppresses rejection.
+            {
+                let gumThenReads = 0;
+                let gumThenCalls = 0;
+                const mgrSup1 = new ctx.LiveAudioInputManager(() => {});
+                nextGum = () => {
+                    mgrSup1.disconnectMicrophone();
+                    return {
+                        get then() {
+                            gumThenReads++;
+                            return (res) => {
+                                gumThenCalls++;
+                                res(makeStream("audio"));
+                            };
+                        },
+                    };
+                };
+                await mgrSup1.connectMicrophone();
+                assert.equal(gumThenReads, 0);
+                assert.equal(gumThenCalls, 0);
+
+                const mgrSupGen = new ctx.LiveAudioInputManager(() => {});
+                nextGum = () => {
+                    mgrSupGen.generation++;
+                    return {
+                        get then() {
+                            gumThenReads++;
+                            return (res) => {
+                                gumThenCalls++;
+                                res(makeStream("audio"));
+                            };
+                        },
+                    };
+                };
+                await mgrSupGen.connectMicrophone();
+                assert.equal(gumThenReads, 0);
+                assert.equal(gumThenCalls, 0);
+
+                const mgrSupGetter = new ctx.LiveAudioInputManager(() => {});
+                let getterThenCalls = 0;
+                nextGum = () => ({
+                    get then() {
+                        mgrSupGetter.disconnectMicrophone();
+                        return (res) => {
+                            getterThenCalls++;
+                            res(makeStream("audio"));
+                        };
+                    },
+                });
+                await mgrSupGetter.connectMicrophone();
+                assert.equal(getterThenCalls, 0);
+
+                const mgrSupNative = new ctx.LiveAudioInputManager(() => {});
+                const lateDef = Promise.withResolvers();
+                const lateStream = makeStream("audio");
+                nextGum = () => {
+                    mgrSupNative.disconnectMicrophone();
+                    return lateDef.promise;
+                };
+                await mgrSupNative.connectMicrophone();
+                lateDef.resolve(lateStream);
+                await settle();
+                assert.equal(lateStream.track.stopped, 1, "late native getUserMedia stream stopped after sync disconnect");
+
+                const mgrSupNativeRej = new ctx.LiveAudioInputManager(() => {});
+                nextGum = () => {
+                    mgrSupNativeRej.disconnectMicrophone();
+                    return makeNullThenRejected(Promise, "superseded-gum-rej");
+                };
+                await mgrSupNativeRej.connectMicrophone();
+
+                let modThenReads = 0;
+                let modThenCalls = 0;
+                const mgrModSup = new ctx.LiveAudioInputManager(() => {});
+                const sModSup = makeStream("audio");
+                nextGum = () => Promise.resolve(sModSup);
+                nextAddModule = () => {
+                    mgrModSup.disconnectMicrophone();
+                    return {
+                        get then() {
+                            modThenReads++;
+                            return (res) => {
+                                modThenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                };
+                await mgrModSup.connectMicrophone();
+                assert.equal(modThenReads, 0);
+                assert.equal(modThenCalls, 0);
+                assert.equal(sModSup.track.stopped, 1);
+
+                // Custom thenable resolving to nested native Promise still unwraps cleanly.
+                const mgrNested = new ctx.LiveAudioInputManager(() => {});
+                const sNested = makeStream("audio");
+                nextGum = () => ({
+                    then(res) {
+                        res(Promise.resolve(sNested));
+                    },
+                });
+                nextAddModule = () => ({
+                    then(res) {
+                        res(Promise.resolve());
+                    },
+                });
+                await mgrNested.connectMicrophone();
+                assert.equal(mgrNested.stream, sNested);
+                mgrNested.disconnectMicrophone();
+            }
+        }
+
+        // 2. LiveVideoManager.startWebcam(): getUserMedia
+        {
+            let gumCalls = 0;
+            let nextGum = null;
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoManager", "Promise"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => {
+                            gumCalls++;
+                            return nextGum();
+                        },
+                    },
+                },
+                setInterval: () => 1,
+                clearInterval: () => {},
+            });
+
+            for (const [realmLabel, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.Promise],
+            ]) {
+                const cam = new ctx.LiveVideoManager(null, null);
+                const callsBefore = gumCalls;
+                nextGum = () => makeNullThenRejected(PromiseCtor, `cam-gum-null-then-${realmLabel}`);
+                await assert.rejects(
+                    () => cam.startWebcam({ sendFrames: false }),
+                    new RegExp(`cam-gum-null-then-${realmLabel}`),
+                    `LiveVideoManager.startWebcam (${realmLabel}) rejects with real error`
+                );
+                assert.equal(gumCalls, callsBefore + 1);
+
+                const sOk = makeStream("video");
+                nextGum = () => makeNullThenResolved(PromiseCtor, sOk);
+                const started = await cam.startWebcam({ sendFrames: false });
+                assert.equal(started, true);
+                cam.stopWebcam();
+                assert.equal(sOk.track.stopped, 1);
+            }
+
+            const cam = new ctx.LiveVideoManager(null, null);
+            let thenReads = 0;
+            let thenCalls = 0;
+            nextGum = () => {
+                cam.stopWebcam();
+                return {
+                    get then() {
+                        thenReads++;
+                        return (res) => {
+                            thenCalls++;
+                            res(makeStream("video"));
+                        };
+                    },
+                };
+            };
+            assert.equal(await cam.startWebcam({ sendFrames: false }), false);
+            assert.equal(thenReads, 0);
+            assert.equal(thenCalls, 0);
+
+            nextGum = () => {
+                cam.generation++;
+                return {
+                    get then() {
+                        thenReads++;
+                        return (res) => {
+                            thenCalls++;
+                            res(makeStream("video"));
+                        };
+                    },
+                };
+            };
+            assert.equal(await cam.startWebcam({ sendFrames: false }), false);
+            assert.equal(thenReads, 0);
+            assert.equal(thenCalls, 0);
+
+            const lateDef = Promise.withResolvers();
+            const lateStream = makeStream("video");
+            nextGum = () => {
+                cam.stopWebcam();
+                return lateDef.promise;
+            };
+            assert.equal(await cam.startWebcam({ sendFrames: false }), false);
+            lateDef.resolve(lateStream);
+            await settle();
+            assert.equal(lateStream.track.stopped, 1, "late native webcam stream stopped after sync stopWebcam");
+
+            nextGum = () =>
+                makeThrowingThenPromise(Promise.reject(new Error("hidden-cam-rej")), "cam-then-getter-boom");
+            await assert.rejects(() => cam.startWebcam({ sendFrames: false }), /cam-then-getter-boom/);
+        }
+
+        // 3. LiveScreenManager.startCapture(): getDisplayMedia
+        {
+            let gdmCalls = 0;
+            let nextGdm = null;
+            const ctx = loadScript("live-media-manager.js", ["LiveScreenManager", "Promise"], {
+                navigator: {
+                    mediaDevices: {
+                        getDisplayMedia: () => {
+                            gdmCalls++;
+                            return nextGdm();
+                        },
+                    },
+                },
+                setInterval: () => 1,
+                clearInterval: () => {},
+            });
+
+            for (const [realmLabel, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.Promise],
+            ]) {
+                const scr = new ctx.LiveScreenManager(null, null);
+                const callsBefore = gdmCalls;
+                nextGdm = () => makeNullThenRejected(PromiseCtor, `scr-gdm-null-then-${realmLabel}`);
+                await assert.rejects(
+                    () => scr.startCapture({ sendFrames: false }),
+                    new RegExp(`scr-gdm-null-then-${realmLabel}`),
+                    `LiveScreenManager.startCapture (${realmLabel}) rejects with real error`
+                );
+                assert.equal(gdmCalls, callsBefore + 1);
+
+                const sOk = makeStream("video");
+                nextGdm = () => makeNullThenResolved(PromiseCtor, sOk);
+                const started = await scr.startCapture({ sendFrames: false });
+                assert.equal(started, true);
+                scr.stopCapture();
+                assert.equal(sOk.track.stopped, 1);
+            }
+
+            const scr = new ctx.LiveScreenManager(null, null);
+            let thenReads = 0;
+            let thenCalls = 0;
+            nextGdm = () => {
+                scr.stopCapture();
+                return {
+                    get then() {
+                        thenReads++;
+                        return (res) => {
+                            thenCalls++;
+                            res(makeStream("video"));
+                        };
+                    },
+                };
+            };
+            assert.equal(await scr.startCapture({ sendFrames: false }), false);
+            assert.equal(thenReads, 0);
+            assert.equal(thenCalls, 0);
+
+            nextGdm = () => {
+                scr.generation++;
+                return {
+                    get then() {
+                        thenReads++;
+                        return (res) => {
+                            thenCalls++;
+                            res(makeStream("video"));
+                        };
+                    },
+                };
+            };
+            assert.equal(await scr.startCapture({ sendFrames: false }), false);
+            assert.equal(thenReads, 0);
+            assert.equal(thenCalls, 0);
+
+            const lateDef = Promise.withResolvers();
+            const lateStream = makeStream("video");
+            nextGdm = () => {
+                scr.stopCapture();
+                return lateDef.promise;
+            };
+            assert.equal(await scr.startCapture({ sendFrames: false }), false);
+            lateDef.resolve(lateStream);
+            await settle();
+            assert.equal(lateStream.track.stopped, 1, "late native screen stream stopped after sync stopCapture");
+
+            nextGdm = () =>
+                makeThrowingThenPromise(Promise.reject(new Error("hidden-scr-rej")), "scr-then-getter-boom");
+            await assert.rejects(() => scr.startCapture({ sendFrames: false }), /scr-then-getter-boom/);
+        }
+
+        // 4. G3RtcWebRtcManager.startMicrophone(): getUserMedia
+        {
+            let gumCalls = 0;
+            let nextGum = null;
+            const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "Promise"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => {
+                            gumCalls++;
+                            return nextGum();
+                        },
+                    },
+                },
+            });
+
+            for (const [realmLabel, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.Promise],
+            ]) {
+                const rtc = new ctx.G3RtcWebRtcManager();
+                const callsBefore = gumCalls;
+                nextGum = () => makeNullThenRejected(PromiseCtor, `rtc-gum-null-then-${realmLabel}`);
+                await assert.rejects(
+                    () => rtc.startMicrophone(),
+                    new RegExp(`rtc-gum-null-then-${realmLabel}`),
+                    `G3RtcWebRtcManager.startMicrophone (${realmLabel}) rejects with real error`
+                );
+                assert.equal(gumCalls, callsBefore + 1);
+
+                const sOk = makeStream("audio");
+                nextGum = () => makeNullThenResolved(PromiseCtor, sOk);
+                await rtc.startMicrophone();
+                assert.equal(rtc.micStream, sOk);
+                rtc.stopMicrophone();
+                assert.equal(sOk.track.stopped, 1);
+            }
+
+            const rtc = new ctx.G3RtcWebRtcManager();
+            let thenReads = 0;
+            let thenCalls = 0;
+            nextGum = () => {
+                rtc.stopMicrophone();
+                return {
+                    get then() {
+                        thenReads++;
+                        return (res) => {
+                            thenCalls++;
+                            res(makeStream("audio"));
+                        };
+                    },
+                };
+            };
+            await rtc.startMicrophone();
+            assert.equal(thenReads, 0);
+            assert.equal(thenCalls, 0);
+
+            nextGum = () => {
+                rtc.micGeneration++;
+                return {
+                    get then() {
+                        thenReads++;
+                        return (res) => {
+                            thenCalls++;
+                            res(makeStream("audio"));
+                        };
+                    },
+                };
+            };
+            await rtc.startMicrophone();
+            assert.equal(thenReads, 0);
+            assert.equal(thenCalls, 0);
+
+            const lateDef = Promise.withResolvers();
+            const lateStream = makeStream("audio");
+            nextGum = () => {
+                rtc.stopMicrophone();
+                return lateDef.promise;
+            };
+            await rtc.startMicrophone();
+            lateDef.resolve(lateStream);
+            await settle();
+            assert.equal(lateStream.track.stopped, 1, "late native WebRTC mic stream stopped after sync stopMicrophone");
+
+            nextGum = () =>
+                makeThrowingThenPromise(Promise.reject(new Error("hidden-rtc-rej")), "rtc-then-getter-boom");
+            await assert.rejects(() => rtc.startMicrophone(), /rtc-then-getter-boom/);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
