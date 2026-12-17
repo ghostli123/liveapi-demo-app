@@ -443,11 +443,7 @@ const AppUI = {
                 dialogMessage.textContent = text; // Secure against XSS
             } catch (error) {
                 if (!isStillOwned()) return;
-                try {
-                    console.error("Failed to set modal dialog message:", error);
-                } catch {
-                    // Best effort; ignore throwing console.error.
-                }
+                errorScriptQuietly("Failed to set modal dialog message:", error);
             }
             if (!isStillOwned()) return;
         }
@@ -460,11 +456,7 @@ const AppUI = {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            try {
-                console.error("Failed to show modal dialog:", error);
-            } catch {
-                // Best effort; ignore throwing console.error.
-            }
+            errorScriptQuietly("Failed to show modal dialog:", error);
         }
     },
     /**
@@ -2582,7 +2574,7 @@ function addBrandedVoice(name, base64) {
         appendChild = appendFn;
     } catch (error) {
         if (!isOwnedBeforeBump()) return false;
-        console.error("Could not add branded voice option:", error);
+        errorScriptQuietly("Could not add branded voice option:", error);
         return false;
     }
     let label;
@@ -2610,7 +2602,7 @@ function addBrandedVoice(name, base64) {
             appendChild.call(dropdown, option);
         } catch (error) {
             if (!isOwnedBeforeBump()) return false;
-            console.error("Could not add branded voice option:", error);
+            errorScriptQuietly("Could not add branded voice option:", error);
             return false;
         }
         const voiceData = typeof base64 === "string" ? base64 : "";
@@ -3307,6 +3299,42 @@ function suppressScriptNativePromiseRejection(value) {
 }
 
 /**
+ * Calls `console[method](...args)` on a best-effort basis without letting a
+ * missing, non-object, or throwing `console` / method abort callers or teardown.
+ * @param {"log" | "warn" | "error"} method
+ * @param {...unknown} args
+ */
+function callScriptConsoleQuietly(method, ...args) {
+    try {
+        const consoleObj = console;
+        if (!consoleObj || (typeof consoleObj !== "object" && typeof consoleObj !== "function")) {
+            return;
+        }
+        const fn = consoleObj[method];
+        if (typeof fn === "function") {
+            suppressScriptNativePromiseRejection(fn.apply(consoleObj, args));
+        }
+    } catch {
+        // Best effort; ignore missing or throwing console methods.
+    }
+}
+
+/** @param {...unknown} args */
+function logScriptQuietly(...args) {
+    callScriptConsoleQuietly("log", ...args);
+}
+
+/** @param {...unknown} args */
+function warnScriptQuietly(...args) {
+    callScriptConsoleQuietly("warn", ...args);
+}
+
+/** @param {...unknown} args */
+function errorScriptQuietly(...args) {
+    callScriptConsoleQuietly("error", ...args);
+}
+
+/**
  * Awaits a thenable only while the caller still owns the operation, without
  * reading `.then` after supersession or leaking native Promise rejections
  * when `.then` is missing, throwing, or superseded. Resolves to `{ value }`
@@ -3495,7 +3523,7 @@ function handleReceiveResponse(messageResponse) {
         messageType = messageResponse.type;
     } catch (error) {
         if (isSameSession()) {
-            console.error("Failed to read message response type:", error);
+            errorScriptQuietly("Failed to read message response type:", error);
         }
         return;
     }
@@ -3570,7 +3598,7 @@ function handleReceiveResponse(messageResponse) {
                     }
                 } catch (error) {
                     if (isSameSession()) {
-                        console.error("Failed to play audio chunk:", error);
+                        errorScriptQuietly("Failed to play audio chunk:", error);
                     }
                 }
             }
@@ -3600,7 +3628,7 @@ function handleReceiveResponse(messageResponse) {
                     }
                 } catch (error) {
                     if (isSameSession()) {
-                        console.error("Failed to play video chunk:", error);
+                        errorScriptQuietly("Failed to play video chunk:", error);
                     }
                 }
             }
@@ -3628,7 +3656,7 @@ function handleReceiveResponse(messageResponse) {
         case "RESUMPTION": {
             const handle = readTrimmedString(messageResponse, "data");
             if (!handle || !isSameSession()) break;
-            console.log("Resumption handle received: ", handle);
+            logScriptQuietly("Resumption handle received: ", handle);
             if (!isSameSession()) break;
             const enableResumption = AppUI.getControl("resumption");
             if (!isSameSession()) break;
@@ -3637,7 +3665,7 @@ function handleReceiveResponse(messageResponse) {
                     enableResumption.checked = true;
                 } catch (error) {
                     if (isSameSession()) {
-                        console.error("Failed to enable resumption checkbox:", error);
+                        errorScriptQuietly("Failed to enable resumption checkbox:", error);
                     }
                 }
                 if (!isSameSession()) break;
@@ -3650,7 +3678,7 @@ function handleReceiveResponse(messageResponse) {
                     resumptionHandle.value = handle;
                 } catch (error) {
                     if (isSameSession()) {
-                        console.error("Failed to store resumption handle:", error);
+                        errorScriptQuietly("Failed to store resumption handle:", error);
                     }
                 }
             }
@@ -3659,7 +3687,7 @@ function handleReceiveResponse(messageResponse) {
         case "GO_AWAY": {
             const timeLeft = readProp(messageResponse, "data");
             if (!isSameSession()) break;
-            console.log("GoAway message received. Time left: ", timeLeft);
+            logScriptQuietly("GoAway message received. Time left: ", timeLeft);
             if (!isSameSession()) break;
             const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             if (!isSameSession()) break;
@@ -3671,7 +3699,7 @@ function handleReceiveResponse(messageResponse) {
                 }
             } catch (error) {
                 if (isSameSession()) {
-                    console.error("Failed to determine GoAway action:", error);
+                    errorScriptQuietly("Failed to determine GoAway action:", error);
                 }
             }
             if (!isSameSession()) break;
@@ -3779,7 +3807,7 @@ function handleReceiveResponse(messageResponse) {
             runCleanupStep("report interruption in chat", () => newSystemMessage("Interrupted."), isSameSession);
             break;
         case "VAD_SIGNAL":
-            console.log("VAD signal");
+            logScriptQuietly("VAD signal");
             break;
         case "VOICE_ACTIVITY": {
             const activity = readProp(messageResponse, "data");
@@ -3825,11 +3853,17 @@ function handleReceiveResponse(messageResponse) {
             if (!isFcSession()) break;
             const calls = readProp(messageResponse, "data");
             if (!isFcSession()) break;
-            handleFunctionCallRequest(calls).catch((error) => {
+            try {
+                attachOwnedRejectionHandler(handleFunctionCallRequest(calls), isFcSession, (error) => {
+                    if (isFcSession()) {
+                        errorScriptQuietly("Failed to handle function call request:", error);
+                    }
+                });
+            } catch (error) {
                 if (isFcSession()) {
-                    console.error("Failed to handle function call request:", error);
+                    errorScriptQuietly("Failed to handle function call request:", error);
                 }
-            });
+            }
             break;
         }
         case "FUNCTION_CALL_CANCELLATION": {
@@ -3846,7 +3880,7 @@ function handleReceiveResponse(messageResponse) {
             break;
         }
         default:
-            console.warn("Unhandled message type:", messageType);
+            warnScriptQuietly("Unhandled message type:", messageType);
             break;
     }
 }
@@ -3924,11 +3958,7 @@ function writeLatencyState(key, value, label, isStillOwned) {
         return true;
     } catch (error) {
         if (!isWriteOwned()) return false;
-        try {
-            console.error(`Cleanup step failed (${label}):`, error);
-        } catch {
-            // Best effort; ignore throwing console.error.
-        }
+        errorScriptQuietly(`Cleanup step failed (${label}):`, error);
         if (!isWriteOwned()) return false;
         const entry = /** @type {{ active: boolean, value: unknown }} */ (LatencyStateFallback[key]);
         entry.active = true;
@@ -4207,7 +4237,7 @@ function startConnectionTimer() {
         timer = setInterval(tick, 1000);
     } catch (error) {
         if (isCurrent()) {
-            console.error("Failed to start connection timer:", error);
+            errorScriptQuietly("Failed to start connection timer:", error);
             if (isCurrent()) {
                 connectionTimer = null;
             }
@@ -4381,11 +4411,7 @@ async function handleSessionResumptionReconnect() {
         if (!isSessionUnended()) return;
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
-        try {
-            console.error("Session resumption setup failed:", error);
-        } catch {
-            // Best effort; ignore throwing console.error.
-        }
+        errorScriptQuietly("Session resumption setup failed:", error);
         if (!isSessionUnended()) return;
         const message = `Could not resume the session: ${errorReason(error)}`;
         if (isSessionUnended()) {
@@ -4397,20 +4423,12 @@ async function handleSessionResumptionReconnect() {
                     const result = /** @type {unknown} */ (onErrorMessage.call(api, message));
                     callbackRunning = false;
                     attachOwnedRejectionHandler(result, isSessionUnended, (callbackError) => {
-                        try {
-                            console.error("Session resumption error callback rejected:", callbackError);
-                        } catch {
-                            // Best effort; ignore throwing console.error.
-                        }
+                        errorScriptQuietly("Session resumption error callback rejected:", callbackError);
                     });
                 }
             } catch (callbackError) {
                 if (callbackRunning || isSessionUnended()) {
-                    try {
-                        console.error("Session resumption error callback failed:", callbackError);
-                    } catch {
-                        // Best effort; ignore throwing console.error.
-                    }
+                    errorScriptQuietly("Session resumption error callback failed:", callbackError);
                 }
             }
             reportResumeFailure(message, modalOpenBeforeError, dialogGenBeforeError);
@@ -4429,11 +4447,7 @@ async function handleSessionResumptionReconnect() {
         if (isSessionUnended()) {
             const modalOpenBeforeError = modalOpenAttemptCount;
             const dialogGenBeforeError = showModalGeneration;
-            try {
-                console.error("Session resumption failed: ", error);
-            } catch {
-                // Best effort; ignore throwing console.error.
-            }
+            errorScriptQuietly("Session resumption failed: ", error);
             if (!isSessionUnended()) return;
             const message = `Could not resume the session: ${errorReason(error)}`;
             reportResumeFailure(message, modalOpenBeforeError, dialogGenBeforeError);
@@ -4488,7 +4502,7 @@ function abortPendingFunctionCalls(reason) {
             }
         } catch (error) {
             if (isAbortOwned()) {
-                console.error("Failed to abort pending function call:", error);
+                errorScriptQuietly("Failed to abort pending function call:", error);
             }
         }
     }
@@ -4514,7 +4528,7 @@ function cancelFunctionCalls(ids) {
             id = ids[i];
         } catch (error) {
             if (!isSameSession()) return;
-            console.error("Skipping malformed function call cancellation ID:", error);
+            errorScriptQuietly("Skipping malformed function call cancellation ID:", error);
             if (!isSameSession()) return;
             continue;
         }
@@ -4543,7 +4557,7 @@ function cancelFunctionCalls(ids) {
                 }
             } catch (error) {
                 if (!isSameSession()) return;
-                console.error(`Failed to cancel function call "${id}":`, error);
+                errorScriptQuietly(`Failed to cancel function call "${id}":`, error);
             }
             if (!isSameSession()) return;
         }
@@ -5864,7 +5878,7 @@ async function startAudioInput() {
         if (isSuperseded()) return false;
         const modalOpenBeforeCatch = modalOpenAttemptCount;
         const dialogGenBeforeCatch = showModalGeneration;
-        console.error("Failed to start microphone:", err);
+        errorScriptQuietly("Failed to start microphone:", err);
         if (isSuperseded()) return false;
         // E.g. switching to another mic mid-turn: like turning the mic off,
         // this ends the turn, or it stays open with nothing being sent.
@@ -5923,7 +5937,7 @@ function startMicLevelMeter(stream) {
         start.call(meter, stream);
     } catch (err) {
         if (isStale()) return;
-        console.error("Could not start the microphone level meter:", err);
+        errorScriptQuietly("Could not start the microphone level meter:", err);
         setOwnedHidden(AppUI, "micLevel", true, isOwned);
         return;
     }
@@ -5961,11 +5975,7 @@ function runCleanupStep(label, step, isStillOwned) {
         step();
     } catch (error) {
         if (!isScriptLogOwned(isStillOwned)) return;
-        try {
-            console.error(`Cleanup step failed (${label}):`, error);
-        } catch {
-            // Best effort; ignore throwing console.error.
-        }
+        errorScriptQuietly(`Cleanup step failed (${label}):`, error);
     }
 }
 
@@ -6009,11 +6019,7 @@ function writeAppStateWithFallback(key, value, label, isStillOwned) {
         return true;
     } catch (error) {
         if (!isWriteOwned()) return false;
-        try {
-            console.error(`Cleanup step failed (${label}):`, error);
-        } catch {
-            // Best effort; ignore throwing console.error.
-        }
+        errorScriptQuietly(`Cleanup step failed (${label}):`, error);
         if (!isWriteOwned()) return false;
         const entry = /** @type {{ active: boolean, value: unknown }} */ (AppStateFallback[key]);
         entry.active = true;
@@ -6665,7 +6671,7 @@ async function turnBtnClick() {
             setUserTurnActive(false);
         }
         if (isCatchSuperseded()) return;
-        console.error("Failed to start speaking turn:", err);
+        errorScriptQuietly("Failed to start speaking turn:", err);
         if (
             isCatchSuperseded() ||
             modalOpenAttemptCount !== modalOpenBeforeCatch ||
@@ -6897,7 +6903,7 @@ async function startCameraCapture() {
         const dialogGenBeforeCatch = showModalGeneration;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
         if (isSuperseded()) return;
-        console.error("Failed to start camera:", err);
+        errorScriptQuietly("Failed to start camera:", err);
         if (isSuperseded()) return;
         runCleanupStep(
             "camera.stopWebcam",
@@ -7094,7 +7100,7 @@ async function startScreenCapture() {
         const dialogGenBeforeCatch = showModalGeneration;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
         if (isSuperseded()) return;
-        console.error("Failed to attach screen share:", err);
+        errorScriptQuietly("Failed to attach screen share:", err);
         if (isSuperseded()) return;
         runCleanupStep(
             "screen.stopCapture",
@@ -8406,11 +8412,7 @@ function connectBtnClick() {
         const modalOpenAtStart = modalOpenAttemptCount;
         const dialogGenAtStart = showModalGeneration;
         const isCurrentFailure = () => isCurrentConnect() && resumeAttempt === resumeAtStart;
-        try {
-            console.error("Failed to start session:", error);
-        } catch {
-            // Best effort; ignore throwing console.error.
-        }
+        errorScriptQuietly("Failed to start session:", error);
         if (!isCurrentFailure()) return;
         const message = `Could not start the session: ${errorReason(error)}`;
         if (!isCurrentFailure()) return;
@@ -8462,11 +8464,7 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         setAppStatus("connecting");
         if (!isCurrentConnect()) return;
-        try {
-            console.log("Connecting...");
-        } catch {
-            // Best effort; ignore throwing console.log.
-        }
+        logScriptQuietly("Connecting...");
         if (!isCurrentConnect()) return;
         const api = AppState.geminiLiveApi;
         if (!isCurrentConnect()) return;
@@ -8536,11 +8534,7 @@ function connectBtnClick() {
                     transportSelect.value = "websocket";
                 } catch (error) {
                     if (!isCurrentConnect()) return;
-                    try {
-                        console.error("Failed to update transport mode control:", error);
-                    } catch {
-                        // Best effort; ignore throwing console.error.
-                    }
+                    errorScriptQuietly("Failed to update transport mode control:", error);
                 }
                 if (!isCurrentConnect()) return;
             }
@@ -8686,11 +8680,7 @@ function connectBtnClick() {
                 }
             } catch (error) {
                 if (isCurrentConnect()) {
-                    try {
-                        console.error("Failed to normalize location input:", error);
-                    } catch {
-                        // Best effort; ignore throwing console.error.
-                    }
+                    errorScriptQuietly("Failed to normalize location input:", error);
                 }
             }
             if (!isCurrentConnect()) return;

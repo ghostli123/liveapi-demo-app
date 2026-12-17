@@ -164,6 +164,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "newSystemMessage",
         "newUserMessage",
         "startAudioInput",
+        "startMicLevelMeter",
         "turnBtnClick",
         "micOffBtnClick",
         "handleFunctionCallRequest",
@@ -57114,6 +57115,580 @@ test("attachOwnedRejectionHandler(), awaitOwnedValue(), and window load suppress
             loadHandler();
             assert.equal(whenDefinedCalls, 1, `whenDefined ran (${mode})`);
             assert.equal(customThenCalls, 1, `whenDefined .then invoked (${mode})`);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("abortPendingFunctionCalls(), cancelFunctionCalls(), startAudioInput(), startMicLevelMeter(), turnBtnClick(), startCameraCapture(), and startScreenCapture() isolate throwing console loggers", async () => {
+    const makeThrowingConsole = () => {
+        const calls = [];
+        return {
+            calls,
+            console: {
+                log(...args) {
+                    calls.push({ method: "log", args });
+                    throw new Error("console.log boom");
+                },
+                warn(...args) {
+                    calls.push({ method: "warn", args });
+                    throw new Error("console.warn boom");
+                },
+                error(...args) {
+                    calls.push({ method: "error", args });
+                    throw new Error("console.error boom");
+                },
+            },
+        };
+    };
+
+    // 1. abortPendingFunctionCalls() continues aborting later controllers when console.error throws.
+    {
+        const logger = makeThrowingConsole();
+        const { context } = loadApp({ console: logger.console });
+        let abort1Calls = 0;
+        let abort2Calls = 0;
+        context.activeFunctionCalls.add({
+            abort() {
+                abort1Calls++;
+                throw new Error("abort1 boom");
+            },
+        });
+        context.activeFunctionCalls.add({
+            abort(reason) {
+                abort2Calls++;
+                assert.equal(reason, "ended");
+            },
+        });
+        assert.doesNotThrow(() => context.abortPendingFunctionCalls("ended"));
+        assert.equal(abort1Calls, 1, "first controller abort ran");
+        assert.equal(abort2Calls, 1, "second controller still aborted after console.error threw");
+        assert.equal(context.activeFunctionCalls.size, 0);
+        assert.ok(
+            logger.calls.some(
+                (c) => c.method === "error" && String(c.args[0]).includes("Failed to abort pending function call:")
+            )
+        );
+    }
+
+    // 2. cancelFunctionCalls() isolates throwing console.error on malformed IDs and abort throws.
+    {
+        const logger = makeThrowingConsole();
+        const { context, element } = loadApp({ console: logger.console });
+        let cancel1Calls = 0;
+        let cancel2Calls = 0;
+        const call1 = {
+            controller: {
+                abort() {
+                    cancel1Calls++;
+                    throw new Error("cancel1 boom");
+                },
+            },
+            cancelled: false,
+        };
+        const call2 = {
+            controller: {
+                abort() {
+                    cancel2Calls++;
+                },
+            },
+            cancelled: false,
+        };
+        context.pendingFunctionCalls.set("id1", new Set([call1]));
+        context.pendingFunctionCalls.set("id2", new Set([call2]));
+        const ids = ["placeholder", "id1", "id2"];
+        Object.defineProperty(ids, 0, {
+            configurable: true,
+            get() {
+                throw new Error("bad id getter");
+            },
+        });
+        const chatNodes = [];
+        element("text-chat").appendChild = (node) => {
+            chatNodes.push(node);
+        };
+        assert.doesNotThrow(() => context.cancelFunctionCalls(ids));
+        assert.equal(cancel1Calls, 1, "first cancelled call abort ran");
+        assert.equal(cancel2Calls, 1, "second cancelled call still aborted after console.error threw");
+        assert.equal(call1.cancelled, true);
+        assert.equal(call2.cancelled, true);
+        assert.ok(
+            logger.calls.some(
+                (c) => c.method === "error" && String(c.args[0]).includes("Skipping malformed function call cancellation ID:")
+            )
+        );
+        assert.ok(
+            logger.calls.some((c) => c.method === "error" && String(c.args[0]).includes('Failed to cancel function call "id1":'))
+        );
+        assert.ok(
+            chatNodes.some((node) => String(node.textContent || "").includes("id1, id2")),
+            "cancellation notice still appended to chat"
+        );
+    }
+
+    // 3. startAudioInput() still cleans up mic state and shows error modal when console.error throws.
+    {
+        const logger = makeThrowingConsole();
+        const { context, element } = loadApp({ console: logger.console });
+        let updateIntervalCalls = 0;
+        let disconnectCalls = 0;
+        let dialogShows = 0;
+        element("dialog").show = () => {
+            dialogShows++;
+        };
+        context.AppState.geminiLiveApi = { transportMode: "websocket", isSetupComplete: true };
+        context.AppState.liveAudioInputManager = {
+            updateAudioInterval() {
+                updateIntervalCalls++;
+                throw new Error("mic boom");
+            },
+            disconnectMicrophone() {
+                disconnectCalls++;
+            },
+        };
+        const started = await context.startAudioInput();
+        assert.equal(started, false);
+        assert.equal(updateIntervalCalls, 1, "updateAudioInterval ran");
+        assert.ok(disconnectCalls >= 1, "disconnectMicrophone cleanup still ran");
+        assert.equal(dialogShows, 1, "error modal still shown");
+        assert.equal(element("micBtn").hidden, true);
+        assert.equal(element("micOffBtn").hidden, false);
+        assert.ok(
+            logger.calls.some((c) => c.method === "error" && String(c.args[0]).includes("Failed to start microphone:"))
+        );
+    }
+
+    // 4. startMicLevelMeter() hides #micLevel and does not throw when console.error throws.
+    {
+        const logger = makeThrowingConsole();
+        const { context, element } = loadApp({ console: logger.console });
+        let meterStartCalls = 0;
+        element("micLevel").hidden = false;
+        context.AppState.micLevelMeter = {
+            start() {
+                meterStartCalls++;
+                throw new Error("meter boom");
+            },
+        };
+        assert.doesNotThrow(() => context.startMicLevelMeter({ id: "stream-1" }));
+        assert.equal(meterStartCalls, 1, "meter.start ran");
+        assert.equal(element("micLevel").hidden, true, "#micLevel hidden after start failure");
+        assert.ok(
+            logger.calls.some(
+                (c) => c.method === "error" && String(c.args[0]).includes("Could not start the microphone level meter:")
+            )
+        );
+    }
+
+    // 5. turnBtnClick() still shows error modal and clears turnStarting when console.error throws.
+    {
+        const logger = makeThrowingConsole();
+        const { context, element } = loadApp({ console: logger.console });
+        let vadCalls = 0;
+        let dialogShows = 0;
+        element("dialog").show = () => {
+            dialogShows++;
+        };
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        context.AppState.geminiLiveApi = {
+            isSetupComplete: true,
+            sendVoiceActivityMessage() {
+                vadCalls++;
+                throw new Error("vad boom");
+            },
+        };
+        await assert.doesNotReject(() => context.turnBtnClick());
+        assert.equal(vadCalls, 1, "sendVoiceActivityMessage ran");
+        assert.equal(dialogShows, 1, "turn error modal still shown");
+        assert.equal(context.AppState.turnStarting, false, "turnStarting cleared in finally");
+        assert.ok(
+            logger.calls.some((c) => c.method === "error" && String(c.args[0]).includes("Failed to start speaking turn:"))
+        );
+    }
+
+    // 6. startCameraCapture() stops webcam, detaches WebRTC video, and shows modal when console.error throws.
+    {
+        const logger = makeThrowingConsole();
+        const { context, element } = loadApp({ console: logger.console });
+        let attached = false;
+        let stopAfterAttach = 0;
+        let detachCalls = 0;
+        let dialogShows = 0;
+        element("dialog").show = () => {
+            dialogShows++;
+        };
+        context.AppState.geminiLiveApi = {
+            transportMode: "webrtc",
+            webRtcManager: {
+                attachVideoStream() {
+                    attached = true;
+                    throw new Error("camera attach boom");
+                },
+                detachVideoStream() {
+                    detachCalls++;
+                },
+            },
+        };
+        context.AppState.liveVideoManager = {
+            async startWebcam() {
+                return true;
+            },
+            stream: { id: "cam" },
+            stopWebcam() {
+                if (attached) stopAfterAttach++;
+            },
+        };
+        await assert.doesNotReject(() => context.startCameraCapture());
+        assert.equal(attached, true, "attachVideoStream ran");
+        assert.equal(stopAfterAttach, 1, "webcam stopped after attach failure");
+        assert.equal(detachCalls, 1, "WebRTC video detached after attach failure");
+        assert.equal(context.AppState.videoOwner, null);
+        assert.equal(dialogShows, 1, "camera error modal still shown");
+        assert.ok(
+            logger.calls.some((c) => c.method === "error" && String(c.args[0]).includes("Failed to start camera:"))
+        );
+    }
+
+    // 7. startScreenCapture() stops screen capture, detaches WebRTC video, and shows modal when console.error throws.
+    {
+        const logger = makeThrowingConsole();
+        const { context, element } = loadApp({ console: logger.console });
+        let attachCalls = 0;
+        let stopCalls = 0;
+        let detachCalls = 0;
+        let dialogShows = 0;
+        element("dialog").show = () => {
+            dialogShows++;
+        };
+        context.AppState.geminiLiveApi = {
+            transportMode: "webrtc",
+            webRtcManager: {
+                attachVideoStream() {
+                    attachCalls++;
+                    throw new Error("screen attach boom");
+                },
+                detachVideoStream() {
+                    detachCalls++;
+                },
+            },
+        };
+        context.AppState.liveScreenManager = {
+            async startCapture() {
+                return true;
+            },
+            stream: { id: "scr" },
+            stopCapture() {
+                stopCalls++;
+            },
+        };
+        await assert.doesNotReject(() => context.startScreenCapture());
+        assert.equal(attachCalls, 1, "attachVideoStream ran");
+        assert.equal(stopCalls, 1, "screen capture stopped after attach failure");
+        assert.equal(detachCalls, 1, "WebRTC video detached after attach failure");
+        assert.equal(context.AppState.videoOwner, null);
+        assert.equal(dialogShows, 1, "screen error modal still shown");
+        assert.ok(
+            logger.calls.some(
+                (c) => c.method === "error" && String(c.args[0]).includes("Failed to attach screen share:")
+            )
+        );
+    }
+});
+
+test("handleReceiveResponse(), addBrandedVoice(), startConnectionTimer(), and quiet logger helpers isolate throwing, missing, primitive, and async-rejecting console objects", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. handleReceiveResponse() with throwing console.log / warn / error across all message types.
+        {
+            const calls = [];
+            const throwingConsole = {
+                log(...args) {
+                    calls.push({ method: "log", args });
+                    throw new Error("console.log boom");
+                },
+                warn(...args) {
+                    calls.push({ method: "warn", args });
+                    throw new Error("console.warn boom");
+                },
+                error(...args) {
+                    calls.push({ method: "error", args });
+                    throw new Error("console.error boom");
+                },
+            };
+            const { context, element } = loadApp({ console: throwingConsole });
+
+            // Throwing messageResponse.type getter.
+            const badType = {};
+            Object.defineProperty(badType, "type", {
+                get() {
+                    throw new Error("type getter boom");
+                },
+            });
+            assert.doesNotThrow(() => context.handleReceiveResponse(badType));
+            assert.ok(calls.some((c) => c.method === "error" && String(c.args[0]).includes("Failed to read message response type:")));
+
+            // AUDIO and VIDEO play throws.
+            context.AppState.geminiLiveApi = { transportMode: "websocket", goAwayAction: () => "resume" };
+            let audioCalls = 0;
+            let videoCalls = 0;
+            context.AppState.liveAudioOutputManager = {
+                playAudioChunk() {
+                    audioCalls++;
+                    throw new Error("audio boom");
+                },
+            };
+            context.AppState.liveVideoOutputManager = {
+                playVideoChunk() {
+                    videoCalls++;
+                    throw new Error("video boom");
+                },
+            };
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "AUDIO", data: "AAAA" }));
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "VIDEO", data: "VVVV", mimeType: "video/mp4" }));
+            assert.equal(audioCalls, 1);
+            assert.equal(videoCalls, 1);
+            assert.ok(calls.some((c) => c.method === "error" && String(c.args[0]).includes("Failed to play audio chunk:")));
+            assert.ok(calls.some((c) => c.method === "error" && String(c.args[0]).includes("Failed to play video chunk:")));
+
+            // RESUMPTION: throwing console.log still enables checkbox and stores handle; throwing checked setter still stores handle; throwing value setter does not escape.
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "RESUMPTION", data: "h-first" }));
+            assert.equal(element("resumption").checked, true, "resumption checkbox enabled despite throwing console.log");
+            assert.equal(element("handle").value, "h-first", "resumption handle stored despite throwing console.log");
+
+            Object.defineProperty(element("resumption"), "checked", {
+                configurable: true,
+                set() {
+                    throw new Error("checked setter boom");
+                },
+            });
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "RESUMPTION", data: "h-second" }));
+            assert.equal(element("handle").value, "h-second", "handle still stored when checkbox setter + console.error throw");
+
+            Object.defineProperty(element("handle"), "value", {
+                configurable: true,
+                set() {
+                    throw new Error("handle value boom");
+                },
+            });
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "RESUMPTION", data: "h-third" }));
+            assert.ok(calls.some((c) => c.method === "error" && String(c.args[0]).includes("Failed to enable resumption checkbox:")));
+            assert.ok(calls.some((c) => c.method === "error" && String(c.args[0]).includes("Failed to store resumption handle:")));
+
+            // GO_AWAY: throwing console.log still invokes handleSessionResumptionReconnect; throwing goAwayAction still posts fallback notice.
+            let resumeCalls = 0;
+            context.AppState.geminiLiveApi.resume = async () => {
+                resumeCalls++;
+            };
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "10s" }));
+            assert.equal(resumeCalls, 1, "GO_AWAY still triggered resume despite throwing console.log");
+
+            const chatNodes = [];
+            element("text-chat").appendChild = (node) => {
+                chatNodes.push(node);
+            };
+            context.AppState.geminiLiveApi.goAwayAction = () => {
+                throw new Error("goAwayAction boom");
+            };
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "5s" }));
+            assert.ok(
+                chatNodes.some((node) => String(node.textContent || "").includes("close this connection soon")),
+                "GO_AWAY fallback notice still posted after throwing goAwayAction + console.error"
+            );
+            assert.ok(calls.some((c) => c.method === "error" && String(c.args[0]).includes("Failed to determine GoAway action:")));
+
+            // VAD_SIGNAL and unknown type (default).
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "VAD_SIGNAL" }));
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "UNKNOWN_TYPE" }));
+            assert.ok(calls.some((c) => c.method === "log" && c.args[0] === "VAD signal"));
+            assert.ok(calls.some((c) => c.method === "warn" && String(c.args[0]).includes("Unhandled message type:")));
+
+            // FUNCTION_CALL: rejected Promise, hostile null-.then rejected Promise, and synchronous throw all stay quiet.
+            let fcCalls = 0;
+            const origHandleFc = context.handleFunctionCallRequest;
+            context.handleFunctionCallRequest = () => {
+                fcCalls++;
+                if (fcCalls === 1) return Promise.reject(new Error("fc async boom"));
+                if (fcCalls === 2) {
+                    const p = Promise.reject(new Error("fc hostile null-then boom"));
+                    p.then = null;
+                    return p;
+                }
+                throw new Error("fc sync boom");
+            };
+            try {
+                assert.doesNotThrow(() => context.handleReceiveResponse({ type: "FUNCTION_CALL", data: [{ name: "a" }] }));
+                assert.doesNotThrow(() => context.handleReceiveResponse({ type: "FUNCTION_CALL", data: [{ name: "b" }] }));
+                assert.doesNotThrow(() => context.handleReceiveResponse({ type: "FUNCTION_CALL", data: [{ name: "c" }] }));
+                await settle();
+                await settle();
+            } finally {
+                context.handleFunctionCallRequest = origHandleFc;
+            }
+            assert.equal(fcCalls, 3, "all three FUNCTION_CALL scenarios ran");
+            assert.ok(
+                calls.filter((c) => c.method === "error" && String(c.args[0]).includes("Failed to handle function call request:"))
+                    .length >= 2
+            );
+        }
+
+        // 2. addBrandedVoice() isolates throwing console.error on both option-setup and appendChild catches.
+        {
+            const calls = [];
+            const throwingConsole = {
+                log() {},
+                warn() {},
+                error(...args) {
+                    calls.push(args);
+                    throw new Error("console.error boom");
+                },
+            };
+            const { context, element } = loadApp({ console: throwingConsole });
+            const dropdown = element("voice-dropdown");
+            Object.defineProperty(dropdown, "appendChild", {
+                configurable: true,
+                get() {
+                    throw new Error("appendChild getter boom");
+                },
+            });
+            assert.equal(context.addBrandedVoice("Voice A", "AAAA"), false);
+
+            Object.defineProperty(dropdown, "appendChild", {
+                configurable: true,
+                value() {
+                    throw new Error("appendChild call boom");
+                },
+            });
+            assert.equal(context.addBrandedVoice("Voice B", "BBBB"), false);
+            assert.equal(
+                calls.filter((args) => String(args[0]).includes("Could not add branded voice option:")).length,
+                2,
+                "both addBrandedVoice catches logged via errorScriptQuietly"
+            );
+        }
+
+        // 3. startConnectionTimer() isolates throwing console.error when setInterval throws.
+        {
+            let errCalls = 0;
+            let setIntervalCalls = 0;
+            const { context } = loadApp({
+                setInterval() {
+                    setIntervalCalls++;
+                    throw new Error("setInterval boom");
+                },
+                console: {
+                    log() {},
+                    warn() {},
+                    error() {
+                        errCalls++;
+                        throw new Error("console.error boom");
+                    },
+                },
+            });
+            assert.doesNotThrow(() => context.startConnectionTimer());
+            assert.equal(setIntervalCalls, 1);
+            assert.equal(errCalls, 1);
+        }
+
+        // 4. Missing, primitive, throwing-getter, async-rejecting, and normal bound console objects.
+        for (const badConsole of [undefined, null, 42, "str"]) {
+            const { context } = loadApp({ console: badConsole });
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "VAD_SIGNAL" }));
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "UNKNOWN_TYPE" }));
+            assert.doesNotThrow(() =>
+                context.runCleanupStep("bad-console", () => {
+                    throw new Error("step boom");
+                })
+            );
+        }
+
+        {
+            const { context } = loadApp();
+            let getterReads = 0;
+            Object.defineProperty(context.globalThis, "console", {
+                configurable: true,
+                get() {
+                    getterReads++;
+                    throw new Error("global console getter boom");
+                },
+            });
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "VAD_SIGNAL" }));
+            assert.ok(getterReads >= 1, "throwing global console getter was invoked and caught");
+        }
+
+        {
+            let asyncLogCalls = 0;
+            let asyncWarnCalls = 0;
+            let asyncErrCalls = 0;
+            const { context, element } = loadApp({
+                console: {
+                    log() {
+                        asyncLogCalls++;
+                        return Promise.reject(new Error("async log reject"));
+                    },
+                    warn() {
+                        asyncWarnCalls++;
+                        return Promise.reject(new Error("async warn reject"));
+                    },
+                    error() {
+                        asyncErrCalls++;
+                        return Promise.reject(new Error("async error reject"));
+                    },
+                },
+            });
+            context.handleReceiveResponse({ type: "VAD_SIGNAL" });
+            context.handleReceiveResponse({ type: "UNKNOWN_TYPE" });
+            element("dialog").show = () => {
+                throw new Error("show boom");
+            };
+            context.AppUI.showModal("hello");
+            assert.equal(asyncLogCalls, 1);
+            assert.equal(asyncWarnCalls, 1);
+            assert.equal(asyncErrCalls, 1);
+        }
+
+        {
+            let consoleReads = 0;
+            const boundCalls = [];
+            const boundConsole = {
+                log(...args) {
+                    assert.strictEqual(this, boundConsole, "console.log preserves receiver binding");
+                    boundCalls.push(["log", ...args]);
+                },
+                warn(...args) {
+                    assert.strictEqual(this, boundConsole, "console.warn preserves receiver binding");
+                    boundCalls.push(["warn", ...args]);
+                },
+                error(...args) {
+                    assert.strictEqual(this, boundConsole, "console.error preserves receiver binding");
+                    boundCalls.push(["error", ...args]);
+                },
+            };
+            const { context } = loadApp();
+            Object.defineProperty(context.globalThis, "console", {
+                configurable: true,
+                get() {
+                    consoleReads++;
+                    return boundConsole;
+                },
+            });
+            context.handleReceiveResponse({ type: "VAD_SIGNAL" });
+            context.handleReceiveResponse({ type: "UNKNOWN_TYPE" });
+            context.runCleanupStep("bound-check", () => {
+                throw new Error("bound boom");
+            });
+            assert.equal(consoleReads, 3, "each quiet logger call reads global console exactly once");
+            assert.equal(boundCalls.length, 3);
+            assert.equal(boundCalls[0][0], "log");
+            assert.equal(boundCalls[1][0], "warn");
+            assert.equal(boundCalls[2][0], "error");
         }
 
         await settle();
