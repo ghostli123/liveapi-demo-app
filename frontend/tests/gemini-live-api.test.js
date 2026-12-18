@@ -44807,3 +44807,518 @@ test("awaitOwnedApiValue(), runWithErrorHandler(), abandonSession(), and attachA
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("updateBandwidthUsage(), startIdleTimer(), and setupWebSocketToService() disarm rolled-back timer/interval callbacks", () => {
+    // 1. updateBandwidthUsage()
+    for (const timerId of [0, 22]) {
+        // 1a. Throwing this.intervalId setter + throwing/no-op clearInterval (including sync fire during rollback)
+        for (const clearMode of ["throw", "noop", "sync-fire-in-clear", "sync-fire-in-getter"]) {
+            let tick = null;
+            let clearCalls = 0;
+            let setTextCalls = 0;
+            let getterPhase = 0;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: (fn) => {
+                    tick = fn;
+                    return timerId;
+                },
+                clearInterval: () => {
+                    clearCalls++;
+                    if (clearMode === "sync-fire-in-clear" && tick) {
+                        tick();
+                    }
+                    if (clearMode === "throw") {
+                        throw new Error("clearInterval failed");
+                    }
+                },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.bytesIn = 1024;
+            api.bytesOut = 2048;
+            api._setBandwidthText = () => {
+                setTextCalls++;
+            };
+            Object.defineProperty(api, "intervalId", {
+                configurable: true,
+                get() {
+                    getterPhase++;
+                    if (clearMode === "sync-fire-in-getter" && getterPhase >= 2 && tick) {
+                        tick();
+                    }
+                    return null;
+                },
+                set() {
+                    throw new Error("readonly intervalId");
+                },
+            });
+            assert.throws(() => api.updateBandwidthUsage(), /readonly intervalId/);
+            assert.equal(clearCalls, 1, `bw/${timerId}/${clearMode}: clearInterval attempted once`);
+            assert.equal(typeof tick, "function", `bw/${timerId}/${clearMode}: callback captured`);
+            tick();
+            assert.equal(api.history.length, 0, `bw/${timerId}/${clearMode}: rolled-back tick skipped history`);
+            assert.equal(api.bytesIn, 1024, `bw/${timerId}/${clearMode}: bytesIn preserved`);
+            assert.equal(api.bytesOut, 2048, `bw/${timerId}/${clearMode}: bytesOut preserved`);
+            assert.equal(setTextCalls, 0, `bw/${timerId}/${clearMode}: _setBandwidthText not called`);
+        }
+
+        // 1b. Throwing setInterval() that captures callback still disarms it AND still logs warning.
+        {
+            let tick = null;
+            const warns = [];
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: (fn) => {
+                    tick = fn;
+                    throw new Error("setInterval boom");
+                },
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warns.push(args.map((a) => (a instanceof Error ? a.message : String(a))).join(" "));
+                    },
+                    error() {},
+                },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.bytesOut = 512;
+            api.updateBandwidthUsage();
+            assert.equal(warns.length, 1, `bw-setInterval-throw/${timerId}: warning logged`);
+            assert.match(warns[0], /Could not start bandwidth usage updates:/);
+            assert.equal(typeof tick, "function");
+            tick();
+            assert.equal(api.history.length, 0, `bw-setInterval-throw/${timerId}: captured callback disarmed`);
+            assert.equal(api.bytesOut, 512, `bw-setInterval-throw/${timerId}: bytesOut preserved`);
+        }
+
+        // 1c. Normal (non-rolled-back) control still ticks cleanly.
+        {
+            let tick = null;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: (fn) => {
+                    tick = fn;
+                    return timerId;
+                },
+                clearInterval() {},
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.bytesIn = 1024;
+            api.bytesOut = 2048;
+            api.updateBandwidthUsage();
+            assert.equal(api.intervalId, timerId);
+            tick();
+            assert.equal(api.history.length, 1, `bw-control/${timerId}: normal tick recorded history`);
+            assert.equal(api.bytesIn, 0, `bw-control/${timerId}: normal tick reset bytesIn`);
+            assert.equal(api.bytesOut, 0, `bw-control/${timerId}: normal tick reset bytesOut`);
+        }
+    }
+
+    // 2. startIdleTimer()
+    for (const timerId of [0, 33]) {
+        // 2a. Throwing this.idleTimer setter + throwing/no-op clearTimeout (including sync fire during rollback)
+        for (const clearMode of ["throw", "noop", "sync-fire-in-clear", "sync-fire-in-getter"]) {
+            let tick = null;
+            let clearCalls = 0;
+            let now = 1000;
+            let idleCalls = 0;
+            let errCalls = 0;
+            let disconnectCalls = 0;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn) => {
+                    tick = fn;
+                    return timerId;
+                },
+                clearTimeout: () => {
+                    clearCalls++;
+                    if (clearMode === "sync-fire-in-clear" && tick) {
+                        now = 5000;
+                        tick();
+                    }
+                    if (clearMode === "throw") {
+                        throw new Error("clearTimeout failed");
+                    }
+                },
+                performance: { now: () => now },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.idleTimeoutMs = 1000;
+            api.lastActivityAt = 1000;
+            api.onIdleTimeout = () => {
+                idleCalls++;
+            };
+            api.onErrorMessage = () => {
+                errCalls++;
+            };
+            const origDisconnect = api.disconnect.bind(api);
+            api.disconnect = () => {
+                disconnectCalls++;
+                return origDisconnect();
+            };
+            Object.defineProperty(api, "idleTimer", {
+                configurable: true,
+                get() {
+                    if (clearMode === "sync-fire-in-getter" && tick) {
+                        now = 5000;
+                        tick();
+                    }
+                    return null;
+                },
+                set() {
+                    throw new Error("readonly idleTimer");
+                },
+            });
+            assert.throws(() => api.startIdleTimer({ keepActivity: true }), /readonly idleTimer/);
+            assert.equal(clearCalls, 1, `idle/${timerId}/${clearMode}: clearTimeout attempted once`);
+            assert.equal(typeof tick, "function", `idle/${timerId}/${clearMode}: callback captured`);
+            now = 5000;
+            tick();
+            assert.equal(idleCalls, 0, `idle/${timerId}/${clearMode}: onIdleTimeout not called`);
+            assert.equal(errCalls, 0, `idle/${timerId}/${clearMode}: onErrorMessage not called`);
+            assert.equal(disconnectCalls, 0, `idle/${timerId}/${clearMode}: disconnect not called`);
+        }
+
+        // 2b. Re-arm inside check() (left > 0) with throwing idleTimer setter + no-op disconnect() override disarms timer2.
+        {
+            const ticks = [];
+            let clearCalls = 0;
+            let now = 1000;
+            let idleCalls = 0;
+            const errors = [];
+            let allowSet = true;
+            let slot = null;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn) => {
+                    ticks.push(fn);
+                    return ticks.length === 1 ? timerId : timerId + 1;
+                },
+                clearTimeout: () => {
+                    clearCalls++;
+                    throw new Error("clearTimeout failed");
+                },
+                performance: { now: () => now },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.idleTimeoutMs = 1000;
+            api.lastActivityAt = 1000;
+            api.onIdleTimeout = () => {
+                idleCalls++;
+            };
+            api.onErrorMessage = (m) => {
+                errors.push(m);
+            };
+            api.disconnect = () => {};
+            Object.defineProperty(api, "idleTimer", {
+                configurable: true,
+                get: () => slot,
+                set(v) {
+                    if (!allowSet && v !== null) {
+                        throw new Error("rearm idleTimer boom");
+                    }
+                    slot = v;
+                },
+            });
+            api.startIdleTimer({ keepActivity: true });
+            assert.equal(ticks.length, 1);
+            now = 1500; // left = 500 > 0 -> triggers re-arm
+            allowSet = false;
+            ticks[0]();
+            assert.equal(ticks.length, 2, `idle-rearm/${timerId}: re-arm timer created`);
+            assert.equal(clearCalls, 1, `idle-rearm/${timerId}: failed re-arm cleared timer2`);
+            assert.equal(errors.length, 1, `idle-rearm/${timerId}: check() reported re-arm failure`);
+            now = 5000;
+            ticks[1]();
+            assert.equal(idleCalls, 0, `idle-rearm/${timerId}: rolled-back timer2 disarmed despite no-op disconnect`);
+            assert.equal(errors.length, 1, `idle-rearm/${timerId}: no second error reported`);
+        }
+
+        // 2c. Throwing setTimeout() capturing callback disarms it; sync-fired setTimeout disarms duplicate fires.
+        {
+            let tick = null;
+            let now = 1000;
+            let idleCalls = 0;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn) => {
+                    tick = fn;
+                    throw new Error("setTimeout boom");
+                },
+                performance: { now: () => now },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.idleTimeoutMs = 1000;
+            api.lastActivityAt = 1000;
+            api.onIdleTimeout = () => {
+                idleCalls++;
+            };
+            assert.throws(() => api.startIdleTimer({ keepActivity: true }), /setTimeout boom/);
+            now = 5000;
+            tick();
+            assert.equal(idleCalls, 0, `idle-setTimeout-throw/${timerId}: captured callback disarmed`);
+        }
+        {
+            let tick = null;
+            let now = 5000;
+            let idleCalls = 0;
+            let timeoutReads = 0;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn) => {
+                    tick = fn;
+                    fn();
+                    return timerId;
+                },
+                performance: { now: () => now },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            Object.defineProperty(api, "idleTimeoutMs", {
+                configurable: true,
+                get() {
+                    timeoutReads++;
+                    // Initial arming sees 1000; sync tick inside setTimeout sees 0 (no teardown/re-arm);
+                    // any duplicate call sees 1000 and would fire onIdleTimeout unless disarmed.
+                    return timeoutReads === 2 ? 0 : 1000;
+                },
+            });
+            api.lastActivityAt = 1000;
+            api.onIdleTimeout = () => {
+                idleCalls++;
+            };
+            api.startIdleTimer({ keepActivity: true });
+            assert.equal(idleCalls, 0, `idle-sync-fire/${timerId}: initial sync tick returned cleanly`);
+            tick();
+            assert.equal(idleCalls, 0, `idle-sync-fire/${timerId}: duplicate call disarmed`);
+        }
+
+        // 2d. Normal control still fires onIdleTimeout.
+        {
+            let tick = null;
+            let now = 1000;
+            let idleCalls = 0;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn) => {
+                    tick = fn;
+                    return timerId;
+                },
+                clearTimeout() {},
+                performance: { now: () => now },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.idleTimeoutMs = 1000;
+            api.lastActivityAt = 1000;
+            api.onIdleTimeout = () => {
+                idleCalls++;
+            };
+            api.startIdleTimer({ keepActivity: true });
+            assert.equal(api.idleTimer, timerId);
+            now = 5000;
+            tick();
+            assert.equal(idleCalls, 1, `idle-control/${timerId}: normal tick reported idle timeout`);
+        }
+    }
+
+    // 3. setupWebSocketToService()
+    for (const timerId of [0, 44]) {
+        // 3a. Throwing this.setupTimer setter + non-clearable webSocket + throwing/no-op/sync-firing clearTimeout
+        for (const clearMode of ["throw", "noop", "sync-fire-in-clear", "sync-fire-in-getter"]) {
+            let tick = null;
+            let clearCalls = 0;
+            const errs = [];
+            let storedWs = null;
+            class FakeWebSocket {
+                constructor() {
+                    this.readyState = 1;
+                }
+                send() {}
+                close() {}
+            }
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWebSocket,
+                setTimeout: (fn) => {
+                    tick = fn;
+                    return timerId;
+                },
+                clearTimeout: () => {
+                    clearCalls++;
+                    if (clearMode === "sync-fire-in-clear" && tick) {
+                        tick();
+                    }
+                    if (clearMode === "throw") {
+                        throw new Error("clearTimeout failed");
+                    }
+                },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sessionId = "s1";
+            api.onErrorMessage = (m) => errs.push(m);
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get: () => storedWs,
+                set(v) {
+                    if (v === null) throw new Error("cannot clear ws");
+                    storedWs = v;
+                },
+            });
+            Object.defineProperty(api, "setupTimer", {
+                configurable: true,
+                get() {
+                    if (clearMode === "sync-fire-in-getter" && tick) {
+                        tick();
+                    }
+                    return null;
+                },
+                set() {
+                    throw new Error("readonly setupTimer");
+                },
+            });
+            assert.throws(() => api.setupWebSocketToService(), /readonly setupTimer/);
+            assert.equal(clearCalls, 1, `setup/${timerId}/${clearMode}: clearTimeout attempted once`);
+            assert.equal(typeof tick, "function", `setup/${timerId}/${clearMode}: callback captured`);
+            tick();
+            assert.deepEqual(errs, [], `setup/${timerId}/${clearMode}: rolled-back setupTimer did not fire`);
+        }
+
+        // 3b. Throw AFTER this.setupTimer succeeds (e.g. webSocket.onclose setter throws) still disarms setupTimer.
+        {
+            let tick = null;
+            let clearCalls = 0;
+            const errs = [];
+            let storedWs = null;
+            class ThrowingOncloseWebSocket {
+                constructor() {
+                    this.readyState = 1;
+                }
+                set onclose(_v) {
+                    throw new Error("onclose setter boom");
+                }
+                close() {}
+            }
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: ThrowingOncloseWebSocket,
+                setTimeout: (fn) => {
+                    tick = fn;
+                    return timerId;
+                },
+                clearTimeout: () => {
+                    clearCalls++;
+                    throw new Error("clearTimeout failed");
+                },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sessionId = "s2";
+            api.onErrorMessage = (m) => errs.push(m);
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get: () => storedWs,
+                set(v) {
+                    if (v === null) throw new Error("cannot clear ws");
+                    storedWs = v;
+                },
+            });
+            assert.throws(() => api.setupWebSocketToService(), /onclose setter boom/);
+            assert.equal(clearCalls, 1, `setup-late-throw/${timerId}: clearTimeout attempted once`);
+            tick();
+            assert.deepEqual(errs, [], `setup-late-throw/${timerId}: rolled-back setupTimer disarmed`);
+        }
+
+        // 3c. Throwing setTimeout() capturing callback disarms it; sync-fired setTimeout disarms duplicate fires.
+        {
+            let tick = null;
+            const errs = [];
+            let storedWs = null;
+            class FakeWebSocket {
+                constructor() {
+                    this.readyState = 1;
+                }
+                send() {}
+                close() {}
+            }
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWebSocket,
+                setTimeout: (fn) => {
+                    tick = fn;
+                    throw new Error("setup setTimeout boom");
+                },
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sessionId = "s3";
+            api.onErrorMessage = (m) => errs.push(m);
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get: () => storedWs,
+                set(v) {
+                    if (v === null) throw new Error("cannot clear ws");
+                    storedWs = v;
+                },
+            });
+            assert.throws(() => api.setupWebSocketToService(), /setup setTimeout boom/);
+            tick();
+            assert.deepEqual(errs, [], `setup-setTimeout-throw/${timerId}: captured callback disarmed`);
+        }
+        {
+            let tick = null;
+            const errs = [];
+            let completeReads = 0;
+            class FakeWebSocket {
+                constructor() {
+                    this.readyState = 1;
+                }
+                send() {}
+                close() {}
+            }
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWebSocket,
+                setTimeout: (fn) => {
+                    tick = fn;
+                    fn();
+                    return timerId;
+                },
+                setInterval: () => 99,
+                clearInterval() {},
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sessionId = "s4";
+            Object.defineProperty(api, "isSetupComplete", {
+                configurable: true,
+                get() {
+                    completeReads++;
+                    // Sync tick inside setTimeout sees true (returns without teardown);
+                    // any duplicate call sees false and would report timeout unless disarmed.
+                    return completeReads === 1;
+                },
+                set() {},
+            });
+            api.onErrorMessage = (m) => errs.push(m);
+            api.setupWebSocketToService();
+            assert.equal(errs.length, 0, `setup-sync-fire/${timerId}: initial sync tick returned cleanly`);
+            tick();
+            assert.equal(errs.length, 0, `setup-sync-fire/${timerId}: duplicate call disarmed`);
+        }
+
+        // 3d. Normal control still fires setup timeout error.
+        {
+            let tick = null;
+            const errs = [];
+            class FakeWebSocket {
+                constructor() {
+                    this.readyState = 1;
+                }
+                send() {}
+                close() {}
+            }
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWebSocket,
+                setTimeout: (fn) => {
+                    tick = fn;
+                    return timerId;
+                },
+                clearTimeout() {},
+                setInterval: () => 99,
+                clearInterval() {},
+            });
+            const api = new GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sessionId = "s5";
+            api.onErrorMessage = (m) => errs.push(m);
+            api.setupWebSocketToService();
+            assert.equal(api.setupTimer, timerId);
+            tick();
+            assert.equal(errs.length, 1, `setup-control/${timerId}: normal setup timeout reported`);
+            assert.match(errs[0], /Timed out waiting for the server to set up the session/);
+        }
+    }
+});

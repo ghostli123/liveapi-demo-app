@@ -5819,14 +5819,25 @@ class GeminiLiveAPI {
             activeIdleTimerArms.push(armRecord);
             try {
                 let timerFired = false;
-                const timer = setTimeout(() => {
-                    timerFired = true;
-                    check(armSeq);
-                }, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
+                let timerDisarmed = false;
+                /** @type {ReturnType<typeof setTimeout>} */
+                let timer;
+                try {
+                    timer = setTimeout(() => {
+                        if (timerDisarmed) return;
+                        timerFired = true;
+                        check(armSeq);
+                    }, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
+                } catch (error) {
+                    timerDisarmed = true;
+                    throw error;
+                }
                 if (timerFired) {
+                    timerDisarmed = true;
                     return;
                 }
                 if (armSuperseded()) {
+                    timerDisarmed = true;
                     if (
                         timer !== null &&
                         timer !== undefined &&
@@ -5840,6 +5851,7 @@ class GeminiLiveAPI {
                 try {
                     this.idleTimer = timer;
                 } catch (error) {
+                    timerDisarmed = true;
                     clearOwnedIdleTimer(timer, armSeq);
                     if (
                         !timerFired &&
@@ -5853,10 +5865,12 @@ class GeminiLiveAPI {
                     throw error;
                 }
                 if (timerFired) {
+                    timerDisarmed = true;
                     clearOwnedIdleTimer(timer, armSeq);
                     return;
                 }
                 if (armSuperseded()) {
+                    timerDisarmed = true;
                     clearOwnedIdleTimer(timer, armSeq);
                     if (
                         timer !== null &&
@@ -6552,6 +6566,7 @@ class GeminiLiveAPI {
         let webSocketAttempted = false;
         let setupTimerAttempted = false;
         let setupTimerFired = false;
+        let setupTimerDisarmed = false;
         /** @param {ReturnType<typeof setTimeout> | null} expectedTimer */
         const clearOwnedSetupTimer = (expectedTimer) => {
             const armBeforeClear = getApiCounter(setupTimerArmCounts, this);
@@ -6578,6 +6593,7 @@ class GeminiLiveAPI {
             }
         };
         const rollbackSetupTimer = () => {
+            setupTimerDisarmed = true;
             if (setupTimer !== null && setupTimer !== undefined) {
                 if (setupTimerAttempted) {
                     clearOwnedSetupTimer(setupTimer);
@@ -6647,11 +6663,14 @@ class GeminiLiveAPI {
             const clearSetupBefore = getApiCounter(setupTimerClearCounts, this);
             setupTimerArmGen = bumpApiCounter(setupTimerArmCounts, this);
             const isSetupTimerSuperseded = () =>
+                setupTimerDisarmed ||
                 isSetupSuperseded() ||
                 getApiCounter(setupTimerClearCounts, this) !== clearSetupBefore ||
                 getApiCounter(setupTimerArmCounts, this) !== setupTimerArmGen;
             setupTimerFired = false;
+            setupTimerDisarmed = false;
             const armedSetupTimer = setTimeout(() => {
+                if (setupTimerDisarmed) return;
                 setupTimerFired = true;
                 if (isSetupTimerSuperseded()) return;
                 if (setupTimerAttempted) {
@@ -6669,6 +6688,8 @@ class GeminiLiveAPI {
             }, SETUP_TIMEOUT_MS);
             if (!setupTimerFired) {
                 setupTimer = armedSetupTimer;
+            } else {
+                setupTimerDisarmed = true;
             }
             if (isSetupSuperseded()) {
                 rollbackSetupTimer();
@@ -7148,6 +7169,8 @@ class GeminiLiveAPI {
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
             getApiCounter(bandwidthArmCounts, this) !== armSeq;
+        let intervalDisarmed = false;
+        const isIntervalSuperseded = () => intervalDisarmed || isSuperseded();
 
         const intervalMs = parseBandwidthIntervalMs(readErrorProp(this, "intervalMs"));
         if (isSuperseded()) return;
@@ -7160,11 +7183,11 @@ class GeminiLiveAPI {
         try {
             try {
                 intervalId = setInterval(() => {
-                    if (isSuperseded()) return;
+                    if (isIntervalSuperseded()) return;
                     const rawBytesOut = readErrorProp(this, "bytesOut");
-                    if (isSuperseded()) return;
+                    if (isIntervalSuperseded()) return;
                     const rawBytesIn = readErrorProp(this, "bytesIn");
-                    if (isSuperseded()) return;
+                    if (isIntervalSuperseded()) return;
                     const bytesOut =
                         typeof rawBytesOut === "number" && Number.isFinite(rawBytesOut) && rawBytesOut >= 0
                             ? rawBytesOut
@@ -7185,26 +7208,26 @@ class GeminiLiveAPI {
                     };
 
                     const rawHistory = readErrorProp(this, "history");
-                    if (isSuperseded()) return;
+                    if (isIntervalSuperseded()) return;
                     const historyIsArray = isSafeArray(rawHistory);
-                    if (isSuperseded()) return;
+                    if (isIntervalSuperseded()) return;
                     let historyUpdated = false;
                     let pushed = false;
                     if (historyIsArray) {
                         try {
                             const pushHistory = rawHistory.push;
-                            if (isSuperseded()) return;
+                            if (isIntervalSuperseded()) return;
                             if (typeof pushHistory !== "function") {
                                 throw new TypeError("history.push is not a function");
                             }
                             pushHistory.call(rawHistory, stats);
                             pushed = true;
-                            if (isSuperseded()) return;
+                            if (isIntervalSuperseded()) return;
                             const historyLength = rawHistory.length;
-                            if (isSuperseded()) return;
+                            if (isIntervalSuperseded()) return;
                             if (historyLength > 60) {
                                 const shiftHistory = rawHistory.shift;
-                                if (isSuperseded()) return;
+                                if (isIntervalSuperseded()) return;
                                 if (typeof shiftHistory !== "function") {
                                     throw new TypeError("history.shift is not a function");
                                 }
@@ -7215,10 +7238,10 @@ class GeminiLiveAPI {
                             // Frozen array or Proxy with throwing push/shift/length; replace below.
                         }
                     }
-                    if (isSuperseded()) return;
+                    if (isIntervalSuperseded()) return;
                     if (!historyUpdated) {
                         const nextHistory = historyIsArray ? safeArrayItems(rawHistory) : [];
-                        if (isSuperseded()) return;
+                        if (isIntervalSuperseded()) return;
                         if (!pushed || nextHistory[nextHistory.length - 1] !== stats) {
                             nextHistory.push(stats);
                         }
@@ -7230,7 +7253,7 @@ class GeminiLiveAPI {
                         } catch {
                             // Non-writable or throwing history setter; continue updating DOM and resetting counters.
                         }
-                        if (isSuperseded()) {
+                        if (isIntervalSuperseded()) {
                             if (
                                 getApiCounter(bandwidthArmCounts, this) === armSeq &&
                                 readErrorProp(this, "history") === nextHistory &&
@@ -7249,19 +7272,19 @@ class GeminiLiveAPI {
                     runGeminiTeardownMethodIf(
                         this,
                         "_setBandwidthText",
-                        () => !isSuperseded(),
+                        () => !isIntervalSuperseded(),
                         "upload-speed",
                         uploadSpeed.toFixed(2)
                     );
-                    if (isSuperseded()) return;
+                    if (isIntervalSuperseded()) return;
                     runGeminiTeardownMethodIf(
                         this,
                         "_setBandwidthText",
-                        () => !isSuperseded(),
+                        () => !isIntervalSuperseded(),
                         "download-speed",
                         downloadSpeed.toFixed(2)
                     );
-                    if (isSuperseded()) return;
+                    if (isIntervalSuperseded()) return;
 
                     // Reset counters for the next interval
                     try {
@@ -7269,7 +7292,7 @@ class GeminiLiveAPI {
                     } catch {
                         // Non-writable or throwing setter; continue resetting bytesOut.
                     }
-                    if (isSuperseded()) return;
+                    if (isIntervalSuperseded()) return;
                     try {
                         this.bytesOut = 0;
                     } catch {
@@ -7277,12 +7300,14 @@ class GeminiLiveAPI {
                     }
                 }, intervalMs);
             } catch (error) {
+                intervalDisarmed = true;
                 if (!isSuperseded()) {
                     warnApiQuietly("Could not start bandwidth usage updates:", error);
                 }
                 return;
             }
             if (isSuperseded()) {
+                intervalDisarmed = true;
                 if (
                     intervalId !== null &&
                     intervalId !== undefined &&
@@ -7316,6 +7341,7 @@ class GeminiLiveAPI {
             try {
                 this.intervalId = intervalId;
             } catch (error) {
+                intervalDisarmed = true;
                 clearOwnedIntervalId();
                 if (
                     intervalId !== null &&
@@ -7328,6 +7354,7 @@ class GeminiLiveAPI {
                 throw error;
             }
             if (isSuperseded()) {
+                intervalDisarmed = true;
                 clearOwnedIntervalId();
                 if (
                     intervalId !== null &&
