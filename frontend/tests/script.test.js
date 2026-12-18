@@ -67346,3 +67346,281 @@ test("simulateFunctionResponse() enforces abortedWithTimeout when controller.abo
         assert.deepEqual(errors, [], "stale timer after settlement must not log");
     }
 });
+
+test("attachScriptNativePromiseHandlers(), attachOwnedRejectionHandler(), awaitOwnedValue(), and window load honor shouldRetry ownership checks", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    const makeCtorPromise = (
+        PromiseCtor,
+        { fulfilled = false, value = "ok", errorMsg = "stale-reject", failCount = 1, onRead = null } = {}
+    ) => {
+        const p = fulfilled ? PromiseCtor.resolve(value) : PromiseCtor.reject(new Error(errorMsg));
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        let reads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                reads++;
+                if (onRead) onRead(reads);
+                if (reads <= failCount) throw new Error(`script-ctor-${reads}`);
+                return PromiseCtor;
+            },
+        });
+        return { p, getReads: () => reads };
+    };
+
+    try {
+        const app = loadApp();
+        const attach = app.context.globalThis.attachScriptNativePromiseHandlers;
+        const awaitOwned = app.context.awaitOwnedValue;
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", app.context.globalThis.Promise],
+        ]) {
+            // 1. Direct attachScriptNativePromiseHandlers(): shouldRetry false/throw skips retry; true retries once.
+            for (const mode of ["false", "throw", "true"]) {
+                const { p, getReads } = makeCtorPromise(PromiseCtor, { errorMsg: `direct-${mode}-${realm}` });
+                const seen = [];
+                const attached = attach(
+                    p,
+                    () => {},
+                    (err) => seen.push(err.message),
+                    {
+                        shouldRetry: () => {
+                            if (mode === "throw") throw new Error("shouldRetry-boom");
+                            return mode === "true";
+                        },
+                    }
+                );
+                if (mode === "true") {
+                    assert.equal(attached, true, `${realm}/direct-true: retried and attached`);
+                    assert.equal(getReads(), 2, `${realm}/direct-true: read constructor twice`);
+                    await settle();
+                    assert.deepEqual(seen, [`direct-true-${realm}`], `${realm}/direct-true: handler invoked`);
+                } else {
+                    assert.equal(attached, false, `${realm}/direct-${mode}: aborted retry`);
+                    assert.equal(getReads(), 1, `${realm}/direct-${mode}: read constructor once`);
+                    PromiseCtor.prototype.then.call(
+                        p,
+                        () => {},
+                        () => {}
+                    );
+                    await settle();
+                    assert.deepEqual(seen, [], `${realm}/direct-${mode}: handler not invoked`);
+                }
+            }
+
+            // 2. attachOwnedRejectionHandler(): supersession on read #1 skips retry and suppresses; throwing retry isOwned rethrows after suppressing.
+            {
+                let owned = true;
+                const seen = [];
+                const { p, getReads } = makeCtorPromise(PromiseCtor, {
+                    errorMsg: `aorh-sup-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) owned = false;
+                    },
+                });
+                app.context.attachOwnedRejectionHandler(
+                    p,
+                    () => owned,
+                    (err) => seen.push(err.message)
+                );
+                await settle();
+                assert.equal(getReads(), 2, `${realm}/aorh-sup: skipped retry and suppressed on fallback`);
+                assert.deepEqual(seen, [], `${realm}/aorh-sup: stale onRejected not called`);
+
+                let ownedCalls = 0;
+                const seenThrow = [];
+                const { p: pThrow, getReads: getThrowReads } = makeCtorPromise(PromiseCtor, {
+                    errorMsg: `aorh-throw-${realm}`,
+                });
+                assert.throws(
+                    () =>
+                        app.context.attachOwnedRejectionHandler(
+                            pThrow,
+                            () => {
+                                ownedCalls++;
+                                if (ownedCalls === 3) throw new Error("retry-isOwned-boom");
+                                return true;
+                            },
+                            (err) => seenThrow.push(err.message)
+                        ),
+                    /retry-isOwned-boom/
+                );
+                await settle();
+                assert.equal(getThrowReads(), 2, `${realm}/aorh-throw: suppressed rejection before rethrowing`);
+                assert.deepEqual(seenThrow, [], `${realm}/aorh-throw: onRejected not called`);
+            }
+
+            // 3. awaitOwnedValue() fallbackNativePromise: true honors supersession on read #1, one-shot throwing isOwned, 2-shot supersession, and settleSupersededNativePromise.
+            {
+                // 3a. Fulfilled Promise superseded on read #1 -> resolves { value: undefined } and invokes onSupersededValue.
+                let owned = true;
+                const cleaned = [];
+                const { p, getReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `stale-val-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) owned = false;
+                    },
+                });
+                const res = await awaitOwned(p, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                await settle();
+                assert.equal(res.value, undefined, `${realm}/await-fulfilled-sup: returned undefined`);
+                assert.equal(getReads(), 2, `${realm}/await-fulfilled-sup: skipped retry and attached cleanup`);
+                assert.deepEqual(cleaned, [`stale-val-${realm}`], `${realm}/await-fulfilled-sup: cleaned late value`);
+
+                // 3b. Rejected Promise superseded on read #1 -> suppresses rejection and resolves { value: undefined }.
+                let ownedRej = true;
+                const { p: pRej, getReads: getRejReads } = makeCtorPromise(PromiseCtor, {
+                    errorMsg: `await-rej-sup-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) ownedRej = false;
+                    },
+                });
+                const resRej = await awaitOwned(pRej, () => ownedRej, { fallbackNativePromise: true });
+                await settle();
+                assert.equal(resRej.value, undefined, `${realm}/await-rej-sup: returned undefined`);
+                assert.equal(getRejReads(), 2, `${realm}/await-rej-sup: skipped retry and suppressed`);
+
+                // 3c. One-shot throwing isOwned on retry -> suppresses native rejection and rejects with isOwned error.
+                let ownedCalls = 0;
+                const { p: pOwnThrow, getReads: getOwnThrowReads } = makeCtorPromise(PromiseCtor, {
+                    errorMsg: `await-ownthrow-${realm}`,
+                });
+                await assert.rejects(
+                    () =>
+                        awaitOwned(
+                            pOwnThrow,
+                            () => {
+                                ownedCalls++;
+                                if (ownedCalls === 3) throw new Error("await-retry-isOwned-boom");
+                                return true;
+                            },
+                            { fallbackNativePromise: true }
+                        ),
+                    /await-retry-isOwned-boom/
+                );
+                await settle();
+                assert.equal(getOwnThrowReads(), 2, `${realm}/await-ownthrow: suppressed rejection`);
+
+                // 3d. 2-shot throwing .constructor that supersedes on read #2 -> falls back to settleSuperseded().
+                let ownedTwo = true;
+                const cleanedTwo = [];
+                const { p: pTwo, getReads: getTwoReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `two-shot-val-${realm}`,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedTwo = false;
+                    },
+                });
+                const resTwo = await awaitOwned(pTwo, () => ownedTwo, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleanedTwo.push(v),
+                });
+                await settle();
+                assert.equal(resTwo.value, undefined, `${realm}/await-2shot-sup: returned undefined`);
+                assert.equal(getTwoReads(), 3, `${realm}/await-2shot-sup: cleaned up after 2-shot fail`);
+                assert.deepEqual(cleanedTwo, [`two-shot-val-${realm}`], `${realm}/await-2shot-sup: cleaned late value`);
+
+                let ownedTwoSettle = true;
+                const { p: pTwoSettle, getReads: getTwoSettleReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `two-shot-keep-${realm}`,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedTwoSettle = false;
+                    },
+                });
+                const resTwoSettle = await awaitOwned(pTwoSettle, () => ownedTwoSettle, {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                });
+                assert.equal(
+                    resTwoSettle.value,
+                    `two-shot-keep-${realm}`,
+                    `${realm}/await-2shot-settle-sup: routed through settleSuperseded`
+                );
+                assert.equal(getTwoSettleReads(), 3, `${realm}/await-2shot-settle-sup: settled on read #3`);
+
+                // 3e. settleSupersededNativePromise: true still awaits native Promise after supersession on read #1.
+                let ownedSettle = true;
+                const { p: pSettle, getReads: getSettleReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `keep-sup-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) ownedSettle = false;
+                    },
+                });
+                const resSettle = await awaitOwned(pSettle, () => ownedSettle, {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                });
+                assert.equal(resSettle.value, `keep-sup-${realm}`, `${realm}/await-settle-sup: preserved value`);
+                assert.equal(getSettleReads(), 2, `${realm}/await-settle-sup: settled via settleSuperseded`);
+            }
+
+            // 4. window load whenDefined('md-dialog'): superseding modal on read #1 skips retry (2 reads, not 3), suppresses rejection, and skips insecure notice.
+            for (const failCount of [1, 2]) {
+                let loadHandler = null;
+                const warnings = [];
+                const modalCalls = [];
+                let loadAppRef = null;
+                const { p: pDef, getReads: getDefReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: failCount === 2,
+                    errorMsg: `wd-sup-${realm}-${failCount}`,
+                    failCount,
+                    onRead: (n) => {
+                        if (n === 1 && loadAppRef) {
+                            loadAppRef.context.AppUI.showModal("other-modal");
+                        }
+                    },
+                });
+                const loadAppInstance = loadApp({
+                    window: {
+                        location: { protocol: "http:", host: "192.168.1.2:8080" },
+                        isSecureContext: false,
+                        addEventListener(type, fn) {
+                            if (type === "load") loadHandler = fn;
+                        },
+                    },
+                    customElements: { whenDefined: (tag) => (tag === "md-dialog" ? pDef : PromiseCtor.resolve()) },
+                    console: { log() {}, error() {}, warn: (...args) => warnings.push(args.join(" ")) },
+                });
+                loadAppRef = loadAppInstance;
+                const origShowModal = loadAppInstance.context.AppUI.showModal;
+                loadAppInstance.context.AppUI.showModal = (msg) => {
+                    modalCalls.push(msg);
+                    return origShowModal.call(loadAppInstance.context.AppUI, msg);
+                };
+                assert.equal(typeof loadHandler, "function", `${realm}/load-${failCount}: registered load handler`);
+                loadHandler();
+                await settle();
+                assert.equal(getDefReads(), 2, `${realm}/load-${failCount}: skipped retry (2 reads, not 3)`);
+                assert.deepEqual(
+                    modalCalls,
+                    ["other-modal"],
+                    `${realm}/load-${failCount}: insecure notice did not overwrite modal`
+                );
+                assert.deepEqual(
+                    warnings.filter((w) => w.includes("md-dialog") || w.includes("insecure")),
+                    [],
+                    `${realm}/load-${failCount}: no stale warning logged`
+                );
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -908,9 +908,10 @@ function awaitOwnedApiValue(value, isOwned, options) {
      * reading own or prototype `.then` getters. Returns `null` for non-Promise
      * objects or hostile constructors.
      * @param {unknown} target
+     * @param {(() => boolean) | null} [shouldRetry=null]
      * @returns {Promise<{value: unknown, superseded?: boolean}> | null}
      */
-    const awaitNativePromise = (target) => {
+    const awaitNativePromise = (target, shouldRetry = null) => {
         /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
         let resolveNative;
         /** @type {((err: unknown) => void) | undefined} */
@@ -923,7 +924,8 @@ function awaitOwnedApiValue(value, isOwned, options) {
             attachApiNativePromiseHandlers(
                 target,
                 (resolved) => resolveNative && resolveNative({ value: resolved }),
-                (err) => rejectNative && rejectNative(err)
+                (err) => rejectNative && rejectNative(err),
+                shouldRetry ? { shouldRetry } : null
             )
         ) {
             return nativePromise;
@@ -981,9 +983,43 @@ function awaitOwnedApiValue(value, isOwned, options) {
         }
         if (typeof then !== "function") {
             if (options && options.fallbackNativePromise) {
-                const nativePromise = awaitNativePromise(current);
+                let ownershipFailed = false;
+                /** @type {unknown} */
+                let ownershipError;
+                let supersededDuringAttach = false;
+                const checkRetryOwned = () => {
+                    try {
+                        const stillOwned = Boolean(isOwned());
+                        if (!stillOwned) {
+                            supersededDuringAttach = true;
+                        }
+                        return stillOwned;
+                    } catch (error) {
+                        ownershipFailed = true;
+                        ownershipError = error;
+                        return false;
+                    }
+                };
+                const nativePromise = awaitNativePromise(current, checkRetryOwned);
                 if (nativePromise) {
                     return nativePromise;
+                }
+                if (ownershipFailed) {
+                    suppressApiNativePromiseRejection(current);
+                    return Promise.reject(ownershipError);
+                }
+                if (supersededDuringAttach) {
+                    return settleSuperseded(current);
+                }
+                let stillOwned;
+                try {
+                    stillOwned = isOwned();
+                } catch (error) {
+                    suppressApiNativePromiseRejection(current);
+                    return Promise.reject(error);
+                }
+                if (!stillOwned) {
+                    return settleSuperseded(current);
                 }
             }
             const isNativePromise = suppressApiNativePromiseRejection(current);

@@ -74566,3 +74566,214 @@ test("LiveAudioOutputManager.resume() and _initializeAudioContext() pass ready t
         assert.equal(nodeReads2, 0, "close(..., null, ...) does not re-read this.workletNode");
     }
 });
+
+test("toSafePromise() and awaitOwnedMediaValue() honor shouldRetry ownership checks on one-shot throwing .constructor", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    const ctx = loadScript("live-media-manager.js", ["toSafePromise", "awaitOwnedMediaValue", "globalThis"]);
+
+    const makeCtorPromise = (
+        PromiseCtor,
+        { fulfilled = false, value = "media-ok", errorMsg = "media-reject", failCount = 1, onRead = null } = {}
+    ) => {
+        const p = fulfilled ? PromiseCtor.resolve(value) : PromiseCtor.reject(new Error(errorMsg));
+        let thenReads = 0;
+        Object.defineProperty(p, "then", {
+            configurable: true,
+            get() {
+                thenReads++;
+                return null;
+            },
+        });
+        let reads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                reads++;
+                if (onRead) onRead(reads);
+                if (reads <= failCount) throw new Error(`media-ctor-${reads}`);
+                return PromiseCtor;
+            },
+        });
+        return { p, getReads: () => reads, getThenReads: () => thenReads };
+    };
+
+    try {
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. toSafePromise(): supersession on read #1 skips retry, avoids .then, suppresses rejections, and resolves undefined.
+            {
+                let ownedVal = true;
+                const { p, getReads, getThenReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `safe-stale-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) ownedVal = false;
+                    },
+                });
+                const res = await ctx.toSafePromise(p, () => ownedVal);
+                assert.equal(res, undefined, `${realm}/toSafePromise-val-sup: returned undefined`);
+                assert.equal(getReads(), 2, `${realm}/toSafePromise-val-sup: skipped retry and suppressed`);
+                assert.equal(getThenReads(), 0, `${realm}/toSafePromise-val-sup: did not read .then`);
+
+                let ownedRej = true;
+                const { p: pRej, getReads: getRejReads, getThenReads: getRejThenReads } = makeCtorPromise(PromiseCtor, {
+                    errorMsg: `safe-rej-sup-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) ownedRej = false;
+                    },
+                });
+                const resRej = await ctx.toSafePromise(pRej, () => ownedRej);
+                await settle();
+                assert.equal(resRej, undefined, `${realm}/toSafePromise-rej-sup: returned undefined`);
+                assert.equal(getRejReads(), 2, `${realm}/toSafePromise-rej-sup: skipped retry and suppressed`);
+                assert.equal(getRejThenReads(), 0, `${realm}/toSafePromise-rej-sup: did not read .then`);
+
+                // One-shot throwing isOwned on retry -> suppresses native rejection and rejects with isOwned error.
+                let ownedCalls = 0;
+                const { p: pOwnThrow, getReads: getOwnReads, getThenReads: getOwnThenReads } = makeCtorPromise(
+                    PromiseCtor,
+                    { errorMsg: `safe-ownthrow-${realm}` }
+                );
+                await assert.rejects(
+                    () =>
+                        ctx.toSafePromise(pOwnThrow, () => {
+                            ownedCalls++;
+                            if (ownedCalls === 2) throw new Error("safe-retry-isOwned-boom");
+                            return true;
+                        }),
+                    /safe-retry-isOwned-boom/
+                );
+                await settle();
+                assert.equal(getOwnReads(), 2, `${realm}/toSafePromise-ownthrow: suppressed rejection`);
+                assert.equal(getOwnThenReads(), 0, `${realm}/toSafePromise-ownthrow: did not read .then`);
+
+                // Owned 1-shot still retries and resolves normally.
+                const { p: pOk, getReads: getOkReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `safe-ok-${realm}`,
+                });
+                const okVal = await ctx.toSafePromise(pOk, () => true);
+                assert.equal(okVal, `safe-ok-${realm}`, `${realm}/toSafePromise-ok: preserved value`);
+                assert.equal(getOkReads(), 2, `${realm}/toSafePromise-ok: retried once`);
+            }
+
+            // 2. awaitOwnedMediaValue() fallbackNativePromise: true honors supersession on read #1, throwing retry isOwned, 2-shot supersession, and settleSupersededNativePromise.
+            {
+                let owned = true;
+                const cleaned = [];
+                const { p, getReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `media-stale-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedMediaValue(p, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                await settle();
+                assert.equal(res.value, undefined, `${realm}/awaitMedia-val-sup: returned undefined`);
+                assert.equal(getReads(), 2, `${realm}/awaitMedia-val-sup: skipped retry and attached cleanup`);
+                assert.deepEqual(cleaned, [`media-stale-${realm}`], `${realm}/awaitMedia-val-sup: cleaned late value`);
+
+                let ownedRej = true;
+                const { p: pRej, getReads: getRejReads } = makeCtorPromise(PromiseCtor, {
+                    errorMsg: `media-rej-sup-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) ownedRej = false;
+                    },
+                });
+                const resRej = await ctx.awaitOwnedMediaValue(pRej, () => ownedRej, { fallbackNativePromise: true });
+                await settle();
+                assert.equal(resRej.value, undefined, `${realm}/awaitMedia-rej-sup: returned undefined`);
+                assert.equal(getRejReads(), 2, `${realm}/awaitMedia-rej-sup: skipped retry and suppressed`);
+
+                let ownedCalls = 0;
+                const { p: pOwnThrow, getReads: getOwnThrowReads } = makeCtorPromise(PromiseCtor, {
+                    errorMsg: `media-ownthrow-${realm}`,
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(
+                            pOwnThrow,
+                            () => {
+                                ownedCalls++;
+                                if (ownedCalls === 3) throw new Error("media-retry-isOwned-boom");
+                                return true;
+                            },
+                            { fallbackNativePromise: true }
+                        ),
+                    /media-retry-isOwned-boom/
+                );
+                await settle();
+                assert.equal(getOwnThrowReads(), 2, `${realm}/awaitMedia-ownthrow: suppressed rejection`);
+
+                let ownedTwo = true;
+                const cleanedTwo = [];
+                const { p: pTwo, getReads: getTwoReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `media-2shot-${realm}`,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedTwo = false;
+                    },
+                });
+                const resTwo = await ctx.awaitOwnedMediaValue(pTwo, () => ownedTwo, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleanedTwo.push(v),
+                });
+                await settle();
+                assert.equal(resTwo.value, undefined, `${realm}/awaitMedia-2shot-sup: returned undefined`);
+                assert.equal(getTwoReads(), 3, `${realm}/awaitMedia-2shot-sup: cleaned up after 2-shot fail`);
+                assert.deepEqual(cleanedTwo, [`media-2shot-${realm}`], `${realm}/awaitMedia-2shot-sup: cleaned late value`);
+
+                let ownedTwoSettle = true;
+                const { p: pTwoSettle, getReads: getTwoSettleReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `media-2shot-keep-${realm}`,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedTwoSettle = false;
+                    },
+                });
+                const resTwoSettle = await ctx.awaitOwnedMediaValue(pTwoSettle, () => ownedTwoSettle, {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                });
+                assert.equal(
+                    resTwoSettle.value,
+                    `media-2shot-keep-${realm}`,
+                    `${realm}/awaitMedia-2shot-settle-sup: routed through settleSuperseded`
+                );
+                assert.equal(getTwoSettleReads(), 3, `${realm}/awaitMedia-2shot-settle-sup: settled on read #3`);
+
+                let ownedSettle = true;
+                const { p: pSettle, getReads: getSettleReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `media-keep-sup-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) ownedSettle = false;
+                    },
+                });
+                const resSettle = await ctx.awaitOwnedMediaValue(pSettle, () => ownedSettle, {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                });
+                assert.equal(resSettle.value, `media-keep-sup-${realm}`, `${realm}/awaitMedia-settle-sup: preserved`);
+                assert.equal(getSettleReads(), 2, `${realm}/awaitMedia-settle-sup: settled via settleSuperseded`);
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -1510,7 +1510,8 @@ window.addEventListener("load", () => {
                                     attachScriptNativePromiseHandlers(
                                         defined,
                                         () => resolveNative && resolveNative(undefined),
-                                        (error) => rejectNative && rejectNative(error)
+                                        (error) => rejectNative && rejectNative(error),
+                                        { shouldRetry: isInsecureNoticeOwned }
                                     )
                                 ) {
                                     waitingForDialog = true;
@@ -3507,13 +3508,23 @@ function suppressScriptNativePromiseRejection(value) {
  * @param {unknown} target
  * @param {(value: unknown) => unknown} onFulfilled
  * @param {(error: unknown) => unknown} onRejected
+ * @param {{ shouldRetry?: () => boolean } | null} [options=null]
  * @returns {boolean}
  */
-function attachScriptNativePromiseHandlers(target, onFulfilled, onRejected) {
+function attachScriptNativePromiseHandlers(target, onFulfilled, onRejected, options = null) {
     if (!target || (typeof target !== "object" && typeof target !== "function")) {
         return false;
     }
+    const opts = options && (typeof options === "object" || typeof options === "function") ? options : null;
+    const shouldRetry = opts && typeof opts.shouldRetry === "function" ? opts.shouldRetry : null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (attempt > 0 && shouldRetry) {
+            try {
+                if (!shouldRetry()) return false;
+            } catch {
+                return false;
+            }
+        }
         try {
             const chained = Promise.prototype.then.call(target, onFulfilled, onRejected);
             suppressScriptNativePromiseRejection(chained);
@@ -3678,9 +3689,10 @@ function awaitOwnedValue(value, isOwned, options) {
      * reading own or prototype `.then` getters. Returns `null` for non-Promise
      * objects or hostile constructors.
      * @param {unknown} target
+     * @param {(() => boolean) | null} [shouldRetry=null]
      * @returns {Promise<{value: unknown}> | null}
      */
-    const awaitNativePromise = (target) => {
+    const awaitNativePromise = (target, shouldRetry = null) => {
         /** @type {((res: {value: unknown}) => void) | undefined} */
         let resolveNative;
         /** @type {((err: unknown) => void) | undefined} */
@@ -3693,7 +3705,8 @@ function awaitOwnedValue(value, isOwned, options) {
             attachScriptNativePromiseHandlers(
                 target,
                 (resolved) => resolveNative && resolveNative({ value: resolved }),
-                (err) => rejectNative && rejectNative(err)
+                (err) => rejectNative && rejectNative(err),
+                shouldRetry ? { shouldRetry } : null
             )
         ) {
             return nativePromise;
@@ -3784,9 +3797,47 @@ function awaitOwnedValue(value, isOwned, options) {
         }
         if (typeof then !== "function") {
             if (options && options.fallbackNativePromise) {
-                const nativePromise = awaitNativePromise(current);
+                let ownershipFailed = false;
+                /** @type {unknown} */
+                let ownershipError;
+                let supersededDuringAttach = false;
+                const checkRetryOwned = () => {
+                    try {
+                        const stillOwned = Boolean(isOwned());
+                        if (!stillOwned) {
+                            supersededDuringAttach = true;
+                        }
+                        return stillOwned;
+                    } catch (error) {
+                        ownershipFailed = true;
+                        ownershipError = error;
+                        return false;
+                    }
+                };
+                const nativePromise = awaitNativePromise(current, checkRetryOwned);
                 if (nativePromise) {
                     return nativePromise;
+                }
+                if (ownershipFailed) {
+                    if (!cleanupAbandonedNative(current)) {
+                        cleanupNonNativeResolved(current);
+                    }
+                    return Promise.reject(ownershipError);
+                }
+                if (supersededDuringAttach) {
+                    return settleSuperseded(current, true);
+                }
+                let stillOwned;
+                try {
+                    stillOwned = isOwned();
+                } catch (error) {
+                    if (!cleanupAbandonedNative(current)) {
+                        cleanupNonNativeResolved(current);
+                    }
+                    return Promise.reject(error);
+                }
+                if (!stillOwned) {
+                    return settleSuperseded(current, true);
                 }
             }
             const isNativePromise = cleanupAbandonedNative(current);
@@ -3979,7 +4030,22 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
             }
             suppressScriptNativePromiseRejection(chained);
         } else {
-            if (!attachScriptNativePromiseHandlers(result, () => {}, handleRejection)) {
+            let ownershipFailed = false;
+            /** @type {unknown} */
+            let ownershipError;
+            const shouldRetry = () => {
+                try {
+                    return Boolean(isOwned());
+                } catch (error) {
+                    ownershipFailed = true;
+                    ownershipError = error;
+                    return false;
+                }
+            };
+            if (!attachScriptNativePromiseHandlers(result, () => {}, handleRejection, { shouldRetry })) {
+                if (ownershipFailed) {
+                    throw ownershipError;
+                }
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
                 suppressScriptNativePromiseRejection(result);
             }

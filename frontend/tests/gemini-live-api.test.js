@@ -42939,3 +42939,131 @@ test("GeminiLiveAPI connectAttempt increments guard against NaN poisoning, hosti
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedApiValue() honors shouldRetry ownership checks on one-shot throwing .constructor", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    const ctx = loadScript("gemini-live-api.js", ["awaitOwnedApiValue", "globalThis"]);
+
+    const makeCtorPromise = (
+        PromiseCtor,
+        { fulfilled = false, value = "api-ok", errorMsg = "api-reject", failCount = 1, onRead = null } = {}
+    ) => {
+        const p = fulfilled ? PromiseCtor.resolve(value) : PromiseCtor.reject(new Error(errorMsg));
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        let reads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                reads++;
+                if (onRead) onRead(reads);
+                if (reads <= failCount) throw new Error(`api-ctor-${reads}`);
+                return PromiseCtor;
+            },
+        });
+        return { p, getReads: () => reads };
+    };
+
+    try {
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. Fulfilled Promise superseded on read #1 -> returns { value: undefined, superseded: true }.
+            {
+                let owned = true;
+                const { p, getReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `api-stale-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedApiValue(p, () => owned, { fallbackNativePromise: true });
+                assert.equal(res.value, undefined, `${realm}/val-sup: returned undefined`);
+                assert.equal(res.superseded, true, `${realm}/val-sup: marked superseded`);
+                assert.equal(getReads(), 2, `${realm}/val-sup: skipped retry and suppressed`);
+            }
+
+            // 2. Rejected Promise superseded on read #1 -> suppresses rejection and returns { value: undefined, superseded: true }.
+            {
+                let owned = true;
+                const { p, getReads } = makeCtorPromise(PromiseCtor, {
+                    errorMsg: `api-rej-sup-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedApiValue(p, () => owned, { fallbackNativePromise: true });
+                await settle();
+                assert.equal(res.value, undefined, `${realm}/rej-sup: returned undefined`);
+                assert.equal(res.superseded, true, `${realm}/rej-sup: marked superseded`);
+                assert.equal(getReads(), 2, `${realm}/rej-sup: skipped retry and suppressed`);
+            }
+
+            // 3. One-shot throwing isOwned on retry -> suppresses native rejection and rejects with isOwned error.
+            {
+                let ownedCalls = 0;
+                const { p, getReads } = makeCtorPromise(PromiseCtor, { errorMsg: `api-ownthrow-${realm}` });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedApiValue(
+                            p,
+                            () => {
+                                ownedCalls++;
+                                if (ownedCalls === 3) throw new Error("api-retry-isOwned-boom");
+                                return true;
+                            },
+                            { fallbackNativePromise: true }
+                        ),
+                    /api-retry-isOwned-boom/
+                );
+                await settle();
+                assert.equal(getReads(), 2, `${realm}/ownthrow: suppressed rejection`);
+            }
+
+            // 4. 2-shot throwing .constructor that supersedes on read #2 -> returns { value: undefined, superseded: true }.
+            {
+                let owned = true;
+                const { p, getReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `api-2shot-${realm}`,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedApiValue(p, () => owned, { fallbackNativePromise: true });
+                assert.equal(res.value, undefined, `${realm}/2shot-sup: returned undefined`);
+                assert.equal(res.superseded, true, `${realm}/2shot-sup: marked superseded`);
+                assert.equal(getReads(), 3, `${realm}/2shot-sup: suppressed after 2-shot fail`);
+            }
+
+            // 5. settleSupersededNativePromise: true preserves native resolution after supersession on read #1.
+            {
+                let owned = true;
+                const { p, getReads } = makeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `api-keep-sup-${realm}`,
+                    onRead: (n) => {
+                        if (n === 1) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedApiValue(p, () => owned, {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                });
+                assert.equal(res.value, `api-keep-sup-${realm}`, `${realm}/settle-sup: preserved value`);
+                assert.equal(getReads(), 2, `${realm}/settle-sup: settled via settleSuperseded`);
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

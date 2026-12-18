@@ -457,15 +457,43 @@ function toSafePromise(value, isOwned, options) {
                 return Promise.resolve(undefined);
             }
         }
+        let ownershipFailed = false;
+        /** @type {unknown} */
+        let ownershipError;
+        let supersededDuringAttach = false;
+        const checkRetryOwned = checkOwned
+            ? () => {
+                  try {
+                      const stillOwned = Boolean(checkOwned());
+                      if (!stillOwned) {
+                          supersededDuringAttach = true;
+                      }
+                      return stillOwned;
+                  } catch (error) {
+                      ownershipFailed = true;
+                      ownershipError = error;
+                      return false;
+                  }
+              }
+            : null;
         let isNative = false;
         const wrapped = new Promise((resolve, reject) => {
             isNative = attachMediaNativePromiseHandlers(
                 value,
                 ignoreValue ? () => resolve(undefined) : resolve,
-                reject
+                reject,
+                checkRetryOwned ? { shouldRetry: checkRetryOwned } : null
             );
         });
         if (isNative) return wrapped;
+        if (ownershipFailed) {
+            suppressNativePromiseRejection(value);
+            return Promise.reject(ownershipError);
+        }
+        if (supersededDuringAttach) {
+            suppressNativePromiseRejection(value);
+            return Promise.resolve(undefined);
+        }
         return awaitOwnedMediaValue(value, checkOwned || (() => true), { fallbackNativePromise: true }).then(
             (wrappedResult) => (ignoreValue ? undefined : wrappedResult.value)
         );
@@ -590,9 +618,10 @@ function awaitOwnedMediaValue(value, isOwned, options) {
      * reading own or prototype `.then` getters. Returns `null` for non-Promise
      * objects or hostile constructors.
      * @param {unknown} target
+     * @param {(() => boolean) | null} [shouldRetry=null]
      * @returns {Promise<{value: unknown}> | null}
      */
-    const awaitNativePromise = (target) => {
+    const awaitNativePromise = (target, shouldRetry = null) => {
         /** @type {((res: {value: unknown}) => void) | undefined} */
         let resolveNative;
         /** @type {((err: unknown) => void) | undefined} */
@@ -605,7 +634,8 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             attachMediaNativePromiseHandlers(
                 target,
                 (resolved) => resolveNative && resolveNative({ value: resolved }),
-                (err) => rejectNative && rejectNative(err)
+                (err) => rejectNative && rejectNative(err),
+                shouldRetry ? { shouldRetry } : null
             )
         ) {
             return nativePromise;
@@ -696,9 +726,47 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         }
         if (typeof then !== "function") {
             if (options && options.fallbackNativePromise) {
-                const nativePromise = awaitNativePromise(current);
+                let ownershipFailed = false;
+                /** @type {unknown} */
+                let ownershipError;
+                let supersededDuringAttach = false;
+                const checkRetryOwned = () => {
+                    try {
+                        const stillOwned = Boolean(isOwned());
+                        if (!stillOwned) {
+                            supersededDuringAttach = true;
+                        }
+                        return stillOwned;
+                    } catch (error) {
+                        ownershipFailed = true;
+                        ownershipError = error;
+                        return false;
+                    }
+                };
+                const nativePromise = awaitNativePromise(current, checkRetryOwned);
                 if (nativePromise) {
                     return nativePromise;
+                }
+                if (ownershipFailed) {
+                    if (!cleanupAbandonedNative(current)) {
+                        cleanupNonNativeResolved(current);
+                    }
+                    return Promise.reject(ownershipError);
+                }
+                if (supersededDuringAttach) {
+                    return settleSuperseded(current, true);
+                }
+                let stillOwned;
+                try {
+                    stillOwned = isOwned();
+                } catch (error) {
+                    if (!cleanupAbandonedNative(current)) {
+                        cleanupNonNativeResolved(current);
+                    }
+                    return Promise.reject(error);
+                }
+                if (!stillOwned) {
+                    return settleSuperseded(current, true);
                 }
             }
             const isNativePromise = cleanupAbandonedNative(current);
