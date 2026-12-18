@@ -44086,3 +44086,397 @@ test("connect() abandons superseded non-delegating prepare() overrides on ready 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("postWithRetry(), initBackendService(), and setupFuncDeclarationToService() avoid pre-fetch disconnects and preserve non-sticky EventTarget primitive & dynamic TypeError aborts across async sendPostRequest wrappers (894-F3, 894-F4)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    const makeHarness = (realm, { asyncWrapper = false, wrapSetTimeout = null } = {}) => {
+        const posts = [];
+        const pending = new Set();
+        const errors = [];
+        const warns = [];
+        let fetchImpl = null;
+        let connectFetchCalls = 0;
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error", "TypeError", "Promise"], {
+            console: {
+                log() {},
+                warn(...args) {
+                    warns.push(args.join(" "));
+                },
+                error(...args) {
+                    errors.push(args.join(" "));
+                },
+            },
+            AbortController,
+            DOMException,
+            setTimeout: (fn, ms) => {
+                if (wrapSetTimeout) return wrapSetTimeout(fn, ms);
+                if (ms < 10000) queueMicrotask(fn);
+                return 1;
+            },
+            clearTimeout() {},
+            fetch: (url, init) => {
+                const body = init?.body ? JSON.parse(init.body) : null;
+                posts.push({ url, body });
+                if (body?.command === "connect") connectFetchCalls++;
+                if (fetchImpl) return fetchImpl(url, init, body);
+                if (body?.command === "disconnect") {
+                    pending.delete(body.session_id);
+                } else if (body?.command === "connect") {
+                    pending.add(body.session_id);
+                }
+                return Promise.resolve({
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ ok: true }),
+                });
+            },
+        });
+
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        if (asyncWrapper) {
+            const origSendPost = ctx.GeminiLiveAPI.prototype.sendPostRequest;
+            api.sendPostRequest = async function (...args) {
+                return await origSendPost.apply(this, args);
+            };
+        }
+        return {
+            ctx,
+            api,
+            posts,
+            pending,
+            errors,
+            warns,
+            getConnectFetchCalls: () => connectFetchCalls,
+            setFetchImpl: (fn) => {
+                fetchImpl = fn;
+            },
+            ErrorCtor: realm === "host" ? Error : ctx.Error,
+            TypeErrorCtor: realm === "host" ? TypeError : ctx.TypeError,
+        };
+    };
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            for (const asyncWrapper of [false, true]) {
+                const tag = `${realm}/${asyncWrapper ? "async-wrapper" : "direct"}`;
+
+                // 1. 894-F3: Pre-fetch aborts (inside addEventListener, setTimeout, this.fetchJson getter,
+                //    and non-throwing data.toJSON()) keep abortedInFlight: false and send 0 disconnect POSTs
+                //    across Error, dynamic TypeError, and primitive abort reasons.
+                for (const site of ["addEventListener", "setTimeout", "fetchJsonGetter", "toJSON"]) {
+                    for (const reasonKind of ["error", "dynamic-typeerror", "string", "null"]) {
+                        let timerAbortFn = null;
+                        const h = makeHarness(realm, {
+                            asyncWrapper,
+                            wrapSetTimeout: (fn, ms) => {
+                                if (site === "setTimeout" && timerAbortFn) {
+                                    timerAbortFn();
+                                } else if (ms < 10000) {
+                                    queueMicrotask(fn);
+                                }
+                                return 17;
+                            },
+                        });
+                        let reasonReads = 0;
+                        const listeners = new Set();
+                        const fixedReason =
+                            reasonKind === "error"
+                                ? new h.ErrorCtor(`prefetch-${site}-${tag}`)
+                                : reasonKind === "string"
+                                  ? `prefetch-str-${site}`
+                                  : null;
+                        const et = {
+                            aborted: false,
+                            get reason() {
+                                reasonReads++;
+                                if (reasonKind === "dynamic-typeerror") {
+                                    return new h.TypeErrorCtor(`prefetch-dyn-te-${reasonReads}`);
+                                }
+                                return fixedReason;
+                            },
+                            addEventListener(type, fn) {
+                                if (type === "abort") {
+                                    listeners.add(fn);
+                                    if (site === "addEventListener") {
+                                        this.aborted = true;
+                                        fn();
+                                    }
+                                }
+                            },
+                            removeEventListener(type, fn) {
+                                if (type === "abort") listeners.delete(fn);
+                            },
+                        };
+                        const fireAbort = (sticky = true) => {
+                            if (sticky) et.aborted = true;
+                            for (const fn of [...listeners]) fn();
+                        };
+                        if (site === "setTimeout") {
+                            timerAbortFn = () => fireAbort(true);
+                        }
+                        if (site === "fetchJsonGetter") {
+                            const origFetchJson = h.ctx.GeminiLiveAPI.prototype.fetchJson;
+                            Object.defineProperty(h.api, "fetchJson", {
+                                configurable: true,
+                                get() {
+                                    fireAbort(true);
+                                    return origFetchJson;
+                                },
+                            });
+                        }
+
+                        const origPostWithRetry = h.api.postWithRetry.bind(h.api);
+                        const sid = `s-f3-${site}-${reasonKind}-${tag}`;
+                        if (site === "toJSON") {
+                            h.api.postWithRetry = (url, body, opts) =>
+                                origPostWithRetry(
+                                    url,
+                                    {
+                                        toJSON() {
+                                            fireAbort(false);
+                                            return body;
+                                        },
+                                    },
+                                    opts
+                                );
+                        }
+
+                        await assert.rejects(
+                            () => h.api.initBackendService(sid, () => true, et),
+                            (err) =>
+                                err instanceof h.ctx.Error &&
+                                err.cancelled === true &&
+                                err.cause &&
+                                err.cause.cancelled === true &&
+                                err.cause.abortedInFlight === false &&
+                                err.cause.timeouts === 0,
+                            `894-F3/${site}/${reasonKind}/${tag}: pre-fetch abort stays abortedInFlight: false`
+                        );
+                        await settle();
+                        assert.equal(
+                            h.getConnectFetchCalls(),
+                            0,
+                            `894-F3/${site}/${reasonKind}/${tag}: fetch() never called`
+                        );
+                        assert.equal(
+                            h.posts.filter((p) => p.body?.command === "disconnect").length,
+                            0,
+                            `894-F3/${site}/${reasonKind}/${tag}: 0 spurious disconnect POSTs`
+                        );
+                        assert.deepEqual(
+                            h.errors,
+                            [],
+                            `894-F3/${site}/${reasonKind}/${tag}: 0 console.error logs`
+                        );
+                    }
+                }
+
+                // 2. 894-F4: Non-sticky EventTarget primitive reasons ("str", null, 0, undefined, "") and
+                //    dynamic TypeError getters across async sendPostRequest wrappers preserve cancelled: true,
+                //    abortedInFlight: true (abandoning backend session), and suppress setupFuncDeclarationToService logs.
+                for (const reasonKind of ["string", "null", "zero", "undefined", "empty", "dynamic-typeerror"]) {
+                    const h = makeHarness(realm, { asyncWrapper });
+                    let reasonReads = 0;
+                    const et = new EventTarget();
+                    et.aborted = false;
+                    Object.defineProperty(et, "reason", {
+                        configurable: true,
+                        get() {
+                            reasonReads++;
+                            if (reasonKind === "string") return "non-sticky-str";
+                            if (reasonKind === "null") return null;
+                            if (reasonKind === "zero") return 0;
+                            if (reasonKind === "undefined") return undefined;
+                            if (reasonKind === "empty") return "";
+                            return new h.TypeErrorCtor(`dyn-te-${reasonReads}`);
+                        },
+                    });
+                    h.setFetchImpl((_url, init, body) => {
+                        if (body?.command === "disconnect") {
+                            h.pending.delete(body.session_id);
+                            return Promise.resolve({
+                                ok: true,
+                                status: 200,
+                                statusText: "OK",
+                                headers: { get: () => "application/json" },
+                                json: async () => ({ removed: true }),
+                            });
+                        }
+                        if (body?.command === "connect") {
+                            h.pending.add(body.session_id);
+                        }
+                        return new Promise((_res, rej) => {
+                            init.signal.addEventListener("abort", () => rej(init.signal.reason));
+                            queueMicrotask(() => et.dispatchEvent(new Event("abort")));
+                        });
+                    });
+
+                    const sid = `s-f4-init-${reasonKind}-${tag}`;
+                    await assert.rejects(
+                        () => h.api.initBackendService(sid, () => true, et),
+                        (err) =>
+                            err instanceof h.ctx.Error &&
+                            err.cancelled === true &&
+                            err.cause &&
+                            err.cause.cancelled === true &&
+                            err.cause.abortedInFlight === true &&
+                            err.cause.timeouts === 0,
+                        `894-F4/init/${reasonKind}/${tag}: in-flight non-sticky abort marks abortedInFlight: true`
+                    );
+                    await settle();
+                    assert.equal(
+                        h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === sid).length,
+                        1,
+                        `894-F4/init/${reasonKind}/${tag}: abandoned backend session`
+                    );
+                    assert.equal(h.pending.has(sid), false);
+
+                    h.api.setFunctionCall([{ name: "toolA" }]);
+                    await assert.rejects(
+                        () => h.api.setupFuncDeclarationToService(`s-f4-fc-${reasonKind}-${tag}`, et),
+                        (err) => err instanceof h.ctx.Error && err.cancelled === true,
+                        `894-F4/fc/${reasonKind}/${tag}: setupFuncDeclarationToService marks cancelled: true`
+                    );
+                    assert.deepEqual(
+                        h.errors,
+                        [],
+                        `894-F4/fc/${reasonKind}/${tag}: 0 console.error logs`
+                    );
+                    assert.deepEqual(h.warns, [], `894-F4/${reasonKind}/${tag}: 0 retry warnings`);
+                }
+
+                // 3. Negative controls:
+                // 3a. Genuine network TypeError while non-sticky EventTarget aborts with a dynamic TypeError
+                //     stays abortedInFlight: false and sends 0 disconnect POSTs.
+                {
+                    const h = makeHarness(realm, { asyncWrapper });
+                    let reasonReads = 0;
+                    const et = new EventTarget();
+                    et.aborted = false;
+                    Object.defineProperty(et, "reason", {
+                        configurable: true,
+                        get() {
+                            reasonReads++;
+                            return new h.TypeErrorCtor(`other-dyn-te-${reasonReads}`);
+                        },
+                    });
+                    h.setFetchImpl(() =>
+                        new Promise((_res, rej) => {
+                            queueMicrotask(() => {
+                                et.dispatchEvent(new Event("abort"));
+                                rej(new h.ctx.TypeError("Failed to fetch"));
+                            });
+                        })
+                    );
+                    await assert.rejects(
+                        () => h.api.initBackendService(`s-f4-net-${tag}`, () => true, et),
+                        (err) =>
+                            err instanceof h.ctx.Error &&
+                            err.cancelled === true &&
+                            err.cause &&
+                            err.cause.cancelled === true &&
+                            err.cause.abortedInFlight === false,
+                        `894-F4/network-typeerror/${tag}: stays abortedInFlight: false`
+                    );
+                    await settle();
+                    assert.equal(h.posts.filter((p) => p.body?.command === "disconnect").length, 0);
+                }
+
+                // 3b. Reusing the same non-sticky EventTarget after an abort (and shared TypeError) on a later
+                //     non-aborted call does not leak prior pre-fetch or abort state across calls; and a later
+                //     in-flight abort on the same signal is not poisoned by an earlier pre-fetch abort.
+                {
+                    const h = makeHarness(realm, { asyncWrapper });
+                    const sharedErr = new h.ctx.TypeError(`reused-shared-${tag}`);
+                    const et = new EventTarget();
+                    et.aborted = false;
+                    et.reason = sharedErr;
+                    let phase = "pre-fetch-abort";
+                    h.setFetchImpl((_url, init, body) => {
+                        if (body?.command === "disconnect") {
+                            return Promise.resolve({
+                                ok: true,
+                                status: 200,
+                                statusText: "OK",
+                                headers: { get: () => "application/json" },
+                                json: async () => ({ removed: true }),
+                            });
+                        }
+                        if (phase === "in-flight-abort") {
+                            return new Promise((_res, rej) => {
+                                init.signal.addEventListener("abort", () => rej(init.signal.reason));
+                                queueMicrotask(() => et.dispatchEvent(new Event("abort")));
+                            });
+                        }
+                        return Promise.reject(sharedErr);
+                    });
+
+                    // Call 1: pre-fetch abort via toJSON() -> cancelled + abortedInFlight: false.
+                    await assert.rejects(
+                        () =>
+                            h.api.postWithRetry(
+                                "/api/control",
+                                {
+                                    toJSON() {
+                                        et.dispatchEvent(new Event("abort"));
+                                        return { command: "connect" };
+                                    },
+                                },
+                                { attempts: 2, signal: et }
+                            ),
+                        (err) => err.cancelled === true && err.abortedInFlight === false,
+                        `894-F3+F4/reuse-call1/${tag}: pre-fetch abort`
+                    );
+
+                    // Call 2: same signal & sharedErr, NO abort fired -> must retry and fail uncancelled!
+                    phase = "no-abort";
+                    await assert.rejects(
+                        () => h.api.postWithRetry("/api/control", { command: "connect" }, { attempts: 2, signal: et }),
+                        (err) => err === sharedErr && err.cancelled === undefined && err.timeouts === 0,
+                        `894-F3+F4/reuse-call2/${tag}: no false cancellation from prior abort`
+                    );
+                    assert.equal(h.getConnectFetchCalls(), 2, `894-F3+F4/reuse-call2/${tag}: retried 2 attempts`);
+
+                    // Call 3: same signal & sharedErr, in-flight abort fired -> abortedInFlight: true (not poisoned by Call 1)!
+                    phase = "in-flight-abort";
+                    await assert.rejects(
+                        () => h.api.postWithRetry("/api/control", { command: "connect" }, { attempts: 2, signal: et }),
+                        (err) => err.cancelled === true && err.abortedInFlight === true,
+                        `894-F3+F4/reuse-call3/${tag}: in-flight abort not poisoned by Call 1 pre-fetch`
+                    );
+
+                    // Call 4: setupFuncDeclarationToService() HTTP 500 with same signal -> logs error, uncancelled.
+                    h.setFetchImpl(() =>
+                        Promise.resolve({
+                            ok: false,
+                            status: 500,
+                            statusText: "Internal Server Error",
+                            headers: { get: () => "application/json" },
+                            json: async () => ({ error: "boom" }),
+                        })
+                    );
+                    h.api.setFunctionCall([{ name: "toolB" }]);
+                    await assert.rejects(
+                        () => h.api.setupFuncDeclarationToService(`s-reuse-500-${tag}`, et),
+                        (err) => err instanceof h.ctx.Error && err.cancelled === undefined,
+                        `894-F3+F4/reuse-call4/${tag}: HTTP 500 remains uncancelled`
+                    );
+                    assert.equal(h.errors.length, 1, `894-F3+F4/reuse-call4/${tag}: HTTP 500 logged once`);
+                }
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
