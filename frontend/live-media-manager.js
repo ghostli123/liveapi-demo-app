@@ -10136,6 +10136,7 @@ class G3RtcWebRtcManager {
             let settled = false;
             /** @type {ReturnType<typeof setTimeout> | null} */
             let timer = null;
+            let timerFired = false;
             /** @type {Set<() => void> | null} */
             let registeredSendersDropped = null;
             const isClosedOrCompleted = () => {
@@ -10170,7 +10171,7 @@ class G3RtcWebRtcManager {
                 const isFinishSuperseded = () => isClosed() || isPcSwapped();
                 const activeTimer = timer;
                 timer = null;
-                if (activeTimer !== null && activeTimer !== undefined) {
+                if (!timerFired && activeTimer !== null && activeTimer !== undefined) {
                     try {
                         clearTimeout(activeTimer);
                     } catch {
@@ -10224,7 +10225,14 @@ class G3RtcWebRtcManager {
                 return;
             }
             try {
-                timer = setTimeout(finish, effectiveTimeoutMs);
+                const armedTimer = setTimeout(() => {
+                    timerFired = true;
+                    timer = null;
+                    finish();
+                }, effectiveTimeoutMs);
+                if (!timerFired) {
+                    timer = armedTimer;
+                }
             } catch (error) {
                 if (!isClosedOrCompleted()) {
                     warnMediaQuietly("[WebRTC] Error scheduling ICE gathering timeout:", error);
@@ -10235,7 +10243,7 @@ class G3RtcWebRtcManager {
             if (settled) {
                 const activeTimer = timer;
                 timer = null;
-                if (activeTimer !== null && activeTimer !== undefined) {
+                if (!timerFired && activeTimer !== null && activeTimer !== undefined) {
                     try {
                         clearTimeout(activeTimer);
                     } catch {

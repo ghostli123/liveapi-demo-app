@@ -4538,7 +4538,7 @@ test("waitForIceGathering clamps large timeouts and falls back on non-finite, no
         assert.equal(timer.ms, expectedMs, `expected ${expectedMs} ms for input ${String(input)}`);
         timer.fn();
         await waiting;
-        assert.equal(timer.cleared, true);
+        assert.equal(timer.cleared, false);
         assert.equal(pc.listeners.size, 0);
         assert.equal(manager.onSendersDropped.size, 0);
     }
@@ -13735,7 +13735,7 @@ test("G3RtcWebRtcManager waitForIceGathering, completeSession, startMicrophone, 
         timers[0].fn();
         await waiting;
         assert.equal(resolved, true);
-        assert.deepEqual(cleared, [1]);
+        assert.deepEqual(cleared, []);
         assert.equal(removed.length, 1);
         assert.equal(removed[0].fn, listeners[0].fn);
     }
@@ -71726,5 +71726,197 @@ test("suppressNativePromiseRejection() suppresses rejected Symbol.species Promis
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {
         process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("G3RtcWebRtcManager.waitForIceGathering() tracks timerFired so normal and synchronous timeouts skip clearTimeout()", async () => {
+    const makePc = () => {
+        const listeners = new Set();
+        let removeCalls = 0;
+        const pc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                removeCalls++;
+                if (type === "icegatheringstatechange") listeners.delete(fn);
+            },
+            close() {},
+            fireStateChange() {
+                for (const fn of [...listeners]) fn();
+            },
+            get listeners() {
+                return listeners;
+            },
+            get removeCalls() {
+                return removeCalls;
+            },
+        };
+        return pc;
+    };
+
+    // 1. Normal async timeout (timer ID 0 and positive ID): skips clearTimeout(), removes listener & onSendersDropped.
+    for (const timerId of [0, 1]) {
+        const timers = [];
+        const cleared = [];
+        const warnings = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn, ms) {
+                timers.push({ fn, ms });
+                return timerId;
+            },
+            clearTimeout(id) {
+                cleared.push(id);
+            },
+            console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc = makePc();
+        rtc.pc = pc;
+        const waiting = rtc.waitForIceGathering(500);
+        assert.equal(timers.length, 1, `async/${timerId}: timer scheduled`);
+        assert.equal(rtc.onSendersDropped.size, 1, `async/${timerId}: onSendersDropped registered`);
+        timers[0].fn();
+        await waiting;
+        assert.deepEqual(cleared, [], `async/${timerId}: already-fired timer not passed to clearTimeout`);
+        assert.equal(pc.listeners.size, 0, `async/${timerId}: listener removed`);
+        assert.equal(pc.removeCalls, 1, `async/${timerId}: removeEventListener called once`);
+        assert.equal(rtc.onSendersDropped.size, 0, `async/${timerId}: onSendersDropped cleaned up`);
+        assert.deepEqual(warnings, [], `async/${timerId}: no warnings`);
+    }
+
+    // 2. Synchronous setTimeout() firing callback before returning handle (ID 0 and positive ID):
+    //    skips storing handle, skips clearTimeout(), cleans up listener, skips onSendersDropped.
+    for (const timerId of [0, 42]) {
+        const cleared = [];
+        const warnings = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn) {
+                fn();
+                return timerId;
+            },
+            clearTimeout(id) {
+                cleared.push(id);
+            },
+            console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc = makePc();
+        rtc.pc = pc;
+        let sendersAddCalls = 0;
+        const origAdd = rtc.onSendersDropped.add.bind(rtc.onSendersDropped);
+        rtc.onSendersDropped.add = (fn) => {
+            sendersAddCalls++;
+            return origAdd(fn);
+        };
+        await rtc.waitForIceGathering(500);
+        assert.deepEqual(cleared, [], `sync/${timerId}: already-fired timer not passed to clearTimeout`);
+        assert.equal(pc.listeners.size, 0, `sync/${timerId}: listener removed`);
+        assert.equal(pc.removeCalls, 1, `sync/${timerId}: removeEventListener called once`);
+        assert.equal(sendersAddCalls, 0, `sync/${timerId}: skipped onSendersDropped registration`);
+        assert.equal(rtc.onSendersDropped.size, 0, `sync/${timerId}: onSendersDropped empty`);
+        assert.deepEqual(warnings, [], `sync/${timerId}: no warnings`);
+    }
+
+    // 3. Synchronous setTimeout() firing callback and then throwing resolves quietly without warning or clearTimeout().
+    {
+        const cleared = [];
+        const warnings = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn) {
+                fn();
+                throw new Error("setTimeout boom after sync fire");
+            },
+            clearTimeout(id) {
+                cleared.push(id);
+            },
+            console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc = makePc();
+        rtc.pc = pc;
+        await assert.doesNotReject(() => rtc.waitForIceGathering(500));
+        assert.deepEqual(cleared, [], "sync-fire-then-throw: no clearTimeout");
+        assert.equal(pc.listeners.size, 0, "sync-fire-then-throw: listener removed");
+        assert.equal(pc.removeCalls, 1, "sync-fire-then-throw: removeEventListener called once");
+        assert.equal(rtc.onSendersDropped.size, 0, "sync-fire-then-throw: onSendersDropped empty");
+        assert.deepEqual(warnings, [], "sync-fire-then-throw: no warning after settled");
+    }
+
+    // 4. Synchronous setTimeout() settling via icegatheringstatechange without firing callback still clears timer,
+    //    whereas settling via event AND synchronously firing callback skips clearTimeout().
+    for (const timerId of [0, 7]) {
+        for (const alsoFireCallback of [false, true]) {
+            const cleared = [];
+            const warnings = [];
+            let pc;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout(fn) {
+                    pc.iceGatheringState = "complete";
+                    pc.fireStateChange();
+                    if (alsoFireCallback) fn();
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                },
+                console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            pc = makePc();
+            rtc.pc = pc;
+            await rtc.waitForIceGathering(500);
+            assert.deepEqual(
+                cleared,
+                alsoFireCallback ? [] : [timerId],
+                `sync-event/${timerId}/fire=${alsoFireCallback}: clearTimeout matches !timerFired`
+            );
+            assert.equal(pc.listeners.size, 0, `sync-event/${timerId}/fire=${alsoFireCallback}: listener removed`);
+            assert.equal(pc.removeCalls, 1, `sync-event/${timerId}/fire=${alsoFireCallback}: removeEventListener once`);
+            assert.equal(rtc.onSendersDropped.size, 0, `sync-event/${timerId}/fire=${alsoFireCallback}: empty set`);
+            assert.deepEqual(warnings, [], `sync-event/${timerId}/fire=${alsoFireCallback}: no warnings`);
+        }
+    }
+
+    // 5. Unfired timer (ID 0 and positive ID) is still cleared once on normal completion, close(), or pc swap,
+    //    and a late stray callback invocation after settlement is a safe no-op.
+    for (const timerId of [0, 5]) {
+        for (const trigger of ["complete", "close", "swap"]) {
+            const timers = [];
+            const cleared = [];
+            const warnings = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout(fn, ms) {
+                    timers.push({ fn, ms });
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                },
+                console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const pc = makePc();
+            rtc.pc = pc;
+            const waiting = rtc.waitForIceGathering(500);
+            if (trigger === "complete") {
+                pc.iceGatheringState = "complete";
+                pc.fireStateChange();
+            } else if (trigger === "close") {
+                rtc.close();
+            } else {
+                rtc.pc = makePc();
+                pc.fireStateChange();
+            }
+            await waiting;
+            assert.deepEqual(cleared, [timerId], `unfired/${timerId}/${trigger}: cleared once`);
+            assert.equal(pc.listeners.size, 0, `unfired/${timerId}/${trigger}: listener removed`);
+            assert.equal(pc.removeCalls, 1, `unfired/${timerId}/${trigger}: removeEventListener once`);
+            assert.equal(rtc.onSendersDropped.size, 0, `unfired/${timerId}/${trigger}: onSendersDropped empty`);
+            assert.doesNotThrow(() => timers[0].fn(), `unfired/${timerId}/${trigger}: stray late timeout is a no-op`);
+            assert.deepEqual(cleared, [timerId], `unfired/${timerId}/${trigger}: no extra clearTimeout`);
+            assert.deepEqual(warnings, [], `unfired/${timerId}/${trigger}: no warnings`);
+        }
     }
 });
