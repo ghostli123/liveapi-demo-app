@@ -7401,18 +7401,20 @@ async function startScreenCapture() {
     /** @type {LiveScreenManager | null | undefined} */
     let screen = null;
     let startPromise;
-    const stopStaleScreenCapture = () => {
-        if (screenAttempt !== screenCaptureAttempt) return;
+    const stopStaleScreenCapture = (requireSameSession = false) => {
+        const canStop = () =>
+            screenAttempt === screenCaptureAttempt && (!requireSameSession || endSessionCount === sessionAtStart);
+        if (!canStop()) return;
         runCleanupStep(
             "screen.stopCapture",
             () => {
                 const stopCapture = screen?.stopCapture;
-                if (screenAttempt !== screenCaptureAttempt) return;
+                if (!canStop()) return;
                 if (screen && typeof stopCapture === "function") {
                     stopCapture.call(screen);
                 }
             },
-            () => screenAttempt === screenCaptureAttempt
+            canStop
         );
     };
     try {
@@ -7435,6 +7437,7 @@ async function startScreenCapture() {
         if (isPrePickerStale()) {
             if (startPromise && (typeof startPromise === "object" || typeof startPromise === "function")) {
                 let isNative = false;
+                let suppressedNative = false;
                 /** @type {(() => void) | undefined} */
                 let done;
                 const settled = new Promise((resolve) => {
@@ -7456,10 +7459,12 @@ async function startScreenCapture() {
                 } catch {
                     // Non-Promise thenable or hostile constructor: suppress any rejected native
                     // Promise and skip stale invocation.
-                    suppressScriptNativePromiseRejection(startPromise);
+                    suppressedNative = suppressScriptNativePromiseRejection(startPromise);
                 }
                 if (isNative) {
                     await settled;
+                } else if (!suppressedNative && !hasPossibleScriptThenProperty(startPromise)) {
+                    stopStaleScreenCapture();
                 }
             } else if (startPromise) {
                 stopStaleScreenCapture();
@@ -7593,13 +7598,22 @@ async function startScreenCapture() {
         }
     } catch (err) {
         suppressScriptNativePromiseRejection(attachPromise);
-        if (isSuperseded()) return;
+        if (isSuperseded()) {
+            stopStaleScreenCapture(true);
+            return;
+        }
         const modalOpenBeforeCatch = modalOpenAttemptCount;
         const dialogGenBeforeCatch = showModalGeneration;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
-        if (isSuperseded()) return;
+        if (isSuperseded()) {
+            stopStaleScreenCapture(true);
+            return;
+        }
         errorScriptQuietly("Failed to attach screen share:", err);
-        if (isSuperseded()) return;
+        if (isSuperseded()) {
+            stopStaleScreenCapture(true);
+            return;
+        }
         runCleanupStep(
             "screen.stopCapture",
             () => {

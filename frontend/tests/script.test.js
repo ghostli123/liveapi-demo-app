@@ -28051,10 +28051,8 @@ test("bumpAttempt() fallback counters supersede in-flight startAudioInput(), sta
             assert.equal(framesStarted, 0, `screen/${outcome}: no frames started`);
             assert.equal(
                 screenStopped,
-                outcome === "resolve" ? 1 : 0,
-                outcome === "resolve"
-                    ? "screen/resolve: post-picker stale exit stops superseded screen capture"
-                    : "screen/reject: superseded catch must not stop newer screen"
+                1,
+                `screen/${outcome}: post-picker stale exit stops superseded screen capture`
             );
             assert.deepEqual(dialogs, [], `screen/${outcome}: no stale modal`);
         }
@@ -64313,5 +64311,297 @@ test("simulateFunctionResponse() and handleRecordClick() track timerFired and sk
             await flush();
             assert.deepEqual(cleared, [timerId], `unfired limitTimer ID ${timerId}: clearTimeout runs once`);
         }
+    }
+});
+
+test("startScreenCapture() stops stale screen capture on post-picker catch exits and plain truthy synchronous supersession (876-F1, 876-F5)", async () => {
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    // 1. 876-F1: post-picker catch exits (attach reject, stream getter throw, videoOwner setter, console.error)
+    //    call stopStaleScreenCapture(true) when videoAttempt is superseded within the same session.
+    for (const site of ["attachReject", "streamThrow", "videoOwnerSetter", "consoleError"]) {
+        let appRef = null;
+        let startCalls = 0;
+        let stopCaptureCalls = 0;
+        let detachCalls = 0;
+        let attachCalls = 0;
+        let streamGetterCalls = 0;
+        let errorLogCalls = 0;
+        let hooked = false;
+        const attachDeferred = Promise.withResolvers();
+        const triggerCameraClick = () => {
+            hooked = true;
+            app.context.cameraBtnClick();
+            detachCalls = 0;
+        };
+        const app = loadSession({
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (String(msg).includes("Failed to attach screen share:")) {
+                        errorLogCalls++;
+                        if (site === "consoleError" && !hooked) {
+                            hooked = true;
+                            appRef.context.cameraBtnClick();
+                            detachCalls = 0;
+                        }
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const dialogs = recordDialogs(app.context);
+        if (site === "videoOwnerSetter") {
+            let owner = null;
+            Object.defineProperty(app.context.AppState, "videoOwner", {
+                configurable: true,
+                get: () => owner,
+                set(v) {
+                    owner = v;
+                    if (v === null && !hooked) {
+                        triggerCameraClick();
+                    }
+                },
+            });
+        }
+        app.context.AppState.liveVideoManager = { stopWebcam() {} };
+        app.context.AppState.liveScreenManager = {
+            intervalMs: 1000,
+            async startCapture() {
+                startCalls++;
+                return true;
+            },
+            stopCapture() {
+                stopCaptureCalls++;
+            },
+            startSendingFrames() {},
+            get stream() {
+                streamGetterCalls++;
+                if (site === "streamThrow") {
+                    triggerCameraClick();
+                    throw new Error("stream getter boom");
+                }
+                return { id: `scr-${site}` };
+            },
+        };
+        app.context.AppState.geminiLiveApi.transportMode = "webrtc";
+        app.context.AppState.geminiLiveApi.webRtcManager = {
+            closed: false,
+            attachVideoStream() {
+                attachCalls++;
+                if (site === "attachReject") {
+                    return attachDeferred.promise;
+                }
+                return Promise.reject(new Error(`attach boom ${site}`));
+            },
+            detachVideoStream() {
+                detachCalls++;
+            },
+        };
+
+        const pending = app.context.startScreenCapture();
+        if (site === "attachReject") {
+            await settle();
+            triggerCameraClick();
+            attachDeferred.reject(new Error("sender detached"));
+        }
+        await pending;
+        await settle();
+
+        assert.equal(startCalls, 1, `${site}: startCapture ran`);
+        assert.equal(hooked, true, `${site}: supersession triggered`);
+        assert.equal(streamGetterCalls, 1, `${site}: stream getter ran`);
+        if (site !== "streamThrow") {
+            assert.equal(attachCalls, 1, `${site}: attachVideoStream ran`);
+        }
+        assert.equal(stopCaptureCalls, 1, `${site}: post-picker catch stopped superseded screen capture`);
+        assert.equal(detachCalls, 0, `${site}: did not detach active WebRTC video`);
+        assert.deepEqual(dialogs, [], `${site}: suppressed stale error modal`);
+        if (site === "videoOwnerSetter") {
+            assert.equal(errorLogCalls, 0, `${site}: exited before logging stale error`);
+        }
+    }
+
+    // 2. 876-F1 guards: newer startScreenCapture(), endSession() before/during catch, and re-entrant
+    //    endSession()/startScreenCapture() inside screen.stopCapture getter do not stop replacement/ended shares.
+    for (const mode of ["newerScreen", "endSessionOnAttach", "reentrantEndInStopGetter", "reentrantNewScreenInStopGetter"]) {
+        const { context } = loadSession();
+        const dialogs = recordDialogs(context);
+        let startCalls = 0;
+        let stopCaptureCalls = 0;
+        let stopGetterReadsAfterEnd = 0;
+        let ended = false;
+        let reentered = false;
+        const attach1 = Promise.withResolvers();
+        const attach2 = Promise.withResolvers();
+        let attachCalls = 0;
+        context.AppState.liveVideoManager = { stopWebcam() {} };
+        const screen = {
+            intervalMs: 1000,
+            stream: { id: `scr-${mode}` },
+            async startCapture() {
+                startCalls++;
+                return true;
+            },
+            startSendingFrames() {},
+        };
+        Object.defineProperty(screen, "stopCapture", {
+            configurable: true,
+            get() {
+                if (ended) stopGetterReadsAfterEnd++;
+                const isOuterReentrant =
+                    !reentered && (mode === "reentrantEndInStopGetter" || mode === "reentrantNewScreenInStopGetter");
+                if (isOuterReentrant) {
+                    reentered = true;
+                    if (mode === "reentrantEndInStopGetter") {
+                        context.endSession();
+                        ended = true;
+                    } else {
+                        void context.startScreenCapture();
+                    }
+                }
+                return () => {
+                    if (mode === "newerScreen" || isOuterReentrant) stopCaptureCalls++;
+                };
+            },
+        });
+        context.AppState.liveScreenManager = screen;
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            closed: false,
+            attachVideoStream() {
+                attachCalls++;
+                return attachCalls === 1 ? attach1.promise : attach2.promise;
+            },
+            detachVideoStream() {},
+        };
+
+        const p1 = context.startScreenCapture();
+        await settle();
+        assert.equal(attachCalls, 1, `${mode}: initial attach started`);
+
+        if (mode === "newerScreen") {
+            const p2 = context.startScreenCapture();
+            await settle();
+            attach2.resolve();
+            await p2;
+            assert.equal(stopCaptureCalls, 0, `${mode}: newer share active`);
+            attach1.reject(new Error("old attach failed"));
+            await p1;
+            assert.equal(startCalls, 2, `${mode}: newer startScreenCapture ran`);
+            assert.equal(stopCaptureCalls, 0, `${mode}: stale catch did not stop newer screen share`);
+        } else if (mode === "endSessionOnAttach") {
+            context.endSession();
+            ended = true;
+            stopGetterReadsAfterEnd = 0;
+            attach1.reject(new Error("attach failed after endSession"));
+            await p1;
+            assert.equal(stopGetterReadsAfterEnd, 0, `${mode}: skipped screen.stopCapture getter after endSession`);
+        } else {
+            context.cameraBtnClick();
+            attach1.reject(new Error("attach failed after cameraBtnClick"));
+            await p1;
+            if (mode === "reentrantNewScreenInStopGetter") {
+                await settle();
+                attach2.resolve();
+            }
+            assert.equal(reentered, true, `${mode}: stopCapture getter triggered re-entrancy`);
+            assert.equal(stopCaptureCalls, 0, `${mode}: aborted stale stopCapture invocation after re-entrancy`);
+        }
+        assert.deepEqual(dialogs, [], `${mode}: suppressed stale modal`);
+    }
+
+    // 3. 876-F5: synchronously superseded startCapture() returning a plain truthy non-Promise object,
+    //    non-function-.then object, or plain function calls stopStaleScreenCapture(); newer startScreenCapture()
+    //    is protected; custom thenables, revoked Proxies, and null-.then hostile-.constructor native Promises do not.
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        for (const kind of [
+            "plainObject",
+            "plainNullThen",
+            "plainFunction",
+            "plainObjectNewerScreen",
+            "customThenable",
+            "revokedProxy",
+            "nullThenHostileCtorRejected",
+        ]) {
+            const { context } = loadSession();
+            let startCalls = 0;
+            let stopCalls = 0;
+            let thenReads = 0;
+            let ctorReads = 0;
+            let revoked = null;
+            if (kind === "revokedProxy") {
+                revoked = Proxy.revocable({}, {});
+                revoked.revoke();
+            }
+            context.AppState.liveVideoManager = { stopWebcam() {} };
+            context.AppState.liveScreenManager = {
+                intervalMs: 1000,
+                startCapture() {
+                    startCalls++;
+                    if (startCalls > 1) return Promise.resolve(false);
+                    if (kind === "plainObjectNewerScreen") {
+                        void context.startScreenCapture();
+                        return { started: true };
+                    }
+                    context.cameraBtnClick();
+                    if (kind === "plainObject") return { started: true };
+                    if (kind === "plainNullThen") return { started: true, then: null };
+                    if (kind === "plainFunction") return () => {};
+                    if (kind === "customThenable") {
+                        const thenable = {};
+                        Object.defineProperty(thenable, "then", {
+                            configurable: true,
+                            get() {
+                                thenReads++;
+                                return () => {};
+                            },
+                        });
+                        return thenable;
+                    }
+                    if (kind === "revokedProxy") return revoked.proxy;
+                    const p = Promise.reject(new Error("null-then-hostile-ctor"));
+                    Object.defineProperty(p, "then", { configurable: true, value: null });
+                    Object.defineProperty(p, "constructor", {
+                        configurable: true,
+                        get() {
+                            ctorReads++;
+                            if (ctorReads === 1) throw new Error("ctor boom");
+                            return Promise;
+                        },
+                    });
+                    return p;
+                },
+                stopCapture() {
+                    stopCalls++;
+                },
+                startSendingFrames() {},
+            };
+
+            await context.startScreenCapture();
+            await settle();
+            await settle();
+
+            assert.equal(startCalls, kind === "plainObjectNewerScreen" ? 2 : 1, `${kind}: startCapture ran`);
+            if (kind === "plainObject" || kind === "plainNullThen" || kind === "plainFunction") {
+                assert.equal(stopCalls, 1, `${kind}: stopped synchronously superseded plain truthy capture`);
+            } else {
+                assert.equal(stopCalls, 0, `${kind}: did not call stopCapture`);
+            }
+            if (kind === "customThenable") {
+                assert.equal(thenReads, 0, `${kind}: did not read stale .then getter`);
+            }
+            if (kind === "nullThenHostileCtorRejected") {
+                assert.equal(ctorReads, 2, `${kind}: fell back to native Promise rejection suppression`);
+            }
+        }
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
     }
 });
