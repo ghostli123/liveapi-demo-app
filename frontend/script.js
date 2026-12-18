@@ -1506,15 +1506,15 @@ window.addEventListener("load", () => {
                                     resolveNative = resolve;
                                     rejectNative = reject;
                                 });
-                                try {
-                                    const chained = Promise.prototype.then.call(
+                                if (
+                                    attachScriptNativePromiseHandlers(
                                         defined,
                                         () => resolveNative && resolveNative(undefined),
                                         (error) => rejectNative && rejectNative(error)
-                                    );
-                                    suppressScriptNativePromiseRejection(chained);
+                                    )
+                                ) {
                                     waitingForDialog = true;
-                                } catch {
+                                } else {
                                     // Non-Promise object or hostile constructor: suppress any rejected native
                                     // Promise and show notice synchronously below.
                                     suppressScriptNativePromiseRejection(defined);
@@ -3345,6 +3345,32 @@ function suppressScriptNativePromiseRejection(value) {
 }
 
 /**
+ * Attaches handlers directly to a native Promise via `Promise.prototype.then`
+ * without reading `.then`, suppressing any rejected chained Promise and
+ * retrying once on catch when a one-shot throwing `.constructor` getter
+ * succeeds on read #2. Returns `true` when the handlers were attached.
+ * @param {unknown} target
+ * @param {(value: unknown) => unknown} onFulfilled
+ * @param {(error: unknown) => unknown} onRejected
+ * @returns {boolean}
+ */
+function attachScriptNativePromiseHandlers(target, onFulfilled, onRejected) {
+    if (!target || (typeof target !== "object" && typeof target !== "function")) {
+        return false;
+    }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+            const chained = Promise.prototype.then.call(target, onFulfilled, onRejected);
+            suppressScriptNativePromiseRejection(chained);
+            return true;
+        } catch {
+            // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
+        }
+    }
+    return false;
+}
+
+/**
  * Calls `console[method](...args)` on a best-effort basis without letting a
  * missing, non-object, or throwing `console` / method abort callers or teardown.
  * @param {"log" | "warn" | "error"} method
@@ -3508,18 +3534,16 @@ function awaitOwnedValue(value, isOwned, options) {
             resolveNative = resolve;
             rejectNative = reject;
         });
-        try {
-            const chained = Promise.prototype.then.call(
+        if (
+            attachScriptNativePromiseHandlers(
                 target,
                 (resolved) => resolveNative && resolveNative({ value: resolved }),
                 (err) => rejectNative && rejectNative(err)
-            );
-            suppressScriptNativePromiseRejection(chained);
+            )
+        ) {
             return nativePromise;
-        } catch {
-            // Non-Promise object or hostile constructor: fall through.
-            return null;
         }
+        return null;
     };
     /**
      * Suppresses rejections on a native Promise without reading `.then`, and
@@ -3528,20 +3552,17 @@ function awaitOwnedValue(value, isOwned, options) {
      * @returns {boolean}
      */
     const cleanupAbandonedNative = (target) => {
-        if (onSupersededValue) {
-            try {
-                const chained = Promise.prototype.then.call(
-                    target,
-                    (resolved) => {
-                        cleanupNonNativeResolved(resolved);
-                    },
-                    () => {}
-                );
-                suppressScriptNativePromiseRejection(chained);
-                return true;
-            } catch {
-                // Non-Promise thenable or hostile constructor: fall through.
-            }
+        if (
+            onSupersededValue &&
+            attachScriptNativePromiseHandlers(
+                target,
+                (resolved) => {
+                    cleanupNonNativeResolved(resolved);
+                },
+                () => {}
+            )
+        ) {
+            return true;
         }
         return suppressScriptNativePromiseRejection(target);
     };
@@ -3648,11 +3669,9 @@ function awaitOwnedValue(value, isOwned, options) {
              * @returns {boolean}
              */
             const watchAbandonedNative = (target) => {
-                if (!onSupersededValue) {
-                    return suppressScriptNativePromiseRejection(target);
-                }
-                try {
-                    const chained = Promise.prototype.then.call(
+                if (
+                    onSupersededValue &&
+                    attachScriptNativePromiseHandlers(
                         target,
                         (nativeResolved) => {
                             if (!outerSettled) {
@@ -3677,13 +3696,11 @@ function awaitOwnedValue(value, isOwned, options) {
                             }
                         },
                         () => {}
-                    );
-                    suppressScriptNativePromiseRejection(chained);
+                    )
+                ) {
                     return true;
-                } catch {
-                    // Non-Promise thenable or hostile constructor: fall through.
-                    return suppressScriptNativePromiseRejection(target);
                 }
+                return suppressScriptNativePromiseRejection(target);
             };
             /** @param {unknown} resolved */
             const finish = (resolved) => {
@@ -3807,10 +3824,7 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
             }
             suppressScriptNativePromiseRejection(chained);
         } else {
-            try {
-                const chained = Promise.prototype.then.call(result, () => {}, handleRejection);
-                suppressScriptNativePromiseRejection(chained);
-            } catch {
+            if (!attachScriptNativePromiseHandlers(result, () => {}, handleRejection)) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
                 suppressScriptNativePromiseRejection(result);
             }
@@ -7304,20 +7318,17 @@ async function startCameraCapture() {
                 const settled = new Promise((resolve) => {
                     done = () => resolve(undefined);
                 });
-                try {
-                    const chained = Promise.prototype.then.call(
-                        startPromise,
-                        (lateStarted) => {
-                            if (lateStarted) stopStaleCameraCapture();
-                            if (done) done();
-                        },
-                        () => {
-                            if (done) done();
-                        }
-                    );
-                    suppressScriptNativePromiseRejection(chained);
-                    isNative = true;
-                } catch {
+                isNative = attachScriptNativePromiseHandlers(
+                    startPromise,
+                    (lateStarted) => {
+                        if (lateStarted) stopStaleCameraCapture();
+                        if (done) done();
+                    },
+                    () => {
+                        if (done) done();
+                    }
+                );
+                if (!isNative) {
                     // Non-Promise thenable or hostile constructor: suppress any rejected native
                     // Promise and skip stale invocation.
                     suppressedNative = suppressScriptNativePromiseRejection(startPromise);
@@ -7536,20 +7547,17 @@ async function startScreenCapture() {
                 const settled = new Promise((resolve) => {
                     done = () => resolve(undefined);
                 });
-                try {
-                    const chained = Promise.prototype.then.call(
-                        startPromise,
-                        (lateStarted) => {
-                            if (lateStarted) stopStaleScreenCapture();
-                            if (done) done();
-                        },
-                        () => {
-                            if (done) done();
-                        }
-                    );
-                    suppressScriptNativePromiseRejection(chained);
-                    isNative = true;
-                } catch {
+                isNative = attachScriptNativePromiseHandlers(
+                    startPromise,
+                    (lateStarted) => {
+                        if (lateStarted) stopStaleScreenCapture();
+                        if (done) done();
+                    },
+                    () => {
+                        if (done) done();
+                    }
+                );
+                if (!isNative) {
                     // Non-Promise thenable or hostile constructor: suppress any rejected native
                     // Promise and skip stale invocation.
                     suppressedNative = suppressScriptNativePromiseRejection(startPromise);
@@ -10104,18 +10112,14 @@ async function handleRecordClick() {
             const streamPromise = /** @type {unknown} */ (getUserMedia.call(mediaDevices, { audio: true }));
             if (isTakeSuperseded()) {
                 if (streamPromise && (typeof streamPromise === "object" || typeof streamPromise === "function")) {
-                    let isNative = false;
-                    try {
-                        const chained = Promise.prototype.then.call(
-                            streamPromise,
-                            (lateStream) => {
-                                stopSupersededStream(lateStream);
-                            },
-                            () => {}
-                        );
-                        suppressScriptNativePromiseRejection(chained);
-                        isNative = true;
-                    } catch {
+                    let isNative = attachScriptNativePromiseHandlers(
+                        streamPromise,
+                        (lateStream) => {
+                            stopSupersededStream(lateStream);
+                        },
+                        () => {}
+                    );
+                    if (!isNative) {
                         // Non-Promise thenable or hostile constructor: suppress any rejected native
                         // Promise; otherwise fall through to plain-stream cleanup.
                         isNative = suppressScriptNativePromiseRejection(streamPromise);

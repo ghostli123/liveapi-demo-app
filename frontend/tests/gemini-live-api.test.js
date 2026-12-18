@@ -42262,3 +42262,96 @@ test("postWithRetry(), startIdleTimer(), and setupWebSocketToService() guard syn
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("attachApiNativePromiseHandlers() and awaitOwnedApiValue() retry once on one-shot throwing .constructor (876-F3)", async () => {
+    const settle = () => new Promise((r) => setImmediate(r));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            ["attachApiNativePromiseHandlers", "awaitOwnedApiValue", "globalThis"],
+            {}
+        );
+
+        const attachThrowingCtor = (p, PromiseCtor, failCount) => {
+            let reads = 0;
+            Object.defineProperty(p, "constructor", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads <= failCount) {
+                        throw new Error(`api-ctor-boom-${reads}`);
+                    }
+                    return PromiseCtor;
+                },
+            });
+            return () => reads;
+        };
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            assert.equal(ctx.attachApiNativePromiseHandlers(null, () => {}, () => {}), false);
+            assert.equal(ctx.attachApiNativePromiseHandlers({}, () => {}, () => {}), false);
+
+            const seen = [];
+            const pDirect = PromiseCtor.resolve(`api-ok-${realm}`);
+            const getDirectReads = attachThrowingCtor(pDirect, PromiseCtor, 1);
+            assert.equal(
+                ctx.attachApiNativePromiseHandlers(
+                    pDirect,
+                    (v) => seen.push(v),
+                    () => {}
+                ),
+                true,
+                `${realm}: direct one-shot attaches`
+            );
+
+            // awaitOwnedApiValue() fallbackNativePromise: true preserves resolved value and rejections across one-shot ctor throw.
+            const pVal = PromiseCtor.resolve(`api-val-${realm}`);
+            Object.defineProperty(pVal, "then", { configurable: true, value: null });
+            const getValReads = attachThrowingCtor(pVal, PromiseCtor, 1);
+            const res = await ctx.awaitOwnedApiValue(pVal, () => true, { fallbackNativePromise: true });
+            assert.equal(res.value, `api-val-${realm}`, `${realm}: fallbackNativePromise preserved value`);
+            assert.equal(getValReads(), 2, `${realm}: fallbackNativePromise retried once`);
+
+            const pRej = PromiseCtor.reject(new Error(`api-rej-${realm}`));
+            Object.defineProperty(pRej, "then", { configurable: true, value: null });
+            const getRejReads = attachThrowingCtor(pRej, PromiseCtor, 1);
+            await assert.rejects(
+                () => ctx.awaitOwnedApiValue(pRej, () => true, { fallbackNativePromise: true }),
+                new RegExp(`api-rej-${realm}`)
+            );
+            assert.equal(getRejReads(), 2, `${realm}: fallbackNativePromise rejection retried once`);
+
+            // settleSupersededNativePromise: true settles one-shot throwing .constructor native Promise.
+            const pSup = PromiseCtor.resolve(`api-sup-${realm}`);
+            const getSupReads = attachThrowingCtor(pSup, PromiseCtor, 1);
+            const supRes = await ctx.awaitOwnedApiValue(pSup, () => false, { settleSupersededNativePromise: true });
+            assert.equal(supRes.value, `api-sup-${realm}`, `${realm}: settleSupersededNativePromise settled`);
+            assert.equal(getSupReads(), 2, `${realm}: settleSupersededNativePromise retried once`);
+
+            // Two-shot throwing .constructor falls back to suppression without unhandledRejection.
+            const pTwoShot = PromiseCtor.reject(new Error(`api-twoshot-${realm}`));
+            Object.defineProperty(pTwoShot, "then", { configurable: true, value: null });
+            const getTwoShotReads = attachThrowingCtor(pTwoShot, PromiseCtor, 2);
+            const twoShotRes = await ctx.awaitOwnedApiValue(pTwoShot, () => true, { fallbackNativePromise: true });
+            assert.equal(twoShotRes.value, undefined, `${realm}: two-shot fell back to undefined wrapper`);
+            assert.equal(getTwoShotReads(), 3, `${realm}: two-shot fell back to suppressApiNativePromiseRejection`);
+
+            await settle();
+            await settle();
+            assert.equal(getDirectReads(), 2, `${realm}: direct read constructor twice`);
+            assert.deepEqual(seen, [`api-ok-${realm}`], `${realm}: direct handler invoked`);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

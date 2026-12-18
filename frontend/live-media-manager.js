@@ -268,6 +268,30 @@ function suppressNativePromiseRejection(value) {
 }
 
 /**
+ * Attaches handlers directly to a native Promise via `Promise.prototype.then`
+ * without reading `.then`, suppressing any rejected chained Promise and
+ * retrying once on catch when a one-shot throwing `.constructor` getter
+ * succeeds on read #2. Returns `true` when the handlers were attached.
+ * @param {unknown} target
+ * @param {(value: unknown) => unknown} onFulfilled
+ * @param {(error: unknown) => unknown} onRejected
+ * @returns {boolean}
+ */
+function attachMediaNativePromiseHandlers(target, onFulfilled, onRejected) {
+    if (!target || (typeof target !== "object" && typeof target !== "function")) return false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+            const chained = Promise.prototype.then.call(target, onFulfilled, onRejected);
+            suppressNativePromiseRejection(chained);
+            return true;
+        } catch {
+            // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
+        }
+    }
+    return false;
+}
+
+/**
  * Best-effort suppression of rejections on either a native Promise (without
  * reading hostile `.then`/`.catch` getters) or a custom thenable. When
  * `isStillOwned` is provided, skips reading or invoking `.catch`/`.then` on a
@@ -389,17 +413,11 @@ function toSafePromise(value, isOwned, options) {
         }
         let isNative = false;
         const wrapped = new Promise((resolve, reject) => {
-            try {
-                const chained = Promise.prototype.then.call(
-                    value,
-                    ignoreValue ? () => resolve(undefined) : resolve,
-                    reject
-                );
-                suppressNativePromiseRejection(chained);
-                isNative = true;
-            } catch {
-                // Non-Promise thenable or hostile constructor: fall back below.
-            }
+            isNative = attachMediaNativePromiseHandlers(
+                value,
+                ignoreValue ? () => resolve(undefined) : resolve,
+                reject
+            );
         });
         if (isNative) return wrapped;
         return awaitOwnedMediaValue(value, checkOwned || (() => true), { fallbackNativePromise: true }).then(
@@ -537,18 +555,16 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             resolveNative = resolve;
             rejectNative = reject;
         });
-        try {
-            const chained = Promise.prototype.then.call(
+        if (
+            attachMediaNativePromiseHandlers(
                 target,
                 (resolved) => resolveNative && resolveNative({ value: resolved }),
                 (err) => rejectNative && rejectNative(err)
-            );
-            suppressNativePromiseRejection(chained);
+            )
+        ) {
             return nativePromise;
-        } catch {
-            // Non-Promise object or hostile constructor: fall through.
-            return null;
         }
+        return null;
     };
     /**
      * Suppresses rejections on a native Promise without reading `.then`, and
@@ -557,20 +573,17 @@ function awaitOwnedMediaValue(value, isOwned, options) {
      * @returns {boolean}
      */
     const cleanupAbandonedNative = (target) => {
-        if (onSupersededValue) {
-            try {
-                const chained = Promise.prototype.then.call(
-                    target,
-                    (resolved) => {
-                        cleanupNonNativeResolved(resolved);
-                    },
-                    () => {}
-                );
-                suppressNativePromiseRejection(chained);
-                return true;
-            } catch {
-                // Non-Promise thenable or hostile constructor: fall through.
-            }
+        if (
+            onSupersededValue &&
+            attachMediaNativePromiseHandlers(
+                target,
+                (resolved) => {
+                    cleanupNonNativeResolved(resolved);
+                },
+                () => {}
+            )
+        ) {
+            return true;
         }
         return suppressNativePromiseRejection(target);
     };
@@ -677,11 +690,9 @@ function awaitOwnedMediaValue(value, isOwned, options) {
              * @returns {boolean}
              */
             const watchAbandonedNative = (target) => {
-                if (!onSupersededValue) {
-                    return suppressNativePromiseRejection(target);
-                }
-                try {
-                    const chained = Promise.prototype.then.call(
+                if (
+                    onSupersededValue &&
+                    attachMediaNativePromiseHandlers(
                         target,
                         (nativeResolved) => {
                             if (!outerSettled) {
@@ -706,13 +717,11 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                             }
                         },
                         () => {}
-                    );
-                    suppressNativePromiseRejection(chained);
+                    )
+                ) {
                     return true;
-                } catch {
-                    // Non-Promise thenable or hostile constructor: fall through.
-                    return suppressNativePromiseRejection(target);
                 }
+                return suppressNativePromiseRejection(target);
             };
             /** @param {unknown} resolved */
             const finish = (resolved) => {

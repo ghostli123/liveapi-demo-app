@@ -801,6 +801,30 @@ function suppressApiNativePromiseRejection(value) {
 }
 
 /**
+ * Attaches handlers directly to a native Promise via `Promise.prototype.then`
+ * without reading `.then`, suppressing any rejected chained Promise and
+ * retrying once on catch when a one-shot throwing `.constructor` getter
+ * succeeds on read #2. Returns `true` when the handlers were attached.
+ * @param {unknown} target
+ * @param {(value: unknown) => unknown} onFulfilled
+ * @param {(error: unknown) => unknown} onRejected
+ * @returns {boolean}
+ */
+function attachApiNativePromiseHandlers(target, onFulfilled, onRejected) {
+    if (!target || (typeof target !== "object" && typeof target !== "function")) return false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+            const chained = Promise.prototype.then.call(target, onFulfilled, onRejected);
+            suppressApiNativePromiseRejection(chained);
+            return true;
+        } catch {
+            // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
+        }
+    }
+    return false;
+}
+
+/**
  * Returns `true` when `then` is the native `Promise.prototype.then` from a
  * `Promise.prototype` on `target`'s prototype chain without invoking getters.
  * @param {unknown} target
@@ -873,18 +897,16 @@ function awaitOwnedApiValue(value, isOwned, options) {
             resolveNative = resolve;
             rejectNative = reject;
         });
-        try {
-            const chained = Promise.prototype.then.call(
+        if (
+            attachApiNativePromiseHandlers(
                 target,
                 (resolved) => resolveNative && resolveNative({ value: resolved }),
                 (err) => rejectNative && rejectNative(err)
-            );
-            suppressApiNativePromiseRejection(chained);
+            )
+        ) {
             return nativePromise;
-        } catch {
-            // Non-Promise object or hostile constructor: fall through.
-            return null;
         }
+        return null;
     };
     /**
      * @param {unknown} current

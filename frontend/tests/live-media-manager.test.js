@@ -72622,3 +72622,223 @@ test("MicLevelMeter.start() tracks frameFired so synchronous and re-entrant requ
         }
     }
 });
+
+test("attachMediaNativePromiseHandlers(), awaitOwnedMediaValue(), and toSafePromise() retry once on one-shot throwing .constructor (876-F3)", async () => {
+    const settle = () => new Promise((r) => setImmediate(r));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const ctx = loadScript(
+            "live-media-manager.js",
+            ["attachMediaNativePromiseHandlers", "awaitOwnedMediaValue", "toSafePromise", "globalThis"],
+            {}
+        );
+
+        const attachThrowingCtor = (p, PromiseCtor, failCount) => {
+            let reads = 0;
+            Object.defineProperty(p, "constructor", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads <= failCount) {
+                        throw new Error(`media-ctor-boom-${reads}`);
+                    }
+                    return PromiseCtor;
+                },
+            });
+            return () => reads;
+        };
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. Direct attachMediaNativePromiseHandlers() behavior across normal, 1-shot, 2-shot, species, and non-Promise.
+            {
+                assert.equal(ctx.attachMediaNativePromiseHandlers(null, () => {}, () => {}), false);
+                assert.equal(ctx.attachMediaNativePromiseHandlers("str", () => {}, () => {}), false);
+                let plainCtorReads = 0;
+                const plain = {};
+                Object.defineProperty(plain, "constructor", {
+                    configurable: true,
+                    get() {
+                        plainCtorReads++;
+                        return PromiseCtor;
+                    },
+                });
+                assert.equal(ctx.attachMediaNativePromiseHandlers(plain, () => {}, () => {}), false);
+                assert.equal(plainCtorReads, 0, `${realm}: plain object never reads .constructor`);
+
+                const revoked = Proxy.revocable({}, {});
+                revoked.revoke();
+                assert.equal(ctx.attachMediaNativePromiseHandlers(revoked.proxy, () => {}, () => {}), false);
+
+                // One-shot throwing .constructor attaches real fulfillment handler on read #2.
+                const seenFulfilled = [];
+                const pFulfill = PromiseCtor.resolve(`ok-${realm}`);
+                const getFulfillReads = attachThrowingCtor(pFulfill, PromiseCtor, 1);
+                assert.equal(
+                    ctx.attachMediaNativePromiseHandlers(
+                        pFulfill,
+                        (v) => seenFulfilled.push(v),
+                        () => {}
+                    ),
+                    true,
+                    `${realm}: one-shot fulfilled attaches`
+                );
+
+                // One-shot throwing .constructor with rejecting Symbol.species on read #2 attaches handler & suppresses chained.
+                const seenRejected = [];
+                let speciesReads = 0;
+                const pSpecies = PromiseCtor.reject(new Error(`species-rej-${realm}`));
+                Object.defineProperty(pSpecies, "constructor", {
+                    configurable: true,
+                    get() {
+                        speciesReads++;
+                        if (speciesReads === 1) throw new Error("species-ctor-boom-1");
+                        return {
+                            [Symbol.species]: function (executor) {
+                                executor(() => {}, () => {});
+                                return PromiseCtor.reject(new Error(`species-chained-${realm}`));
+                            },
+                        };
+                    },
+                });
+                assert.equal(
+                    ctx.attachMediaNativePromiseHandlers(
+                        pSpecies,
+                        () => {},
+                        (err) => seenRejected.push(err.message)
+                    ),
+                    true,
+                    `${realm}: one-shot species attaches`
+                );
+
+                // Two-shot throwing .constructor returns false after 2 reads (caller falls back to suppression).
+                const pTwoShot = PromiseCtor.reject(new Error(`twoshot-direct-${realm}`));
+                const getTwoShotReads = attachThrowingCtor(pTwoShot, PromiseCtor, 2);
+                assert.equal(
+                    ctx.attachMediaNativePromiseHandlers(pTwoShot, () => {}, () => {}),
+                    false,
+                    `${realm}: two-shot returns false`
+                );
+                assert.equal(getTwoShotReads(), 2, `${realm}: two-shot read constructor twice`);
+                PromiseCtor.prototype.then.call(pTwoShot, () => {}, () => {});
+
+                await settle();
+                await settle();
+                assert.equal(getFulfillReads(), 2, `${realm}: one-shot fulfilled read constructor twice`);
+                assert.deepEqual(seenFulfilled, [`ok-${realm}`], `${realm}: one-shot fulfilled invoked handler`);
+                assert.equal(speciesReads, 2, `${realm}: one-shot species read constructor twice`);
+                assert.deepEqual(seenRejected, [`species-rej-${realm}`], `${realm}: one-shot species invoked onRejected`);
+            }
+
+            // 2. awaitOwnedMediaValue() cleanupAbandonedNative(): one-shot throwing .constructor still invokes onSupersededValue;
+            //    two-shot throwing .constructor falls back to suppression without unhandledRejection.
+            {
+                const liveStream = { id: `media-stream-${realm}` };
+                const cleaned = [];
+                const p = PromiseCtor.resolve(liveStream);
+                const getReads = attachThrowingCtor(p, PromiseCtor, 1);
+
+                const res = await ctx.awaitOwnedMediaValue(p, () => false, {
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                await settle();
+                await settle();
+                assert.equal(res.value, undefined, `${realm}: superseded returns undefined wrapper`);
+                assert.equal(getReads(), 2, `${realm}: cleanupAbandonedNative retried once`);
+                assert.deepEqual(cleaned, [liveStream], `${realm}: cleanupAbandonedNative invoked onSupersededValue`);
+
+                const pTwoShot = PromiseCtor.reject(new Error(`cleanup-twoshot-${realm}`));
+                const getTwoShotReads = attachThrowingCtor(pTwoShot, PromiseCtor, 2);
+                await ctx.awaitOwnedMediaValue(pTwoShot, () => false, {
+                    onSupersededValue: () => {},
+                });
+                await settle();
+                await settle();
+                assert.equal(getTwoShotReads(), 3, `${realm}: two-shot fell back to suppressNativePromiseRejection`);
+            }
+
+            // 3. awaitOwnedMediaValue() watchAbandonedNative(): shadowed-.then native Promise with one-shot throwing .constructor
+            //    still invokes onSupersededValue when shadowed .then rejects.
+            {
+                const liveStream = { id: `media-watch-${realm}` };
+                const cleaned = [];
+                const p = PromiseCtor.resolve(liveStream);
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    value(_onFulfilled, onRejected) {
+                        onRejected(new Error(`shadow-reject-${realm}`));
+                    },
+                });
+                const getReads = attachThrowingCtor(p, PromiseCtor, 1);
+
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(p, () => true, {
+                            onSupersededValue: (v) => cleaned.push(v),
+                        }),
+                    new RegExp(`shadow-reject-${realm}`)
+                );
+                await settle();
+                await settle();
+                assert.equal(getReads(), 2, `${realm}: watchAbandonedNative retried once`);
+                assert.deepEqual(cleaned, [liveStream], `${realm}: watchAbandonedNative invoked onSupersededValue`);
+            }
+
+            // 4. awaitOwnedMediaValue() awaitNativePromise() (fallbackNativePromise & settleSupersededNativePromise)
+            //    retries once on one-shot throwing .constructor.
+            {
+                const pNullThen = PromiseCtor.resolve(`native-val-${realm}`);
+                Object.defineProperty(pNullThen, "then", { configurable: true, value: null });
+                const getReads = attachThrowingCtor(pNullThen, PromiseCtor, 1);
+                const res = await ctx.awaitOwnedMediaValue(pNullThen, () => true, { fallbackNativePromise: true });
+                assert.equal(res.value, `native-val-${realm}`, `${realm}: fallbackNativePromise preserved value`);
+                assert.equal(getReads(), 2, `${realm}: fallbackNativePromise retried once`);
+
+                const pNullThenRej = PromiseCtor.reject(new Error(`native-rej-${realm}`));
+                Object.defineProperty(pNullThenRej, "then", { configurable: true, value: null });
+                const getRejReads = attachThrowingCtor(pNullThenRej, PromiseCtor, 1);
+                await assert.rejects(
+                    () => ctx.awaitOwnedMediaValue(pNullThenRej, () => true, { fallbackNativePromise: true }),
+                    new RegExp(`native-rej-${realm}`)
+                );
+                assert.equal(getRejReads(), 2, `${realm}: fallbackNativePromise rejection retried once`);
+
+                const pSupSettle = PromiseCtor.resolve(`sup-settled-${realm}`);
+                const getSupReads = attachThrowingCtor(pSupSettle, PromiseCtor, 1);
+                const supRes = await ctx.awaitOwnedMediaValue(pSupSettle, () => false, {
+                    settleSupersededNativePromise: true,
+                });
+                assert.equal(supRes.value, `sup-settled-${realm}`, `${realm}: settleSupersededNativePromise settled`);
+                assert.equal(getSupReads(), 2, `${realm}: settleSupersededNativePromise retried once`);
+            }
+
+            // 5. toSafePromise() retries once on one-shot throwing .constructor without reading .then.
+            {
+                let thenReads = 0;
+                const p = PromiseCtor.resolve(`media-direct-${realm}`);
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    get() {
+                        thenReads++;
+                        throw new Error("should not read .then");
+                    },
+                });
+                const getReads = attachThrowingCtor(p, PromiseCtor, 1);
+                const val = await ctx.toSafePromise(p, () => true);
+                assert.equal(val, `media-direct-${realm}`, `${realm}: toSafePromise resolved via retry`);
+                assert.equal(getReads(), 2, `${realm}: toSafePromise retried once`);
+                assert.equal(thenReads, 0, `${realm}: toSafePromise never read .then`);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

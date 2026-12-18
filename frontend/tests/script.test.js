@@ -63664,18 +63664,26 @@ test("window load, startScreenCapture(), and handleRecordClick() suppress reject
                 await settle();
                 await settle();
                 assert.equal(whenDefinedCalls, 1, `whenDefined (${realm}/${openOtherModal}): called once`);
-                assert.equal(ctorReads(), 2, `whenDefined (${realm}/${openOtherModal}): fell back to suppression`);
+                assert.equal(ctorReads(), 2, `whenDefined (${realm}/${openOtherModal}): retried once and attached handlers`);
                 if (openOtherModal) {
                     assert.deepEqual(dialogs, [`Other modal (${realm})`]);
+                    assert.deepEqual(
+                        warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                        [],
+                        `whenDefined (${realm}/${openOtherModal}): no wait warning when superseded`
+                    );
                 } else {
-                    assert.equal(dialogs.length, 1, `whenDefined (${realm}): showed insecure notice synchronously`);
-                    assert.match(dialogs[0], /HTTPS|localhost/i);
+                    assert.deepEqual(
+                        dialogs,
+                        [],
+                        `whenDefined (${realm}): rejected null-.then Promise did not show notice synchronously`
+                    );
+                    assert.equal(
+                        warns.filter((w) => w.includes("Could not wait for md-dialog:")).length,
+                        1,
+                        `whenDefined (${realm}): logged rejection warning after one-shot ctor retry`
+                    );
                 }
-                assert.deepEqual(
-                    warns.filter((w) => w.includes("Could not wait for md-dialog:")),
-                    [],
-                    `whenDefined (${realm}/${openOtherModal}): no wait warning`
-                );
             }
 
             // 2. startScreenCapture() pre-picker stale exit catch fallback.
@@ -65231,6 +65239,495 @@ test("startCameraCapture() stops stale webcam via cameraCaptureAttempt, onSupers
             assert.deepEqual(dialogs, [], `${mode}: suppressed stale modal`);
         }
 
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("attachScriptNativePromiseHandlers() retries real handlers once on one-shot throwing .constructor across all script.js sites (876-F3)", async () => {
+    const settle = () => new Promise((r) => setImmediate(r));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const attachThrowingCtor = (p, PromiseCtor, failCount) => {
+            let reads = 0;
+            Object.defineProperty(p, "constructor", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads <= failCount) {
+                        throw new Error(`script-ctor-boom-${reads}`);
+                    }
+                    return PromiseCtor;
+                },
+            });
+            return () => reads;
+        };
+
+        for (const realm of ["host", "vm"]) {
+            // 1. Direct attachScriptNativePromiseHandlers(): normal, 1-shot, 2-shot, species, plain, revoked Proxy.
+            {
+                const app = loadApp();
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                const attach = app.context.globalThis.attachScriptNativePromiseHandlers;
+                assert.equal(attach(null, () => {}, () => {}), false);
+                assert.equal(attach(42, () => {}, () => {}), false);
+                let plainReads = 0;
+                const plain = {};
+                Object.defineProperty(plain, "constructor", {
+                    configurable: true,
+                    get() {
+                        plainReads++;
+                        return PromiseCtor;
+                    },
+                });
+                assert.equal(attach(plain, () => {}, () => {}), false);
+                assert.equal(plainReads, 0, `${realm}: plain object skips .constructor`);
+                const revoked = Proxy.revocable({}, {});
+                revoked.revoke();
+                assert.equal(attach(revoked.proxy, () => {}, () => {}), false);
+
+                const seenFulfilled = [];
+                const pOk = PromiseCtor.resolve(`ok-${realm}`);
+                const getOkReads = attachThrowingCtor(pOk, PromiseCtor, 1);
+                assert.equal(
+                    attach(
+                        pOk,
+                        (v) => seenFulfilled.push(v),
+                        () => {}
+                    ),
+                    true,
+                    `${realm}: one-shot fulfilled attaches`
+                );
+
+                const seenSpecies = [];
+                let speciesReads = 0;
+                const pSpecies = PromiseCtor.reject(new Error(`species-err-${realm}`));
+                Object.defineProperty(pSpecies, "constructor", {
+                    configurable: true,
+                    get() {
+                        speciesReads++;
+                        if (speciesReads === 1) throw new Error("species-boom-1");
+                        return {
+                            [Symbol.species]: function (executor) {
+                                executor(() => {}, () => {});
+                                return PromiseCtor.reject(new Error(`species-chained-${realm}`));
+                            },
+                        };
+                    },
+                });
+                assert.equal(
+                    attach(
+                        pSpecies,
+                        () => {},
+                        (err) => seenSpecies.push(err.message)
+                    ),
+                    true,
+                    `${realm}: one-shot species attaches`
+                );
+
+                const pTwo = PromiseCtor.reject(new Error(`two-shot-${realm}`));
+                const getTwoReads = attachThrowingCtor(pTwo, PromiseCtor, 2);
+                assert.equal(attach(pTwo, () => {}, () => {}), false, `${realm}: two-shot returns false`);
+                assert.equal(getTwoReads(), 2, `${realm}: two-shot reads .constructor twice`);
+                PromiseCtor.prototype.then.call(pTwo, () => {}, () => {});
+
+                await settle();
+                await settle();
+                assert.equal(getOkReads(), 2, `${realm}: one-shot read .constructor twice`);
+                assert.deepEqual(seenFulfilled, [`ok-${realm}`]);
+                assert.equal(speciesReads, 2);
+                assert.deepEqual(seenSpecies, [`species-err-${realm}`]);
+            }
+
+            // 2. window load customElements.whenDefined('md-dialog'):
+            //    - pending null-.then native Promise with one-shot throwing .constructor waits asynchronously before showing notice
+            //    - two-shot throwing .constructor rejected Promise falls back to suppression and shows notice synchronously
+            {
+                let resolvePending;
+                let loadHandler = null;
+                let getReads = () => 0;
+                const dialogs = [];
+                const warns = [];
+                let appRef = null;
+                const app = loadApp({
+                    window: {
+                        isSecureContext: false,
+                        location: { hostname: "192.168.1.9", protocol: "http:", host: "192.168.1.9:8080" },
+                        addEventListener(type, fn) {
+                            if (type === "load") loadHandler = fn;
+                        },
+                        removeEventListener() {},
+                    },
+                    location: { hostname: "192.168.1.9", protocol: "http:", host: "192.168.1.9:8080" },
+                    navigator: {},
+                    requestAnimationFrame: (cb) => cb(),
+                    customElements: {
+                        whenDefined(tag) {
+                            if (tag !== "md-dialog") return Promise.resolve();
+                            const PromiseCtor = realm === "vm" ? appRef.context.globalThis.Promise : Promise;
+                            const p = new PromiseCtor((resolve) => {
+                                resolvePending = resolve;
+                            });
+                            Object.defineProperty(p, "then", { configurable: true, value: null });
+                            getReads = attachThrowingCtor(p, PromiseCtor, 1);
+                            return p;
+                        },
+                    },
+                    console: { log() {}, warn: (...args) => warns.push(args.join(" ")), error() {} },
+                });
+                appRef = app;
+                const origShowModal = app.context.AppUI.showModal.bind(app.context.AppUI);
+                app.context.AppUI.showModal = (msg) => {
+                    dialogs.push(msg);
+                    origShowModal(msg);
+                };
+                loadHandler();
+                assert.equal(getReads(), 2, `window load pending (${realm}): retried once`);
+                assert.deepEqual(dialogs, [], `window load pending (${realm}): waited asynchronously for md-dialog`);
+                resolvePending();
+                await settle();
+                await settle();
+                assert.equal(dialogs.length, 1, `window load pending (${realm}): showed notice after resolve`);
+                assert.match(dialogs[0], /HTTPS|localhost/i);
+                assert.deepEqual(
+                    warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                    []
+                );
+
+                // Two-shot throwing .constructor rejected Promise falls back to suppressScriptNativePromiseRejection()
+                // and shows notice synchronously without warning.
+                let loadHandler2 = null;
+                let getTwoReads = () => 0;
+                const dialogs2 = [];
+                const warns2 = [];
+                let appRef2 = null;
+                const app2 = loadApp({
+                    window: {
+                        isSecureContext: false,
+                        location: { hostname: "192.168.1.9", protocol: "http:", host: "192.168.1.9:8080" },
+                        addEventListener(type, fn) {
+                            if (type === "load") loadHandler2 = fn;
+                        },
+                        removeEventListener() {},
+                    },
+                    location: { hostname: "192.168.1.9", protocol: "http:", host: "192.168.1.9:8080" },
+                    navigator: {},
+                    requestAnimationFrame: (cb) => cb(),
+                    customElements: {
+                        whenDefined(tag) {
+                            if (tag !== "md-dialog") return Promise.resolve();
+                            const PromiseCtor = realm === "vm" ? appRef2.context.globalThis.Promise : Promise;
+                            const p = PromiseCtor.reject(new Error(`twoshot-whenDefined-${realm}`));
+                            Object.defineProperty(p, "then", { configurable: true, value: null });
+                            getTwoReads = attachThrowingCtor(p, PromiseCtor, 2);
+                            return p;
+                        },
+                    },
+                    console: { log() {}, warn: (...args) => warns2.push(args.join(" ")), error() {} },
+                });
+                appRef2 = app2;
+                const origShowModal2 = app2.context.AppUI.showModal.bind(app2.context.AppUI);
+                app2.context.AppUI.showModal = (msg) => {
+                    dialogs2.push(msg);
+                    origShowModal2(msg);
+                };
+                loadHandler2();
+                await settle();
+                await settle();
+                assert.equal(getTwoReads(), 3, `window load two-shot (${realm}): fell back to suppression`);
+                assert.equal(dialogs2.length, 1, `window load two-shot (${realm}): showed notice synchronously`);
+                assert.deepEqual(
+                    warns2.filter((w) => w.includes("Could not wait for md-dialog:")),
+                    []
+                );
+            }
+
+            // 3. awaitOwnedValue() cleanupAbandonedNative(), watchAbandonedNative(), and awaitNativePromise().
+            {
+                const app = loadApp();
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                const awaitOwned = app.context.globalThis.awaitOwnedValue;
+
+                const stream1 = { id: `script-cleanup-${realm}` };
+                const cleaned1 = [];
+                const pCleanup = PromiseCtor.resolve(stream1);
+                const getCleanupReads = attachThrowingCtor(pCleanup, PromiseCtor, 1);
+                await awaitOwned(pCleanup, () => false, { onSupersededValue: (v) => cleaned1.push(v) });
+                await settle();
+                await settle();
+                assert.equal(getCleanupReads(), 2, `cleanupAbandonedNative (${realm}): retried once`);
+                assert.deepEqual(cleaned1, [stream1], `cleanupAbandonedNative (${realm}): invoked onSupersededValue`);
+
+                const stream2 = { id: `script-watch-${realm}` };
+                const cleaned2 = [];
+                const pWatch = PromiseCtor.resolve(stream2);
+                Object.defineProperty(pWatch, "then", {
+                    configurable: true,
+                    value(_onF, onR) {
+                        onR(new Error(`shadow-boom-${realm}`));
+                    },
+                });
+                const getWatchReads = attachThrowingCtor(pWatch, PromiseCtor, 1);
+                await assert.rejects(
+                    () => awaitOwned(pWatch, () => true, { onSupersededValue: (v) => cleaned2.push(v) }),
+                    new RegExp(`shadow-boom-${realm}`)
+                );
+                await settle();
+                await settle();
+                assert.equal(getWatchReads(), 2, `watchAbandonedNative (${realm}): retried once`);
+                assert.deepEqual(cleaned2, [stream2], `watchAbandonedNative (${realm}): invoked onSupersededValue`);
+
+                const pFallback = PromiseCtor.resolve(`fallback-val-${realm}`);
+                Object.defineProperty(pFallback, "then", { configurable: true, value: null });
+                const getFallbackReads = attachThrowingCtor(pFallback, PromiseCtor, 1);
+                const fallbackRes = await awaitOwned(pFallback, () => true, { fallbackNativePromise: true });
+                assert.equal(fallbackRes.value, `fallback-val-${realm}`, `awaitNativePromise (${realm}): preserved value`);
+                assert.equal(getFallbackReads(), 2, `awaitNativePromise (${realm}): retried once`);
+
+                const pTwoShotCleanup = PromiseCtor.reject(new Error(`cleanup-two-shot-${realm}`));
+                const getTwoCleanupReads = attachThrowingCtor(pTwoShotCleanup, PromiseCtor, 2);
+                await awaitOwned(pTwoShotCleanup, () => false, { onSupersededValue: () => {} });
+                await settle();
+                await settle();
+                assert.equal(getTwoCleanupReads(), 3, `cleanupAbandonedNative two-shot (${realm}): fell back to suppression`);
+            }
+
+            // 4. attachOwnedRejectionHandler() and connectBtnClick(): one-shot throwing .constructor invokes onRejected
+            //    and recovers from 'connecting' to 'disconnected'; two-shot falls back to suppression cleanly.
+            {
+                const app = loadApp({
+                    location: { protocol: "https:", host: "example.com" },
+                    getAvatarVideoElement: () => null,
+                });
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                let connectCalls = 0;
+                let getReads = () => 0;
+                app.context.AppState.geminiLiveApi = new Proxy(
+                    {
+                        connect() {
+                            connectCalls++;
+                            const p = PromiseCtor.reject(new Error(`connect-oneshot-ctor-${realm}`));
+                            Object.defineProperty(p, "then", { configurable: true, value: null });
+                            getReads = attachThrowingCtor(p, PromiseCtor, 1);
+                            return p;
+                        },
+                        disconnect() {},
+                    },
+                    {
+                        get(target, prop) {
+                            return prop in target ? target[prop] : () => {};
+                        },
+                    }
+                );
+                app.context.connectBtnClick();
+                await settle();
+                await settle();
+                assert.equal(connectCalls, 1, `connectBtnClick (${realm}): api.connect ran`);
+                assert.equal(getReads(), 2, `connectBtnClick (${realm}): retried once`);
+                assert.equal(app.element("disconnected").hidden, false, `connectBtnClick (${realm}): recovered to disconnected`);
+
+                const seenTwoShot = [];
+                const pTwoShot = PromiseCtor.reject(new Error(`attach-twoshot-${realm}`));
+                Object.defineProperty(pTwoShot, "then", { configurable: true, value: null });
+                const getTwoReads = attachThrowingCtor(pTwoShot, PromiseCtor, 2);
+                app.context.attachOwnedRejectionHandler(pTwoShot, () => true, (err) => seenTwoShot.push(err));
+                await settle();
+                await settle();
+                assert.equal(getTwoReads(), 3, `attachOwnedRejectionHandler two-shot (${realm}): fell back to suppression`);
+                assert.deepEqual(seenTwoShot, []);
+            }
+
+            // 5. startCameraCapture() synchronously superseded fulfilled native Promise with one-shot throwing .constructor
+            //    stops the stale webcam; two-shot rejected native Promise suppresses without misclassifying as plain object.
+            {
+                const { context } = loadSession();
+                const PromiseCtor = realm === "vm" ? context.globalThis.Promise : Promise;
+                let startCalls = 0;
+                let stopCalls = 0;
+                let stopsAfterClick = 0;
+                let getReads = () => 0;
+                context.AppState.liveVideoManager = {
+                    deviceId: null,
+                    intervalMs: 1000,
+                    startWebcam() {
+                        startCalls++;
+                        context.cameraBtnClick();
+                        stopsAfterClick = stopCalls;
+                        const p = PromiseCtor.resolve(true);
+                        getReads = attachThrowingCtor(p, PromiseCtor, 1);
+                        return p;
+                    },
+                    stopWebcam() {
+                        stopCalls++;
+                    },
+                    startSendingFrames() {},
+                };
+                await context.startCameraCapture();
+                await settle();
+                await settle();
+                assert.equal(startCalls, 1, `startCameraCapture (${realm}): startWebcam ran`);
+                assert.equal(getReads(), 2, `startCameraCapture (${realm}): retried once`);
+                assert.equal(stopCalls, stopsAfterClick + 1, `startCameraCapture (${realm}): stopped stale webcam`);
+
+                const { context: ctx2 } = loadSession();
+                const PromiseCtor2 = realm === "vm" ? ctx2.globalThis.Promise : Promise;
+                let stopCalls2 = 0;
+                let stopsAfterClick2 = 0;
+                let getTwoReads = () => 0;
+                ctx2.AppState.liveVideoManager = {
+                    deviceId: null,
+                    intervalMs: 1000,
+                    startWebcam() {
+                        ctx2.cameraBtnClick();
+                        stopsAfterClick2 = stopCalls2;
+                        const p = PromiseCtor2.reject(new Error(`cam-twoshot-${realm}`));
+                        Object.defineProperty(p, "then", { configurable: true, value: null });
+                        getTwoReads = attachThrowingCtor(p, PromiseCtor2, 2);
+                        return p;
+                    },
+                    stopWebcam() {
+                        stopCalls2++;
+                    },
+                    startSendingFrames() {},
+                };
+                await ctx2.startCameraCapture();
+                await settle();
+                await settle();
+                assert.equal(getTwoReads(), 3, `startCameraCapture two-shot (${realm}): fell back to suppression`);
+                assert.equal(stopCalls2, stopsAfterClick2, `startCameraCapture two-shot (${realm}): did not treat as plain object`);
+            }
+
+            // 6. startScreenCapture() synchronously superseded fulfilled native Promise with one-shot throwing .constructor
+            //    stops the stale screen capture; two-shot rejected native Promise suppresses cleanly.
+            {
+                const { context } = loadSession();
+                const PromiseCtor = realm === "vm" ? context.globalThis.Promise : Promise;
+                let startCalls = 0;
+                let stopCalls = 0;
+                let getReads = () => 0;
+                context.AppState.liveVideoManager = { stopWebcam() {} };
+                context.AppState.liveScreenManager = {
+                    intervalMs: 1000,
+                    startCapture() {
+                        startCalls++;
+                        context.cameraBtnClick();
+                        const p = PromiseCtor.resolve(true);
+                        getReads = attachThrowingCtor(p, PromiseCtor, 1);
+                        return p;
+                    },
+                    stopCapture() {
+                        stopCalls++;
+                    },
+                    startSendingFrames() {},
+                };
+                await context.startScreenCapture();
+                await settle();
+                await settle();
+                assert.equal(startCalls, 1, `startScreenCapture (${realm}): startCapture ran`);
+                assert.equal(getReads(), 2, `startScreenCapture (${realm}): retried once`);
+                assert.equal(stopCalls, 1, `startScreenCapture (${realm}): stopped stale screen capture`);
+
+                const { context: ctx2 } = loadSession();
+                const PromiseCtor2 = realm === "vm" ? ctx2.globalThis.Promise : Promise;
+                let stopCalls2 = 0;
+                let getTwoReads = () => 0;
+                ctx2.AppState.liveVideoManager = { stopWebcam() {} };
+                ctx2.AppState.liveScreenManager = {
+                    intervalMs: 1000,
+                    startCapture() {
+                        ctx2.cameraBtnClick();
+                        const p = PromiseCtor2.reject(new Error(`screen-twoshot-${realm}`));
+                        Object.defineProperty(p, "then", { configurable: true, value: null });
+                        getTwoReads = attachThrowingCtor(p, PromiseCtor2, 2);
+                        return p;
+                    },
+                    stopCapture() {
+                        stopCalls2++;
+                    },
+                    startSendingFrames() {},
+                };
+                await ctx2.startScreenCapture();
+                await settle();
+                await settle();
+                assert.equal(getTwoReads(), 3, `startScreenCapture two-shot (${realm}): fell back to suppression`);
+                assert.equal(stopCalls2, 0, `startScreenCapture two-shot (${realm}): did not treat as plain object`);
+            }
+
+            // 7. handleRecordClick() synchronously superseded fulfilled native Promise with one-shot throwing .constructor
+            //    stops the leaked MediaStream tracks; two-shot rejected native Promise suppresses without plain-stream cleanup.
+            {
+                let gumCalls = 0;
+                let trackStops = 0;
+                let getReads = () => 0;
+                let appRef = null;
+                const liveStream = {
+                    getTracks() {
+                        return [{ kind: "audio", readyState: "live", stop() { trackStops++; } }];
+                    },
+                };
+                const app = loadApp({
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                gumCalls++;
+                                appRef.context.closeModal();
+                                const PromiseCtor = realm === "vm" ? appRef.context.globalThis.Promise : Promise;
+                                const p = PromiseCtor.resolve(liveStream);
+                                getReads = attachThrowingCtor(p, PromiseCtor, 1);
+                                return p;
+                            },
+                        },
+                    },
+                });
+                appRef = app;
+                app.context.openModal();
+                app.element("newVoiceName").value = `OneShot Ctor ${realm}`;
+                await app.context.handleRecordClick();
+                await settle();
+                await settle();
+                assert.equal(gumCalls, 1, `handleRecordClick (${realm}): getUserMedia ran`);
+                assert.equal(getReads(), 2, `handleRecordClick (${realm}): retried once`);
+                assert.equal(trackStops, 1, `handleRecordClick (${realm}): stopped late superseded MediaStream`);
+
+                let getTracksReads = 0;
+                let getTwoReads = () => 0;
+                let appRef2 = null;
+                const app2 = loadApp({
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                appRef2.context.closeModal();
+                                const PromiseCtor = realm === "vm" ? appRef2.context.globalThis.Promise : Promise;
+                                const p = PromiseCtor.reject(new Error(`rec-twoshot-${realm}`));
+                                Object.defineProperty(p, "getTracks", {
+                                    configurable: true,
+                                    get() {
+                                        getTracksReads++;
+                                        return () => [];
+                                    },
+                                });
+                                getTwoReads = attachThrowingCtor(p, PromiseCtor, 2);
+                                return p;
+                            },
+                        },
+                    },
+                });
+                appRef2 = app2;
+                app2.context.openModal();
+                app2.element("newVoiceName").value = `TwoShot Ctor ${realm}`;
+                await app2.context.handleRecordClick();
+                await settle();
+                await settle();
+                assert.equal(getTwoReads(), 3, `handleRecordClick two-shot (${realm}): fell back to suppression`);
+                assert.equal(getTracksReads, 0, `handleRecordClick two-shot (${realm}): skipped plain-stream cleanup`);
+            }
+        }
+
+        await settle();
         await settle();
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {
