@@ -11158,7 +11158,13 @@ class G3RtcWebRtcManager {
             return;
         }
         const micGenerationHadOwnData = hasOwnDataProperty(this, "micGeneration");
-        const micStartToken = (readTeardownField(() => this._micStartToken) || 0) + 1;
+        const isDataMicGenerationChanged = () =>
+            isOwnDataFieldChanged(this, "micGeneration", generation, micGenerationHadOwnData);
+        const prevMicStartToken = readTeardownField(() => this._micStartToken);
+        if (isStopped() || isNewerStart() || isDataMicGenerationChanged()) {
+            return;
+        }
+        const micStartToken = nextMediaGenerationValue(prevMicStartToken, micStartCount);
         let micStartTokenStored = false;
         try {
             this._micStartToken = micStartToken;
@@ -11184,9 +11190,7 @@ class G3RtcWebRtcManager {
             }
             return isStopped() || isSupersededByNewerStart();
         };
-        const isDataMicGenerationChanged = () =>
-            isOwnDataFieldChanged(this, "micGeneration", generation, micGenerationHadOwnData);
-        if (isStopped() || isSupersededByNewerStart()) {
+        if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
             return;
         }
         const audioConstraints = {
@@ -11863,7 +11867,13 @@ class G3RtcWebRtcManager {
             return;
         }
         const videoGenerationHadOwnData = hasOwnDataProperty(this, "videoGeneration");
-        const attachToken = (readTeardownField(() => this._videoAttachToken) || 0) + 1;
+        const isDataVideoGenerationChanged = () =>
+            isOwnDataFieldChanged(this, "videoGeneration", generation, videoGenerationHadOwnData);
+        const prevAttachToken = readTeardownField(() => this._videoAttachToken);
+        if (isDetached() || isNewerAttach() || isDataVideoGenerationChanged()) {
+            return;
+        }
+        const attachToken = nextMediaGenerationValue(prevAttachToken, attachCount);
         let attachTokenStored = false;
         try {
             this._videoAttachToken = attachToken;
@@ -11889,9 +11899,7 @@ class G3RtcWebRtcManager {
             }
             return isDetached() || isSupersededByNewerAttach();
         };
-        const isDataVideoGenerationChanged = () =>
-            isOwnDataFieldChanged(this, "videoGeneration", generation, videoGenerationHadOwnData);
-        if (isDetached() || isSupersededByNewerAttach()) {
+        if (isDetached() || isSupersededByNewerAttach() || isDataVideoGenerationChanged()) {
             return;
         }
         // Remembered so a renegotiated session (resumption) keeps sending it.

@@ -75764,3 +75764,549 @@ test("media native Promise sites retry unmodified Promises on one-shot throwing 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager guards _micStartToken and _videoAttachToken against hostile coercion, NaN/saturation, and re-entrant overwrites", async () => {
+    const makeAudioTrack = (id) => {
+        const track = {
+            id,
+            kind: "audio",
+            readyState: "live",
+            stopped: false,
+            stop() {
+                track.stopped = true;
+                track.readyState = "ended";
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        return track;
+    };
+
+    const makeAudioStream = (id) => {
+        const track = makeAudioTrack(id);
+        return {
+            id,
+            track,
+            getAudioTracks: () => [track],
+            getTracks: () => [track],
+        };
+    };
+
+    const makeVideoTrack = (id) => {
+        const track = {
+            id,
+            kind: "video",
+            readyState: "live",
+            stopped: false,
+            stop() {
+                track.stopped = true;
+                track.readyState = "ended";
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        return track;
+    };
+
+    const makeVideoStream = (id) => {
+        const track = makeVideoTrack(id);
+        return {
+            id,
+            track,
+            getVideoTracks: () => [track],
+            getTracks: () => [track],
+        };
+    };
+
+    const loadRtc = (getUserMediaImpl) => {
+        let gumCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "globalThis"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => {
+                        gumCalls++;
+                        if (getUserMediaImpl) return getUserMediaImpl(gumCalls);
+                        return Promise.resolve(makeAudioStream(`mic-${gumCalls}`));
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { G3RtcWebRtcManager: ctx.G3RtcWebRtcManager, getGumCalls: () => gumCalls };
+    };
+
+    // 1. Hostile coercion & corrupted values in _micStartToken and _videoAttachToken.
+    let valueOfCalls = 0;
+    let toPrimitiveCalls = 0;
+    const corruptedCases = [
+        { label: "Symbol", value: Symbol("tok") },
+        { label: "BigInt", value: 1n },
+        {
+            label: "throwing-valueOf",
+            value: {
+                valueOf() {
+                    valueOfCalls++;
+                    throw new Error("valueOf boom");
+                },
+            },
+        },
+        {
+            label: "throwing-toPrimitive",
+            value: {
+                [Symbol.toPrimitive]() {
+                    toPrimitiveCalls++;
+                    throw new Error("toPrimitive boom");
+                },
+            },
+        },
+        {
+            label: "NaN-valueOf",
+            value: {
+                valueOf() {
+                    valueOfCalls++;
+                    return NaN;
+                },
+            },
+        },
+        { label: "NaN", value: NaN },
+        { label: "Infinity", value: Infinity },
+        { label: "-Infinity", value: -Infinity },
+        { label: "string", value: "5" },
+        { label: "null", value: null },
+        { label: "deleted", deleted: true },
+    ];
+
+    for (const c of corruptedCases) {
+        const { G3RtcWebRtcManager, getGumCalls } = loadRtc();
+        const rtc = new G3RtcWebRtcManager();
+        if (c.deleted) {
+            delete rtc._micStartToken;
+        } else {
+            rtc._micStartToken = c.value;
+        }
+        await rtc.startMicrophone();
+        assert.equal(getGumCalls(), 1, `mic/${c.label}: getUserMedia ran`);
+        assert.ok(rtc.micStream, `mic/${c.label}: micStream attached`);
+        assert.equal(typeof rtc._micStartToken, "number", `mic/${c.label}: numeric token stored`);
+        assert.ok(Number.isFinite(rtc._micStartToken), `mic/${c.label}: finite token stored`);
+        assert.equal(rtc._micStartToken, 1, `mic/${c.label}: recovered to monotonic count 1`);
+
+        const rtcV = new G3RtcWebRtcManager();
+        if (c.deleted) {
+            delete rtcV._videoAttachToken;
+        } else {
+            rtcV._videoAttachToken = c.value;
+        }
+        const stream = makeVideoStream(`vid-${c.label}`);
+        await rtcV.attachVideoStream(stream);
+        assert.equal(rtcV.videoTrack, stream.track, `video/${c.label}: videoTrack attached`);
+        assert.equal(typeof rtcV._videoAttachToken, "number", `video/${c.label}: numeric token stored`);
+        assert.ok(Number.isFinite(rtcV._videoAttachToken), `video/${c.label}: finite token stored`);
+        assert.equal(rtcV._videoAttachToken, 1, `video/${c.label}: recovered to monotonic count 1`);
+    }
+    assert.equal(valueOfCalls, 0, "valueOf() never invoked on hostile token objects");
+    assert.equal(toPrimitiveCalls, 0, "Symbol.toPrimitive never invoked on hostile token objects");
+
+    // 2. Precision saturation recovery (MAX_SAFE_INTEGER -> 2**53 -> monotonic count, plus 1e308).
+    {
+        const { G3RtcWebRtcManager } = loadRtc();
+        const rtc = new G3RtcWebRtcManager();
+        rtc._micStartToken = Number.MAX_SAFE_INTEGER;
+        await rtc.startMicrophone();
+        assert.equal(rtc._micStartToken, 2 ** 53, "mic: MAX_SAFE_INTEGER advances to 2**53");
+        assert.ok(rtc.micStream, "mic: stream attached at 2**53");
+
+        await rtc.startMicrophone();
+        assert.equal(rtc._micStartToken, 2, "mic: saturated 2**53 recovers to monotonic count 2");
+        assert.ok(rtc.micStream, "mic: stream attached after saturation recovery");
+
+        await rtc.startMicrophone();
+        assert.equal(rtc._micStartToken, 3, "mic: advances normally to 3 after recovery");
+
+        rtc._micStartToken = 1e308;
+        await rtc.startMicrophone();
+        assert.equal(rtc._micStartToken, 4, "mic: saturated 1e308 recovers to monotonic count 4");
+
+        const rtcV = new G3RtcWebRtcManager();
+        rtcV._videoAttachToken = Number.MAX_SAFE_INTEGER;
+        const s1 = makeVideoStream("v1");
+        const s2 = makeVideoStream("v2");
+        const s3 = makeVideoStream("v3");
+        const s4 = makeVideoStream("v4");
+        await rtcV.attachVideoStream(s1);
+        assert.equal(rtcV._videoAttachToken, 2 ** 53, "video: MAX_SAFE_INTEGER advances to 2**53");
+        assert.equal(rtcV.videoTrack, s1.track);
+
+        await rtcV.attachVideoStream(s2);
+        assert.equal(rtcV._videoAttachToken, 2, "video: saturated 2**53 recovers to monotonic count 2");
+        assert.equal(rtcV.videoTrack, s2.track);
+
+        await rtcV.attachVideoStream(s3);
+        assert.equal(rtcV._videoAttachToken, 3, "video: advances normally to 3 after recovery");
+        assert.equal(rtcV.videoTrack, s3.track);
+
+        rtcV._videoAttachToken = 1e308;
+        await rtcV.attachVideoStream(s4);
+        assert.equal(rtcV._videoAttachToken, 4, "video: saturated 1e308 recovers to monotonic count 4");
+        assert.equal(rtcV.videoTrack, s4.track);
+    }
+
+    // 3. Re-entrant _micStartToken getter: nested starts, stopMicrophone(), throw-after-supersede,
+    //    direct micGeneration mutation, and non-superseding throw.
+    for (const mode of [
+        "nested-starts",
+        "nested-starts-then-throw",
+        "stop",
+        "stop-then-throw",
+        "direct-gen",
+        "throw-only",
+    ]) {
+        const { G3RtcWebRtcManager, getGumCalls } = loadRtc();
+        const rtc = new G3RtcWebRtcManager();
+        let backing = 0;
+        let triggered = false;
+        let writes = 0;
+        let nestedA = null;
+        let nestedB = null;
+        Object.defineProperty(rtc, "_micStartToken", {
+            configurable: true,
+            get() {
+                const cur = backing;
+                if (!triggered) {
+                    triggered = true;
+                    if (mode === "nested-starts" || mode === "nested-starts-then-throw") {
+                        nestedA = rtc.startMicrophone();
+                        nestedB = rtc.startMicrophone();
+                    } else if (mode === "stop" || mode === "stop-then-throw") {
+                        rtc.stopMicrophone();
+                    } else if (mode === "direct-gen") {
+                        rtc.micGeneration += 1;
+                    }
+                    if (mode.endsWith("throw") || mode === "throw-only") {
+                        throw new Error(`getter-${mode}`);
+                    }
+                }
+                return cur;
+            },
+            set(v) {
+                writes++;
+                backing = v;
+            },
+        });
+
+        await rtc.startMicrophone();
+        if (nestedA) await nestedA;
+        if (nestedB) await nestedB;
+
+        if (mode === "nested-starts" || mode === "nested-starts-then-throw") {
+            assert.equal(backing, 2, `mic-getter/${mode}: outer did not clobber nested token 2`);
+            assert.equal(writes, 2, `mic-getter/${mode}: only the 2 nested calls wrote _micStartToken`);
+            assert.equal(getGumCalls(), 2, `mic-getter/${mode}: superseded outer did not call getUserMedia`);
+            assert.equal(
+                rtc.micStream && rtc.micStream.id,
+                "mic-2",
+                `mic-getter/${mode}: newest nested mic stayed live`
+            );
+        } else if (mode === "stop" || mode === "stop-then-throw" || mode === "direct-gen") {
+            assert.equal(backing, 0, `mic-getter/${mode}: outer skipped writing _micStartToken`);
+            assert.equal(writes, 0, `mic-getter/${mode}: zero writes`);
+            assert.equal(getGumCalls(), 0, `mic-getter/${mode}: getUserMedia not called`);
+            assert.equal(rtc.micStream, null, `mic-getter/${mode}: no micStream attached`);
+        } else {
+            assert.equal(backing, 1, "mic-getter/throw-only: recovered token 1");
+            assert.equal(writes, 1, "mic-getter/throw-only: wrote recovered token");
+            assert.equal(getGumCalls(), 1, "mic-getter/throw-only: getUserMedia ran");
+            assert.ok(rtc.micStream, "mic-getter/throw-only: micStream attached");
+        }
+    }
+
+    // 4. Re-entrant _videoAttachToken getter: nested attaches, detachVideoStream(), throw-after-supersede,
+    //    direct videoGeneration mutation, and non-superseding throw.
+    for (const mode of [
+        "nested-attaches",
+        "nested-attaches-then-throw",
+        "detach",
+        "detach-then-throw",
+        "direct-gen",
+        "throw-only",
+    ]) {
+        const { G3RtcWebRtcManager } = loadRtc();
+        const rtc = new G3RtcWebRtcManager();
+        let backing = 0;
+        let triggered = false;
+        let writes = 0;
+        const outerStream = makeVideoStream("outer");
+        const innerStreamA = makeVideoStream("inner-a");
+        const innerStreamB = makeVideoStream("inner-b");
+        let nestedA = null;
+        let nestedB = null;
+        Object.defineProperty(rtc, "_videoAttachToken", {
+            configurable: true,
+            get() {
+                const cur = backing;
+                if (!triggered) {
+                    triggered = true;
+                    if (mode === "nested-attaches" || mode === "nested-attaches-then-throw") {
+                        nestedA = rtc.attachVideoStream(innerStreamA);
+                        nestedB = rtc.attachVideoStream(innerStreamB);
+                    } else if (mode === "detach" || mode === "detach-then-throw") {
+                        rtc.detachVideoStream();
+                    } else if (mode === "direct-gen") {
+                        rtc.videoGeneration += 1;
+                    }
+                    if (mode.endsWith("throw") || mode === "throw-only") {
+                        throw new Error(`vgetter-${mode}`);
+                    }
+                }
+                return cur;
+            },
+            set(v) {
+                writes++;
+                backing = v;
+            },
+        });
+
+        await rtc.attachVideoStream(outerStream);
+        if (nestedA) await nestedA;
+        if (nestedB) await nestedB;
+
+        if (mode === "nested-attaches" || mode === "nested-attaches-then-throw") {
+            assert.equal(backing, 2, `video-getter/${mode}: outer did not clobber nested token 2`);
+            assert.equal(writes, 2, `video-getter/${mode}: only the 2 nested calls wrote _videoAttachToken`);
+            assert.equal(rtc.videoTrack, innerStreamB.track, `video-getter/${mode}: newest nested track stayed active`);
+        } else if (mode === "detach" || mode === "detach-then-throw" || mode === "direct-gen") {
+            assert.equal(backing, 0, `video-getter/${mode}: outer skipped writing _videoAttachToken`);
+            assert.equal(writes, 0, `video-getter/${mode}: zero writes`);
+            assert.equal(rtc.videoTrack, null, `video-getter/${mode}: outer did not attach videoTrack`);
+        } else {
+            assert.equal(backing, 1, "video-getter/throw-only: recovered token 1");
+            assert.equal(writes, 1, "video-getter/throw-only: wrote recovered token");
+            assert.equal(rtc.videoTrack, outerStream.track, "video-getter/throw-only: videoTrack attached");
+        }
+    }
+
+    // 5. Re-entrant _micStartToken / _videoAttachToken setters and non-writable/frozen tokens.
+    for (const mode of ["stop", "nested", "direct-gen"]) {
+        const { G3RtcWebRtcManager, getGumCalls } = loadRtc();
+        const rtc = new G3RtcWebRtcManager();
+        let backing = 0;
+        let triggered = false;
+        let nested = null;
+        Object.defineProperty(rtc, "_micStartToken", {
+            configurable: true,
+            get: () => backing,
+            set(v) {
+                backing = v;
+                if (!triggered) {
+                    triggered = true;
+                    if (mode === "stop") rtc.stopMicrophone();
+                    else if (mode === "nested") nested = rtc.startMicrophone();
+                    else if (mode === "direct-gen") rtc.micGeneration += 1;
+                }
+            },
+        });
+        await rtc.startMicrophone();
+        if (nested) await nested;
+        if (mode === "nested") {
+            assert.equal(getGumCalls(), 1, "mic-setter/nested: only nested call ran getUserMedia");
+            assert.equal(rtc.micStream && rtc.micStream.id, "mic-1");
+        } else {
+            assert.equal(getGumCalls(), 0, `mic-setter/${mode}: outer aborted before getUserMedia`);
+            assert.equal(rtc.micStream, null);
+        }
+
+        const rtcV = new G3RtcWebRtcManager();
+        let vBacking = 0;
+        let vTriggered = false;
+        let vNested = null;
+        let videoTrackValues = [];
+        let videoTrackVal = null;
+        if (mode !== "nested") {
+            Object.defineProperty(rtcV, "videoTrack", {
+                configurable: true,
+                get: () => videoTrackVal,
+                set(v) {
+                    videoTrackValues.push(v);
+                    videoTrackVal = v;
+                },
+            });
+        }
+        const outerV = makeVideoStream("outer-s");
+        const innerV = makeVideoStream("inner-s");
+        Object.defineProperty(rtcV, "_videoAttachToken", {
+            configurable: true,
+            get: () => vBacking,
+            set(v) {
+                vBacking = v;
+                if (!vTriggered) {
+                    vTriggered = true;
+                    if (mode === "stop") rtcV.detachVideoStream();
+                    else if (mode === "nested") vNested = rtcV.attachVideoStream(innerV);
+                    else if (mode === "direct-gen") rtcV.videoGeneration += 1;
+                }
+            },
+        });
+        await rtcV.attachVideoStream(outerV);
+        if (vNested) await vNested;
+        if (mode === "nested") {
+            assert.equal(rtcV.videoTrack, innerV.track, "video-setter/nested: nested track preserved");
+        } else {
+            assert.equal(
+                videoTrackValues.includes(outerV.track),
+                false,
+                `video-setter/${mode}: outer never wrote outerV.track`
+            );
+            assert.equal(rtcV.videoTrack, null, `video-setter/${mode}: outer aborted before writing videoTrack`);
+        }
+    }
+
+    // 6. Non-writable hostile token + WeakMap fallback and direct external token supersession control.
+    {
+        const d1 = Promise.withResolvers();
+        const d2 = Promise.withResolvers();
+        const { G3RtcWebRtcManager } = loadRtc((call) => (call === 1 ? d1.promise : d2.promise));
+        const rtc = new G3RtcWebRtcManager();
+        Object.defineProperty(rtc, "_micStartToken", {
+            value: Symbol("frozen-tok"),
+            writable: false,
+            configurable: false,
+        });
+        const p1 = rtc.startMicrophone();
+        const p2 = rtc.startMicrophone();
+        const s1 = makeAudioStream("late-1");
+        const s2 = makeAudioStream("live-2");
+        d2.resolve(s2);
+        await p2;
+        d1.resolve(s1);
+        await p1;
+        assert.equal(rtc.micStream, s2, "non-writable hostile _micStartToken: WeakMap fallback keeps newer mic");
+        assert.equal(s1.track.stopped, true, "non-writable hostile _micStartToken: stale stream stopped");
+
+        // Direct external mutation of _micStartToken still supersedes in-flight startMicrophone().
+        const d3 = Promise.withResolvers();
+        const { G3RtcWebRtcManager: Rtc2 } = loadRtc(() => d3.promise);
+        const rtcExt = new Rtc2();
+        const p3 = rtcExt.startMicrophone();
+        assert.equal(rtcExt._micStartToken, 1);
+        rtcExt._micStartToken = 99;
+        const s3 = makeAudioStream("ext-superseded");
+        d3.resolve(s3);
+        await p3;
+        assert.equal(rtcExt.micStream, null, "direct external _micStartToken bump supersedes in-flight start");
+        assert.equal(s3.track.stopped, true, "direct external _micStartToken bump stops stale stream");
+
+        // Non-writable hostile _videoAttachToken still attaches and allows WeakMap supersession.
+        const rtcV = new G3RtcWebRtcManager();
+        Object.defineProperty(rtcV, "_videoAttachToken", {
+            value: Symbol("frozen-vtok"),
+            writable: false,
+            configurable: false,
+        });
+        const v1 = makeVideoStream("v-frozen-1");
+        await rtcV.attachVideoStream(v1);
+        assert.equal(rtcV.videoTrack, v1.track, "non-writable hostile _videoAttachToken attaches cleanly");
+    }
+
+    // 7. WeakMap isStopped()/isNewerStart()/isDetached()/isNewerAttach() checks independently when
+    //    micGeneration/videoGeneration cannot reflect the change (non-writable / custom accessor).
+    {
+        // 7a. Non-writable micGeneration + stopMicrophone() inside _micStartToken getter: only isStopped() sees it.
+        const { G3RtcWebRtcManager, getGumCalls } = loadRtc();
+        const rtc = new G3RtcWebRtcManager();
+        Object.defineProperty(rtc, "micGeneration", { value: 0, writable: false, configurable: false });
+        let backing = 0;
+        let writes = 0;
+        let triggered = false;
+        Object.defineProperty(rtc, "_micStartToken", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    rtc.stopMicrophone();
+                }
+                return backing;
+            },
+            set(v) {
+                writes++;
+                backing = v;
+            },
+        });
+        await rtc.startMicrophone();
+        assert.equal(writes, 0, "non-writable micGeneration + stop: isStopped() skips _micStartToken write");
+        assert.equal(getGumCalls(), 0, "non-writable micGeneration + stop: getUserMedia skipped");
+
+        // 7b. Custom-accessor videoGeneration + detachVideoStream() inside _videoAttachToken getter:
+        //     isDataVideoGenerationChanged() returns false for accessors, so only isDetached() sees it.
+        const rtcV = new G3RtcWebRtcManager();
+        let vGen = 0;
+        Object.defineProperty(rtcV, "videoGeneration", {
+            configurable: true,
+            get: () => vGen,
+            set(v) {
+                vGen = v;
+            },
+        });
+        let vBacking = 0;
+        let vWrites = 0;
+        let vTriggered = false;
+        Object.defineProperty(rtcV, "_videoAttachToken", {
+            configurable: true,
+            get() {
+                if (!vTriggered) {
+                    vTriggered = true;
+                    rtcV.detachVideoStream();
+                }
+                return vBacking;
+            },
+            set(v) {
+                vWrites++;
+                vBacking = v;
+            },
+        });
+        await rtcV.attachVideoStream(makeVideoStream("v-acc-detach"));
+        assert.equal(vWrites, 0, "accessor videoGeneration + detach: isDetached() skips _videoAttachToken write");
+        assert.equal(rtcV.videoTrack, null, "accessor videoGeneration + detach: videoTrack not set");
+
+        // 7c. Custom-accessor videoGeneration + nested attachVideoStream() inside _videoAttachToken getter:
+        //     isDataVideoGenerationChanged() returns false for accessors and isDetached() stays false,
+        //     so only isNewerAttach() prevents the outer call from clobbering the inner token.
+        const rtcV2 = new G3RtcWebRtcManager();
+        let vGen2 = 0;
+        Object.defineProperty(rtcV2, "videoGeneration", {
+            configurable: true,
+            get: () => vGen2,
+            set(v) {
+                vGen2 = v;
+            },
+        });
+        let vBacking2 = 0;
+        let vWrites2 = 0;
+        let vTriggered2 = false;
+        const innerV1 = makeVideoStream("v-acc-inner-1");
+        const innerV2 = makeVideoStream("v-acc-inner-2");
+        let vNested1 = null;
+        let vNested2 = null;
+        Object.defineProperty(rtcV2, "_videoAttachToken", {
+            configurable: true,
+            get() {
+                const cur = vBacking2;
+                if (!vTriggered2) {
+                    vTriggered2 = true;
+                    vNested1 = rtcV2.attachVideoStream(innerV1);
+                    vNested2 = rtcV2.attachVideoStream(innerV2);
+                }
+                return cur;
+            },
+            set(v) {
+                vWrites2++;
+                vBacking2 = v;
+            },
+        });
+        await rtcV2.attachVideoStream(makeVideoStream("v-acc-outer"));
+        if (vNested1) await vNested1;
+        if (vNested2) await vNested2;
+        assert.equal(vBacking2, 2, "accessor videoGeneration + nested attach: isNewerAttach() preserves token 2");
+        assert.equal(vWrites2, 2, "accessor videoGeneration + nested attach: outer skipped _videoAttachToken write");
+        assert.equal(rtcV2.videoTrack, innerV2.track, "accessor videoGeneration + nested attach: inner track kept");
+    }
+});
