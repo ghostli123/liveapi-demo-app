@@ -5138,6 +5138,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     /** @type {number | null} */
     let timer = null;
     let timerFired = false;
+    let settled = false;
     let signal;
     let postPromise;
     let cancelledObserved = false;
@@ -5163,6 +5164,9 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     const checkAbortedOrCancelled = (activeSignal) => {
         const state = readCancelState(activeSignal);
         if (state.cancelled) return true;
+        if (abortedWithTimeout) {
+            throw "timeout";
+        }
         if (readProp(activeSignal, "aborted")) {
             const afterAbort = readCancelState(activeSignal);
             if (afterAbort.cancelled) return true;
@@ -5175,6 +5179,9 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         if (readCancelState(activeSignal).cancelled) {
             return true;
         }
+        if (abortedWithTimeout) {
+            throw "timeout";
+        }
         return false;
     };
     try {
@@ -5185,19 +5192,20 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         const armedTimer = setTimeout(() => {
             timerFired = true;
             timer = null;
-            if (readCancelState(signal).cancelled) {
+            if (settled || readCancelState(signal).cancelled) {
                 return;
             }
+            abortedWithTimeout = true;
             try {
                 const abort = controller.abort;
-                if (readCancelState(signal).cancelled || typeof abort !== "function") {
+                if (settled || readCancelState(signal).cancelled || typeof abort !== "function") {
                     return;
                 }
                 abort.call(controller, "timeout");
             } catch (error) {
-                if (!readCancelState(signal).cancelled) {
+                if (!settled && !readCancelState(signal).cancelled) {
                     const funcName = formatFunctionCallName(readProp(funcCall, "name"));
-                    if (!readCancelState(signal).cancelled) {
+                    if (!settled && !readCancelState(signal).cancelled) {
                         errorScriptQuietly(`Failed to abort timed-out function call "${funcName}":`, error);
                     }
                 }
@@ -5312,6 +5320,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         // Answer anyway: with BLOCKING tools the model waits for a response.
         return { error: message };
     } finally {
+        settled = true;
         if (!timerFired && timer !== null && timer !== undefined) {
             try {
                 clearTimeout(timer);

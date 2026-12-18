@@ -58211,7 +58211,10 @@ test("script.js guards throwing console calls in simulateFunctionResponse and ha
             assert.doesNotThrow(() => timers[0]());
             assert.ok(logged.some(([m, s]) => m === "error" && s.includes('Failed to abort timed-out function call "f1":')));
             resolvePost({ ok: true });
-            assert.deepEqual(JSON.parse(JSON.stringify(await p)), { result: { ok: true } });
+            assert.deepEqual(JSON.parse(JSON.stringify(await p)), {
+                error: "the simulator didn't answer within 30 s",
+            });
+            assert.ok(logged.some(([m, s]) => m === "error" && s.includes("Simulating f1 failed:")));
         }
 
         // 2. simulateFunctionResponse(): throwing console.error in main catch and session-state verification catch
@@ -64097,10 +64100,6 @@ test("simulateFunctionResponse() and handleRecordClick() track timerFired and sk
                 api.webSocket,
                 call
             );
-            if (mode === "throwingAbort") {
-                assert.equal(posts.length, 1, `sync ${mode} ID ${timerId}: reaches sendPostRequest`);
-                posts[0].resolve({ ok: true });
-            }
             const res = await pending;
             if (mode === "timeout") {
                 assert.deepEqual(plainJson(res), { error: "the simulator didn't answer within 30 s" });
@@ -64109,7 +64108,8 @@ test("simulateFunctionResponse() and handleRecordClick() track timerFired and sk
                 assert.equal(res, null);
                 assert.equal(posts.length, 0);
             } else {
-                assert.deepEqual(plainJson(res), { result: { ok: true } });
+                assert.deepEqual(plainJson(res), { error: "the simulator didn't answer within 30 s" });
+                assert.equal(posts.length, 0, `sync ${mode} ID ${timerId}: skips sendPostRequest after timeout`);
                 assert.ok(errors.some((line) => line.includes('Failed to abort timed-out function call "syncTool":')));
             }
             assert.deepEqual(cleared, [], `sync ${mode} ID ${timerId}: clearTimeout must not run on fired timer`);
@@ -67068,5 +67068,281 @@ test("blobToBase64() outer catch resolves empty string on superseded sync throws
         assert.equal(result, "QUJD", "sync onload result preserved despite post-onload throw");
         // 6 pre-readAsDataURL checks + 2 checks inside onload = 8; catch must not add a 9th.
         assert.equal(ownCalls, 8, "outer catch did not re-call isStillOwned after settlement");
+    }
+});
+
+test("simulateFunctionResponse() enforces abortedWithTimeout when controller.abort() throws, is missing, or is a no-op, and ignores post-settlement timers", async () => {
+    const expectedTimeout = "the simulator didn't answer within 30 s";
+    const makeController = (mode) => {
+        const signal = { aborted: false, reason: undefined, addEventListener() {}, removeEventListener() {} };
+        if (mode === "throws") {
+            return {
+                signal,
+                abort() {
+                    throw new Error("abort boom");
+                },
+            };
+        }
+        if (mode === "missing") {
+            return { signal, abort: null };
+        }
+        return { signal, abort() {} }; // no-op: leaves signal.aborted === false
+    };
+
+    // 1. Synchronous setTimeout firing with throwing, missing, or no-op controller.abort()
+    //    skips sendPostRequest(), returns the 30 s timeout error, posts chat error, and skips clearTimeout().
+    for (const mode of ["throws", "missing", "noop"]) {
+        const cleared = [];
+        const errors = [];
+        const { context, api, posts, chat } = loadFunctionCalls({ abortRejects: false });
+        context.console.error = (...a) => errors.push(a.map(String).join(" "));
+        context.globalThis.setTimeout = (fn) => {
+            fn();
+            return 11;
+        };
+        context.globalThis.clearTimeout = (id) => cleared.push(id);
+
+        const pending = context.simulateFunctionResponse(
+            { id: `sync-${mode}`, name: "lookup", args: {} },
+            api.sessionId,
+            api.webSocket,
+            { controller: makeController(mode), cancelled: false }
+        );
+        assert.equal(posts.length, 0, `sync/${mode}: skipped sendPostRequest`);
+        const res = await pending;
+        assert.deepEqual(plainJson(res), { error: expectedTimeout }, `sync/${mode}: returned timeout error`);
+        assert.deepEqual(cleared, [], `sync/${mode}: skipped clearTimeout on fired timer`);
+        assert.ok(
+            chat.some((line) => line.includes(`Function lookup failed: ${expectedTimeout}`)),
+            `sync/${mode}: posted timeout error to chat`
+        );
+        assert.equal(
+            errors.some((line) => line.includes('Failed to abort timed-out function call "lookup":')),
+            mode === "throws",
+            `sync/${mode}: logged abort throw only when abort threw`
+        );
+    }
+
+    // 2. Async timeout firing while sendPostRequest() is pending with throwing/missing/no-op abort():
+    //    both late resolution and late rejection return the 30 s timeout error instead of { result } or raw error.
+    for (const mode of ["throws", "missing", "noop"]) {
+        for (const outcome of ["resolve", "reject"]) {
+            let scheduledFn = null;
+            let settledBeforePost = false;
+            const { context, api, posts, chat } = loadFunctionCalls({ abortRejects: false });
+            context.globalThis.setTimeout = (fn) => {
+                scheduledFn = fn;
+                return 22;
+            };
+            context.globalThis.clearTimeout = () => {};
+
+            const pending = context
+                .simulateFunctionResponse(
+                    { id: `async-${mode}-${outcome}`, name: "lookup", args: {} },
+                    api.sessionId,
+                    api.webSocket,
+                    { controller: makeController(mode), cancelled: false }
+                )
+                .then((value) => {
+                    settledBeforePost = true;
+                    return value;
+                });
+            assert.equal(posts.length, 1, `async/${mode}/${outcome}: sendPostRequest called`);
+            assert.equal(typeof scheduledFn, "function", `async/${mode}/${outcome}: timer armed`);
+            scheduledFn();
+            await settle();
+            assert.equal(settledBeforePost, false, `async/${mode}/${outcome}: postPromise was genuinely pending`);
+            if (outcome === "resolve") {
+                posts[0].resolve({ stale: true });
+            } else {
+                posts[0].reject(new Error("late network error"));
+            }
+            const res = await pending;
+            assert.deepEqual(plainJson(res), { error: expectedTimeout }, `async/${mode}/${outcome}: returned timeout`);
+            assert.ok(
+                chat.some((line) => line.includes(`Function lookup failed: ${expectedTimeout}`)),
+                `async/${mode}/${outcome}: posted timeout to chat`
+            );
+        }
+    }
+
+    // 3. Timeout firing synchronously inside sendPostRequest() before returning a custom thenable:
+    //    awaitOwnedValue() skips .then read/call and returns the 30 s timeout error.
+    {
+        let scheduledFn = null;
+        let thenReads = 0;
+        let postCalls = 0;
+        const { context } = loadSession({
+            setTimeout(fn) {
+                scheduledFn = fn;
+                return 33;
+            },
+            clearTimeout() {},
+        });
+        const ws = context.AppState.geminiLiveApi.webSocket;
+        const customThenable = {};
+        Object.defineProperty(customThenable, "then", {
+            configurable: true,
+            get() {
+                thenReads++;
+                return (resolve) => resolve({ stale: true });
+            },
+        });
+        context.AppState.geminiLiveApi.sendPostRequest = () => {
+            postCalls++;
+            scheduledFn();
+            return customThenable;
+        };
+        const res = await context.simulateFunctionResponse(
+            { id: "custom-thenable", name: "lookup", args: {} },
+            "s1",
+            ws,
+            { controller: makeController("missing"), cancelled: false }
+        );
+        assert.equal(postCalls, 1, "entry check: sendPostRequest ran");
+        assert.equal(thenReads, 0, "timed-out custom thenable skipped .then read");
+        assert.deepEqual(plainJson(res), { error: expectedTimeout });
+    }
+
+    // 4. Timeout firing inside signal.aborted getter during the final post-await checkAbortedOrCancelled(),
+    //    plus skipping signal.aborted reads once abortedWithTimeout is already true.
+    {
+        let scheduledFn = null;
+        let firedInAborted = false;
+        let postResolved = false;
+        const { context, api, posts } = loadFunctionCalls({ abortRejects: false });
+        context.globalThis.setTimeout = (fn) => {
+            scheduledFn = fn;
+            return 44;
+        };
+        context.globalThis.clearTimeout = () => {};
+        const signal = {
+            reason: undefined,
+            addEventListener() {},
+            removeEventListener() {},
+            get aborted() {
+                if (postResolved && !firedInAborted && scheduledFn) {
+                    firedInAborted = true;
+                    scheduledFn();
+                }
+                return false;
+            },
+        };
+        const pending = context.simulateFunctionResponse(
+            { id: "aborted-getter", name: "lookup", args: {} },
+            api.sessionId,
+            api.webSocket,
+            { controller: { signal, abort: null }, cancelled: false }
+        );
+        postResolved = true;
+        posts[0].resolve({ late: 1 });
+        const res = await pending;
+        assert.equal(firedInAborted, true, "entry check: timer fired inside final signal.aborted getter");
+        assert.deepEqual(plainJson(res), { error: expectedTimeout });
+
+        // Once abortedWithTimeout is already true before checkAbortedOrCancelled(), signal.aborted is not read.
+        let abortedReadsAfterTimer = 0;
+        let timerHasFired = false;
+        const app2 = loadFunctionCalls({ abortRejects: false });
+        app2.context.globalThis.setTimeout = (fn) => {
+            timerHasFired = true;
+            fn();
+            return 45;
+        };
+        app2.context.globalThis.clearTimeout = () => {};
+        const signal2 = {
+            reason: undefined,
+            addEventListener() {},
+            removeEventListener() {},
+            get aborted() {
+                if (timerHasFired) abortedReadsAfterTimer++;
+                return false;
+            },
+        };
+        const res2 = await app2.context.simulateFunctionResponse(
+            { id: "skip-aborted-read", name: "lookup", args: {} },
+            app2.api.sessionId,
+            app2.api.webSocket,
+            { controller: { signal: signal2, abort: null }, cancelled: false }
+        );
+        assert.equal(abortedReadsAfterTimer, 0, "early abortedWithTimeout check skips signal.aborted getter");
+        assert.deepEqual(plainJson(res2), { error: expectedTimeout });
+    }
+
+    // 5. Cancellation after abortedWithTimeout was set (e.g. before late settlement or inside abort())
+    //    still wins over timeout and returns null with no chat error.
+    for (const when of ["insideAbort", "beforeSettle"]) {
+        let scheduledFn = null;
+        const { context, api, posts, chat } = loadFunctionCalls({ abortRejects: false });
+        context.globalThis.setTimeout = (fn) => {
+            scheduledFn = fn;
+            return 55;
+        };
+        context.globalThis.clearTimeout = () => {};
+        const call = {
+            cancelled: false,
+            controller: {
+                signal: { aborted: false, reason: undefined, addEventListener() {}, removeEventListener() {} },
+                abort() {
+                    if (when === "insideAbort") {
+                        call.cancelled = true;
+                    }
+                    throw new Error("abort boom");
+                },
+            },
+        };
+        const pending = context.simulateFunctionResponse(
+            { id: `cancel-${when}`, name: "lookup", args: {} },
+            api.sessionId,
+            api.webSocket,
+            call
+        );
+        scheduledFn();
+        if (when === "beforeSettle") {
+            call.cancelled = true;
+        }
+        posts[0].resolve({ late: true });
+        assert.equal(await pending, null, `cancel/${when}: returns null`);
+        assert.ok(!chat.some((line) => line.includes("failed:")), `cancel/${when}: no chat error`);
+    }
+
+    // 6. Stale timeout callback invoked after simulateFunctionResponse() already settled
+    //    is a no-op and does not read or invoke controller.abort() or log errors.
+    {
+        let scheduledFn = null;
+        let abortGetterReads = 0;
+        let abortCalls = 0;
+        const errors = [];
+        const { context, api, posts } = loadFunctionCalls({ abortRejects: false });
+        context.console.error = (...a) => errors.push(a.map(String).join(" "));
+        context.globalThis.setTimeout = (fn) => {
+            scheduledFn = fn;
+            return 66;
+        };
+        context.globalThis.clearTimeout = () => {};
+        const pending = context.simulateFunctionResponse(
+            { id: "stale-timer", name: "lookup", args: {} },
+            api.sessionId,
+            api.webSocket,
+            {
+                cancelled: false,
+                controller: {
+                    signal: { aborted: false, reason: undefined, addEventListener() {}, removeEventListener() {} },
+                    get abort() {
+                        abortGetterReads++;
+                        return () => {
+                            abortCalls++;
+                            throw new Error("stale abort boom");
+                        };
+                    },
+                },
+            }
+        );
+        posts[0].resolve({ ok: 1 });
+        assert.deepEqual(plainJson(await pending), { result: { ok: 1 } });
+        assert.doesNotThrow(() => scheduledFn());
+        assert.equal(abortGetterReads, 0, "stale timer after settlement must not read controller.abort");
+        assert.equal(abortCalls, 0, "stale timer after settlement must not call controller.abort");
+        assert.deepEqual(errors, [], "stale timer after settlement must not log");
     }
 });
