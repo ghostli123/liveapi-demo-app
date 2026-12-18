@@ -15,11 +15,26 @@ function warnPcmQuietly(...args) {
             const result = /** @type {unknown} */ (warn.apply(consoleObj, args));
             if (result && (typeof result === "object" || typeof result === "function")) {
                 try {
-                    Promise.prototype.then.call(
+                    const chained = Promise.prototype.then.call(
                         result,
                         () => {},
                         () => {}
                     );
+                    if (
+                        chained &&
+                        chained !== result &&
+                        (typeof chained === "object" || typeof chained === "function")
+                    ) {
+                        try {
+                            Promise.prototype.then.call(
+                                chained,
+                                () => {},
+                                () => {}
+                            );
+                        } catch {
+                            // Non-Promise species return or hostile constructor on chained value.
+                        }
+                    }
                 } catch {
                     // Non-Promise result or hostile constructor: ignore.
                 }

@@ -3321,11 +3321,22 @@ function suppressScriptNativePromiseRejection(value) {
         return false;
     }
     try {
-        Promise.prototype.then.call(
+        const chained = Promise.prototype.then.call(
             value,
             () => {},
             () => {}
         );
+        if (chained && chained !== value && (typeof chained === "object" || typeof chained === "function")) {
+            try {
+                Promise.prototype.then.call(
+                    chained,
+                    () => {},
+                    () => {}
+                );
+            } catch {
+                // Non-Promise species return or hostile constructor on chained value.
+            }
+        }
         return true;
     } catch {
         // Non-Promise thenable or hostile constructor: skip stale invocation.

@@ -71558,3 +71558,173 @@ test("LiveAudioOutputManager.clear() and playAudioChunk() skip supersededAudioOu
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("suppressNativePromiseRejection() suppresses rejected Symbol.species Promises across realms without re-entering self-species", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 10));
+
+    try {
+        for (const realm of ["vm", "host"]) {
+            let warnCalls = 0;
+            let warnSpeciesCalls = 0;
+            const ctx = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioOutputManager", "suppressNativePromiseRejection", "warnMediaQuietly", "Promise", "Error"],
+                {
+                    console: {
+                        log: () => {},
+                        warn: () => {
+                            warnCalls++;
+                            const p = PromiseCtor.reject(new ErrorCtor(`orig-media-warn-${realm}`));
+                            p.constructor = {
+                                [Symbol.species]: class {
+                                    constructor(exec) {
+                                        warnSpeciesCalls++;
+                                        exec(
+                                            () => {},
+                                            () => {}
+                                        );
+                                        return PromiseCtor.reject(new ErrorCtor(`species-media-warn-${realm}`));
+                                    }
+                                },
+                            };
+                            return p;
+                        },
+                        error: () => {},
+                    },
+                }
+            );
+            const PromiseCtor = realm === "vm" ? ctx.Promise : Promise;
+            const ErrorCtor = realm === "vm" ? ctx.Error : Error;
+
+            // 1a. Trigger via warnMediaQuietly() -> suppressNativePromiseRejection().
+            ctx.warnMediaQuietly("test-media-warn");
+            assert.equal(warnCalls, 1, `${realm}: console.warn ran`);
+            assert.equal(warnSpeciesCalls, 1, `${realm}: warn species constructor ran once`);
+
+            // 1b. Trigger via LiveAudioOutputManager._closeAudioContext() -> suppressNativePromiseRejection().
+            let closeSpeciesCalls = 0;
+            const pClose = PromiseCtor.reject(new ErrorCtor(`orig-media-close-${realm}`));
+            pClose.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        closeSpeciesCalls++;
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        return PromiseCtor.reject(new ErrorCtor(`species-media-close-${realm}`));
+                    }
+                },
+            };
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr._closeAudioContext({ state: "running", close: () => pClose });
+            assert.equal(closeSpeciesCalls, 1, `${realm}: _closeAudioContext species constructor ran once`);
+
+            // 1c. Direct call: species returns a rejected native Promise -> returns true, 0 unhandledRejection.
+            let directSpeciesCalls = 0;
+            const pDirect = PromiseCtor.reject(new ErrorCtor(`orig-media-direct-${realm}`));
+            pDirect.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        directSpeciesCalls++;
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        return PromiseCtor.reject(new ErrorCtor(`species-media-direct-${realm}`));
+                    }
+                },
+            };
+            assert.equal(ctx.suppressNativePromiseRejection(pDirect), true, `${realm}: direct returns true`);
+            assert.equal(directSpeciesCalls, 1, `${realm}: direct species ran once`);
+
+            // 1d. Species returns value itself (chained === value): guarded, does not re-enter species.
+            let selfSpeciesCalls = 0;
+            const pSelf = PromiseCtor.reject(new ErrorCtor(`orig-media-self-${realm}`));
+            pSelf.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        selfSpeciesCalls++;
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        return pSelf;
+                    }
+                },
+            };
+            assert.equal(ctx.suppressNativePromiseRejection(pSelf), true, `${realm}: self-species returns true`);
+            assert.equal(selfSpeciesCalls, 1, `${realm}: self-species did not re-enter`);
+
+            // 1e. Species returns non-Promise (object or function) or Promise with throwing constructor:
+            //     inner catch absorbs secondary failure and still returns true.
+            for (const nonPromise of [{ notAPromise: true }, () => {}]) {
+                const pNonPromise = PromiseCtor.reject(new ErrorCtor(`orig-media-nonpromise-${realm}`));
+                pNonPromise.constructor = {
+                    [Symbol.species]: class {
+                        constructor(exec) {
+                            exec(
+                                () => {},
+                                () => {}
+                            );
+                            return nonPromise;
+                        }
+                    },
+                };
+                assert.equal(
+                    ctx.suppressNativePromiseRejection(pNonPromise),
+                    true,
+                    `${realm}: non-Promise (${typeof nonPromise}) species return still returns true`
+                );
+            }
+
+            const pThrowingChainedCtor = PromiseCtor.reject(new ErrorCtor(`orig-media-throwing-chained-${realm}`));
+            pThrowingChainedCtor.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        const chained = PromiseCtor.resolve("ok");
+                        Object.defineProperty(chained, "constructor", {
+                            get() {
+                                throw new ErrorCtor("chained constructor boom");
+                            },
+                        });
+                        return chained;
+                    }
+                },
+            };
+            assert.equal(
+                ctx.suppressNativePromiseRejection(pThrowingChainedCtor),
+                true,
+                `${realm}: throwing chained constructor still returns true`
+            );
+
+            // 1f. Non-Promise and throwing value.constructor still return false.
+            assert.equal(ctx.suppressNativePromiseRejection(null), false, `${realm}: null`);
+            assert.equal(ctx.suppressNativePromiseRejection({}), false, `${realm}: plain object`);
+            const pThrowingOwnCtor = PromiseCtor.resolve("ok");
+            Object.defineProperty(pThrowingOwnCtor, "constructor", {
+                get() {
+                    throw new ErrorCtor("own constructor boom");
+                },
+            });
+            assert.equal(
+                ctx.suppressNativePromiseRejection(pThrowingOwnCtor),
+                false,
+                `${realm}: throwing own constructor returns false`
+            );
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

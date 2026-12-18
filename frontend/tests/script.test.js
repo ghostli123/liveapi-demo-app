@@ -63866,3 +63866,149 @@ test("window load, startScreenCapture(), and handleRecordClick() suppress reject
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("suppressScriptNativePromiseRejection() suppresses rejected Symbol.species Promises across realms without re-entering self-species", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 10));
+
+    try {
+        for (const realm of ["vm", "host"]) {
+            let warnCalls = 0;
+            let warnSpeciesCalls = 0;
+            let PromiseCtor;
+            let ErrorCtor;
+            const app = loadApp({
+                console: {
+                    log: () => {},
+                    warn: () => {
+                        warnCalls++;
+                        const p = PromiseCtor.reject(new ErrorCtor(`orig-script-warn-${realm}`));
+                        p.constructor = {
+                            [Symbol.species]: class {
+                                constructor(exec) {
+                                    warnSpeciesCalls++;
+                                    exec(
+                                        () => {},
+                                        () => {}
+                                    );
+                                    return PromiseCtor.reject(new ErrorCtor(`species-script-warn-${realm}`));
+                                }
+                            },
+                        };
+                        return p;
+                    },
+                    error: () => {},
+                },
+            });
+            PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+            ErrorCtor = realm === "vm" ? app.context.globalThis.Error : Error;
+            const suppress = app.context.globalThis.suppressScriptNativePromiseRejection;
+
+            // 1a. Trigger via warnScriptQuietly() -> suppressScriptNativePromiseRejection().
+            app.context.warnScriptQuietly("test-script-warn");
+            assert.equal(warnCalls, 1, `${realm}: console.warn ran`);
+            assert.equal(warnSpeciesCalls, 1, `${realm}: warn species constructor ran once`);
+
+            // 1b. Direct call: species returns a rejected native Promise -> returns true, 0 unhandledRejection.
+            let directSpeciesCalls = 0;
+            const pDirect = PromiseCtor.reject(new ErrorCtor(`orig-script-direct-${realm}`));
+            pDirect.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        directSpeciesCalls++;
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        return PromiseCtor.reject(new ErrorCtor(`species-script-direct-${realm}`));
+                    }
+                },
+            };
+            assert.equal(suppress(pDirect), true, `${realm}: direct returns true`);
+            assert.equal(directSpeciesCalls, 1, `${realm}: direct species ran once`);
+
+            // 1c. Species returns value itself (chained === value): guarded, does not re-enter species.
+            let selfSpeciesCalls = 0;
+            const pSelf = PromiseCtor.reject(new ErrorCtor(`orig-script-self-${realm}`));
+            pSelf.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        selfSpeciesCalls++;
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        return pSelf;
+                    }
+                },
+            };
+            assert.equal(suppress(pSelf), true, `${realm}: self-species returns true`);
+            assert.equal(selfSpeciesCalls, 1, `${realm}: self-species did not re-enter`);
+
+            // 1d. Species returns non-Promise (object or function) or Promise with throwing constructor:
+            //     inner catch absorbs secondary failure and still returns true.
+            for (const nonPromise of [{ notAPromise: true }, () => {}]) {
+                const pNonPromise = PromiseCtor.reject(new ErrorCtor(`orig-script-nonpromise-${realm}`));
+                pNonPromise.constructor = {
+                    [Symbol.species]: class {
+                        constructor(exec) {
+                            exec(
+                                () => {},
+                                () => {}
+                            );
+                            return nonPromise;
+                        }
+                    },
+                };
+                assert.equal(
+                    suppress(pNonPromise),
+                    true,
+                    `${realm}: non-Promise (${typeof nonPromise}) species return still returns true`
+                );
+            }
+
+            const pThrowingChainedCtor = PromiseCtor.reject(new ErrorCtor(`orig-script-throwing-chained-${realm}`));
+            pThrowingChainedCtor.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        const chained = PromiseCtor.resolve("ok");
+                        Object.defineProperty(chained, "constructor", {
+                            get() {
+                                throw new ErrorCtor("chained constructor boom");
+                            },
+                        });
+                        return chained;
+                    }
+                },
+            };
+            assert.equal(
+                suppress(pThrowingChainedCtor),
+                true,
+                `${realm}: throwing chained constructor still returns true`
+            );
+
+            // 1e. Non-Promise and throwing value.constructor still return false.
+            assert.equal(suppress(null), false, `${realm}: null`);
+            assert.equal(suppress({}), false, `${realm}: plain object`);
+            const pThrowingOwnCtor = PromiseCtor.resolve("ok");
+            Object.defineProperty(pThrowingOwnCtor, "constructor", {
+                get() {
+                    throw new ErrorCtor("own constructor boom");
+                },
+            });
+            assert.equal(suppress(pThrowingOwnCtor), false, `${realm}: throwing own constructor returns false`);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -483,3 +483,133 @@ test("process() safely skips shrunk ResizableArrayBuffer and detached queued Flo
         assert.equal(processor.offset, 0);
     }
 });
+
+test("warnPcmQuietly() suppresses rejected Symbol.species Promises across realms without re-entering self-species", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 10));
+
+    try {
+        for (const realm of ["vm", "host"]) {
+            let nextResult = null;
+            let warnCalls = 0;
+            let cls = null;
+            const ctx = loadScript("pcm-processor.js", ["Promise", "Error"], {
+                Float32Array,
+                AudioWorkletProcessor: class {
+                    constructor() {
+                        this.port = {};
+                    }
+                },
+                registerProcessor: (_name, c) => {
+                    cls = c;
+                },
+                console: {
+                    warn: () => {
+                        warnCalls++;
+                        return nextResult;
+                    },
+                },
+            });
+            const PromiseCtor = realm === "vm" ? ctx.Promise : Promise;
+            const ErrorCtor = realm === "vm" ? ctx.Error : Error;
+            const processor = new cls();
+
+            // 1a. Species returns a rejected native Promise -> suppressed, 0 unhandledRejection.
+            let speciesCalls = 0;
+            const pSpecies = PromiseCtor.reject(new ErrorCtor(`orig-pcm-species-${realm}`));
+            pSpecies.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        speciesCalls++;
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        return PromiseCtor.reject(new ErrorCtor(`species-pcm-leak-${realm}`));
+                    }
+                },
+            };
+            nextResult = pSpecies;
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad-species-reject" }));
+            assert.equal(speciesCalls, 1, `${realm}: species constructor ran once`);
+
+            // 1b. Species returns result itself (chained === result): guarded, does not re-enter species.
+            let selfSpeciesCalls = 0;
+            const pSelf = PromiseCtor.reject(new ErrorCtor(`orig-pcm-self-${realm}`));
+            pSelf.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        selfSpeciesCalls++;
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        return pSelf;
+                    }
+                },
+            };
+            nextResult = pSelf;
+            assert.doesNotThrow(() => processor.port.onmessage({ data: "bad-self-species" }));
+            assert.equal(selfSpeciesCalls, 1, `${realm}: self-species did not re-enter`);
+
+            // 1c. Species returns non-Promise (object or function) or Promise with throwing constructor.
+            for (const nonPromise of [{ notAPromise: true }, () => {}]) {
+                const pNonPromise = PromiseCtor.reject(new ErrorCtor(`orig-pcm-nonpromise-${realm}`));
+                pNonPromise.constructor = {
+                    [Symbol.species]: class {
+                        constructor(exec) {
+                            exec(
+                                () => {},
+                                () => {}
+                            );
+                            return nonPromise;
+                        }
+                    },
+                };
+                nextResult = pNonPromise;
+                assert.doesNotThrow(
+                    () => processor.port.onmessage({ data: "bad-nonpromise-species" }),
+                    `${realm}: non-Promise (${typeof nonPromise}) species return does not throw`
+                );
+            }
+
+            const pThrowingChainedCtor = PromiseCtor.reject(new ErrorCtor(`orig-pcm-throwing-chained-${realm}`));
+            pThrowingChainedCtor.constructor = {
+                [Symbol.species]: class {
+                    constructor(exec) {
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        const chained = PromiseCtor.resolve("ok");
+                        Object.defineProperty(chained, "constructor", {
+                            get() {
+                                throw new ErrorCtor("chained constructor boom");
+                            },
+                        });
+                        return chained;
+                    }
+                },
+            };
+            nextResult = pThrowingChainedCtor;
+            assert.doesNotThrow(
+                () => processor.port.onmessage({ data: "bad-throwing-chained" }),
+                `${realm}: throwing chained constructor does not throw`
+            );
+
+            assert.equal(warnCalls, 5, `${realm}: console.warn ran for all 5 invalid messages`);
+
+            // Processor still plays valid PCM chunks afterward.
+            processor.port.onmessage({ data: new Float32Array([0.5, -0.5]) });
+            assert.deepEqual(render(processor, 2), [0.5, -0.5]);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
