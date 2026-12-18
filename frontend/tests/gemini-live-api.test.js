@@ -31726,7 +31726,11 @@ test("setupFuncDeclarationToService() and initBackendService() guard mutating er
         assert.ok(thrown instanceof ctx.Error, `setupFc/${mode}: threw Error`);
         assert.match(thrown.message, new RegExp(`fc post boom \\(${mode}\\)`));
         assert.equal(thrown.cause, rawErr, `setupFc/${mode}: preserves cause`);
-        assert.equal(Boolean(thrown.cancelled), false, `setupFc/${mode}: non-cancelled error stays non-cancelled`);
+        assert.equal(
+            Boolean(thrown.cancelled),
+            !mode.startsWith("owned"),
+            `setupFc/${mode}: cancelled flag reflects supersession`
+        );
         assert.equal(
             errors.filter((line) => line.includes("Error in setupFuncDeclarationToService:")).length,
             mode.startsWith("owned") ? 1 : 0,
@@ -31880,7 +31884,11 @@ test("setupFuncDeclarationToService() and initBackendService() guard mutating er
         });
         assert.ok(thrown instanceof ctx.Error, `initBackend-err/${mode}: threw Error`);
         assert.equal(thrown.cause, rawErr, `initBackend-err/${mode}: preserves cause`);
-        assert.equal(Boolean(thrown.cancelled), false, `initBackend-err/${mode}: non-cancelled stays non-cancelled`);
+        assert.equal(
+            Boolean(thrown.cancelled),
+            mode !== "owned",
+            `initBackend-err/${mode}: cancelled flag reflects supersession`
+        );
         assert.equal(
             errors.filter((line) => line.includes("Error in initBackendService:")).length,
             mode === "owned" ? 1 : 0,
@@ -40069,6 +40077,456 @@ test("postWithRetry() and initBackendService() mark post-HTTP-200 supersession a
                     `retry-timeout-then-200-superseded/${realm}`
                 );
                 assert.equal(retryAttempt, 2, `retry-timeout-then-200-superseded/${realm}: ran 2 attempts`);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("initBackendService() guards throwing isCurrent() and latches cancelled:true on late catch supersession with setupFuncDeclarationToService()", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    const makeEnv = (realm, consoleHook = null) => {
+        const errors = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error", "TypeError"], {
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args.map((a) => (a && a.message) || String(a)).join(" "));
+                    if (consoleHook) consoleHook(...args);
+                },
+            },
+            AbortController,
+            setTimeout: (fn) => {
+                setImmediate(fn);
+                return 1;
+            },
+            clearTimeout() {},
+        });
+        return {
+            ctx,
+            errors,
+            PromiseCtor: realm === "vm" ? ctx.Promise : Promise,
+            ErrorCtor: realm === "vm" ? ctx.Error : Error,
+        };
+    };
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            // 1. initBackendService(): throwing isCurrent() at entry, pre-try getter, and inside-try controlUrl/postWithRetry
+            //    checks rejects { cancelled: true } with 0 postWithRetry calls, 0 abandonSession calls, and 0 console.error logs.
+            for (const stage of ["entry", "pre-try-model", "try-controlUrl", "try-postWithRetry"]) {
+                const { ctx, errors, PromiseCtor, ErrorCtor } = makeEnv(realm);
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let postCalls = 0;
+                const abandoned = [];
+                api.abandonSession = (id) => abandoned.push(id);
+                api.postWithRetry = () => {
+                    postCalls++;
+                    return PromiseCtor.resolve({ project_id: "never", idle_timeout_s: 0 });
+                };
+                let shouldThrow = stage === "entry";
+                if (stage === "pre-try-model") {
+                    Object.defineProperty(api, "model", {
+                        configurable: true,
+                        get() {
+                            shouldThrow = true;
+                            return "gemini-3.8-live";
+                        },
+                    });
+                } else if (stage === "try-controlUrl") {
+                    Object.defineProperty(api, "controlUrl", {
+                        configurable: true,
+                        get() {
+                            shouldThrow = true;
+                            return "/api/control";
+                        },
+                    });
+                } else if (stage === "try-postWithRetry") {
+                    const origPost = api.postWithRetry;
+                    Object.defineProperty(api, "postWithRetry", {
+                        configurable: true,
+                        get() {
+                            shouldThrow = true;
+                            return origPost;
+                        },
+                    });
+                }
+                let isCurrentCalls = 0;
+                await assert.rejects(
+                    () =>
+                        api.initBackendService(`s-throw-${stage}-${realm}`, () => {
+                            isCurrentCalls++;
+                            if (shouldThrow) throw new ErrorCtor(`isCurrent-boom-${stage}`);
+                            return true;
+                        }),
+                    (err) =>
+                        err instanceof ctx.Error &&
+                        /Could not start the session: cancelled/.test(err.message) &&
+                        err.cancelled === true &&
+                        Boolean(err.cause && err.cause.cancelled === true && !err.cause.abortedInFlight),
+                    `initBackend/throw-${stage}/${realm}`
+                );
+                assert.ok(isCurrentCalls >= 1, `initBackend/throw-${stage}/${realm}: isCurrent ran`);
+                assert.equal(postCalls, 0, `initBackend/throw-${stage}/${realm}: postWithRetry skipped`);
+                assert.deepEqual(abandoned, [], `initBackend/throw-${stage}/${realm}: no abandon`);
+                assert.deepEqual(errors, [], `initBackend/throw-${stage}/${realm}: no console.error`);
+            }
+
+            // 1b. initBackendService(): isCurrent() returning true after calling disconnect() or abort() inside isSuperseded()
+            //     cancels immediately without reading subsequent getters (at entry) or calling postWithRetry() (right before post).
+            for (const stage of ["entry", "try-postWithRetry"]) {
+                for (const mut of ["disconnect", "abort"]) {
+                    const { ctx, errors, PromiseCtor } = makeEnv(realm);
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const ac = new AbortController();
+                    let postCalls = 0;
+                    let endPointReads = 0;
+                    let shouldMutate = stage === "entry";
+                    const origEndPoint = api.endPoint;
+                    Object.defineProperty(api, "endPoint", {
+                        configurable: true,
+                        get() {
+                            endPointReads++;
+                            return origEndPoint;
+                        },
+                        set() {},
+                    });
+                    const postFn = () => {
+                        postCalls++;
+                        return PromiseCtor.resolve({ project_id: "never" });
+                    };
+                    if (stage === "try-postWithRetry") {
+                        Object.defineProperty(api, "postWithRetry", {
+                            configurable: true,
+                            get() {
+                                shouldMutate = true;
+                                return postFn;
+                            },
+                        });
+                    } else {
+                        api.postWithRetry = postFn;
+                    }
+                    await assert.rejects(
+                        () =>
+                            api.initBackendService(
+                                `s-mut-${stage}-${mut}-${realm}`,
+                                () => {
+                                    if (shouldMutate) {
+                                        if (mut === "disconnect") api.disconnect();
+                                        else ac.abort();
+                                    }
+                                    return true;
+                                },
+                                ac.signal
+                            ),
+                        (err) =>
+                            /Could not start the session: cancelled/.test(err.message) &&
+                            err.cancelled === true &&
+                            !err.cause?.abortedInFlight,
+                        `initBackend/mut-${stage}-${mut}/${realm}`
+                    );
+                    if (stage === "entry") {
+                        assert.equal(endPointReads, 0, `initBackend/mut-entry-${mut}/${realm}: endPoint not read`);
+                    }
+                    assert.equal(postCalls, 0, `initBackend/mut-${stage}-${mut}/${realm}: postWithRetry skipped`);
+                    assert.deepEqual(errors, [], `initBackend/mut-${stage}-${mut}/${realm}: no console.error`);
+                }
+            }
+
+            // 2. initBackendService(): options.isCurrent() passed to postWithRetry() catches throwing checkCurrent()
+            //    and detects disconnect() inside checkCurrent(), never throwing raw errors into postWithRetry().
+            for (const mode of ["throw", "disconnect-then-true"]) {
+                const { ctx, errors, PromiseCtor, ErrorCtor } = makeEnv(realm);
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const abandoned = [];
+                api.abandonSession = (id) => abandoned.push(id);
+                let inPost = false;
+                let cbResult = null;
+                let cbThrew = false;
+                let postCalls = 0;
+                api.postWithRetry = async (_url, _body, opts) => {
+                    postCalls++;
+                    inPost = true;
+                    try {
+                        cbResult = opts.isCurrent();
+                    } catch {
+                        cbThrew = true;
+                    }
+                    return PromiseCtor.resolve({ project_id: "stale", idle_timeout_s: 0 });
+                };
+                const sid = `s-cb-${mode}-${realm}`;
+                await assert.rejects(
+                    () =>
+                        api.initBackendService(sid, () => {
+                            if (!inPost) return true;
+                            if (mode === "throw") throw new ErrorCtor("cb-isCurrent-boom");
+                            api.disconnect();
+                            return true;
+                        }),
+                    (err) =>
+                        /Could not start the session: cancelled/.test(err.message) &&
+                        err.cancelled === true &&
+                        Boolean(err.cause && err.cause.abortedInFlight === true),
+                    `initBackend/cb-${mode}/${realm}`
+                );
+                assert.equal(postCalls, 1, `initBackend/cb-${mode}/${realm}: postWithRetry ran`);
+                assert.equal(cbThrew, false, `initBackend/cb-${mode}/${realm}: options.isCurrent did not throw`);
+                assert.equal(cbResult, false, `initBackend/cb-${mode}/${realm}: options.isCurrent returned false`);
+                assert.deepEqual(abandoned, [sid], `initBackend/cb-${mode}/${realm}: abandoned stale session`);
+                assert.deepEqual(errors, [], `initBackend/cb-${mode}/${realm}: no console.error`);
+            }
+
+            // 3. initBackendService() catch: late supersession inside error.cancelled, error.timeouts, abandonSession,
+            //    console.error, or formatErrorReason (error.message) latches { cancelled: true } across all triggers.
+            const initTriggers = ["not-current", "oneshot-not-current", "throw-current", "abort", "oneshot-abort", "disconnect"];
+            for (const where of ["error.cancelled", "error.timeouts", "abandonSession", "console.error", "error.message"]) {
+                for (const trigger of initTriggers) {
+                    let api;
+                    const ac = new AbortController();
+                    let current = true;
+                    let throwCurrent = false;
+                    let oneShotNotCurrentPending = false;
+                    let oneShotAbortPending = false;
+                    let triggered = false;
+                    const fire = () => {
+                        if (triggered) return;
+                        triggered = true;
+                        if (trigger === "not-current") current = false;
+                        else if (trigger === "oneshot-not-current") oneShotNotCurrentPending = true;
+                        else if (trigger === "throw-current") throwCurrent = true;
+                        else if (trigger === "abort") ac.abort(new ErrorCtor("late-abort"));
+                        else if (trigger === "oneshot-abort") oneShotAbortPending = true;
+                        else api.disconnect();
+                    };
+                    const { ctx, errors, PromiseCtor, ErrorCtor } = makeEnv(
+                        realm,
+                        where === "console.error" ? () => fire() : null
+                    );
+                    api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    let abandonCalls = 0;
+                    api.abandonSession = () => {
+                        abandonCalls++;
+                        if (where === "abandonSession") fire();
+                    };
+                    const signal =
+                        trigger === "oneshot-abort"
+                            ? {
+                                  get aborted() {
+                                      if (oneShotAbortPending) {
+                                          oneShotAbortPending = false;
+                                          return true;
+                                      }
+                                      return false;
+                                  },
+                              }
+                            : ac.signal;
+                    const rawErr = {};
+                    Object.defineProperty(rawErr, "cancelled", {
+                        get() {
+                            if (where === "error.cancelled") fire();
+                            return false;
+                        },
+                    });
+                    Object.defineProperty(rawErr, "timeouts", {
+                        get() {
+                            if (where === "error.timeouts") fire();
+                            return where === "abandonSession" ? 1 : 0;
+                        },
+                    });
+                    Object.defineProperty(rawErr, "message", {
+                        get() {
+                            if (where === "error.message") fire();
+                            return `late-init-${where}-${trigger}`;
+                        },
+                    });
+                    let postCalls = 0;
+                    api.postWithRetry = () => {
+                        postCalls++;
+                        return PromiseCtor.reject(rawErr);
+                    };
+                    await assert.rejects(
+                        () =>
+                            api.initBackendService(
+                                `s-late-${where}-${trigger}-${realm}`,
+                                () => {
+                                    if (throwCurrent) throw new ErrorCtor("late-isCurrent-throw");
+                                    if (oneShotNotCurrentPending) {
+                                        oneShotNotCurrentPending = false;
+                                        return false;
+                                    }
+                                    return current;
+                                },
+                                signal
+                            ),
+                        (err) =>
+                            err instanceof ctx.Error &&
+                            err.cause === rawErr &&
+                            err.cancelled === true &&
+                            err.message.includes(`late-init-${where}-${trigger}`),
+                        `initBackend/late/${where}/${trigger}/${realm}`
+                    );
+                    assert.equal(postCalls, 1, `initBackend/late/${where}/${trigger}/${realm}: post ran`);
+                    assert.equal(triggered, true, `initBackend/late/${where}/${trigger}/${realm}: trigger fired`);
+                    assert.equal(
+                        abandonCalls,
+                        where === "abandonSession" ? 1 : 0,
+                        `initBackend/late/${where}/${trigger}/${realm}: abandon count`
+                    );
+                    const expectedLogs = where === "console.error" || where === "error.message" ? 1 : 0;
+                    assert.equal(
+                        errors.filter((line) => line.includes("Error in initBackendService:")).length,
+                        expectedLogs,
+                        `initBackend/late/${where}/${trigger}/${realm}: error log count`
+                    );
+                }
+            }
+
+            // 4. setupFuncDeclarationToService() catch: late supersession inside error.cancelled, console.error,
+            //    or formatErrorReason (error.message) latches { cancelled: true } across abort/oneshot-abort/disconnect.
+            for (const where of ["error.cancelled", "console.error", "error.message"]) {
+                for (const trigger of ["abort", "oneshot-abort", "disconnect"]) {
+                    let api;
+                    const ac = new AbortController();
+                    let oneShotAbortPending = false;
+                    let triggered = false;
+                    const fire = () => {
+                        if (triggered) return;
+                        triggered = true;
+                        if (trigger === "abort") ac.abort(new ErrorCtor("fc-late-abort"));
+                        else if (trigger === "oneshot-abort") oneShotAbortPending = true;
+                        else api.disconnect();
+                    };
+                    const { ctx, errors, PromiseCtor, ErrorCtor } = makeEnv(
+                        realm,
+                        where === "console.error" ? () => fire() : null
+                    );
+                    api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    api.setFunctionCall([{ name: "fn1", description: "d" }]);
+                    const signal =
+                        trigger === "oneshot-abort"
+                            ? {
+                                  get aborted() {
+                                      if (oneShotAbortPending) {
+                                          oneShotAbortPending = false;
+                                          return true;
+                                      }
+                                      return false;
+                                  },
+                              }
+                            : ac.signal;
+                    const rawErr = {};
+                    Object.defineProperty(rawErr, "cancelled", {
+                        get() {
+                            if (where === "error.cancelled") fire();
+                            return false;
+                        },
+                    });
+                    Object.defineProperty(rawErr, "message", {
+                        get() {
+                            if (where === "error.message") fire();
+                            return `late-fc-${where}-${trigger}`;
+                        },
+                    });
+                    let sendCalls = 0;
+                    api.sendPostRequest = () => {
+                        sendCalls++;
+                        return PromiseCtor.reject(rawErr);
+                    };
+                    await assert.rejects(
+                        () => api.setupFuncDeclarationToService(`s-fc-late-${where}-${trigger}-${realm}`, signal),
+                        (err) =>
+                            err instanceof ctx.Error &&
+                            err.cause === rawErr &&
+                            err.cancelled === true &&
+                            err.message.includes(`late-fc-${where}-${trigger}`),
+                        `setupFc/late/${where}/${trigger}/${realm}`
+                    );
+                    assert.equal(sendCalls, 1, `setupFc/late/${where}/${trigger}/${realm}: send ran`);
+                    assert.equal(triggered, true, `setupFc/late/${where}/${trigger}/${realm}: trigger fired`);
+                    const expectedLogs = where === "console.error" || where === "error.message" ? 1 : 0;
+                    assert.equal(
+                        errors.filter((line) => line.includes("Error in setupFuncDeclarationToService:")).length,
+                        expectedLogs,
+                        `setupFc/late/${where}/${trigger}/${realm}: error log count`
+                    );
+                }
+            }
+
+            // 5. End-to-end prepare() integration + positive controls:
+            //    - Late supersession inside initBackendService() or setupFuncDeclarationToService() catch suppresses
+            //      onErrorMessage and returns false (and abandons created session for setupFuncDeclarationToService).
+            //    - Owned failures (including throwing error.cancelled) keep cancelled falsy, log once, and report via onErrorMessage.
+            for (const phase of ["init", "fc"]) {
+                for (const owned of [false, true]) {
+                    const { ctx, errors, PromiseCtor, ErrorCtor } = makeEnv(realm);
+                    const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    api.setTransportMode("websocket");
+                    if (phase === "fc") {
+                        api.setFunctionCall([{ name: "fn1", description: "d" }]);
+                    }
+                    const reported = [];
+                    const abandoned = [];
+                    api.onErrorMessage = (msg) => reported.push(msg);
+                    api.abandonSession = (id) => abandoned.push(id);
+                    api.connectAttempt = 1;
+                    api.sessionId = `s-prep-${phase}-${owned ? "owned" : "late"}-${realm}`;
+                    const failingErr = {};
+                    Object.defineProperty(failingErr, "cancelled", {
+                        get() {
+                            if (!owned) {
+                                api.connectAttempt = 2;
+                                if (phase === "fc") api.cancelPrepare();
+                                return false;
+                            }
+                            throw new ErrorCtor("owned-cancelled-getter-boom");
+                        },
+                    });
+                    failingErr.message = `prep-${phase}-${owned ? "owned" : "late"}-fail`;
+                    if (phase === "init") {
+                        api.postWithRetry = () => PromiseCtor.reject(failingErr);
+                    } else {
+                        api.postWithRetry = () => PromiseCtor.resolve({ project_id: "p1", idle_timeout_s: 0 });
+                        api.sendPostRequest = () => PromiseCtor.reject(failingErr);
+                    }
+                    if (owned) {
+                        await assert.rejects(
+                            () => api.prepare(1),
+                            (err) =>
+                                err instanceof ctx.Error &&
+                                !err.cancelled &&
+                                err.message.includes(`prep-${phase}-owned-fail`),
+                            `prepare/${phase}/owned/${realm}: rejects uncancelled`
+                        );
+                    } else {
+                        const ready = await api.prepare(1);
+                        assert.equal(ready, false, `prepare/${phase}/late/${realm}: returns false`);
+                    }
+                    assert.equal(
+                        reported.length,
+                        owned ? 1 : 0,
+                        `prepare/${phase}/${owned}/${realm}: onErrorMessage count`
+                    );
+                    assert.equal(
+                        errors.length,
+                        owned ? 1 : 0,
+                        `prepare/${phase}/${owned}/${realm}: console.error count`
+                    );
+                    assert.deepEqual(
+                        abandoned,
+                        phase === "fc" ? [api.sessionId] : [],
+                        `prepare/${phase}/${owned}/${realm}: abandonSession calls`
+                    );
+                }
             }
         }
 

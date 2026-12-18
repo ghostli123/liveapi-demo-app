@@ -4737,8 +4737,20 @@ class GeminiLiveAPI {
             getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const isCallerCurrent = () => {
+            try {
+                return Boolean(checkCurrent());
+            } catch {
+                // Treat throwing isCurrent as superseded.
+                return false;
+            }
+        };
         const isSuperseded = () =>
-            isLifecycleSuperseded() || isSignalAborted(signal) || !checkCurrent();
+            isLifecycleSuperseded() ||
+            isSignalAborted(signal) ||
+            !isCallerCurrent() ||
+            isSignalAborted(signal) ||
+            isLifecycleSuperseded();
         const throwCancelled = () => {
             const cancelledError = Object.assign(new Error("cancelled"), {
                 cancelled: true,
@@ -4830,7 +4842,7 @@ class GeminiLiveAPI {
                 throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts: 0 });
             }
             const postPromise = postWithRetryFn.call(this, controlUrl, postRequestBody, {
-                isCurrent: () => !isLifecycleSuperseded() && checkCurrent(),
+                isCurrent: () => !isLifecycleSuperseded() && isCallerCurrent() && !isLifecycleSuperseded(),
                 signal,
             });
             const ownedResult = await awaitOwnedApiValue(
@@ -4844,12 +4856,7 @@ class GeminiLiveAPI {
                         supersededDuringPost = true;
                         return false;
                     }
-                    let current = false;
-                    try {
-                        current = Boolean(checkCurrent());
-                    } catch {
-                        // Treat throwing isCurrent as superseded.
-                    }
+                    const current = isCallerCurrent();
                     if (isSignalAborted(signal)) {
                         abortedDuringPost = true;
                         return false;
@@ -4879,12 +4886,7 @@ class GeminiLiveAPI {
                     timeouts: 0,
                 });
             }
-            let stillCurrent = false;
-            try {
-                stillCurrent = Boolean(checkCurrent());
-            } catch {
-                // Treat throwing isCurrent as superseded.
-            }
+            const stillCurrent = isCallerCurrent();
             if (isSignalAborted(signal)) {
                 throw Object.assign(new Error("cancelled"), {
                     cancelled: true,
@@ -4901,12 +4903,15 @@ class GeminiLiveAPI {
             }
             return /** @type {Object} */ (ownedResult.value);
         } catch (error) {
-            const abortedBeforeErrorCheck =
+            let cancelled =
                 abortedDuringPost ||
                 supersededDuringPost ||
                 isSignalAborted(signal) ||
                 isLifecycleSuperseded();
             const errorCancelled = Boolean(readErrorProp(error, "cancelled"));
+            if (errorCancelled) {
+                cancelled = true;
+            }
             if (readErrorProp(error, "timeouts") > 0 || readErrorProp(error, "abortedInFlight")) {
                 // The server may still create the record for an attempt we
                 // gave up on, even if a later one failed another way. Run
@@ -4914,24 +4919,28 @@ class GeminiLiveAPI {
                 // console.error() snapshots abandonSessionCounts after this.
                 runGeminiTeardownMethod(this, "abandonSession", effectiveSessionId);
             }
-            if (
-                !errorCancelled &&
-                !abortedBeforeErrorCheck &&
-                !isSignalAborted(signal) &&
-                !isLifecycleSuperseded()
-            ) {
-                let current = false;
-                try {
-                    current = Boolean(checkCurrent());
-                } catch {
-                    // Treat throwing isCurrent as superseded.
-                }
-                if (current && !isSignalAborted(signal) && !isLifecycleSuperseded()) {
+            if (!cancelled && (isSignalAborted(signal) || isLifecycleSuperseded())) {
+                cancelled = true;
+            }
+            if (!cancelled) {
+                if (!isCallerCurrent() || isSignalAborted(signal) || isLifecycleSuperseded()) {
+                    cancelled = true;
+                } else {
                     errorApiQuietly("Error in initBackendService:", error);
                 }
             }
             const wrapped = new Error(`Could not start the session: ${formatErrorReason(error)}`, { cause: error });
-            if (errorCancelled || abortedBeforeErrorCheck) {
+            if (
+                !cancelled &&
+                (isSignalAborted(signal) ||
+                    isLifecycleSuperseded() ||
+                    !isCallerCurrent() ||
+                    isSignalAborted(signal) ||
+                    isLifecycleSuperseded())
+            ) {
+                cancelled = true;
+            }
+            if (cancelled) {
                 Object.assign(wrapped, { cancelled: true });
             }
             throw wrapped;
@@ -5024,24 +5033,28 @@ class GeminiLiveAPI {
                 throw Object.assign(new Error("cancelled"), { cancelled: true });
             }
         } catch (error) {
-            const abortedBeforeErrorCheck =
+            let cancelled =
                 abortedDuringSend ||
                 supersededDuringSend ||
                 isSignalAborted(signal) ||
                 isLifecycleSuperseded();
             const errorCancelled = Boolean(readErrorProp(error, "cancelled"));
-            if (
-                !errorCancelled &&
-                !abortedBeforeErrorCheck &&
-                !isSignalAborted(signal) &&
-                !isLifecycleSuperseded()
-            ) {
+            if (errorCancelled) {
+                cancelled = true;
+            }
+            if (!cancelled && (isSignalAborted(signal) || isLifecycleSuperseded())) {
+                cancelled = true;
+            }
+            if (!cancelled) {
                 errorApiQuietly("Error in setupFuncDeclarationToService:", error);
             }
             const wrapped = new Error(`Could not set up function declarations: ${formatErrorReason(error)}`, {
                 cause: error,
             });
-            if (errorCancelled || abortedBeforeErrorCheck) {
+            if (!cancelled && (isSignalAborted(signal) || isLifecycleSuperseded())) {
+                cancelled = true;
+            }
+            if (cancelled) {
                 Object.assign(wrapped, { cancelled: true });
             }
             throw wrapped;
