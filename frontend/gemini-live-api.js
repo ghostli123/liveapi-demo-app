@@ -914,13 +914,14 @@ function suppressApiNativePromiseRejection(value) {
  * @param {unknown} target
  * @param {(value: unknown) => unknown} onFulfilled
  * @param {(error: unknown) => unknown} onRejected
- * @param {{ shouldRetry?: () => boolean } | null} [options=null]
+ * @param {{ onError?: (error: unknown) => void, shouldRetry?: () => boolean } | null} [options=null]
  * @returns {boolean}
  */
 function attachApiNativePromiseHandlers(target, onFulfilled, onRejected, options = null) {
     if (!target || (typeof target !== "object" && typeof target !== "function")) return false;
     const opts = options && (typeof options === "object" || typeof options === "function") ? options : null;
     const shouldRetry = opts && typeof opts.shouldRetry === "function" ? opts.shouldRetry : null;
+    const onError = opts && typeof opts.onError === "function" ? opts.onError : null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
         if (attempt > 0 && shouldRetry) {
             try {
@@ -929,13 +930,24 @@ function attachApiNativePromiseHandlers(target, onFulfilled, onRejected, options
                 return false;
             }
         }
+        let chained;
         try {
-            const chained = Promise.prototype.then.call(target, onFulfilled, onRejected);
-            suppressApiNativePromiseRejection(chained);
-            return true;
-        } catch {
+            chained = Promise.prototype.then.call(target, onFulfilled, onRejected);
+        } catch (error) {
+            if (onError) {
+                try {
+                    onError(error);
+                } catch {
+                    // Best effort; ignore throwing error observer.
+                }
+            }
             // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
+            continue;
         }
+        if (chained !== target) {
+            suppressApiNativePromiseRejection(chained);
+        }
+        return true;
     }
     return false;
 }
@@ -1119,16 +1131,69 @@ function awaitOwnedApiValue(value, isOwned, options) {
             const isNativePromise = suppressApiNativePromiseRejection(current);
             return Promise.resolve({ value: isNativePromise ? undefined : current });
         }
-        const maybeCrossRealmNativeThen =
-            then !== Promise.prototype.then && isCrossRealmNativeApiPromiseThen(current, then);
+        const isNativeThen = then === Promise.prototype.then || isCrossRealmNativeApiPromiseThen(current, then);
+        if (isNativeThen) {
+            let ownershipFailed = false;
+            /** @type {unknown} */
+            let ownershipError;
+            let supersededDuringAttach = false;
+            /** @type {unknown} */
+            let attachError;
+            let hasAttachError = false;
+            const checkRetryOwned = () => {
+                try {
+                    const stillOwned = Boolean(isOwned());
+                    if (!stillOwned) {
+                        supersededDuringAttach = true;
+                    }
+                    return stillOwned;
+                } catch (error) {
+                    ownershipFailed = true;
+                    ownershipError = error;
+                    return false;
+                }
+            };
+            /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
+            let resolveNative;
+            /** @type {((err: unknown) => void) | undefined} */
+            let rejectNative;
+            const nativePromise = new Promise((resolve, reject) => {
+                resolveNative = resolve;
+                rejectNative = reject;
+            });
+            if (
+                attachApiNativePromiseHandlers(
+                    current,
+                    (resolved) => resolveNative && resolveNative({ value: resolved }),
+                    (err) => rejectNative && rejectNative(err),
+                    {
+                        shouldRetry: checkRetryOwned,
+                        onError: (error) => {
+                            hasAttachError = true;
+                            attachError = error;
+                        },
+                    }
+                )
+            ) {
+                return nativePromise;
+            }
+            if (ownershipFailed) {
+                suppressApiNativePromiseRejection(current);
+                return Promise.reject(ownershipError);
+            }
+            if (supersededDuringAttach) {
+                return settleSuperseded(current);
+            }
+            suppressApiNativePromiseRejection(current);
+            return Promise.reject(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
+        }
         return new Promise((resolve, reject) => {
             let settled = false;
-            let isNativeReceiver = then === Promise.prototype.then;
             /** @param {unknown} resolved */
             const finish = (resolved) => {
                 if (settled) return;
                 settled = true;
-                if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
+                if (resolved && (typeof resolved === "object" || typeof resolved === "function")) {
                     if (resolved === current || (seen && seen.has(resolved))) {
                         reject(new TypeError("Chaining cycle detected for thenable"));
                         return;
@@ -1138,7 +1203,9 @@ function awaitOwnedApiValue(value, isOwned, options) {
                     try {
                         const nested = awaitValue(resolved, nextSeen);
                         const chainedNested = Promise.prototype.then.call(nested, resolve, reject);
-                        suppressApiNativePromiseRejection(chainedNested);
+                        if (chainedNested !== nested) {
+                            suppressApiNativePromiseRejection(chainedNested);
+                        }
                     } catch (error) {
                         suppressApiNativePromiseRejection(resolved);
                         reject(error);
@@ -1155,11 +1222,10 @@ function awaitOwnedApiValue(value, isOwned, options) {
             };
             try {
                 const chained = then.call(current, finish, fail);
-                if (!isNativeReceiver) {
-                    const isNativePromise = suppressApiNativePromiseRejection(current);
-                    isNativeReceiver = isNativePromise && maybeCrossRealmNativeThen;
+                suppressApiNativePromiseRejection(current);
+                if (chained !== current) {
+                    suppressApiNativePromiseRejection(chained);
                 }
-                suppressApiNativePromiseRejection(chained);
             } catch (error) {
                 suppressApiNativePromiseRejection(current);
                 fail(error);
@@ -1226,12 +1292,33 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
                 if (!isOwned()) return;
                 handleOnce(error);
             };
-            if (typeof then === "function") {
-                const chained = then.call(result, () => {}, handleRejection);
-                if (then !== Promise.prototype.then) {
+            const isNativeThen =
+                typeof then === "function" &&
+                (then === Promise.prototype.then || isCrossRealmNativeApiPromiseThen(result, then));
+            if (isNativeThen) {
+                /** @type {unknown} */
+                let attachError;
+                let hasAttachError = false;
+                if (
+                    !attachApiNativePromiseHandlers(result, () => {}, handleRejection, {
+                        shouldRetry: isOwned,
+                        onError: (error) => {
+                            hasAttachError = true;
+                            attachError = error;
+                        },
+                    })
+                ) {
                     suppressApiNativePromiseRejection(result);
+                    if (!isOwned()) return !handled;
+                    handleOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
+                    return false;
                 }
-                suppressApiNativePromiseRejection(chained);
+            } else if (typeof then === "function") {
+                const chained = then.call(result, () => {}, handleRejection);
+                suppressApiNativePromiseRejection(result);
+                if (chained !== result) {
+                    suppressApiNativePromiseRejection(chained);
+                }
             } else if (!attachApiNativePromiseHandlers(result, () => {}, handleRejection, { shouldRetry: isOwned })) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
                 suppressApiNativePromiseRejection(result);
@@ -3044,7 +3131,38 @@ class GeminiLiveAPI {
                         suppressNative();
                         return;
                     }
-                    if (typeof then === "function") {
+                    const isNativeThen =
+                        typeof then === "function" &&
+                        (then === Promise.prototype.then || isCrossRealmNativeApiPromiseThen(request, then));
+                    if (isNativeThen) {
+                        /** @type {unknown} */
+                        let attachError;
+                        let hasAttachError = false;
+                        if (
+                            attachApiNativePromiseHandlers(
+                                request,
+                                () => {},
+                                (error) => {
+                                    warnReleaseFailure(error);
+                                },
+                                {
+                                    shouldRetry: () => !isSuperseded(),
+                                    onError: (error) => {
+                                        hasAttachError = true;
+                                        attachError = error;
+                                    },
+                                }
+                            )
+                        ) {
+                            attachedRejectionHandler = true;
+                        } else {
+                            if (isSuperseded()) {
+                                suppressNative();
+                                return;
+                            }
+                            throw hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers");
+                        }
+                    } else if (typeof then === "function") {
                         const chained = then.call(
                             request,
                             () => {},
@@ -3053,10 +3171,10 @@ class GeminiLiveAPI {
                             }
                         );
                         attachedRejectionHandler = true;
-                        if (then !== Promise.prototype.then) {
-                            suppressNative();
+                        suppressNative();
+                        if (chained !== request) {
+                            suppressApiNativePromiseRejection(chained);
                         }
-                        suppressApiNativePromiseRejection(chained);
                     } else if (
                         !attachApiNativePromiseHandlers(
                             request,

@@ -68557,3 +68557,313 @@ test("setAvatarImage() guards entry, superseded sync throws, and microtask-super
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedValue(), attachOwnedRejectionHandler(), window load, and attachScriptNativePromiseHandlers() retry unmodified native Promises on one-shot throwing .constructor and guard chained !== target for self-species (894-F2, 894-F5)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    const makeUnmodifiedCtorPromise = (
+        PromiseCtor,
+        { fulfilled = true, value = "ok", errorMsg = "real-err", failCount = 1, onFirstRead = null } = {}
+    ) => {
+        const p = fulfilled ? PromiseCtor.resolve(value) : PromiseCtor.reject(new Error(errorMsg));
+        let reads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1 && onFirstRead) onFirstRead();
+                if (reads <= failCount) throw new Error(`unmodified-script-ctor-${reads}`);
+                return PromiseCtor;
+            },
+        });
+        return { p, getReads: () => reads };
+    };
+
+    const makeSelfSpeciesPromise = (PromiseCtor) => {
+        let speciesCalls = 0;
+        const p = PromiseCtor.resolve("script-self-ok");
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                return {
+                    [Symbol.species]: class {
+                        constructor(exec) {
+                            speciesCalls++;
+                            exec(
+                                () => {},
+                                () => {}
+                            );
+                            return p;
+                        }
+                    },
+                };
+            },
+        });
+        return { p, getSpeciesCalls: () => speciesCalls };
+    };
+
+    try {
+        const app = loadApp();
+        const attach = app.context.globalThis.attachScriptNativePromiseHandlers;
+        const awaitOwned = app.context.awaitOwnedValue;
+        const attachRej = app.context.attachOwnedRejectionHandler;
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", app.context.globalThis.Promise],
+        ]) {
+            // 1. awaitOwnedValue(): unmodified native Promise one-shot/superseded/throwing-isOwned/two-shot/non-Promise.
+            {
+                const okCase = makeUnmodifiedCtorPromise(PromiseCtor, { value: `script-ok-${realm}` });
+                const res = await awaitOwned(okCase.p, () => true, { fallbackNativePromise: true });
+                assert.equal(res.value, `script-ok-${realm}`, `${realm}/await-fulfilled: resolved`);
+                assert.equal(okCase.getReads(), 2, `${realm}/await-fulfilled: retried once`);
+
+                const rejCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `script-real-rej-${realm}`,
+                });
+                await assert.rejects(
+                    () => awaitOwned(rejCase.p, () => true, { fallbackNativePromise: true }),
+                    new RegExp(`script-real-rej-${realm}`),
+                    `${realm}/await-rejected: preserved real rejection`
+                );
+                assert.equal(rejCase.getReads(), 2, `${realm}/await-rejected: retried once`);
+
+                let owned = true;
+                const cleaned = [];
+                const supCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `stale-stream-${realm}`,
+                    onFirstRead: () => {
+                        owned = false;
+                    },
+                });
+                const supRes = await awaitOwned(supCase.p, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                await settle();
+                assert.equal(supRes.value, undefined, `${realm}/await-sup: returned undefined`);
+                assert.equal(supCase.getReads(), 2, `${realm}/await-sup: skipped retry and attached cleanup`);
+                assert.deepEqual(cleaned, [`stale-stream-${realm}`], `${realm}/await-sup: ran onSupersededValue`);
+
+                let ownedCalls = 0;
+                const ownThrow = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `script-ownthrow-${realm}`,
+                });
+                await assert.rejects(
+                    () =>
+                        awaitOwned(ownThrow.p, () => {
+                            ownedCalls++;
+                            if (ownedCalls === 3) throw new Error(`script-retry-own-boom-${realm}`);
+                            return true;
+                        }),
+                    new RegExp(`script-retry-own-boom-${realm}`),
+                    `${realm}/await-ownthrow: propagated retry isOwned error`
+                );
+                assert.equal(ownThrow.getReads(), 2, `${realm}/await-ownthrow: suppressed before rejecting`);
+
+                const twoShot = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `script-two-${realm}`,
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () => awaitOwned(twoShot.p, () => true),
+                    /unmodified-script-ctor-2/,
+                    `${realm}/await-2shot: rejected with ctor error`
+                );
+                assert.equal(twoShot.getReads(), 3, `${realm}/await-2shot: retried then suppressed`);
+
+                await assert.rejects(
+                    () => awaitOwned({ then: PromiseCtor.prototype.then }, () => true),
+                    (err) => err && err.name === "TypeError",
+                    `${realm}/await-nonpromise: still rejects with TypeError`
+                );
+            }
+
+            // 2. attachOwnedRejectionHandler(): unmodified native Promise one-shot/superseded/throwing-isOwned/two-shot/non-Promise.
+            {
+                const seenOk = [];
+                const okCase = makeUnmodifiedCtorPromise(PromiseCtor, { value: "ok" });
+                attachRej(okCase.p, () => true, (err) => seenOk.push(err.message));
+
+                const seenRej = [];
+                const rejCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `aorh-real-rej-${realm}`,
+                });
+                attachRej(rejCase.p, () => true, (err) => seenRej.push(err.message));
+
+                let owned = true;
+                const seenSup = [];
+                const supCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `aorh-sup-${realm}`,
+                    onFirstRead: () => {
+                        owned = false;
+                    },
+                });
+                attachRej(supCase.p, () => owned, (err) => seenSup.push(err.message));
+
+                let ownedCalls = 0;
+                const ownThrow = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `aorh-ownthrow-${realm}`,
+                });
+                assert.throws(
+                    () =>
+                        attachRej(
+                            ownThrow.p,
+                            () => {
+                                ownedCalls++;
+                                if (ownedCalls === 3) throw new Error(`aorh-retry-own-boom-${realm}`);
+                                return true;
+                            },
+                            () => {}
+                        ),
+                    new RegExp(`aorh-retry-own-boom-${realm}`),
+                    `${realm}/aorh-ownthrow: propagated retry isOwned error`
+                );
+
+                const twoShot = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `aorh-two-${realm}`,
+                    failCount: 2,
+                });
+                assert.throws(
+                    () => attachRej(twoShot.p, () => true, () => {}),
+                    /unmodified-script-ctor-2/,
+                    `${realm}/aorh-2shot: threw ctor error`
+                );
+
+                assert.throws(
+                    () => attachRej({ then: PromiseCtor.prototype.then }, () => true, () => {}),
+                    (err) => err && err.name === "TypeError",
+                    `${realm}/aorh-nonpromise: threw TypeError`
+                );
+
+                await settle();
+                assert.deepEqual(seenOk, [], `${realm}/aorh-fulfilled: 0 onRejected calls`);
+                assert.equal(okCase.getReads(), 2, `${realm}/aorh-fulfilled: retried once`);
+                assert.deepEqual(seenRej, [`aorh-real-rej-${realm}`], `${realm}/aorh-rejected: real error`);
+                assert.equal(rejCase.getReads(), 2, `${realm}/aorh-rejected: retried once`);
+                assert.deepEqual(seenSup, [], `${realm}/aorh-sup: skipped onRejected`);
+                assert.equal(supCase.getReads(), 2, `${realm}/aorh-sup: skipped retry and suppressed`);
+                assert.equal(ownThrow.getReads(), 2, `${realm}/aorh-ownthrow: suppressed before rethrowing`);
+                assert.equal(twoShot.getReads(), 3, `${realm}/aorh-2shot: retried then suppressed`);
+            }
+
+            // 3. Self-returning Symbol.species (chained === target) invoked once across attachScriptNativePromiseHandlers,
+            //    awaitOwnedValue, attachOwnedRejectionHandler, and window load.
+            {
+                const sAttach = makeSelfSpeciesPromise(PromiseCtor);
+                assert.equal(attach(sAttach.p, () => {}, () => {}), true);
+                assert.equal(sAttach.getSpeciesCalls(), 1, `${realm}/self-species attach: invoked once`);
+
+                const sAwait = makeSelfSpeciesPromise(PromiseCtor);
+                const rAwait = await awaitOwned(sAwait.p, () => true);
+                assert.equal(rAwait.value, "script-self-ok", `${realm}/self-species await: resolved`);
+                assert.equal(sAwait.getSpeciesCalls(), 1, `${realm}/self-species await: invoked once`);
+
+                const sAorh = makeSelfSpeciesPromise(PromiseCtor);
+                attachRej(sAorh.p, () => true, () => {});
+                assert.equal(sAorh.getSpeciesCalls(), 1, `${realm}/self-species attachOwnedRejectionHandler: invoked once`);
+            }
+        }
+
+        // 4. window load insecure-context customElements.whenDefined("md-dialog"): unmodified native Promise
+        //    one-shot fulfilled/rejected/superseded/two-shot and self-species.
+        for (const mode of ["fulfilled-1shot", "rejected-1shot", "superseded-1shot", "2shot", "self-species"]) {
+            const warns = [];
+            const modalCalls = [];
+            const listeners = {};
+            let whenDefinedPromise = null;
+            let loadedApp = null;
+            loadedApp = loadApp({
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+                window: {
+                    location: { protocol: "http:", host: "localhost" },
+                    isSecureContext: false,
+                    addEventListener(type, fn) {
+                        listeners[type] = fn;
+                    },
+                    removeEventListener() {},
+                },
+                navigator: {},
+                requestAnimationFrame: () => 0,
+                customElements: {
+                    whenDefined(name) {
+                        return name === "md-dialog" ? whenDefinedPromise : undefined;
+                    },
+                },
+            });
+            loadedApp.context.AppUI.showModal = (msg) => {
+                modalCalls.push(msg);
+            };
+            const VmPromise = loadedApp.context.globalThis.Promise;
+            let reads = 0;
+            let speciesCalls = 0;
+            const dialogWarns = () =>
+                warns.filter((w) => w.includes("md-dialog") || w.includes("insecure-context"));
+            if (mode === "self-species") {
+                const s = makeSelfSpeciesPromise(VmPromise);
+                whenDefinedPromise = s.p;
+                listeners.load();
+                await settle();
+                await settle();
+                speciesCalls = s.getSpeciesCalls();
+                assert.equal(speciesCalls, 1, `window load ${mode}: self-species invoked once`);
+                assert.deepEqual(dialogWarns(), [], `window load ${mode}: 0 dialog warnings`);
+                assert.equal(modalCalls.length, 1, `window load ${mode}: showed insecure notice`);
+            } else {
+                const c = makeUnmodifiedCtorPromise(VmPromise, {
+                    fulfilled: mode === "fulfilled-1shot",
+                    errorMsg: `load-real-${mode}`,
+                    failCount: mode === "2shot" ? 2 : 1,
+                    onFirstRead:
+                        mode === "superseded-1shot"
+                            ? () => {
+                                  loadedApp.context.openModal("other");
+                              }
+                            : null,
+                });
+                whenDefinedPromise = c.p;
+                listeners.load();
+                await settle();
+                await settle();
+                reads = c.getReads();
+                const dWarns = dialogWarns();
+                if (mode === "fulfilled-1shot") {
+                    assert.equal(reads, 2, `window load ${mode}: retried once`);
+                    assert.deepEqual(dWarns, [], `window load ${mode}: 0 spurious warnings`);
+                    assert.equal(modalCalls.length, 1, `window load ${mode}: showed insecure notice`);
+                } else if (mode === "rejected-1shot") {
+                    assert.equal(reads, 2, `window load ${mode}: retried once`);
+                    assert.equal(dWarns.length, 1, `window load ${mode}: warned with real error`);
+                    assert.match(dWarns[0], /load-real-rejected-1shot/);
+                    assert.equal(modalCalls.length, 0, `window load ${mode}: did not show notice`);
+                } else if (mode === "superseded-1shot") {
+                    assert.equal(reads, 2, `window load ${mode}: skipped retry and suppressed`);
+                    assert.deepEqual(dWarns, [], `window load ${mode}: 0 warnings`);
+                    assert.equal(modalCalls.length, 0, `window load ${mode}: did not show insecure notice`);
+                } else {
+                    assert.equal(reads, 3, `window load ${mode}: retried then suppressed`);
+                    assert.equal(dWarns.length, 1, `window load ${mode}: warned with ctor error`);
+                    assert.match(dWarns[0], /unmodified-script-ctor-2/);
+                }
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

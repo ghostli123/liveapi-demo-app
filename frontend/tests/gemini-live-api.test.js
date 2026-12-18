@@ -44480,3 +44480,330 @@ test("postWithRetry(), initBackendService(), and setupFuncDeclarationToService()
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedApiValue(), runWithErrorHandler(), abandonSession(), and attachApiNativePromiseHandlers() retry unmodified native Promises on one-shot throwing .constructor and guard chained !== target for self-species (894-F2, 894-F5)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    try {
+        const warns = [];
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            [
+                "GeminiLiveAPI",
+                "awaitOwnedApiValue",
+                "runWithErrorHandler",
+                "attachApiNativePromiseHandlers",
+                "globalThis",
+            ],
+            {
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            }
+        );
+
+        const makeUnmodifiedCtorPromise = (
+            PromiseCtor,
+            { fulfilled = true, value = "ok", errorMsg = "real-err", failCount = 1, onFirstRead = null } = {}
+        ) => {
+            const p = fulfilled ? PromiseCtor.resolve(value) : PromiseCtor.reject(new Error(errorMsg));
+            let reads = 0;
+            Object.defineProperty(p, "constructor", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1 && onFirstRead) onFirstRead();
+                    if (reads <= failCount) throw new Error(`unmodified-api-ctor-${reads}`);
+                    return PromiseCtor;
+                },
+            });
+            return { p, getReads: () => reads };
+        };
+
+        const makeSelfSpeciesPromise = (PromiseCtor, { fulfilled = true, errorMsg = "self-err" } = {}) => {
+            let speciesCalls = 0;
+            let ctorReads = 0;
+            const p = fulfilled ? PromiseCtor.resolve("self-ok") : PromiseCtor.reject(new Error(errorMsg));
+            Object.defineProperty(p, "constructor", {
+                configurable: true,
+                get() {
+                    ctorReads++;
+                    return {
+                        [Symbol.species]: class {
+                            constructor(exec) {
+                                speciesCalls++;
+                                exec(
+                                    () => {},
+                                    () => {}
+                                );
+                                return p;
+                            }
+                        },
+                    };
+                },
+            });
+            return { p, getSpeciesCalls: () => speciesCalls, getCtorReads: () => ctorReads };
+        };
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. awaitOwnedApiValue(): unmodified native Promise one-shot/two-shot/superseded/throwing-isOwned/non-Promise.
+            {
+                const okCase = makeUnmodifiedCtorPromise(PromiseCtor, { value: { payload: `ok-${realm}` } });
+                const res = await ctx.awaitOwnedApiValue(okCase.p, () => true, { fallbackNativePromise: true });
+                assert.equal(res.value.payload, `ok-${realm}`, `${realm}/await-fulfilled: resolved payload`);
+                assert.equal(okCase.getReads(), 2, `${realm}/await-fulfilled: retried once`);
+
+                const okDefault = makeUnmodifiedCtorPromise(PromiseCtor, { value: `def-${realm}` });
+                const resDef = await ctx.awaitOwnedApiValue(okDefault.p, () => true);
+                assert.equal(resDef.value, `def-${realm}`, `${realm}/await-default: resolved payload`);
+                assert.equal(okDefault.getReads(), 2, `${realm}/await-default: retried once`);
+
+                const rejCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `real-await-rej-${realm}`,
+                });
+                await assert.rejects(
+                    () => ctx.awaitOwnedApiValue(rejCase.p, () => true, { fallbackNativePromise: true }),
+                    new RegExp(`real-await-rej-${realm}`),
+                    `${realm}/await-rejected: preserved real rejection`
+                );
+                assert.equal(rejCase.getReads(), 2, `${realm}/await-rejected: retried once`);
+
+                let owned = true;
+                const supCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `sup-await-${realm}`,
+                    onFirstRead: () => {
+                        owned = false;
+                    },
+                });
+                const supRes = await ctx.awaitOwnedApiValue(supCase.p, () => owned, { fallbackNativePromise: true });
+                assert.equal(supRes.value, undefined, `${realm}/await-sup: returned undefined`);
+                assert.equal(supRes.superseded, true, `${realm}/await-sup: marked superseded`);
+                assert.equal(supCase.getReads(), 2, `${realm}/await-sup: skipped retry and suppressed`);
+
+                let ownedCalls = 0;
+                const ownThrowCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `ownthrow-await-${realm}`,
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedApiValue(ownThrowCase.p, () => {
+                            ownedCalls++;
+                            if (ownedCalls === 3) throw new Error(`retry-owned-boom-${realm}`);
+                            return true;
+                        }),
+                    new RegExp(`retry-owned-boom-${realm}`),
+                    `${realm}/await-ownthrow: propagated retry isOwned error`
+                );
+                assert.equal(ownThrowCase.getReads(), 2, `${realm}/await-ownthrow: suppressed before rejecting`);
+
+                const twoShot = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `two-await-${realm}`,
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () => ctx.awaitOwnedApiValue(twoShot.p, () => true, { fallbackNativePromise: true }),
+                    /unmodified-api-ctor-2/,
+                    `${realm}/await-2shot: rejected with ctor error`
+                );
+                assert.equal(twoShot.getReads(), 3, `${realm}/await-2shot: retried then suppressed`);
+
+                await assert.rejects(
+                    () => ctx.awaitOwnedApiValue({ then: PromiseCtor.prototype.then }, () => true),
+                    (err) => err && err.name === "TypeError",
+                    `${realm}/await-nonpromise: still rejects with TypeError`
+                );
+            }
+
+            // 2. runWithErrorHandler(): unmodified native Promise one-shot fulfilled/rejected/superseded/two-shot/non-Promise.
+            {
+                const reportedOk = [];
+                const okCase = makeUnmodifiedCtorPromise(PromiseCtor, { value: "all-good" });
+                const syncOk = ctx.runWithErrorHandler(
+                    () => okCase.p,
+                    (err) => reportedOk.push(err && err.message),
+                    () => true
+                );
+                assert.equal(syncOk, true, `${realm}/rweh-fulfilled: returned true`);
+
+                const reportedRej = [];
+                const rejCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `real-rweh-err-${realm}`,
+                });
+                const syncRej = ctx.runWithErrorHandler(
+                    () => rejCase.p,
+                    (err) => reportedRej.push(err && err.message),
+                    () => true
+                );
+                assert.equal(syncRej, true, `${realm}/rweh-rejected: returned true synchronously`);
+
+                let owned = true;
+                const reportedSup = [];
+                const supCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `sup-rweh-${realm}`,
+                    onFirstRead: () => {
+                        owned = false;
+                    },
+                });
+                const syncSup = ctx.runWithErrorHandler(
+                    () => supCase.p,
+                    (err) => reportedSup.push(err && err.message),
+                    () => owned
+                );
+                assert.equal(syncSup, true, `${realm}/rweh-sup: returned true`);
+
+                const reportedTwo = [];
+                const twoCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `two-rweh-${realm}`,
+                    failCount: 2,
+                });
+                const syncTwo = ctx.runWithErrorHandler(
+                    () => twoCase.p,
+                    (err) => reportedTwo.push(err && err.message),
+                    () => true
+                );
+                assert.equal(syncTwo, false, `${realm}/rweh-2shot: returned false`);
+
+                const reportedBad = [];
+                const syncBad = ctx.runWithErrorHandler(
+                    () => ({ then: PromiseCtor.prototype.then }),
+                    (err) => reportedBad.push(err && err.name),
+                    () => true
+                );
+                assert.equal(syncBad, false, `${realm}/rweh-nonpromise: returned false`);
+
+                await settle();
+                assert.deepEqual(reportedOk, [], `${realm}/rweh-fulfilled: 0 spurious onError calls`);
+                assert.equal(okCase.getReads(), 2, `${realm}/rweh-fulfilled: retried once`);
+                assert.deepEqual(reportedRej, [`real-rweh-err-${realm}`], `${realm}/rweh-rejected: real error`);
+                assert.equal(rejCase.getReads(), 2, `${realm}/rweh-rejected: retried once`);
+                assert.deepEqual(reportedSup, [], `${realm}/rweh-sup: skipped onError`);
+                assert.equal(supCase.getReads(), 2, `${realm}/rweh-sup: skipped retry and suppressed`);
+                assert.deepEqual(reportedTwo, ["unmodified-api-ctor-2"], `${realm}/rweh-2shot: reported ctor error`);
+                assert.equal(twoCase.getReads(), 3, `${realm}/rweh-2shot: retried then suppressed`);
+                assert.deepEqual(reportedBad, ["TypeError"], `${realm}/rweh-nonpromise: reported TypeError`);
+            }
+
+            // 3. abandonSession(): unmodified native Promise one-shot fulfilled/rejected/superseded/two-shot.
+            {
+                warns.length = 0;
+                const apiOk = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const okCase = makeUnmodifiedCtorPromise(PromiseCtor, { value: { ok: true } });
+                apiOk.sendPostRequest = () => okCase.p;
+                apiOk.abandonSession(`s-ok-${realm}`);
+
+                const apiRej = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const rejCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `real-abandon-err-${realm}`,
+                });
+                apiRej.sendPostRequest = () => rejCase.p;
+                apiRej.abandonSession(`s-rej-${realm}`);
+
+                const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const supCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `sup-abandon-${realm}`,
+                    onFirstRead: () => {
+                        apiSup.disconnect();
+                    },
+                });
+                apiSup.sendPostRequest = () => supCase.p;
+                apiSup.abandonSession(`s-sup-${realm}`);
+
+                const apiTwo = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const twoCase = makeUnmodifiedCtorPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `two-abandon-${realm}`,
+                    failCount: 2,
+                });
+                apiTwo.sendPostRequest = () => twoCase.p;
+                apiTwo.abandonSession(`s-two-${realm}`);
+
+                await settle();
+                assert.equal(okCase.getReads(), 2, `${realm}/abandon-fulfilled: retried once`);
+                assert.equal(rejCase.getReads(), 2, `${realm}/abandon-rejected: retried once`);
+                assert.equal(supCase.getReads(), 2, `${realm}/abandon-sup: skipped retry and suppressed`);
+                assert.equal(twoCase.getReads(), 3, `${realm}/abandon-2shot: retried then suppressed`);
+                assert.equal(warns.length, 2, `${realm}/abandon: warned only for rejected and 2-shot`);
+                assert.ok(
+                    warns.some((w) => w.includes(`s-two-${realm}`) && w.includes("unmodified-api-ctor-2")),
+                    `${realm}/abandon: 2-shot warned with ctor error`
+                );
+                assert.ok(
+                    warns.some((w) => w.includes(`s-rej-${realm}`) && w.includes(`real-abandon-err-${realm}`)),
+                    `${realm}/abandon: rejected warned with real error`
+                );
+            }
+
+            // 4. Self-returning Symbol.species (chained === target) invoked once (not twice), and distinct rejecting species still suppressed.
+            {
+                const sAttach = makeSelfSpeciesPromise(PromiseCtor);
+                assert.equal(ctx.attachApiNativePromiseHandlers(sAttach.p, () => {}, () => {}), true);
+                assert.equal(sAttach.getSpeciesCalls(), 1, `${realm}/self-species attach: invoked once`);
+
+                const sAwait = makeSelfSpeciesPromise(PromiseCtor);
+                const awaitRes = await ctx.awaitOwnedApiValue(sAwait.p, () => true);
+                assert.equal(awaitRes.value, "self-ok", `${realm}/self-species await: resolved`);
+                assert.equal(sAwait.getSpeciesCalls(), 1, `${realm}/self-species await: invoked once`);
+
+                const sRweh = makeSelfSpeciesPromise(PromiseCtor);
+                ctx.runWithErrorHandler(() => sRweh.p, () => {}, () => true);
+                assert.equal(sRweh.getSpeciesCalls(), 1, `${realm}/self-species runWithErrorHandler: invoked once`);
+
+                const sAbandon = makeSelfSpeciesPromise(PromiseCtor);
+                const apiSelf = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiSelf.sendPostRequest = () => sAbandon.p;
+                apiSelf.abandonSession(`s-self-${realm}`);
+                assert.equal(sAbandon.getSpeciesCalls(), 1, `${realm}/self-species abandonSession: invoked once`);
+
+                // Custom .then returning `this` on a native Promise skips redundant chained suppression.
+                const sCustom = makeSelfSpeciesPromise(PromiseCtor);
+                Object.defineProperty(sCustom.p, "then", {
+                    configurable: true,
+                    value(onF) {
+                        onF("custom-self-ok");
+                        return this;
+                    },
+                });
+                const customRes = await ctx.awaitOwnedApiValue(sCustom.p, () => true);
+                assert.equal(customRes.value, "custom-self-ok", `${realm}/custom-self await: resolved`);
+                assert.equal(sCustom.getSpeciesCalls(), 1, `${realm}/custom-self await: suppressed target once`);
+
+                // Distinct rejecting Symbol.species chained Promise is still suppressed.
+                const distinct = PromiseCtor.resolve("ok");
+                Object.defineProperty(distinct, "constructor", {
+                    configurable: true,
+                    value: {
+                        [Symbol.species]: class {
+                            constructor(exec) {
+                                exec(
+                                    () => {},
+                                    () => {}
+                                );
+                                return PromiseCtor.reject(new Error(`distinct-species-rej-${realm}`));
+                            }
+                        },
+                    },
+                });
+                assert.equal(ctx.attachApiNativePromiseHandlers(distinct, () => {}, () => {}), true);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

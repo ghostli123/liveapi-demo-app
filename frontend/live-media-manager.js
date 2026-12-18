@@ -322,7 +322,7 @@ function attachMediaNativePromiseHandlers(target, onFulfilled, onRejected, optio
             // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
             continue;
         }
-        if (suppressChained) {
+        if (suppressChained && chained !== target) {
             suppressNativePromiseRejection(chained);
         }
         if (onChained) {
@@ -350,19 +350,23 @@ function suppressPromiseRejection(value, isStillOwned = null) {
         const catchFn = /** @type {{ catch?: unknown }} */ (value).catch;
         if (!stillOwned()) return;
         if (typeof catchFn === "function") {
-            suppressNativePromiseRejection(catchFn.call(value, () => {}));
+            const chained = catchFn.call(value, () => {});
+            if (chained !== value) {
+                suppressNativePromiseRejection(chained);
+            }
             return;
         }
         const thenFn = /** @type {{ then?: unknown }} */ (value).then;
         if (!stillOwned()) return;
         if (typeof thenFn === "function") {
-            suppressNativePromiseRejection(
-                thenFn.call(
-                    value,
-                    () => {},
-                    () => {}
-                )
+            const chained = thenFn.call(
+                value,
+                () => {},
+                () => {}
             );
+            if (chained !== value) {
+                suppressNativePromiseRejection(chained);
+            }
         }
     } catch {
         // Best effort; ignore throwing thenables.
@@ -780,8 +784,62 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             const isNativePromise = cleanupAbandonedNative(current);
             return Promise.resolve({ value: isNativePromise ? undefined : current });
         }
-        const maybeCrossRealmNativeThen =
-            then !== Promise.prototype.then && isCrossRealmNativeMediaPromiseThen(current, then);
+        const isNativeThen = then === Promise.prototype.then || isCrossRealmNativeMediaPromiseThen(current, then);
+        if (isNativeThen) {
+            let ownershipFailed = false;
+            /** @type {unknown} */
+            let ownershipError;
+            let supersededDuringAttach = false;
+            /** @type {unknown} */
+            let attachError;
+            let hasAttachError = false;
+            const checkRetryOwned = () => {
+                try {
+                    const stillOwned = Boolean(isOwned());
+                    if (!stillOwned) {
+                        supersededDuringAttach = true;
+                    }
+                    return stillOwned;
+                } catch (error) {
+                    ownershipFailed = true;
+                    ownershipError = error;
+                    return false;
+                }
+            };
+            /** @type {((res: {value: unknown}) => void) | undefined} */
+            let resolveNative;
+            /** @type {((err: unknown) => void) | undefined} */
+            let rejectNative;
+            const nativePromise = new Promise((resolve, reject) => {
+                resolveNative = resolve;
+                rejectNative = reject;
+            });
+            if (
+                attachMediaNativePromiseHandlers(
+                    current,
+                    (resolved) => resolveNative && resolveNative({ value: resolved }),
+                    (err) => rejectNative && rejectNative(err),
+                    {
+                        shouldRetry: checkRetryOwned,
+                        onError: (error) => {
+                            hasAttachError = true;
+                            attachError = error;
+                        },
+                    }
+                )
+            ) {
+                return nativePromise;
+            }
+            if (ownershipFailed) {
+                cleanupAbandonedNative(current);
+                return Promise.reject(ownershipError);
+            }
+            if (supersededDuringAttach) {
+                return settleSuperseded(current, false);
+            }
+            cleanupAbandonedNative(current);
+            return Promise.reject(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
+        }
         return new Promise((resolve, reject) => {
             let settled = false;
             let outerSettled = false;
@@ -792,7 +850,6 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             let hasPendingNative = false;
             /** @type {unknown} */
             let pendingNativeValue;
-            let isNativeReceiver = then === Promise.prototype.then;
             const flushPendingNative = () => {
                 if (!hasPendingNative) return;
                 const nativeResolved = pendingNativeValue;
@@ -849,7 +906,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             const finish = (resolved) => {
                 if (settled) return;
                 settled = true;
-                if (!isNativeReceiver && resolved && (typeof resolved === "object" || typeof resolved === "function")) {
+                if (resolved && (typeof resolved === "object" || typeof resolved === "function")) {
                     if (resolved === current || (seen && seen.has(resolved))) {
                         failed = true;
                         outerSettled = true;
@@ -883,7 +940,9 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                                 reject(error);
                             }
                         );
-                        suppressNativePromiseRejection(chainedNested);
+                        if (chainedNested !== nested) {
+                            suppressNativePromiseRejection(chainedNested);
+                        }
                     } catch (error) {
                         failed = true;
                         outerSettled = true;
@@ -912,11 +971,10 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             };
             try {
                 const chained = then.call(current, finish, fail);
-                if (!isNativeReceiver) {
-                    const isNativePromise = watchAbandonedNative(current);
-                    isNativeReceiver = isNativePromise && maybeCrossRealmNativeThen;
+                watchAbandonedNative(current);
+                if (chained !== current) {
+                    suppressNativePromiseRejection(chained);
                 }
-                suppressNativePromiseRejection(chained);
             } catch (error) {
                 cleanupAbandonedNative(current);
                 fail(error);
@@ -1860,13 +1918,14 @@ class LiveAudioOutputManager {
                       : /** @type {{ then?: unknown }} */ (targetReady).then;
                 if (isSupersededCheck && isSupersededCheck()) return;
                 if (typeof fn === "function") {
-                    suppressNativePromiseRejection(
-                        fn.call(
-                            targetReady,
-                            () => {},
-                            () => {}
-                        )
+                    const chainedReady = fn.call(
+                        targetReady,
+                        () => {},
+                        () => {}
                     );
+                    if (chainedReady !== targetReady) {
+                        suppressNativePromiseRejection(chainedReady);
+                    }
                 }
             } catch {
                 // Best effort; suppress unhandled rejection on ready.
@@ -1879,6 +1938,7 @@ class LiveAudioOutputManager {
         let thenRead = false;
         let thenInvoked = false;
         let thenReturned = false;
+        let isNativeReadyThen = false;
         let readySuppressed = false;
         /** @type {unknown} */
         let chained = null;
@@ -1971,12 +2031,38 @@ class LiveAudioOutputManager {
                 runAudioOutputMethodIf(this, "reportFailure", isReportStillOwned);
             };
             thenInvoked = true;
-            if (typeof thenFn === "function") {
+            isNativeReadyThen =
+                typeof thenFn === "function" &&
+                (thenFn === Promise.prototype.then || isCrossRealmNativeMediaPromiseThen(ready, thenFn));
+            if (isNativeReadyThen) {
+                /** @type {unknown} */
+                let attachError;
+                let hasAttachError = false;
+                const attached = attachMediaNativePromiseHandlers(ready, onReadyFulfilled, onReadyRejected, {
+                    suppressChained: false,
+                    shouldRetry: () => !isFailureSuperseded(),
+                    onChained: (value) => {
+                        chained = value;
+                    },
+                    onError: (error) => {
+                        hasAttachError = true;
+                        attachError = error;
+                    },
+                });
+                if (attached) {
+                    thenReturned = true;
+                } else {
+                    if (isFailureSuperseded()) {
+                        readySuppressed = true;
+                        suppressNativePromiseRejection(ready);
+                        return;
+                    }
+                    throw hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers");
+                }
+            } else if (typeof thenFn === "function") {
                 chained = thenFn.call(ready, onReadyFulfilled, onReadyRejected);
                 thenReturned = true;
-                if (thenFn !== Promise.prototype.then) {
-                    suppressNativePromiseRejection(ready);
-                }
+                suppressNativePromiseRejection(ready);
             } else {
                 /** @type {unknown} */
                 let attachError;
@@ -2014,13 +2100,17 @@ class LiveAudioOutputManager {
                 }
             }
             if (isFailureSuperseded()) {
-                suppressNativePromiseRejection(chained);
+                if (chained !== ready) {
+                    suppressNativePromiseRejection(chained);
+                }
                 return;
             }
             if (chained && (typeof chained === "object" || typeof chained === "function")) {
                 const catchFn = /** @type {{ catch?: unknown }} */ (chained).catch;
                 if (isFailureSuperseded()) {
-                    suppressNativePromiseRejection(chained);
+                    if (chained !== ready) {
+                        suppressNativePromiseRejection(chained);
+                    }
                     return;
                 }
                 /** @param {unknown} error */
@@ -2046,15 +2136,21 @@ class LiveAudioOutputManager {
                 };
                 if (typeof catchFn === "function") {
                     const catchResult = catchFn.call(chained, logChunkError);
-                    suppressNativePromiseRejection(chained);
-                    suppressNativePromiseRejection(catchResult);
+                    if (chained !== ready) {
+                        suppressNativePromiseRejection(chained);
+                    }
+                    if (catchResult !== chained && catchResult !== ready) {
+                        suppressNativePromiseRejection(catchResult);
+                    }
                 } else if (
                     !attachMediaNativePromiseHandlers(chained, () => {}, logChunkError, {
                         shouldRetry: () => !isFailureSuperseded(),
                     })
                 ) {
                     // Non-Promise value or hostile constructor: fall back to no-op suppression.
-                    suppressNativePromiseRejection(chained);
+                    if (chained !== ready) {
+                        suppressNativePromiseRejection(chained);
+                    }
                 }
             }
         } catch (error) {
@@ -2067,13 +2163,12 @@ class LiveAudioOutputManager {
                     suppressReadyRejection(ready, thenFn, thenRead, isCatchSuperseded);
                 }
             } else {
-                if (
-                    !readySuppressed &&
-                    (!thenReturned || (typeof thenFn === "function" && thenFn !== Promise.prototype.then))
-                ) {
+                if (!readySuppressed && (!thenReturned || (typeof thenFn === "function" && !isNativeReadyThen))) {
                     suppressNativePromiseRejection(ready);
                 }
-                suppressNativePromiseRejection(chained);
+                if (chained !== ready) {
+                    suppressNativePromiseRejection(chained);
+                }
             }
             if (!isCatchSuperseded()) {
                 const initBeforeLog = audioOutputInitCounts.get(this) || 0;
@@ -2172,12 +2267,15 @@ class LiveAudioOutputManager {
         const onWorkletRejected = () => {}; // The worklet failed to load; nothing to clear.
         let result;
         try {
-            if (typeof then === "function") {
+            const isNativeThen =
+                typeof then === "function" &&
+                (then === Promise.prototype.then || isCrossRealmNativeMediaPromiseThen(ready, then));
+            if (typeof then === "function" && !isNativeThen) {
                 result = then.call(ready, onWorkletReady, onWorkletRejected);
-                if (then !== Promise.prototype.then) {
-                    suppressNativePromiseRejection(ready);
+                suppressNativePromiseRejection(ready);
+                if (result !== ready) {
+                    suppressPromiseRejection(result, () => !isReadySuperseded());
                 }
-                suppressPromiseRejection(result, () => !isReadySuperseded());
             } else if (
                 attachMediaNativePromiseHandlers(ready, onWorkletReady, onWorkletRejected, {
                     suppressChained: false,
@@ -2187,14 +2285,18 @@ class LiveAudioOutputManager {
                     },
                 })
             ) {
-                suppressPromiseRejection(result, () => !isReadySuperseded());
+                if (result !== ready) {
+                    suppressPromiseRejection(result, () => !isReadySuperseded());
+                }
             } else {
                 suppressNativePromiseRejection(ready);
             }
         } catch {
             // Best effort; ignore throwing thenables or non-Promise receivers during clear.
             suppressNativePromiseRejection(ready);
-            suppressNativePromiseRejection(result);
+            if (result !== ready) {
+                suppressNativePromiseRejection(result);
+            }
         }
     }
 
@@ -2547,12 +2649,32 @@ class LiveAudioOutputManager {
                         suppressNativePromiseRejection(result);
                         return;
                     }
-                    if (typeof then === "function") {
-                        const chained = then.call(result, () => {}, warnOnce);
-                        if (then !== Promise.prototype.then) {
+                    const isNativeThen =
+                        typeof then === "function" &&
+                        (then === Promise.prototype.then || isCrossRealmNativeMediaPromiseThen(result, then));
+                    if (isNativeThen) {
+                        /** @type {unknown} */
+                        let attachError;
+                        let hasAttachError = false;
+                        if (
+                            !attachMediaNativePromiseHandlers(result, () => {}, warnOnce, {
+                                shouldRetry: () => !isSuperseded(),
+                                onError: (error) => {
+                                    hasAttachError = true;
+                                    attachError = error;
+                                },
+                            })
+                        ) {
                             suppressNativePromiseRejection(result);
+                            if (isSuperseded()) return;
+                            warnOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
                         }
-                        suppressNativePromiseRejection(chained);
+                    } else if (typeof then === "function") {
+                        const chained = then.call(result, () => {}, warnOnce);
+                        suppressNativePromiseRejection(result);
+                        if (chained !== result) {
+                            suppressNativePromiseRejection(chained);
+                        }
                     } else if (
                         !attachMediaNativePromiseHandlers(result, () => {}, warnOnce, {
                             shouldRetry: () => !isSuperseded(),
@@ -6837,12 +6959,35 @@ class LiveFrameSource {
                     if (isSuperseded()) return;
                     errorMediaQuietly("Error capturing video frame:", error);
                 };
-                if (typeof then === "function") {
-                    const chained = then.call(frameData, () => {}, logFrameError);
-                    if (then !== Promise.prototype.then) {
+                const isNativeThen =
+                    typeof then === "function" &&
+                    (then === Promise.prototype.then || isCrossRealmNativeMediaPromiseThen(frameData, then));
+                if (isNativeThen) {
+                    /** @type {unknown} */
+                    let attachError;
+                    let hasAttachError = false;
+                    if (
+                        !attachMediaNativePromiseHandlers(frameData, () => {}, logFrameError, {
+                            shouldRetry: () => !isSuperseded(),
+                            onError: (error) => {
+                                hasAttachError = true;
+                                attachError = error;
+                            },
+                        })
+                    ) {
                         suppressNativePromiseRejection(frameData);
+                        if (isSuperseded()) return;
+                        errorMediaQuietly(
+                            "Error capturing video frame:",
+                            hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers")
+                        );
                     }
-                    suppressNativePromiseRejection(chained);
+                } else if (typeof then === "function") {
+                    const chained = then.call(frameData, () => {}, logFrameError);
+                    suppressNativePromiseRejection(frameData);
+                    if (chained !== frameData) {
+                        suppressNativePromiseRejection(chained);
+                    }
                 } else if (
                     !attachMediaNativePromiseHandlers(frameData, () => {}, logFrameError, {
                         shouldRetry: () => !isSuperseded(),
@@ -7323,12 +7468,32 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
                 if (!isCurrent()) return;
                 logOnce(error);
             };
-            if (typeof then === "function") {
-                const chained = then.call(result, () => {}, handleRejection);
-                if (then !== Promise.prototype.then) {
+            const isNativeThen =
+                typeof then === "function" &&
+                (then === Promise.prototype.then || isCrossRealmNativeMediaPromiseThen(result, then));
+            if (isNativeThen) {
+                /** @type {unknown} */
+                let attachError;
+                let hasAttachError = false;
+                if (
+                    !attachMediaNativePromiseHandlers(result, () => {}, handleRejection, {
+                        shouldRetry: isCurrent,
+                        onError: (error) => {
+                            hasAttachError = true;
+                            attachError = error;
+                        },
+                    })
+                ) {
                     suppressNativePromiseRejection(result);
+                    if (!isCurrent()) return;
+                    logOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
                 }
-                suppressNativePromiseRejection(chained);
+            } else if (typeof then === "function") {
+                const chained = then.call(result, () => {}, handleRejection);
+                suppressNativePromiseRejection(result);
+                if (chained !== result) {
+                    suppressNativePromiseRejection(chained);
+                }
             } else if (!attachMediaNativePromiseHandlers(result, () => {}, handleRejection, { shouldRetry: isCurrent })) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
                 suppressNativePromiseRejection(result);
@@ -7394,12 +7559,32 @@ function playVideoElement(video, onError, isStillOwned = null) {
                 suppressNativePromiseRejection(result);
                 return;
             }
-            if (typeof then === "function") {
-                const chained = then.call(result, () => {}, handleOnce);
-                if (then !== Promise.prototype.then) {
+            const isNativeThen =
+                typeof then === "function" &&
+                (then === Promise.prototype.then || isCrossRealmNativeMediaPromiseThen(result, then));
+            if (isNativeThen) {
+                /** @type {unknown} */
+                let attachError;
+                let hasAttachError = false;
+                if (
+                    !attachMediaNativePromiseHandlers(result, () => {}, handleOnce, {
+                        shouldRetry: shouldRun,
+                        onError: (error) => {
+                            hasAttachError = true;
+                            attachError = error;
+                        },
+                    })
+                ) {
                     suppressNativePromiseRejection(result);
+                    if (!shouldRun()) return;
+                    handleOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
                 }
-                suppressNativePromiseRejection(chained);
+            } else if (typeof then === "function") {
+                const chained = then.call(result, () => {}, handleOnce);
+                suppressNativePromiseRejection(result);
+                if (chained !== result) {
+                    suppressNativePromiseRejection(chained);
+                }
             } else if (!attachMediaNativePromiseHandlers(result, () => {}, handleOnce, { shouldRetry: shouldRun })) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
                 suppressNativePromiseRejection(result);
