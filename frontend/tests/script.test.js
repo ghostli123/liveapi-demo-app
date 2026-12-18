@@ -6030,6 +6030,7 @@ test("setModalOpen, openModal, and closeModal recover from non-focusable or thro
 test("stopRecording recovers from MediaRecorder.stop() throws across Stop button, limitTimer, and direct calls", async () => {
     const errors = [];
     const activeTimers = new Map();
+    const clearedTimerIds = [];
     let nextTimer = 1;
     let nowMs = 0;
     const prompts = [];
@@ -6063,7 +6064,10 @@ test("stopRecording recovers from MediaRecorder.stop() throws across Stop button
             activeTimers.set(id, { fn, ms });
             return id;
         },
-        clearTimeout: (id) => activeTimers.delete(id),
+        clearTimeout: (id) => {
+            clearedTimerIds.push(id);
+            activeTimers.delete(id);
+        },
         MediaRecorder: FailingStopRecorder,
         navigator: {
             mediaDevices: {
@@ -6113,13 +6117,15 @@ test("stopRecording recovers from MediaRecorder.stop() throws across Stop button
     prompts.shift().resolve(stream2);
     await start2;
     assert.equal(activeTimers.size, 1);
-    const timerEntry = [...activeTimers.values()][0];
+    const [timerId, timerEntry] = [...activeTimers.entries()][0];
+    activeTimers.delete(timerId);
     assert.doesNotThrow(() => timerEntry.fn());
     assert.equal(context.AppState.isRecording, false);
     assert.equal(context.AppState.mediaRecorder, null);
     assert.equal(context.AppState.cancelRecording, null);
     assert.equal(context.AppState.cleanupRecording, null);
     assert.equal(activeTimers.size, 0);
+    assert.deepEqual(clearedTimerIds, [1]);
     assert.equal(stream2.track.stopped, true);
     assert.equal(element("recordButton").disabled, false);
     assert.equal(element("processingSpinner").hidden, true);
@@ -20173,7 +20179,7 @@ test("handleRecordClick() guards throwing AppState accessors during cleanup in c
         assert.doesNotThrow(() => devices.timers[0].callback());
         await assert.doesNotReject(() => devices.recorders[0].finishStop());
         assert.equal(devices.prompts[0].track.stopped, true);
-        assert.equal(devices.timers[0].cleared, true);
+        assert.equal(devices.timers[0].cleared, undefined);
     }
 
     // 4c. Catch reads AppState.recordingAttempt only once (one-shot getter stays consistent for clear + dialog).
@@ -27771,7 +27777,7 @@ test("simulateFunctionResponse() re-checks cancellation and abort state across r
         }
 
         // 4. Synchronous timeout inside setTimeout() skips sendPostRequest, reports the timeout error,
-        //    and clears the returned timer; a stale timer callback after cancellation does not abort with "timeout".
+        //    and does not clear the already-fired timer; a stale timer callback after cancellation does not abort with "timeout".
         {
             const cleared = [];
             const { context, api, posts, chat } = loadFunctionCalls();
@@ -27788,7 +27794,7 @@ test("simulateFunctionResponse() re-checks cancellation and abort state across r
                 { controller: new context.AbortController(), cancelled: false }
             );
             assert.equal(posts.length, 0);
-            assert.deepEqual(cleared, [21]);
+            assert.deepEqual(cleared, []);
             assert.deepEqual(JSON.parse(JSON.stringify(res)), {
                 error: "the simulator didn't answer within 30 s",
             });
@@ -64010,5 +64016,302 @@ test("suppressScriptNativePromiseRejection() suppresses rejected Symbol.species 
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {
         process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("simulateFunctionResponse() and handleRecordClick() track timerFired and skip clearTimeout on fired timers", async () => {
+    const plainJson = (v) => JSON.parse(JSON.stringify(v));
+
+    // 1. simulateFunctionResponse(): async and synchronous timeouts (including ID 0) never call clearTimeout,
+    //    while unfired timers still clear once.
+    for (const timerId of [0, 7]) {
+        // 1a. Normal async timeout fires before sendPostRequest settles.
+        {
+            const cleared = [];
+            const armed = [];
+            const { context, api, posts, chat } = loadFunctionCalls();
+            context.globalThis.setTimeout = (fn, ms) => {
+                armed.push({ fn, ms, id: timerId });
+                return timerId;
+            };
+            context.globalThis.clearTimeout = (id) => cleared.push(id);
+
+            const call = { controller: new context.AbortController(), cancelled: false };
+            const pending = context.simulateFunctionResponse(
+                { id: "sim-async", name: "slowTool", args: {} },
+                api.sessionId,
+                api.webSocket,
+                call
+            );
+            assert.equal(posts.length, 1);
+            assert.equal(armed.length, 1);
+            armed[0].fn();
+            const res = await pending;
+            assert.deepEqual(plainJson(res), { error: "the simulator didn't answer within 30 s" });
+            assert.deepEqual(cleared, [], `async timeout ID ${timerId}: clearTimeout must not run on fired timer`);
+            assert.ok(chat.some((line) => line.includes("Function slowTool failed: the simulator didn't answer within 30 s")));
+        }
+
+        // 1b. Synchronous setTimeout callback: timeout abort, cancelled-in-callback, and throwing controller.abort
+        //     (which falls through to sendPostRequest) must all skip storing and clearing the fired handle.
+        for (const mode of ["timeout", "cancelled", "throwingAbort"]) {
+            const cleared = [];
+            const errors = [];
+            const { context, api, posts } = loadFunctionCalls();
+            context.console.error = (...a) => errors.push(a.map(String).join(" "));
+            const realCtrl = new context.AbortController();
+            const call = {
+                cancelled: false,
+                controller:
+                    mode === "throwingAbort"
+                        ? {
+                              signal: realCtrl.signal,
+                              abort() {
+                                  throw new Error("abort boom");
+                              },
+                          }
+                        : realCtrl,
+            };
+            context.globalThis.setTimeout = (fn) => {
+                if (mode === "cancelled") {
+                    call.cancelled = true;
+                }
+                fn();
+                return timerId;
+            };
+            context.globalThis.clearTimeout = (id) => cleared.push(id);
+
+            const pending = context.simulateFunctionResponse(
+                { id: `sim-sync-${mode}`, name: "syncTool", args: {} },
+                api.sessionId,
+                api.webSocket,
+                call
+            );
+            if (mode === "throwingAbort") {
+                assert.equal(posts.length, 1, `sync ${mode} ID ${timerId}: reaches sendPostRequest`);
+                posts[0].resolve({ ok: true });
+            }
+            const res = await pending;
+            if (mode === "timeout") {
+                assert.deepEqual(plainJson(res), { error: "the simulator didn't answer within 30 s" });
+                assert.equal(posts.length, 0);
+            } else if (mode === "cancelled") {
+                assert.equal(res, null);
+                assert.equal(posts.length, 0);
+            } else {
+                assert.deepEqual(plainJson(res), { result: { ok: true } });
+                assert.ok(errors.some((line) => line.includes('Failed to abort timed-out function call "syncTool":')));
+            }
+            assert.deepEqual(cleared, [], `sync ${mode} ID ${timerId}: clearTimeout must not run on fired timer`);
+        }
+
+        // 1c. Unfired timer still calls clearTimeout once (including ID 0).
+        {
+            const cleared = [];
+            const { context, api, posts } = loadFunctionCalls();
+            context.globalThis.setTimeout = () => timerId;
+            context.globalThis.clearTimeout = (id) => cleared.push(id);
+
+            const pending = context.simulateFunctionResponse(
+                { id: "sim-ok", name: "fastTool", args: {} },
+                api.sessionId,
+                api.webSocket,
+                { controller: new context.AbortController(), cancelled: false }
+            );
+            posts[0].resolve({ ok: timerId });
+            assert.deepEqual(plainJson(await pending), { result: { ok: timerId } });
+            assert.deepEqual(cleared, [timerId], `unfired ID ${timerId}: clearTimeout runs once`);
+        }
+    }
+
+    // 2. handleRecordClick(): async and synchronous limitTimer callbacks (including ID 0) never call clearTimeout,
+    //    sync stopRecording() inside setTimeout aborts without starting the recorder, and unfired timers still clear.
+    for (const timerId of [0, 9]) {
+        // 2a. Normal async limitTimer fires and saves the clipped recording without calling clearTimeout.
+        {
+            const cleared = [];
+            const armed = [];
+            const devices = fakeRecordingDevices();
+            const OfflineAudioContext = class extends fakeOfflineAudioContext(300.02) {
+                async startRendering() {
+                    const samples = new Float32Array(1);
+                    return { numberOfChannels: 1, length: 1, sampleRate: this.sampleRate, getChannelData: () => samples };
+                }
+            };
+            const { context, element } = loadApp({
+                ...devices.globals,
+                OfflineAudioContext,
+                FileReader: FakeFileReader,
+                Blob,
+                setTimeout: (fn, ms) => {
+                    armed.push({ fn, ms, id: timerId });
+                    return timerId;
+                },
+                clearTimeout: (id) => cleared.push(id),
+            });
+            context.openModal();
+            element("newVoiceName").value = `LimitVoice${timerId}`;
+            const click = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await click;
+            assert.equal(armed.length, 1);
+            armed[0].fn();
+            await flush();
+            assert.equal(devices.prompts[0].track.stopped, true);
+            assert.equal(context.AppState.isRecording, false);
+            assert.match(element("dialogMessage").textContent, /^Recording stopped at the 5 min limit\./);
+            assert.deepEqual(cleared, [], `async limitTimer ID ${timerId}: clearTimeout must not run on fired timer`);
+        }
+
+        // 2b. Synchronous setTimeout when isRecording is false (normal pre-start state) never stores or clears
+        //     the fired handle across normal stop or recorder.start() failure.
+        for (const startThrows of [false, true]) {
+            const cleared = [];
+            let nowMs = 1000;
+            const recorders = [];
+            const devices = fakeRecordingDevices();
+            class SyncTimerRecorder {
+                constructor(stream) {
+                    this.stream = stream;
+                    this.mimeType = "audio/webm";
+                    this.state = "inactive";
+                    this.startCalls = 0;
+                    this.stopCalls = 0;
+                    this.ondataavailable = null;
+                    this.onstop = null;
+                    recorders.push(this);
+                }
+                start() {
+                    this.startCalls++;
+                    if (startThrows) throw new Error("start boom");
+                    this.state = "recording";
+                }
+                stop() {
+                    this.stopCalls++;
+                    this.state = "inactive";
+                    if (this.onstop) this.onstop();
+                }
+            }
+            const { context, element } = loadApp({
+                ...devices.globals,
+                MediaRecorder: SyncTimerRecorder,
+                Blob,
+                FileReader: FakeFileReader,
+                OfflineAudioContext: fakeOfflineAudioContext(12),
+                performance: { now: () => nowMs },
+                setTimeout: (fn) => {
+                    fn();
+                    return timerId;
+                },
+                clearTimeout: (id) => cleared.push(id),
+            });
+            context.openModal();
+            element("newVoiceName").value = `SyncFalse${timerId}`;
+            const click = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await click;
+            assert.equal(recorders[0].startCalls, 1);
+            if (!startThrows) {
+                nowMs = 15_000;
+                await context.handleRecordClick();
+                await flush();
+                assert.equal(recorders[0].stopCalls, 1);
+            }
+            assert.equal(devices.prompts[0].track.stopped, true);
+            assert.equal(context.AppState.isRecording, false);
+            assert.deepEqual(
+                cleared,
+                [],
+                `sync pre-start (startThrows=${startThrows}) ID ${timerId}: clearTimeout must not run`
+            );
+        }
+
+        // 2c. Synchronous setTimeout when isRecording is true invokes stopRecording() synchronously:
+        //     must not store/clear the fired handle and must abort without calling recorder.start().
+        for (const stopThrows of [false, true]) {
+            const cleared = [];
+            const recorders = [];
+            const devices = fakeRecordingDevices();
+            class SyncStopRecorder {
+                constructor(stream) {
+                    this.stream = stream;
+                    this.mimeType = "audio/webm";
+                    this.state = "inactive";
+                    this.startCalls = 0;
+                    this.stopCalls = 0;
+                    this.ondataavailable = null;
+                    this.onstop = null;
+                    recorders.push(this);
+                }
+                start() {
+                    this.startCalls++;
+                    this.state = "recording";
+                }
+                stop() {
+                    this.stopCalls++;
+                    if (stopThrows) throw new Error("inactive stop boom");
+                    this.state = "inactive";
+                }
+            }
+            let ctx;
+            const { context, element } = loadApp({
+                ...devices.globals,
+                MediaRecorder: SyncStopRecorder,
+                Blob,
+                setTimeout: (fn) => {
+                    ctx.AppState.isRecording = true;
+                    fn();
+                    return timerId;
+                },
+                clearTimeout: (id) => cleared.push(id),
+            });
+            ctx = context;
+            context.openModal();
+            element("newVoiceName").value = `SyncTrue${timerId}`;
+            const click = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await click;
+            assert.equal(recorders[0].stopCalls, 1, `sync stop (stopThrows=${stopThrows}) ID ${timerId}: stopRecording ran`);
+            assert.equal(
+                recorders[0].startCalls,
+                0,
+                `sync stop (stopThrows=${stopThrows}) ID ${timerId}: aborted before recorder.start()`
+            );
+            assert.equal(devices.prompts[0].track.stopped, true);
+            assert.equal(context.AppState.isRecording, false);
+            assert.equal(context.AppState.mediaRecorder, null);
+            assert.equal(context.AppState.cleanupRecording, null);
+            assert.equal(context.AppState.cancelRecording, null);
+            assert.deepEqual(
+                cleared,
+                [],
+                `sync stop (stopThrows=${stopThrows}) ID ${timerId}: clearTimeout must not run on fired timer`
+            );
+        }
+
+        // 2d. Unfired limitTimer still calls clearTimeout once (including ID 0) on Stop.
+        {
+            const cleared = [];
+            let nowMs = 1000;
+            const devices = fakeRecordingDevices();
+            const { context, element } = loadApp({
+                ...devices.globals,
+                Blob,
+                FileReader: FakeFileReader,
+                OfflineAudioContext: fakeOfflineAudioContext(12),
+                performance: { now: () => nowMs },
+                setTimeout: () => timerId,
+                clearTimeout: (id) => cleared.push(id),
+            });
+            context.openModal();
+            element("newVoiceName").value = `Unfired${timerId}`;
+            const click = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await click;
+            nowMs = 15_000;
+            await context.handleRecordClick();
+            await flush();
+            assert.deepEqual(cleared, [timerId], `unfired limitTimer ID ${timerId}: clearTimeout runs once`);
+        }
     }
 });

@@ -4967,6 +4967,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     if (!controller || isSessionCancelled()) return null;
     /** @type {number | null} */
     let timer = null;
+    let timerFired = false;
     let signal;
     let postPromise;
     let cancelledObserved = false;
@@ -5011,7 +5012,9 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         if (checkAbortedOrCancelled(signal)) {
             return null;
         }
-        timer = setTimeout(() => {
+        const armedTimer = setTimeout(() => {
+            timerFired = true;
+            timer = null;
             if (readCancelState(signal).cancelled) {
                 return;
             }
@@ -5030,6 +5033,9 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 }
             }
         }, FUNCTION_RESPONSE_TIMEOUT_MS);
+        if (!timerFired) {
+            timer = armedTimer;
+        }
         if (checkAbortedOrCancelled(signal)) {
             return null;
         }
@@ -5136,7 +5142,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         // Answer anyway: with BLOCKING tools the model waits for a response.
         return { error: message };
     } finally {
-        if (timer !== null && timer !== undefined) {
+        if (!timerFired && timer !== null && timer !== undefined) {
             try {
                 clearTimeout(timer);
             } catch {
@@ -9878,6 +9884,7 @@ async function handleRecordClick() {
         let recorder = null;
         /** @type {number | null} */
         let limitTimer = null;
+        let limitTimerFired = false;
         /** @type {((isCallerOwned?: () => boolean) => void) | null} */
         let cancelTake = null;
         /** @type {(() => void) | null} */
@@ -9898,7 +9905,7 @@ async function handleRecordClick() {
         const clearLimitTimer = () => {
             const activeLimitTimer = limitTimer;
             limitTimer = null;
-            if (activeLimitTimer !== null && activeLimitTimer !== undefined) {
+            if (!limitTimerFired && activeLimitTimer !== null && activeLimitTimer !== undefined) {
                 try {
                     clearTimeout(activeLimitTimer);
                 } catch {
@@ -10064,7 +10071,9 @@ async function handleRecordClick() {
                 !cleanedUp &&
                 recordingAbandonCount === abandonCountAtStart &&
                 isCurrentTake();
-            limitTimer = setTimeout(() => {
+            const armedLimitTimer = setTimeout(() => {
+                limitTimerFired = true;
+                limitTimer = null;
                 if (!isLimitOwned()) {
                     return;
                 }
@@ -10075,6 +10084,9 @@ async function handleRecordClick() {
                 reachedLimit = true;
                 stopRecording();
             }, MAX_VOICE_SAMPLE_S * 1000);
+            if (!limitTimerFired) {
+                limitTimer = armedLimitTimer;
+            }
             const activeRecorder = recorder;
             cleanupTake = (isCleanupOwned) => {
                 if (cleanedUp) return;
@@ -10094,7 +10106,7 @@ async function handleRecordClick() {
             cleanupTakeHook = () => {
                 if (cleanupTake) cleanupTake();
             };
-            if (isTakeSuperseded()) {
+            if (isTakeSuperseded() || reachedLimit) {
                 abortSupersededTake();
                 return;
             }
