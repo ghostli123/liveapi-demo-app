@@ -6495,19 +6495,37 @@ function clearOwnedAppStateField(key, expectedValue, canClearOnReadError) {
 }
 
 /**
+ * Computes the next finite monotonic attempt number for `AppState[key]`,
+ * recovering from deleted, non-numeric, non-finite, or precision-saturated
+ * values via the private monotonic counter `count`.
+ * @param {unknown} raw
+ * @param {number} count
+ * @returns {number}
+ */
+function nextAttemptValue(raw, count) {
+    const base = typeof raw === "number" && Number.isFinite(raw) && raw + 1 !== raw ? raw : count - 1;
+    return base + 1;
+}
+
+/**
  * Claims a new attempt by incrementing `AppState[key]` in strict mode so a
  * frozen `AppState` or read-only property throws instead of silently failing
  * and making the new attempt look superseded on the next comparison.
  * Also advances the private fallback counter in `AppStateAttemptCounts` before
  * reading/writing `AppState[key]` so re-entrant `bumpAttempt()` calls inside a
- * custom accessor are detected as supersession.
+ * custom accessor are detected as supersession and never overwritten with a
+ * stale outer value.
  * @param {AttemptKey} key
  * @returns {{ attempt: number, count: number }}
  */
 function nextAttempt(key) {
     "use strict";
     const count = ++AppStateAttemptCounts[key];
-    const next = AppState[key] + 1;
+    const raw = AppState[key];
+    const next = nextAttemptValue(raw, count);
+    if (AppStateAttemptCounts[key] !== count) {
+        return { attempt: next, count };
+    }
     AppState[key] = next;
     return { attempt: next, count };
 }
@@ -6527,8 +6545,9 @@ function bumpAttempt(key, label = `bump ${key}`) {
         label,
         () => {
             "use strict";
-            const next = AppState[key] + 1;
+            const raw = AppState[key];
             if (AppStateAttemptCounts[key] !== count) return;
+            const next = nextAttemptValue(raw, count);
             AppState[key] = next;
             attempt = next;
         },
@@ -6542,15 +6561,16 @@ function bumpAttempt(key, label = `bump ${key}`) {
 }
 
 /**
- * Captures the current private counter and (when readable) `AppState[key]`
- * attempt value for detecting re-entrant supersession across synchronous steps.
+ * Captures the current private counter and (when readable and finite)
+ * `AppState[key]` attempt value for detecting re-entrant supersession across
+ * synchronous steps.
  * @param {AttemptKey} key
  * @returns {{ count: number, attempt: number | undefined }}
  */
 function snapshotAttempt(key) {
     const count = AppStateAttemptCounts[key];
     const value = readProp(AppState, key);
-    return { count, attempt: typeof value === "number" ? value : undefined };
+    return { count, attempt: typeof value === "number" && Number.isFinite(value) ? value : undefined };
 }
 
 /**

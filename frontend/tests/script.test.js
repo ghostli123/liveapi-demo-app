@@ -200,6 +200,10 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "markModelResponse",
         "resetLatencyTurn",
         "nextAttempt",
+        "bumpAttempt",
+        "snapshotAttempt",
+        "isAttemptStale",
+        "isAttemptRecordSuperseded",
         "isAttemptSuperseded",
         "isAttemptDataValueSuperseded",
         "toggleSchedulingDisable",
@@ -65732,5 +65736,229 @@ test("attachScriptNativePromiseHandlers() retries real handlers once on one-shot
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {
         process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("nextAttempt(), bumpAttempt(), and snapshotAttempt() guard re-entrant overwrites and recover from deleted/non-finite/non-numeric AppState[key] (876-F4)", async () => {
+    // 1. nextAttempt(): re-entrant bumpAttempt() inside AppState[key] getter is not overwritten by stale outer nextAttempt().
+    {
+        const { context } = loadApp();
+        let backing = 10;
+        let getterCalls = 0;
+        let innerRecord = null;
+        let setterValues = [];
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                if (getterCalls === 1) {
+                    innerRecord = context.bumpAttempt("micAttempt", "inner bump");
+                    return 0;
+                }
+                return backing;
+            },
+            set(v) {
+                setterValues.push(v);
+                backing = v;
+            },
+        });
+        const outer = context.nextAttempt("micAttempt");
+        assert.equal(getterCalls, 2, "nextAttempt: outer getter triggered inner bumpAttempt getter");
+        assert.equal(innerRecord?.attempt, 11, "nextAttempt: inner bumpAttempt wrote 11");
+        assert.deepEqual(setterValues, [11], "nextAttempt: outer must skip writing AppState[key] when superseded");
+        assert.equal(context.AppState.micAttempt, 11, "nextAttempt: inner attempt value preserved");
+        assert.equal(context.isAttemptStale("micAttempt", outer.attempt, outer.count), true);
+        assert.equal(context.isAttemptRecordSuperseded("micAttempt", innerRecord), false);
+    }
+
+    // 2. nextAttempt(): re-entrant nextAttempt() inside AppState[key] getter is not overwritten either.
+    {
+        const { context } = loadApp();
+        let backing = 20;
+        let getterCalls = 0;
+        let inner = null;
+        let setterValues = [];
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                if (getterCalls === 1) {
+                    inner = context.nextAttempt("videoAttempt");
+                    return 2;
+                }
+                return backing;
+            },
+            set(v) {
+                setterValues.push(v);
+                backing = v;
+            },
+        });
+        const outer = context.nextAttempt("videoAttempt");
+        assert.equal(getterCalls, 2);
+        assert.equal(inner?.attempt, 21);
+        assert.deepEqual(setterValues, [21]);
+        assert.equal(context.AppState.videoAttempt, 21);
+        assert.equal(context.isAttemptStale("videoAttempt", outer.attempt, outer.count), true);
+        assert.equal(context.isAttemptStale("videoAttempt", inner.attempt, inner.count), false);
+    }
+
+    // 3. nextAttempt(): deleted, non-numeric, non-finite, and precision-saturated values recover finite monotonic attempts
+    //    without invoking valueOf() or poisoning isAttemptStale().
+    {
+        const { context } = loadApp();
+        let valueOfCalls = 0;
+        const hostileObj = {
+            valueOf() {
+                valueOfCalls++;
+                throw new Error("valueOf must not run");
+            },
+        };
+        const cases = [
+            ["deleted", () => delete context.AppState.micAttempt],
+            ["NaN", () => (context.AppState.micAttempt = Number.NaN)],
+            ["Infinity", () => (context.AppState.micAttempt = Number.POSITIVE_INFINITY)],
+            ["-Infinity", () => (context.AppState.micAttempt = Number.NEGATIVE_INFINITY)],
+            ["string", () => (context.AppState.micAttempt = "bad")],
+            ["null", () => (context.AppState.micAttempt = null)],
+            ["object", () => (context.AppState.micAttempt = hostileObj)],
+            ["symbol", () => (context.AppState.micAttempt = Symbol("s"))],
+            ["bigint", () => (context.AppState.micAttempt = 1n)],
+            ["2^53", () => (context.AppState.micAttempt = Number.MAX_SAFE_INTEGER + 1)],
+            ["MAX_VALUE", () => (context.AppState.micAttempt = Number.MAX_VALUE)],
+        ];
+        let prevCount = context.AppStateAttemptCounts.micAttempt;
+        for (const [label, corrupt] of cases) {
+            corrupt();
+            const rec = context.nextAttempt("micAttempt");
+            prevCount += 1;
+            assert.equal(rec.count, prevCount, `nextAttempt (${label}): monotonic count`);
+            assert.equal(rec.attempt, prevCount, `nextAttempt (${label}): recovers finite count`);
+            assert.equal(context.AppState.micAttempt, prevCount, `nextAttempt (${label}): writes finite value`);
+            assert.equal(
+                context.isAttemptStale("micAttempt", rec.attempt, rec.count),
+                false,
+                `nextAttempt (${label}): fresh attempt is not stale`
+            );
+            const followUp = context.nextAttempt("micAttempt");
+            prevCount += 1;
+            assert.equal(followUp.attempt, rec.attempt + 1, `nextAttempt (${label}): follow-up increments cleanly`);
+            assert.equal(context.isAttemptStale("micAttempt", rec.attempt, rec.count), true);
+            assert.equal(context.isAttemptStale("micAttempt", followUp.attempt, followUp.count), false);
+        }
+        assert.equal(valueOfCalls, 0, "nextAttempt: never coerces objects via valueOf()");
+    }
+
+    // 4. nextAttempt(): frozen AppState still throws TypeError in strict mode even when AppState[key] was NaN.
+    {
+        const { context } = loadApp();
+        context.AppState.avatarAttempt = Number.NaN;
+        Object.freeze(context.AppState);
+        assert.throws(() => context.nextAttempt("avatarAttempt"), { name: "TypeError" });
+    }
+
+    // 5. bumpAttempt(): recovers from deleted/non-finite/non-numeric AppState[key] without NaN/string poisoning
+    //    or valueOf() throws, and preserves re-entrant bumps without overwriting.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        let valueOfCalls = 0;
+        const hostileObj = {
+            valueOf() {
+                valueOfCalls++;
+                throw new Error("bump valueOf must not run");
+            },
+        };
+        const cases = [
+            ["deleted", () => delete context.AppState.turnAttempt],
+            ["NaN", () => (context.AppState.turnAttempt = Number.NaN)],
+            ["Infinity", () => (context.AppState.turnAttempt = Number.POSITIVE_INFINITY)],
+            ["string", () => (context.AppState.turnAttempt = "bad")],
+            ["object", () => (context.AppState.turnAttempt = hostileObj)],
+            ["symbol", () => (context.AppState.turnAttempt = Symbol("b"))],
+            ["2^53", () => (context.AppState.turnAttempt = Number.MAX_SAFE_INTEGER + 1)],
+        ];
+        let prevCount = context.AppStateAttemptCounts.turnAttempt;
+        for (const [label, corrupt] of cases) {
+            corrupt();
+            const rec = context.bumpAttempt("turnAttempt", `bump ${label}`);
+            prevCount += 1;
+            assert.equal(rec.count, prevCount, `bumpAttempt (${label}): monotonic count`);
+            assert.equal(rec.attempt, prevCount, `bumpAttempt (${label}): recovers finite attempt`);
+            assert.equal(context.AppState.turnAttempt, prevCount, `bumpAttempt (${label}): writes finite value`);
+            assert.equal(
+                context.isAttemptRecordSuperseded("turnAttempt", rec),
+                false,
+                `bumpAttempt (${label}): fresh bump record is not superseded`
+            );
+        }
+        assert.equal(valueOfCalls, 0, "bumpAttempt: never coerces objects via valueOf()");
+        assert.deepEqual(errors, [], "bumpAttempt: no errors logged on non-numeric/deleted recovery");
+
+        // Re-entrant bump inside getter returning a hostile object does not overwrite or invoke valueOf().
+        let backing = 30;
+        let reads = 0;
+        let innerRec = null;
+        Object.defineProperty(context.AppState, "turnAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) {
+                    innerRec = context.bumpAttempt("turnAttempt", "inner");
+                    return hostileObj;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        const outerRec = context.bumpAttempt("turnAttempt", "outer");
+        assert.equal(innerRec?.attempt, 31);
+        assert.equal(outerRec.attempt, undefined);
+        assert.equal(context.AppState.turnAttempt, 31);
+        assert.equal(valueOfCalls, 0);
+        assert.deepEqual(errors, []);
+    }
+
+    // 6. snapshotAttempt(): treats NaN and Infinity as undefined so isAttemptRecordSuperseded() stays false until bumped.
+    {
+        const { context } = loadApp();
+        for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "str", undefined]) {
+            context.AppState.micAttempt = bad;
+            const snap = context.snapshotAttempt("micAttempt");
+            assert.equal(snap.attempt, undefined, `snapshotAttempt ignores non-finite/non-numeric (${String(bad)})`);
+            assert.equal(context.isAttemptRecordSuperseded("micAttempt", snap), false);
+            context.bumpAttempt("micAttempt");
+            assert.equal(context.isAttemptRecordSuperseded("micAttempt", snap), true);
+        }
+        context.AppState.micAttempt = 42;
+        const finiteSnap = context.snapshotAttempt("micAttempt");
+        assert.equal(finiteSnap.attempt, 42);
+        assert.equal(context.isAttemptRecordSuperseded("micAttempt", finiteSnap), false);
+        context.AppState.micAttempt = 43;
+        assert.equal(context.isAttemptRecordSuperseded("micAttempt", finiteSnap), true);
+    }
+
+    // 7. End-to-end caller flow: startAudioInput() succeeds after delete AppState.micAttempt instead of aborting as stale.
+    {
+        const { context, element } = loadApp();
+        let updateCalls = 0;
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.liveAudioInputManager = {
+            async updateAudioInterval() {
+                updateCalls++;
+            },
+            disconnectMicrophone() {},
+            recordChunk() {},
+        };
+        delete context.AppState.micAttempt;
+        const started = await context.startAudioInput();
+        assert.equal(started, true, "startAudioInput() succeeds after delete AppState.micAttempt");
+        assert.equal(updateCalls, 1, "startAudioInput() invoked updateAudioInterval()");
+        assert.equal(Number.isFinite(context.AppState.micAttempt), true);
     }
 });
