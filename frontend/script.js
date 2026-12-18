@@ -3188,7 +3188,7 @@ async function handleAudioFileInputChange(event) {
         const isVoiceUploadSuperseded = () => {
             if (!hasVoiceUploadScalars()) return true;
             if (postAttempt !== undefined) {
-                if (postAttempt !== attempt + 1) return true;
+                if (postAttempt !== nextAttemptValue(attempt, expectedVoiceCount)) return true;
                 if (isAttemptSuperseded("voiceAttempt", postAttempt, expectedVoiceCount)) return true;
                 if (!hasVoiceUploadScalars()) return true;
             }
@@ -6598,7 +6598,7 @@ async function startAudioInput() {
                 return false;
             }
             if (postAttempt !== undefined) {
-                if (hasAttempt && postAttempt !== attempt + 1) return false;
+                if (hasAttempt && postAttempt !== nextAttemptValue(attempt, expectedMicCount)) return false;
                 return (
                     !isAttemptSuperseded("micAttempt", postAttempt, expectedMicCount) &&
                     endSessionCount === sessionAtStart

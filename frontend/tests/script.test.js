@@ -68867,3 +68867,223 @@ test("awaitOwnedValue(), attachOwnedRejectionHandler(), window load, and attachS
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("handleAudioFileInputChange() and startAudioInput() compare post-bump attempts with nextAttemptValue() at precision saturation", async () => {
+    class FakeOfflineAudioContext {
+        constructor(channels, length, sampleRate) {
+            this.numberOfChannels = channels;
+            this.length = length;
+            this.sampleRate = sampleRate;
+            this.destination = {};
+        }
+        async decodeAudioData() {
+            return { duration: 12 };
+        }
+        createBufferSource() {
+            return { buffer: null, connect() {}, start() {} };
+        }
+        async startRendering() {
+            return {
+                numberOfChannels: 1,
+                length: 1,
+                sampleRate: 24000,
+                getChannelData: () => new Float32Array([0]),
+            };
+        }
+    }
+    class FakeFileReader {
+        readAsDataURL() {
+            this.result = "data:audio/wav;base64,AAAA";
+            queueMicrotask(() => this.onload?.());
+        }
+    }
+    const voiceFileEvent = (name = "sample.wav") => ({
+        target: {
+            value: name,
+            files: [{ name, size: 1024, arrayBuffer: async () => new ArrayBuffer(16) }],
+        },
+    });
+    const cases = [
+        { label: "0", startVal: 0, expectedFinal: 2 },
+        { label: "MAX_SAFE_INTEGER-1", startVal: Number.MAX_SAFE_INTEGER - 1, expectedFinal: Number.MAX_SAFE_INTEGER + 1 },
+        { label: "MAX_SAFE_INTEGER", startVal: Number.MAX_SAFE_INTEGER, expectedFinal: 2 },
+        { label: "2^53", startVal: Number.MAX_SAFE_INTEGER + 1, expectedFinal: 2 },
+    ];
+
+    // 1. handleAudioFileInputChange(): un-superseded upload updates #fileName and shows modal
+    //    even when voiceAttempt starts at MAX_SAFE_INTEGER (nextAttempt() -> 2^53, bumpAttempt() -> 2).
+    for (const { label, startVal, expectedFinal } of cases) {
+        const { context, element } = loadApp({
+            OfflineAudioContext: FakeOfflineAudioContext,
+            FileReader: FakeFileReader,
+        });
+        const dialogs = recordDialogs(context);
+        element("fileName").textContent = "initial";
+        context.AppState.voiceAttempt = startVal;
+        await context.handleAudioFileInputChange(voiceFileEvent("sample.wav"));
+        assert.equal(element("fileName").textContent, "File: sample.wav (12.0 s)", `voice upload ${label}: #fileName updated`);
+        assert.equal(dialogs.length, 1, `voice upload ${label}: confirmation modal shown`);
+        assert.match(dialogs[0], /Branded voice "sample\.wav" is selected/);
+        assert.equal(context.AppState.voiceAttempt, expectedFinal, `voice upload ${label}: final voiceAttempt`);
+    }
+
+    // 1b. Control: AppState.voiceAttempt shifting to 999 right as addBrandedVoice()'s bumpAttempt()
+    //     reads it makes postAttempt = 1000 !== nextAttemptValue(attempt, expectedVoiceCount),
+    //     still suppressing #fileName and the confirmation modal.
+    for (const startVal of [0, Number.MAX_SAFE_INTEGER]) {
+        const { context, element } = loadApp({
+            OfflineAudioContext: FakeOfflineAudioContext,
+            FileReader: FakeFileReader,
+        });
+        const dialogs = recordDialogs(context);
+        const dropdown = element("voice-dropdown");
+        element("fileName").textContent = "initial";
+        let backing = startVal;
+        let armShift = false;
+        let shifted = false;
+        const origAppend = dropdown.appendChild.bind(dropdown);
+        dropdown.appendChild = (child) => {
+            const res = origAppend(child);
+            // Next read is addBrandedVoice()'s pre-bump isOwnedBeforeBump(); the read after that is bumpAttempt().
+            armShift = true;
+            return res;
+        };
+        let postAppendReads = 0;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                if (armShift) {
+                    postAppendReads++;
+                    if (postAppendReads === 2) {
+                        shifted = true;
+                        armShift = false;
+                        return 999;
+                    }
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        await context.handleAudioFileInputChange(voiceFileEvent("sample.wav"));
+        assert.equal(shifted, true, `voice direct-mutation control (${startVal}): bumpAttempt read shifted value`);
+        assert.equal(element("fileName").textContent, "initial", `voice direct-mutation control (${startVal}): #fileName skipped`);
+        assert.deepEqual(dialogs, [], `voice direct-mutation control (${startVal}): modal skipped`);
+        assert.equal(context.AppState.voiceAttempt, 1000, `voice direct-mutation control (${startVal}): bumped from shifted value`);
+    }
+
+    // 2. startAudioInput() catch path: un-superseded error runs showMicState(false) and shows modal
+    //    even when micAttempt starts at MAX_SAFE_INTEGER.
+    for (const { label, startVal, expectedFinal } of cases) {
+        const { context, element } = loadApp();
+        const dialogs = recordDialogs(context);
+        const micBtn = element("micBtn");
+        const micOffBtn = element("micOffBtn");
+        micBtn.hidden = false;
+        micOffBtn.hidden = true;
+        context.AppState.geminiLiveApi = { transportMode: "websocket" };
+        context.AppState.liveAudioInputManager = {
+            updateAudioInterval: () => Promise.reject(new Error("mic-boom")),
+            disconnectMicrophone() {},
+        };
+        context.AppState.micLevelMeter = { stop() {} };
+        context.AppState.micAttempt = startVal;
+        const ok = await context.startAudioInput();
+        assert.equal(ok, false, `startAudioInput catch ${label}: returns false`);
+        assert.equal(micBtn.hidden, true, `startAudioInput catch ${label}: #micBtn hidden`);
+        assert.equal(micOffBtn.hidden, false, `startAudioInput catch ${label}: #micOffBtn revealed`);
+        assert.equal(dialogs.length, 1, `startAudioInput catch ${label}: error modal shown`);
+        assert.match(dialogs[0], /Could not start the microphone: mic-boom/);
+        assert.equal(context.AppState.micAttempt, expectedFinal, `startAudioInput catch ${label}: final micAttempt`);
+    }
+
+    // 2b. startAudioInput() early and post-await !isMicOn() paths at MAX_SAFE_INTEGER still run showMicState(false).
+    for (const mode of ["early", "post-await"]) {
+        const { context, element } = loadApp();
+        const dialogs = recordDialogs(context);
+        const micBtn = element("micBtn");
+        const micOffBtn = element("micOffBtn");
+        micBtn.hidden = mode === "early";
+        micOffBtn.hidden = true;
+        context.AppState.geminiLiveApi = { transportMode: "websocket" };
+        let disconnectCalls = 0;
+        context.AppState.liveAudioInputManager = {
+            updateAudioInterval: async () => {
+                micBtn.hidden = true;
+            },
+            disconnectMicrophone() {
+                disconnectCalls++;
+            },
+        };
+        context.AppState.micLevelMeter = { stop() {} };
+        context.AppState.micAttempt = Number.MAX_SAFE_INTEGER;
+        const ok = await context.startAudioInput();
+        assert.equal(ok, false, `startAudioInput !isMicOn (${mode}): returns false`);
+        assert.equal(disconnectCalls, 1, `startAudioInput !isMicOn (${mode}): disconnected mic`);
+        assert.equal(micBtn.hidden, true, `startAudioInput !isMicOn (${mode}): #micBtn hidden`);
+        assert.equal(micOffBtn.hidden, false, `startAudioInput !isMicOn (${mode}): #micOffBtn revealed`);
+        assert.deepEqual(dialogs, [], `startAudioInput !isMicOn (${mode}): no error modal`);
+        assert.equal(context.AppState.micAttempt, 2, `startAudioInput !isMicOn (${mode}): recovered from 2^53`);
+    }
+
+    // 2c. Control: AppState.micAttempt shifting to 999 right as stopAudioInput()'s bumpAttempt()
+    //     reads it makes postAttempt = 1000 !== nextAttemptValue(attempt, expectedMicCount),
+    //     still suppressing showMicState(false) and the error modal.
+    for (const startVal of [0, Number.MAX_SAFE_INTEGER]) {
+        const { context, element } = loadApp();
+        const dialogs = recordDialogs(context);
+        const micBtn = element("micBtn");
+        const micOffBtn = element("micOffBtn");
+        micBtn.hidden = false;
+        micOffBtn.hidden = true;
+        const fakeApi = { transportMode: "websocket" };
+        let armShift = false;
+        let postApiReads = 0;
+        let shifted = false;
+        let inCatch = false;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (inCatch) {
+                    // stopAudioInput() reads AppState.geminiLiveApi, then calls isInitialOwned(), then bumpAttempt().
+                    armShift = true;
+                }
+                return fakeApi;
+            },
+        });
+        let backing = startVal;
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                if (armShift) {
+                    postApiReads++;
+                    if (postApiReads === 2) {
+                        shifted = true;
+                        armShift = false;
+                        return 999;
+                    }
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        context.AppState.liveAudioInputManager = {
+            updateAudioInterval: () => {
+                inCatch = true;
+                return Promise.reject(new Error("mic-boom"));
+            },
+            disconnectMicrophone() {},
+        };
+        context.AppState.micLevelMeter = { stop() {} };
+        const ok = await context.startAudioInput();
+        assert.equal(ok, false, `mic direct-mutation control (${startVal}): returns false`);
+        assert.equal(shifted, true, `mic direct-mutation control (${startVal}): bumpAttempt read shifted value`);
+        assert.equal(micBtn.hidden, false, `mic direct-mutation control (${startVal}): showMicState(false) skipped`);
+        assert.equal(micOffBtn.hidden, true, `mic direct-mutation control (${startVal}): #micOffBtn unchanged`);
+        assert.deepEqual(dialogs, [], `mic direct-mutation control (${startVal}): error modal skipped`);
+        assert.equal(context.AppState.micAttempt, 1000, `mic direct-mutation control (${startVal}): bumped from shifted value`);
+    }
+});
