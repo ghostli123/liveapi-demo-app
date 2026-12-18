@@ -69842,18 +69842,18 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                 Object.defineProperty(p, "then", { configurable: true, value: thenVal });
                 return p;
             };
-            const makeOneShotThrowingCtorReject = (msg) => {
+            const makeThrowingCtorReject = (msg, failCount) => {
                 const p = makeNullThenReject(msg, null);
                 let reads = 0;
                 Object.defineProperty(p, "constructor", {
                     configurable: true,
                     get() {
                         reads++;
-                        if (reads === 1) throw new ErrorCtor(`ctor-boom-${msg}`);
+                        if (reads <= failCount) throw new ErrorCtor(`ctor-boom-${msg}-${reads}`);
                         return PromiseCtor;
                     },
                 });
-                return p;
+                return { p, getReads: () => reads };
             };
             const makeOneShotThenFulfilled = () => {
                 let reads = 0;
@@ -69955,16 +69955,25 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                 });
                 assert.doesNotThrow(() => outThrowGenEntry.clear());
 
-                // Plain non-Promise object and one-shot throwing constructor on rejected null-.then Promise.
+                // Plain non-Promise object and one-/two-shot throwing constructor on rejected null-.then Promise.
                 const outPlain = new ctx.LiveAudioOutputManager();
                 outPlain.audioContext = { state: "running" };
                 outPlain.ready = { then: null };
                 assert.doesNotThrow(() => outPlain.clear());
 
-                const outBadCtor = new ctx.LiveAudioOutputManager();
-                outBadCtor.audioContext = { state: "running" };
-                outBadCtor.ready = makeOneShotThrowingCtorReject(`clear-ctor-${realm}`);
-                assert.doesNotThrow(() => outBadCtor.clear());
+                const outBadCtor1 = new ctx.LiveAudioOutputManager();
+                outBadCtor1.audioContext = { state: "running" };
+                const clearOneShot = makeThrowingCtorReject(`clear-ctor1-${realm}`, 1);
+                outBadCtor1.ready = clearOneShot.p;
+                assert.doesNotThrow(() => outBadCtor1.clear());
+                assert.equal(clearOneShot.getReads(), 2, `${realm}: clear() retried one-shot ctor once`);
+
+                const outBadCtor2 = new ctx.LiveAudioOutputManager();
+                outBadCtor2.audioContext = { state: "running" };
+                const clearTwoShot = makeThrowingCtorReject(`clear-ctor2-${realm}`, 2);
+                outBadCtor2.ready = clearTwoShot.p;
+                assert.doesNotThrow(() => outBadCtor2.clear());
+                assert.equal(clearTwoShot.getReads(), 3, `${realm}: clear() fell back to suppression on two-shot ctor`);
             }
 
             // 2. LiveAudioOutputManager._resumeAudioContext()
@@ -70015,10 +70024,23 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                 await settle();
                 assert.equal(warns.length, supWarns, `${realm}: _resumeAudioContext skipped warning after close()`);
 
-                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 warnings.
+                // One-shot throwing constructor retries once and warns.
+                const retryWarns = warns.length;
+                const oneShotResume = makeThrowingCtorReject(`resume-oneshot-${realm}`, 1);
+                const outOneShot = new ctx.LiveAudioOutputManager();
+                const acOneShot = { state: "suspended", resume: () => oneShotResume.p };
+                outOneShot.audioContext = acOneShot;
+                outOneShot._resumeAudioContext(acOneShot);
+                await settle();
+                assert.equal(oneShotResume.getReads(), 2, `${realm}: _resumeAudioContext retried one-shot ctor once`);
+                assert.equal(warns.length, retryWarns + 1, `${realm}: _resumeAudioContext warned on one-shot ctor`);
+                assert.match(warns[warns.length - 1], new RegExp(`resume-oneshot-${realm}`));
+
+                // Plain object, fulfilled one-shot .then payload, and two-shot throwing constructor: 0 warnings.
                 const cleanWarns = warns.length;
                 const fulfilled = makeOneShotThenFulfilled();
-                for (const ret of [{ then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`resume-ctor-${realm}`)]) {
+                const twoShotResume = makeThrowingCtorReject(`resume-ctor-${realm}`, 2);
+                for (const ret of [{ then: null }, fulfilled.p, twoShotResume.p]) {
                     const outCase = new ctx.LiveAudioOutputManager();
                     const acCase = { state: "suspended", resume: () => ret };
                     outCase.audioContext = acCase;
@@ -70031,6 +70053,7 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                     1,
                     `${realm}: _resumeAudioContext did not re-read fulfilled payload .then`
                 );
+                assert.equal(twoShotResume.getReads(), 3, `${realm}: _resumeAudioContext fell back on two-shot ctor`);
             }
 
             // 3. LiveFrameSource.newFrame()
@@ -70068,10 +70091,22 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                 await settle();
                 assert.equal(errors.length, supErrors, `${realm}: newFrame skipped error after _detach()`);
 
-                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 errors.
+                // One-shot throwing constructor retries once and logs rejection error.
+                const retryErrors = errors.length;
+                const oneShotFrame = makeThrowingCtorReject(`frame-oneshot-${realm}`, 1);
+                const srcOneShot = new ctx.LiveFrameSource(null, null);
+                srcOneShot.captureFrameB64 = () => oneShotFrame.p;
+                srcOneShot.newFrame();
+                await settle();
+                assert.equal(oneShotFrame.getReads(), 2, `${realm}: newFrame retried one-shot ctor once`);
+                assert.equal(errors.length, retryErrors + 1, `${realm}: newFrame logged error on one-shot ctor`);
+                assert.match(errors[errors.length - 1], new RegExp(`frame-oneshot-${realm}`));
+
+                // Plain object, fulfilled one-shot .then payload, and two-shot throwing constructor: 0 errors.
                 const cleanErrors = errors.length;
                 const fulfilled = makeOneShotThenFulfilled();
-                for (const ret of [{ then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`frame-ctor-${realm}`)]) {
+                const twoShotFrame = makeThrowingCtorReject(`frame-ctor-${realm}`, 2);
+                for (const ret of [{ then: null }, fulfilled.p, twoShotFrame.p]) {
                     const srcCase = new ctx.LiveFrameSource(null, null);
                     srcCase.captureFrameB64 = () => ret;
                     srcCase.newFrame();
@@ -70079,6 +70114,7 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                 await settle();
                 assert.equal(errors.length, cleanErrors, `${realm}: newFrame produced no spurious errors`);
                 assert.equal(fulfilled.getReads(), 1, `${realm}: newFrame did not re-read fulfilled payload .then`);
+                assert.equal(twoShotFrame.getReads(), 3, `${realm}: newFrame fell back on two-shot ctor`);
             }
 
             // 4. invokeMediaCallbackIf()
@@ -70126,14 +70162,20 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                 await settle();
                 assert.equal(errors.length, supErrors, `${realm}: invokeMediaCallbackIf skipped error once superseded`);
 
-                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 errors.
+                // One-shot throwing constructor retries once and logs rejection error.
+                const retryErrors = errors.length;
+                const oneShotCb = makeThrowingCtorReject(`media-cb-oneshot-${realm}`, 1);
+                ctx.invokeMediaCallbackIf({ onPlaybackError: () => oneShotCb.p }, "onPlaybackError", () => true);
+                await settle();
+                assert.equal(oneShotCb.getReads(), 2, `${realm}: invokeMediaCallbackIf retried one-shot ctor once`);
+                assert.equal(errors.length, retryErrors + 1, `${realm}: invokeMediaCallbackIf logged error on one-shot ctor`);
+                assert.match(errors[errors.length - 1], new RegExp(`media-cb-oneshot-${realm}`));
+
+                // Plain object, fulfilled one-shot .then payload, and two-shot throwing constructor: 0 errors.
                 const cleanErrors = errors.length;
                 const fulfilled = makeOneShotThenFulfilled();
-                for (const ret of [
-                    { then: null },
-                    fulfilled.p,
-                    makeOneShotThrowingCtorReject(`media-cb-ctor-${realm}`),
-                ]) {
+                const twoShotCb = makeThrowingCtorReject(`media-cb-ctor-${realm}`, 2);
+                for (const ret of [{ then: null }, fulfilled.p, twoShotCb.p]) {
                     ctx.invokeMediaCallbackIf({ onPlaybackError: () => ret }, "onPlaybackError", () => true);
                 }
                 await settle();
@@ -70143,6 +70185,7 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                     1,
                     `${realm}: invokeMediaCallbackIf did not re-read fulfilled payload .then`
                 );
+                assert.equal(twoShotCb.getReads(), 3, `${realm}: invokeMediaCallbackIf fell back on two-shot ctor`);
             }
 
             // 5. playVideoElement()
@@ -70200,10 +70243,20 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                     () => PromiseCtor.reject(new ErrorCtor("onError async reject"))
                 );
 
-                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 onError calls.
+                // One-shot throwing constructor retries once and invokes onError.
+                const retryOnErrors = [];
+                const oneShotPlay = makeThrowingCtorReject(`play-oneshot-${realm}`, 1);
+                ctx.playVideoElement({ play: () => oneShotPlay.p }, (err) => retryOnErrors.push(err));
+                await settle();
+                assert.equal(oneShotPlay.getReads(), 2, `${realm}: playVideoElement retried one-shot ctor once`);
+                assert.equal(retryOnErrors.length, 1, `${realm}: playVideoElement invoked onError on one-shot ctor`);
+                assert.match(String(retryOnErrors[0]), new RegExp(`play-oneshot-${realm}`));
+
+                // Plain object, fulfilled one-shot .then payload, and two-shot throwing constructor: 0 onError calls.
                 const cleanOnErrors = [];
                 const fulfilled = makeOneShotThenFulfilled();
-                for (const ret of [{ then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`play-ctor-${realm}`)]) {
+                const twoShotPlay = makeThrowingCtorReject(`play-ctor-${realm}`, 2);
+                for (const ret of [{ then: null }, fulfilled.p, twoShotPlay.p]) {
                     ctx.playVideoElement({ play: () => ret }, (err) => cleanOnErrors.push(err));
                 }
                 await settle();
@@ -70213,6 +70266,7 @@ test("media helpers invoke handlers via Promise.prototype.then for native Promis
                     1,
                     `${realm}: playVideoElement did not re-read fulfilled payload .then`
                 );
+                assert.equal(twoShotPlay.getReads(), 3, `${realm}: playVideoElement fell back on two-shot ctor`);
             }
         }
 
@@ -70747,13 +70801,16 @@ test("LiveAudioOutputManager.playAudioChunk() invokes ready handlers via Promise
                 assert.deepEqual(errors, [], `superseded ready.then=null (${realm}): 0 errors`);
             }
 
-            // 1d. Rejected native Promise with ready.then=null (and normal .then) + one-shot throwing .constructor
-            //     suppresses ready rejection without leaking unhandledRejection.
-            for (const [label, overwriteThen, ctorError, supersedeInCtor] of [
-                ["null-then-Error", true, new Error(`ctor-err-${realm}`), false],
-                ["null-then-TypeError", true, new TypeErrorCtor(`ctor-typeerr-${realm}`), false],
-                ["null-then-supersede", true, new TypeErrorCtor(`ctor-sup-${realm}`), true],
-                ["native-then-Error", false, new Error(`native-ctor-err-${realm}`), false],
+            // 1d. Rejected native Promise with ready.then=null (and normal .then) + one-/two-shot throwing .constructor:
+            //     one-shot retries real onReadyRejected (unless superseded on read #1); two-shot and normal .then
+            //     fall into outer catch while suppressing ready without leaking unhandledRejection.
+            for (const [label, overwriteThen, failCount, ctorError, supersedeInCtor, expectRetry] of [
+                ["null-then-Error-1shot", true, 1, new Error(`ctor-err-1shot-${realm}`), false, true],
+                ["null-then-TypeError-1shot", true, 1, new TypeErrorCtor(`ctor-typeerr-1shot-${realm}`), false, true],
+                ["null-then-Error-2shot", true, 2, new Error(`ctor-err-2shot-${realm}`), false, false],
+                ["null-then-TypeError-2shot", true, 2, new TypeErrorCtor(`ctor-typeerr-2shot-${realm}`), false, false],
+                ["null-then-supersede", true, 1, new TypeErrorCtor(`ctor-sup-${realm}`), true, false],
+                ["native-then-Error", false, 1, new Error(`native-ctor-err-${realm}`), false, false],
             ]) {
                 errors.length = 0;
                 const out = new ctx.LiveAudioOutputManager();
@@ -70770,8 +70827,8 @@ test("LiveAudioOutputManager.playAudioChunk() invokes ready handlers via Promise
                     configurable: true,
                     get() {
                         ctorReads++;
-                        if (ctorReads === 1) {
-                            if (supersedeInCtor) out.close();
+                        if (ctorReads <= failCount) {
+                            if (ctorReads === 1 && supersedeInCtor) out.close();
                             throw ctorError;
                         }
                         return PromiseCtor;
@@ -70780,10 +70837,13 @@ test("LiveAudioOutputManager.playAudioChunk() invokes ready handlers via Promise
                 out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
                 out.playAudioChunk(AUDIO_CHUNK);
                 await settle();
-                assert.equal(ctorReads, 2, `${label} (${realm}): constructor read twice (attach + suppress)`);
+                assert.equal(ctorReads, failCount + 1, `${label} (${realm}): expected constructor read count`);
                 if (supersedeInCtor) {
                     assert.deepEqual(errors, [], `${label} (${realm}): superseded ctor throw skips error log`);
                     assert.equal(reportCalls, 0, `${label} (${realm}): superseded ctor throw skips reportFailure`);
+                } else if (expectRetry) {
+                    assert.deepEqual(errors, [], `${label} (${realm}): one-shot retry handled rejection via onReadyRejected`);
+                    assert.equal(reportCalls, 1, `${label} (${realm}): one-shot retry called reportFailure once`);
                 } else {
                     assert.equal(errors.length, 1, `${label} (${realm}): logged ctor error once`);
                     assert.match(errors[0], new RegExp(ctorError.message), `${label} (${realm}): preserved ctor error`);
@@ -70980,17 +71040,21 @@ test("LiveAudioOutputManager.playAudioChunk() invokes chunk-error logger via Pro
                 assert.match(errors[0], new RegExp(`species-chained-boom-${realm}`));
             }
 
-            // 2e. Rejected native chained with catch=null and one-shot throwing .constructor falls back to suppression.
-            {
+            // 2e. Rejected native chained with catch=null: one-shot throwing .constructor retries logChunkError;
+            //     two-shot throwing .constructor falls back to suppression without entering outer catch.
+            for (const [failCount, expectLogged] of [
+                [1, true],
+                [2, false],
+            ]) {
                 errors.length = 0;
                 let ctorReads = 0;
-                const p = PromiseCtor.reject(new Error(`hostile-chained-ctor-${realm}`));
+                const p = PromiseCtor.reject(new Error(`hostile-chained-ctor-${failCount}-${realm}`));
                 Object.defineProperty(p, "catch", { configurable: true, value: null });
                 Object.defineProperty(p, "constructor", {
                     configurable: true,
                     get() {
                         ctorReads++;
-                        if (ctorReads === 1) throw new Error(`chained-ctor-boom-${realm}`);
+                        if (ctorReads <= failCount) throw new Error(`chained-ctor-boom-${failCount}-${realm}`);
                         return PromiseCtor;
                     },
                 });
@@ -71005,9 +71069,14 @@ test("LiveAudioOutputManager.playAudioChunk() invokes chunk-error logger via Pro
                 });
                 assert.doesNotThrow(() => out.playAudioChunk(AUDIO_CHUNK));
                 await settle();
-                assert.equal(ctorReads, 2, `hostile chained.constructor (${realm}): read twice (attach + suppress)`);
-                assert.deepEqual(errors, [], `hostile chained.constructor (${realm}): does not enter outer catch`);
-                assert.equal(reportCalls, 0, `hostile chained.constructor (${realm}): does not call reportFailure`);
+                assert.equal(ctorReads, failCount + 1, `hostile chained.constructor (${failCount}/${realm}): read count`);
+                if (expectLogged) {
+                    assert.equal(errors.length, 1, `hostile chained.constructor (1-shot/${realm}): logged chunk error`);
+                    assert.match(errors[0], new RegExp(`hostile-chained-ctor-1-${realm}`));
+                } else {
+                    assert.deepEqual(errors, [], `hostile chained.constructor (2-shot/${realm}): does not enter outer catch`);
+                }
+                assert.equal(reportCalls, 0, `hostile chained.constructor (${failCount}/${realm}): does not call reportFailure`);
             }
         }
 
@@ -71084,7 +71153,7 @@ test("LiveAudioOutputManager.playAudioChunk() guards instanceof TypeError on hos
                     configurable: true,
                     get() {
                         ctorReads++;
-                        if (ctorReads === 1) throw hostileProxy;
+                        if (ctorReads <= 2) throw hostileProxy;
                         return PromiseCtor;
                     },
                 });
@@ -71092,7 +71161,7 @@ test("LiveAudioOutputManager.playAudioChunk() guards instanceof TypeError on hos
                 out.playAudioChunk(AUDIO_CHUNK);
                 await settle();
 
-                assert.equal(ctorReads, 2, `${realm}/sup=${supersedeInTrap}: constructor read twice (attach + suppress)`);
+                assert.equal(ctorReads, 3, `${realm}/sup=${supersedeInTrap}: constructor read thrice (2 tries + suppress)`);
                 assert.equal(trapCalls, 1, `${realm}/sup=${supersedeInTrap}: getPrototypeOf trap ran once`);
                 if (supersedeInTrap) {
                     assert.deepEqual(loggedArgs, [], `${realm}/sup=true: superseded trap skips stale error log`);
@@ -71140,7 +71209,7 @@ test("LiveAudioOutputManager.playAudioChunk() guards instanceof TypeError on hos
                 out.playAudioChunk(AUDIO_CHUNK);
                 await settle();
 
-                assert.equal(ctorReads, 2, `${realm}/always-throw: constructor read twice (attach + suppress)`);
+                assert.equal(ctorReads, 3, `${realm}/always-throw: constructor read thrice (2 tries + suppress)`);
                 assert.equal(loggedArgs.length, 1, `${realm}/always-throw: logged error once`);
                 assert.equal(loggedArgs[0][0], "Error playing audio chunk:");
                 assert.equal(
@@ -72836,6 +72905,400 @@ test("attachMediaNativePromiseHandlers(), awaitOwnedMediaValue(), and toSafeProm
         }
 
         await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("media helpers and LiveAudioOutputManager retry once via attachMediaNativePromiseHandlers() on one-shot throwing .constructor (882-F1)", async () => {
+    const settle = async () => {
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+    };
+    const AUDIO_CHUNK = Buffer.alloc(4).toString("base64");
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const warns = [];
+        const errors = [];
+        const ctx = loadScript(
+            "live-media-manager.js",
+            [
+                "attachMediaNativePromiseHandlers",
+                "LiveAudioOutputManager",
+                "LiveFrameSource",
+                "invokeMediaCallbackIf",
+                "playVideoElement",
+                "globalThis",
+            ],
+            {
+                atob,
+                console: {
+                    log() {},
+                    warn: (...a) => warns.push(a.join(" ")),
+                    error: (...a) => errors.push(a.join(" ")),
+                },
+            }
+        );
+
+        const makeCtorPromise = (
+            PromiseCtor,
+            {
+                rejectMsg = null,
+                resolveVal = undefined,
+                prop = "then",
+                failCount = 1,
+                onFirstRead = null,
+                speciesReject = false,
+            } = {}
+        ) => {
+            const p = rejectMsg !== null ? PromiseCtor.reject(new Error(rejectMsg)) : PromiseCtor.resolve(resolveVal);
+            Object.defineProperty(p, prop, { configurable: true, value: null });
+            let reads = 0;
+            Object.defineProperty(p, "constructor", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1 && onFirstRead) onFirstRead();
+                    if (reads <= failCount) throw new Error(`media-882-ctor-${reads}`);
+                    if (speciesReject) {
+                        return {
+                            [Symbol.species]: function (executor) {
+                                executor(() => {}, () => {});
+                                return PromiseCtor.reject(new Error(`media-882-species-${rejectMsg || "ok"}`));
+                            },
+                        };
+                    }
+                    return PromiseCtor;
+                },
+            });
+            return { p, getReads: () => reads };
+        };
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. Direct attachMediaNativePromiseHandlers() options: shouldRetry false/throw, suppressChained:false, onChained, throwing onError.
+            {
+                for (const mode of ["false", "throw"]) {
+                    const { p, getReads } = makeCtorPromise(PromiseCtor, { rejectMsg: `direct-${mode}-${realm}` });
+                    const seen = [];
+                    const attached = ctx.attachMediaNativePromiseHandlers(
+                        p,
+                        () => {},
+                        (err) => seen.push(err),
+                        {
+                            shouldRetry: () => {
+                                if (mode === "throw") throw new Error("shouldRetry-boom");
+                                return false;
+                            },
+                            onError: () => {
+                                throw new Error("observer-boom");
+                            },
+                        }
+                    );
+                    assert.equal(attached, false, `${realm}/direct-${mode}: skipped retry`);
+                    assert.equal(getReads(), 1, `${realm}/direct-${mode}: read constructor once`);
+                    PromiseCtor.prototype.then.call(p, () => {}, () => {});
+                    await settle();
+                    assert.deepEqual(seen, [], `${realm}/direct-${mode}: handler not called`);
+                }
+
+                let capturedChained = null;
+                let observedErr = null;
+                const { p: pChain, getReads } = makeCtorPromise(PromiseCtor, { resolveVal: `val-${realm}` });
+                const ok = ctx.attachMediaNativePromiseHandlers(
+                    pChain,
+                    (v) => `${v}-next`,
+                    () => {},
+                    {
+                        suppressChained: false,
+                        onChained: (c) => {
+                            capturedChained = c;
+                        },
+                        onError: (e) => {
+                            observedErr = e;
+                        },
+                    }
+                );
+                assert.equal(ok, true, `${realm}/options: attached on retry`);
+                assert.equal(getReads(), 2, `${realm}/options: retried once`);
+                assert.match(String(observedErr), /media-882-ctor-1/);
+                assert.equal(await capturedChained, `val-${realm}-next`, `${realm}/options: preserved chained value`);
+            }
+
+            // 2. LiveAudioOutputManager.playAudioChunk(): ready.then=null (1-shot fulfilled, 1-shot supersede, 1-shot species+post throw).
+            {
+                errors.length = 0;
+                const posted = [];
+                let failures = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                out.onPlayerError = () => {
+                    failures++;
+                };
+                const readyFulfilled = makeCtorPromise(PromiseCtor, {
+                    resolveVal: { port: { postMessage: (msg) => posted.push(msg.length) } },
+                });
+                out.ready = readyFulfilled.p;
+                out.audioContext = { state: "running" };
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(readyFulfilled.getReads(), 2, `${realm}: playAudioChunk ready 1-shot retried`);
+                assert.deepEqual(posted, [2], `${realm}: playAudioChunk posted valid decoded PCM chunk`);
+                assert.equal(failures, 0, `${realm}: playAudioChunk did not trigger reportFailure`);
+                assert.deepEqual(errors, [], `${realm}: playAudioChunk logged 0 errors`);
+
+                // Superseded during read #1 skips retry (even when read #2 also throws, only 2 reads occur: attach + suppress).
+                const supPosted = [];
+                let supFailures = 0;
+                const outSup = new ctx.LiveAudioOutputManager();
+                outSup.onPlayerError = () => {
+                    supFailures++;
+                };
+                const readySup = makeCtorPromise(PromiseCtor, {
+                    resolveVal: { port: { postMessage: (msg) => supPosted.push(msg.length) } },
+                    failCount: 2,
+                    onFirstRead: () => {
+                        outSup.close();
+                    },
+                });
+                outSup.ready = readySup.p;
+                outSup.audioContext = { state: "running" };
+                outSup.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(readySup.getReads(), 2, `${realm}: playAudioChunk superseded skipped retry and only suppressed once`);
+                assert.deepEqual(supPosted, [], `${realm}: playAudioChunk superseded did not post`);
+                assert.equal(supFailures, 0, `${realm}: playAudioChunk superseded did not reportFailure`);
+                assert.deepEqual(errors, [], `${realm}: playAudioChunk superseded logged 0 errors`);
+            }
+
+            // 3. LiveAudioOutputManager.playAudioChunk(): chained.catch=null (1-shot, 1-shot species, 1-shot supersede, 2-shot).
+            {
+                errors.length = 0;
+                const out1 = new ctx.LiveAudioOutputManager();
+                const chained1 = makeCtorPromise(PromiseCtor, {
+                    rejectMsg: `chunk-1shot-${realm}`,
+                    prop: "catch",
+                });
+                out1.ready = { then: () => chained1.p };
+                out1.audioContext = { state: "running" };
+                out1.playAudioChunk(AUDIO_CHUNK);
+
+                const outSpecies = new ctx.LiveAudioOutputManager();
+                const chainedSpecies = makeCtorPromise(PromiseCtor, {
+                    rejectMsg: `chunk-species-${realm}`,
+                    prop: "catch",
+                    speciesReject: true,
+                });
+                outSpecies.ready = { then: () => chainedSpecies.p };
+                outSpecies.audioContext = { state: "running" };
+                outSpecies.playAudioChunk(AUDIO_CHUNK);
+
+                const outSup = new ctx.LiveAudioOutputManager();
+                const chainedSup = makeCtorPromise(PromiseCtor, {
+                    resolveVal: undefined,
+                    prop: "catch",
+                    failCount: 2,
+                    onFirstRead: () => {
+                        outSup.close();
+                    },
+                });
+                outSup.ready = { then: () => chainedSup.p };
+                outSup.audioContext = { state: "running" };
+                outSup.playAudioChunk(AUDIO_CHUNK);
+
+                const out2 = new ctx.LiveAudioOutputManager();
+                const chained2 = makeCtorPromise(PromiseCtor, {
+                    rejectMsg: `chunk-2shot-${realm}`,
+                    prop: "catch",
+                    failCount: 2,
+                });
+                out2.ready = { then: () => chained2.p };
+                out2.audioContext = { state: "running" };
+                out2.playAudioChunk(AUDIO_CHUNK);
+
+                await settle();
+                assert.equal(chained1.getReads(), 2, `${realm}: chained 1-shot retried`);
+                assert.equal(chainedSpecies.getReads(), 2, `${realm}: chained species 1-shot retried`);
+                assert.equal(chainedSup.getReads(), 2, `${realm}: chained superseded skipped retry (2 reads, not 3)`);
+                assert.equal(chained2.getReads(), 3, `${realm}: chained 2-shot fell back to suppression`);
+                assert.equal(errors.length, 2, `${realm}: chained logged only 1-shot and species rejections`);
+                assert.match(errors[0], new RegExp(`chunk-1shot-${realm}`));
+                assert.match(errors[1], new RegExp(`chunk-species-${realm}`));
+            }
+
+            // 4. LiveAudioOutputManager.clear(): ready.then=null (1-shot, 1-shot species, 1-shot supersede, 2-shot).
+            {
+                const msgs1 = [];
+                const out1 = new ctx.LiveAudioOutputManager();
+                const r1 = makeCtorPromise(PromiseCtor, {
+                    resolveVal: { port: { postMessage: (m) => msgs1.push(m) } },
+                });
+                out1.ready = r1.p;
+                out1.audioContext = { state: "running" };
+                out1.clear();
+
+                const msgsSpecies = [];
+                const outSpecies = new ctx.LiveAudioOutputManager();
+                const rSpecies = makeCtorPromise(PromiseCtor, {
+                    resolveVal: { port: { postMessage: (m) => msgsSpecies.push(m) } },
+                    speciesReject: true,
+                });
+                outSpecies.ready = rSpecies.p;
+                outSpecies.audioContext = { state: "running" };
+                outSpecies.clear();
+
+                const msgsSup = [];
+                const outSup = new ctx.LiveAudioOutputManager();
+                const rSup = makeCtorPromise(PromiseCtor, {
+                    resolveVal: { port: { postMessage: (m) => msgsSup.push(m) } },
+                    failCount: 2,
+                    onFirstRead: () => {
+                        outSup.close();
+                    },
+                });
+                outSup.ready = rSup.p;
+                outSup.audioContext = { state: "running" };
+                outSup.clear();
+
+                const out2 = new ctx.LiveAudioOutputManager();
+                const r2 = makeCtorPromise(PromiseCtor, { rejectMsg: `clear-2shot-${realm}`, failCount: 2 });
+                out2.ready = r2.p;
+                out2.audioContext = { state: "running" };
+                out2.clear();
+
+                await settle();
+                assert.equal(r1.getReads(), 2, `${realm}: clear() 1-shot retried`);
+                assert.deepEqual(msgs1, ["clear"], `${realm}: clear() posted 'clear' on 1-shot retry`);
+                assert.equal(rSpecies.getReads(), 2, `${realm}: clear() species 1-shot retried`);
+                assert.deepEqual(msgsSpecies, ["clear"], `${realm}: clear() posted 'clear' with rejecting species`);
+                assert.equal(rSup.getReads(), 2, `${realm}: clear() superseded skipped retry (2 reads, not 3)`);
+                assert.deepEqual(msgsSup, [], `${realm}: clear() superseded skipped posting`);
+                assert.equal(r2.getReads(), 3, `${realm}: clear() 2-shot fell back to suppression`);
+            }
+
+            // 5. _resumeAudioContext(), LiveFrameSource.newFrame(), invokeMediaCallbackIf(), playVideoElement()
+            //    all retry once on 1-shot .constructor, abort retry on supersession, and suppress on 2-shot.
+            {
+                warns.length = 0;
+                errors.length = 0;
+                const playErrors = [];
+
+                // _resumeAudioContext: 1-shot + supersede + 2-shot
+                const out1 = new ctx.LiveAudioOutputManager();
+                const res1 = makeCtorPromise(PromiseCtor, { rejectMsg: `resume-1shot-${realm}` });
+                out1._resumeAudioContext({ state: "suspended", resume: () => res1.p });
+
+                const outSup = new ctx.LiveAudioOutputManager();
+                const resSup = makeCtorPromise(PromiseCtor, {
+                    resolveVal: undefined,
+                    failCount: 2,
+                    onFirstRead: () => {
+                        outSup.close();
+                    },
+                });
+                outSup._resumeAudioContext({ state: "suspended", resume: () => resSup.p });
+
+                const out2 = new ctx.LiveAudioOutputManager();
+                const res2 = makeCtorPromise(PromiseCtor, { rejectMsg: `resume-2shot-${realm}`, failCount: 2 });
+                out2._resumeAudioContext({ state: "suspended", resume: () => res2.p });
+
+                // LiveFrameSource.newFrame: 1-shot + supersede + 2-shot
+                const src1 = new ctx.LiveFrameSource({}, {});
+                const f1 = makeCtorPromise(PromiseCtor, { rejectMsg: `frame-1shot-${realm}` });
+                src1.captureFrameB64 = () => f1.p;
+                src1.newFrame();
+
+                const srcSup = new ctx.LiveFrameSource({}, {});
+                const fSup = makeCtorPromise(PromiseCtor, {
+                    resolveVal: undefined,
+                    failCount: 2,
+                    onFirstRead: () => {
+                        srcSup._detach();
+                    },
+                });
+                srcSup.captureFrameB64 = () => fSup.p;
+                srcSup.newFrame();
+
+                const src2 = new ctx.LiveFrameSource({}, {});
+                const f2 = makeCtorPromise(PromiseCtor, { rejectMsg: `frame-2shot-${realm}`, failCount: 2 });
+                src2.captureFrameB64 = () => f2.p;
+                src2.newFrame();
+
+                // invokeMediaCallbackIf: 1-shot + supersede + 2-shot
+                const cb1 = makeCtorPromise(PromiseCtor, { rejectMsg: `cb-1shot-${realm}` });
+                ctx.invokeMediaCallbackIf({ onPlayerError: () => cb1.p }, "onPlayerError", () => true);
+
+                let cbOwned = true;
+                const cbSup = makeCtorPromise(PromiseCtor, {
+                    resolveVal: undefined,
+                    failCount: 2,
+                    onFirstRead: () => {
+                        cbOwned = false;
+                    },
+                });
+                ctx.invokeMediaCallbackIf({ onPlayerError: () => cbSup.p }, "onPlayerError", () => cbOwned);
+
+                const cb2 = makeCtorPromise(PromiseCtor, { rejectMsg: `cb-2shot-${realm}`, failCount: 2 });
+                ctx.invokeMediaCallbackIf({ onPlayerError: () => cb2.p }, "onPlayerError", () => true);
+
+                // playVideoElement: 1-shot + supersede + 2-shot
+                const pv1 = makeCtorPromise(PromiseCtor, { rejectMsg: `play-1shot-${realm}` });
+                ctx.playVideoElement({ play: () => pv1.p }, (err) => playErrors.push(err.message));
+
+                let pvOwned = true;
+                const pvSup = makeCtorPromise(PromiseCtor, {
+                    resolveVal: undefined,
+                    failCount: 2,
+                    onFirstRead: () => {
+                        pvOwned = false;
+                    },
+                });
+                ctx.playVideoElement(
+                    { play: () => pvSup.p },
+                    (err) => playErrors.push(err.message),
+                    () => pvOwned
+                );
+
+                const pv2 = makeCtorPromise(PromiseCtor, { rejectMsg: `play-2shot-${realm}`, failCount: 2 });
+                ctx.playVideoElement({ play: () => pv2.p }, (err) => playErrors.push(err.message));
+
+                await settle();
+                assert.deepEqual(
+                    [res1.getReads(), resSup.getReads(), res2.getReads()],
+                    [2, 2, 3],
+                    `${realm}: _resumeAudioContext ctor reads`
+                );
+                assert.equal(warns.length, 1, `${realm}: _resumeAudioContext warned only for 1-shot`);
+                assert.match(warns[0], new RegExp(`resume-1shot-${realm}`));
+
+                assert.deepEqual(
+                    [f1.getReads(), fSup.getReads(), f2.getReads()],
+                    [2, 2, 3],
+                    `${realm}: newFrame ctor reads`
+                );
+                assert.deepEqual(
+                    [cb1.getReads(), cbSup.getReads(), cb2.getReads()],
+                    [2, 2, 3],
+                    `${realm}: invokeMediaCallbackIf ctor reads`
+                );
+                assert.equal(errors.length, 2, `${realm}: newFrame + invokeMediaCallbackIf logged only 1-shot`);
+                assert.match(errors[0], new RegExp(`frame-1shot-${realm}`));
+                assert.match(errors[1], new RegExp(`cb-1shot-${realm}`));
+
+                assert.deepEqual(
+                    [pv1.getReads(), pvSup.getReads(), pv2.getReads()],
+                    [2, 2, 3],
+                    `${realm}: playVideoElement ctor reads`
+                );
+                assert.deepEqual(playErrors, [`play-1shot-${realm}`], `${realm}: playVideoElement reported only 1-shot`);
+            }
+        }
+
         await settle();
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {

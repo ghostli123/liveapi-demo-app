@@ -38446,18 +38446,18 @@ test("runWithErrorHandler(), invokeApiCallbackIf(), and abandonSession() handle 
                 Object.defineProperty(p, "then", { configurable: true, value: thenVal });
                 return p;
             };
-            const makeOneShotThrowingCtorReject = (msg) => {
+            const makeThrowingCtorReject = (msg, failCount) => {
                 const p = makeNullThenReject(msg, null);
                 let reads = 0;
                 Object.defineProperty(p, "constructor", {
                     configurable: true,
                     get() {
                         reads++;
-                        if (reads === 1) throw new ErrorCtor(`ctor-boom-${msg}`);
+                        if (reads <= failCount) throw new ErrorCtor(`ctor-boom-${msg}-${reads}`);
                         return PromiseCtor;
                     },
                 });
-                return p;
+                return { p, getReads: () => reads };
             };
             const makeOneShotThenFulfilled = () => {
                 let reads = 0;
@@ -38541,10 +38541,26 @@ test("runWithErrorHandler(), invokeApiCallbackIf(), and abandonSession() handle 
                     () => PromiseCtor.reject(new ErrorCtor("onError async reject"))
                 );
 
-                // Plain non-Promise object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 onError calls.
+                // One-shot throwing constructor retries once and invokes onError.
+                const retrySeen = [];
+                const oneShot = makeThrowingCtorReject(`rweh-oneshot-${realm}`, 1);
+                assert.equal(
+                    ctx.runWithErrorHandler(
+                        () => oneShot.p,
+                        (err) => retrySeen.push(err)
+                    ),
+                    true
+                );
+                await settle();
+                assert.equal(oneShot.getReads(), 2, `${realm}: runWithErrorHandler retried one-shot ctor once`);
+                assert.equal(retrySeen.length, 1, `${realm}: runWithErrorHandler invoked onError on one-shot ctor`);
+                assert.match(String(retrySeen[0]), new RegExp(`rweh-oneshot-${realm}`));
+
+                // Plain non-Promise object, fulfilled one-shot .then payload, and two-shot throwing constructor: 0 onError calls.
                 const cleanSeen = [];
                 const fulfilled = makeOneShotThenFulfilled();
-                for (const ret of [{}, { then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`rweh-ctor-${realm}`)]) {
+                const twoShot = makeThrowingCtorReject(`rweh-ctor-${realm}`, 2);
+                for (const ret of [{}, { then: null }, fulfilled.p, twoShot.p]) {
                     const ok = ctx.runWithErrorHandler(
                         () => ret,
                         (err) => cleanSeen.push(err)
@@ -38554,6 +38570,7 @@ test("runWithErrorHandler(), invokeApiCallbackIf(), and abandonSession() handle 
                 await settle();
                 assert.deepEqual(cleanSeen, [], `${realm}: runWithErrorHandler produced no spurious onError calls`);
                 assert.equal(fulfilled.getReads(), 1, `${realm}: runWithErrorHandler did not re-read fulfilled payload .then`);
+                assert.equal(twoShot.getReads(), 3, `${realm}: runWithErrorHandler fell back to suppression on two-shot ctor`);
             }
 
             // 2. invokeApiCallbackIf()
@@ -38627,10 +38644,25 @@ test("runWithErrorHandler(), invokeApiCallbackIf(), and abandonSession() handle 
                 await settle();
                 assert.equal(warns.length, supWarns, `${realm}: abandonSession skipped warning after disconnect()`);
 
-                // Plain object, fulfilled one-shot .then payload, and one-shot throwing constructor: 0 warnings.
+                // One-shot throwing constructor retries once and warns.
+                const retryWarns = warns.length;
+                const oneShotAbandon = makeThrowingCtorReject(`abandon-oneshot-${realm}`, 1);
+                const apiOneShot = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                apiOneShot.sendPostRequest = () => oneShotAbandon.p;
+                apiOneShot.abandonSession(`sess-oneshot-${realm}`);
+                await settle();
+                assert.equal(oneShotAbandon.getReads(), 2, `${realm}: abandonSession retried one-shot ctor once`);
+                assert.equal(warns.length, retryWarns + 1, `${realm}: abandonSession warned on one-shot ctor`);
+                assert.match(
+                    warns[warns.length - 1],
+                    new RegExp(`Could not release session: sess-oneshot-${realm}.*abandon-oneshot-${realm}`)
+                );
+
+                // Plain object, fulfilled one-shot .then payload, and two-shot throwing constructor: 0 warnings.
                 const cleanWarns = warns.length;
                 const fulfilled = makeOneShotThenFulfilled();
-                for (const ret of [{ then: null }, fulfilled.p, makeOneShotThrowingCtorReject(`abandon-ctor-${realm}`)]) {
+                const twoShotAbandon = makeThrowingCtorReject(`abandon-ctor-${realm}`, 2);
+                for (const ret of [{ then: null }, fulfilled.p, twoShotAbandon.p]) {
                     const apiCase = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
                     apiCase.sendPostRequest = () => ret;
                     apiCase.abandonSession(`sess-clean-${realm}`);
@@ -38638,6 +38670,7 @@ test("runWithErrorHandler(), invokeApiCallbackIf(), and abandonSession() handle 
                 await settle();
                 assert.equal(warns.length, cleanWarns, `${realm}: abandonSession produced no spurious warnings`);
                 assert.equal(fulfilled.getReads(), 1, `${realm}: abandonSession did not re-read fulfilled payload .then`);
+                assert.equal(twoShotAbandon.getReads(), 3, `${realm}: abandonSession fell back to suppression on two-shot ctor`);
             }
         }
 
@@ -42349,6 +42382,188 @@ test("attachApiNativePromiseHandlers() and awaitOwnedApiValue() retry once on on
         }
 
         await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("runWithErrorHandler() and GeminiLiveAPI.abandonSession() retry once on one-shot throwing .constructor and honor shouldRetry supersession (882-F1)", async () => {
+    const settle = async () => {
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+    };
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const warns = [];
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "runWithErrorHandler", "attachApiNativePromiseHandlers", "globalThis"],
+            {
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            }
+        );
+
+        const makeCtorPromise = (
+            PromiseCtor,
+            msg,
+            { failCount = 1, onFirstRead = null, speciesReject = false, fulfilled = false } = {}
+        ) => {
+            const p = fulfilled ? PromiseCtor.resolve(undefined) : PromiseCtor.reject(new Error(msg));
+            Object.defineProperty(p, "then", { configurable: true, value: null });
+            let reads = 0;
+            Object.defineProperty(p, "constructor", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1 && onFirstRead) onFirstRead();
+                    if (reads <= failCount) throw new Error(`api-882-ctor-${reads}`);
+                    if (speciesReject) {
+                        return {
+                            [Symbol.species]: function (executor) {
+                                executor(() => {}, () => {});
+                                return PromiseCtor.reject(new Error(`api-882-species-${msg}`));
+                            },
+                        };
+                    }
+                    return PromiseCtor;
+                },
+            });
+            return { p, getReads: () => reads };
+        };
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. Direct attachApiNativePromiseHandlers() shouldRetry returning false or throwing skips retry.
+            for (const mode of ["false", "throw"]) {
+                const { p, getReads } = makeCtorPromise(PromiseCtor, `direct-${mode}-${realm}`);
+                const seen = [];
+                const attached = ctx.attachApiNativePromiseHandlers(
+                    p,
+                    () => {},
+                    (err) => seen.push(err),
+                    {
+                        shouldRetry: () => {
+                            if (mode === "throw") throw new Error("shouldRetry-boom");
+                            return false;
+                        },
+                    }
+                );
+                assert.equal(attached, false, `${realm}/direct-${mode}: aborted retry`);
+                assert.equal(getReads(), 1, `${realm}/direct-${mode}: read constructor once`);
+                PromiseCtor.prototype.then.call(p, () => {}, () => {});
+                await settle();
+                assert.deepEqual(seen, [], `${realm}/direct-${mode}: handler not invoked`);
+            }
+
+            // 2. runWithErrorHandler(): 1-shot retry, 1-shot species retry, 1-shot supersede on read #1, 2-shot suppress.
+            {
+                const seen = [];
+                const oneShot = makeCtorPromise(PromiseCtor, `rweh-1shot-${realm}`);
+                ctx.runWithErrorHandler(() => oneShot.p, (err) => seen.push(err.message));
+
+                const speciesSeen = [];
+                const species = makeCtorPromise(PromiseCtor, `rweh-species-${realm}`, { speciesReject: true });
+                ctx.runWithErrorHandler(() => species.p, (err) => speciesSeen.push(err.message));
+
+                let owned = true;
+                const supSeen = [];
+                const superseded = makeCtorPromise(PromiseCtor, `rweh-sup-${realm}`, {
+                    onFirstRead: () => {
+                        owned = false;
+                    },
+                });
+                ctx.runWithErrorHandler(
+                    () => superseded.p,
+                    (err) => supSeen.push(err.message),
+                    () => owned
+                );
+
+                let owned2 = true;
+                const supersededSkip = makeCtorPromise(PromiseCtor, `rweh-sup2-${realm}`, {
+                    failCount: 2,
+                    fulfilled: true,
+                    onFirstRead: () => {
+                        owned2 = false;
+                    },
+                });
+                ctx.runWithErrorHandler(
+                    () => supersededSkip.p,
+                    (err) => supSeen.push(err.message),
+                    () => owned2
+                );
+
+                const twoShotSeen = [];
+                const twoShot = makeCtorPromise(PromiseCtor, `rweh-2shot-${realm}`, { failCount: 2 });
+                ctx.runWithErrorHandler(() => twoShot.p, (err) => twoShotSeen.push(err.message));
+
+                await settle();
+                assert.equal(oneShot.getReads(), 2, `${realm}: runWithErrorHandler 1-shot retried`);
+                assert.deepEqual(seen, [`rweh-1shot-${realm}`], `${realm}: runWithErrorHandler 1-shot reported error`);
+                assert.equal(species.getReads(), 2, `${realm}: runWithErrorHandler species 1-shot retried`);
+                assert.deepEqual(speciesSeen, [`rweh-species-${realm}`], `${realm}: runWithErrorHandler species reported error`);
+                assert.equal(superseded.getReads(), 2, `${realm}: runWithErrorHandler superseded skipped retry and suppressed`);
+                assert.equal(supersededSkip.getReads(), 2, `${realm}: runWithErrorHandler superseded skipped retry (2 reads, not 3)`);
+                assert.deepEqual(supSeen, [], `${realm}: runWithErrorHandler superseded skipped onError`);
+                assert.equal(twoShot.getReads(), 3, `${realm}: runWithErrorHandler 2-shot fell back to suppression`);
+                assert.deepEqual(twoShotSeen, [], `${realm}: runWithErrorHandler 2-shot skipped onError`);
+            }
+
+            // 3. GeminiLiveAPI.abandonSession(): 1-shot retry, 1-shot species retry, 1-shot disconnect() supersede, 2-shot suppress.
+            {
+                warns.length = 0;
+                const api1 = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const oneShot = makeCtorPromise(PromiseCtor, `abandon-1shot-${realm}`);
+                api1.sendPostRequest = () => oneShot.p;
+                api1.abandonSession(`s1-${realm}`);
+
+                const apiSpecies = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const species = makeCtorPromise(PromiseCtor, `abandon-species-${realm}`, { speciesReject: true });
+                apiSpecies.sendPostRequest = () => species.p;
+                apiSpecies.abandonSession(`s2-${realm}`);
+
+                const apiSup = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const superseded = makeCtorPromise(PromiseCtor, `abandon-sup-${realm}`, {
+                    onFirstRead: () => {
+                        apiSup.disconnect();
+                    },
+                });
+                apiSup.sendPostRequest = () => superseded.p;
+                apiSup.abandonSession(`s3-${realm}`);
+
+                const apiSupSkip = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const supersededSkip = makeCtorPromise(PromiseCtor, `abandon-sup2-${realm}`, {
+                    failCount: 2,
+                    fulfilled: true,
+                    onFirstRead: () => {
+                        apiSupSkip.disconnect();
+                    },
+                });
+                apiSupSkip.sendPostRequest = () => supersededSkip.p;
+                apiSupSkip.abandonSession(`s3b-${realm}`);
+
+                const api2 = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const twoShot = makeCtorPromise(PromiseCtor, `abandon-2shot-${realm}`, { failCount: 2 });
+                api2.sendPostRequest = () => twoShot.p;
+                api2.abandonSession(`s4-${realm}`);
+
+                await settle();
+                assert.equal(oneShot.getReads(), 2, `${realm}: abandonSession 1-shot retried`);
+                assert.equal(species.getReads(), 2, `${realm}: abandonSession species 1-shot retried`);
+                assert.equal(superseded.getReads(), 2, `${realm}: abandonSession read-#1 disconnect skipped retry and suppressed`);
+                assert.equal(supersededSkip.getReads(), 2, `${realm}: abandonSession read-#1 disconnect skipped retry (2 reads, not 3)`);
+                assert.equal(twoShot.getReads(), 3, `${realm}: abandonSession 2-shot fell back to suppression`);
+                assert.equal(warns.length, 2, `${realm}: abandonSession warned for 1-shot and species only`);
+                assert.match(warns[0], new RegExp(`s1-${realm}.*abandon-1shot-${realm}`));
+                assert.match(warns[1], new RegExp(`s2-${realm}.*abandon-species-${realm}`));
+            }
+        }
+
         await settle();
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {

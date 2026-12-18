@@ -269,24 +269,58 @@ function suppressNativePromiseRejection(value) {
 
 /**
  * Attaches handlers directly to a native Promise via `Promise.prototype.then`
- * without reading `.then`, suppressing any rejected chained Promise and
- * retrying once on catch when a one-shot throwing `.constructor` getter
- * succeeds on read #2. Returns `true` when the handlers were attached.
+ * without reading `.then`, suppressing any rejected chained Promise (unless
+ * `options.suppressChained` is `false`) and retrying once on catch when a
+ * one-shot throwing `.constructor` getter succeeds on read #2. Returns `true`
+ * when the handlers were attached.
+ * @template T
  * @param {unknown} target
- * @param {(value: unknown) => unknown} onFulfilled
+ * @param {(value: T) => unknown} onFulfilled
  * @param {(error: unknown) => unknown} onRejected
+ * @param {{
+ *   onChained?: (chained: unknown) => void,
+ *   onError?: (error: unknown) => void,
+ *   shouldRetry?: () => boolean,
+ *   suppressChained?: boolean,
+ * } | null} [options=null]
  * @returns {boolean}
  */
-function attachMediaNativePromiseHandlers(target, onFulfilled, onRejected) {
+function attachMediaNativePromiseHandlers(target, onFulfilled, onRejected, options = null) {
     if (!target || (typeof target !== "object" && typeof target !== "function")) return false;
+    const opts = options && (typeof options === "object" || typeof options === "function") ? options : null;
+    const suppressChained = !opts || opts.suppressChained !== false;
+    const shouldRetry = opts && typeof opts.shouldRetry === "function" ? opts.shouldRetry : null;
+    const onChained = opts && typeof opts.onChained === "function" ? opts.onChained : null;
+    const onError = opts && typeof opts.onError === "function" ? opts.onError : null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-            const chained = Promise.prototype.then.call(target, onFulfilled, onRejected);
-            suppressNativePromiseRejection(chained);
-            return true;
-        } catch {
-            // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
+        if (attempt > 0 && shouldRetry) {
+            try {
+                if (!shouldRetry()) return false;
+            } catch {
+                return false;
+            }
         }
+        let chained;
+        try {
+            chained = Promise.prototype.then.call(target, onFulfilled, onRejected);
+        } catch (error) {
+            if (onError) {
+                try {
+                    onError(error);
+                } catch {
+                    // Best effort; ignore throwing error observer.
+                }
+            }
+            // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
+            continue;
+        }
+        if (suppressChained) {
+            suppressNativePromiseRejection(chained);
+        }
+        if (onChained) {
+            onChained(chained);
+        }
+        return true;
     }
     return false;
 }
@@ -1794,15 +1828,31 @@ class LiveAudioOutputManager {
                     suppressNativePromiseRejection(ready);
                 }
             } else {
-                try {
-                    chained = Promise.prototype.then.call(ready, onReadyFulfilled, onReadyRejected);
+                /** @type {unknown} */
+                let attachError;
+                const attached = attachMediaNativePromiseHandlers(ready, onReadyFulfilled, onReadyRejected, {
+                    suppressChained: false,
+                    shouldRetry: () => !isFailureSuperseded(),
+                    onChained: (value) => {
+                        chained = value;
+                    },
+                    onError: (error) => {
+                        attachError = error;
+                    },
+                });
+                if (attached) {
                     thenReturned = true;
-                } catch (attachError) {
+                } else {
                     let isTypeError = false;
-                    try {
-                        isTypeError = attachError instanceof TypeError;
-                    } catch {
-                        // Proxy with throwing getPrototypeOf trap.
+                    if (!isFailureSuperseded()) {
+                        try {
+                            isTypeError =
+                                Boolean(attachError) &&
+                                (typeof attachError === "object" || typeof attachError === "function") &&
+                                attachError instanceof TypeError;
+                        } catch {
+                            // Proxy with throwing getPrototypeOf trap.
+                        }
                     }
                     if (isTypeError && !isFailureSuperseded()) {
                         readySuppressed = true;
@@ -1848,14 +1898,13 @@ class LiveAudioOutputManager {
                     const catchResult = catchFn.call(chained, logChunkError);
                     suppressNativePromiseRejection(chained);
                     suppressNativePromiseRejection(catchResult);
-                } else {
-                    try {
-                        const catchResult = Promise.prototype.then.call(chained, () => {}, logChunkError);
-                        suppressNativePromiseRejection(catchResult);
-                    } catch {
-                        // Non-Promise value or hostile constructor: fall back to no-op suppression.
-                        suppressNativePromiseRejection(chained);
-                    }
+                } else if (
+                    !attachMediaNativePromiseHandlers(chained, () => {}, logChunkError, {
+                        shouldRetry: () => !isFailureSuperseded(),
+                    })
+                ) {
+                    // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                    suppressNativePromiseRejection(chained);
                 }
             }
         } catch (error) {
@@ -1925,7 +1974,6 @@ class LiveAudioOutputManager {
             suppressNativePromiseRejection(ready);
             return;
         }
-        const attachThen = typeof then === "function" ? then : Promise.prototype.then;
         const audioContext = readTeardownField(() => this.audioContext);
         if (isReadySuperseded() || readAudioContextState(audioContext) === "closed" || isReadySuperseded()) {
             suppressNativePromiseRejection(ready);
@@ -1942,44 +1990,57 @@ class LiveAudioOutputManager {
             suppressNativePromiseRejection(ready);
             return;
         }
+        /** @param {AudioWorkletNode | null | undefined} workletNode */
+        const onWorkletReady = (workletNode) => {
+            const isClearStale = () => {
+                if (isReadySuperseded()) return true;
+                let currentGeneration;
+                try {
+                    currentGeneration = this.generation;
+                } catch {
+                    return true;
+                }
+                return (
+                    isReadySuperseded() ||
+                    currentGeneration !== generation ||
+                    readAudioContextState(audioContext) === "closed" ||
+                    isReadySuperseded()
+                );
+            };
+            if (isClearStale() || !workletNode) return;
+            try {
+                const port = workletNode.port;
+                if (isClearStale() || !port) return;
+                const postMessage = /** @type {unknown} */ (port.postMessage);
+                if (!isClearStale() && typeof postMessage === "function") {
+                    postMessage.call(port, "clear");
+                }
+            } catch {
+                // Best effort; the worklet port may be unavailable or closed.
+            }
+        };
+        const onWorkletRejected = () => {}; // The worklet failed to load; nothing to clear.
         let result;
         try {
-            result = attachThen.call(
-                ready,
-                (workletNode) => {
-                    const isClearStale = () => {
-                        if (isReadySuperseded()) return true;
-                        let currentGeneration;
-                        try {
-                            currentGeneration = this.generation;
-                        } catch {
-                            return true;
-                        }
-                        return (
-                            isReadySuperseded() ||
-                            currentGeneration !== generation ||
-                            readAudioContextState(audioContext) === "closed" ||
-                            isReadySuperseded()
-                        );
-                    };
-                    if (isClearStale() || !workletNode) return;
-                    try {
-                        const port = workletNode.port;
-                        if (isClearStale() || !port) return;
-                        const postMessage = /** @type {unknown} */ (port.postMessage);
-                        if (!isClearStale() && typeof postMessage === "function") {
-                            postMessage.call(port, "clear");
-                        }
-                    } catch {
-                        // Best effort; the worklet port may be unavailable or closed.
-                    }
-                },
-                () => {} // The worklet failed to load; nothing to clear.
-            );
-            if (attachThen !== Promise.prototype.then) {
+            if (typeof then === "function") {
+                result = then.call(ready, onWorkletReady, onWorkletRejected);
+                if (then !== Promise.prototype.then) {
+                    suppressNativePromiseRejection(ready);
+                }
+                suppressPromiseRejection(result, () => !isReadySuperseded());
+            } else if (
+                attachMediaNativePromiseHandlers(ready, onWorkletReady, onWorkletRejected, {
+                    suppressChained: false,
+                    shouldRetry: () => !isReadySuperseded(),
+                    onChained: (chained) => {
+                        result = chained;
+                    },
+                })
+            ) {
+                suppressPromiseRejection(result, () => !isReadySuperseded());
+            } else {
                 suppressNativePromiseRejection(ready);
             }
-            suppressPromiseRejection(result, () => !isReadySuperseded());
         } catch {
             // Best effort; ignore throwing thenables or non-Promise receivers during clear.
             suppressNativePromiseRejection(ready);
@@ -2349,14 +2410,13 @@ class LiveAudioOutputManager {
                             suppressNativePromiseRejection(result);
                         }
                         suppressNativePromiseRejection(chained);
-                    } else {
-                        try {
-                            const chained = Promise.prototype.then.call(result, () => {}, warnOnce);
-                            suppressNativePromiseRejection(chained);
-                        } catch {
-                            // Non-Promise value or hostile constructor: fall back to no-op suppression.
-                            suppressNativePromiseRejection(result);
-                        }
+                    } else if (
+                        !attachMediaNativePromiseHandlers(result, () => {}, warnOnce, {
+                            shouldRetry: () => !isSuperseded(),
+                        })
+                    ) {
+                        // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                        suppressNativePromiseRejection(result);
                     }
                 } catch (error) {
                     suppressNativePromiseRejection(result);
@@ -6634,14 +6694,13 @@ class LiveFrameSource {
                         suppressNativePromiseRejection(frameData);
                     }
                     suppressNativePromiseRejection(chained);
-                } else {
-                    try {
-                        const chained = Promise.prototype.then.call(frameData, () => {}, logFrameError);
-                        suppressNativePromiseRejection(chained);
-                    } catch {
-                        // Non-Promise value or hostile constructor: fall back to no-op suppression.
-                        suppressNativePromiseRejection(frameData);
-                    }
+                } else if (
+                    !attachMediaNativePromiseHandlers(frameData, () => {}, logFrameError, {
+                        shouldRetry: () => !isSuperseded(),
+                    })
+                ) {
+                    // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                    suppressNativePromiseRejection(frameData);
                 }
             } catch (error) {
                 suppressNativePromiseRejection(frameData);
@@ -7127,14 +7186,9 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
                     suppressNativePromiseRejection(result);
                 }
                 suppressNativePromiseRejection(chained);
-            } else {
-                try {
-                    const chained = Promise.prototype.then.call(result, () => {}, handleRejection);
-                    suppressNativePromiseRejection(chained);
-                } catch {
-                    // Non-Promise value or hostile constructor: fall back to no-op suppression.
-                    suppressNativePromiseRejection(result);
-                }
+            } else if (!attachMediaNativePromiseHandlers(result, () => {}, handleRejection, { shouldRetry: isCurrent })) {
+                // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                suppressNativePromiseRejection(result);
             }
         } catch (error) {
             suppressNativePromiseRejection(result);
@@ -7203,14 +7257,9 @@ function playVideoElement(video, onError, isStillOwned = null) {
                     suppressNativePromiseRejection(result);
                 }
                 suppressNativePromiseRejection(chained);
-            } else {
-                try {
-                    const chained = Promise.prototype.then.call(result, () => {}, handleOnce);
-                    suppressNativePromiseRejection(chained);
-                } catch {
-                    // Non-Promise value or hostile constructor: fall back to no-op suppression.
-                    suppressNativePromiseRejection(result);
-                }
+            } else if (!attachMediaNativePromiseHandlers(result, () => {}, handleOnce, { shouldRetry: shouldRun })) {
+                // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                suppressNativePromiseRejection(result);
             }
         } catch (error) {
             suppressNativePromiseRejection(result);
