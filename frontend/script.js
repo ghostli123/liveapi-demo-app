@@ -2551,121 +2551,141 @@ function getOfflineAudioContextConstructor() {
  */
 async function toVoiceSample(audioData, options, isStillOwned) {
     const isOwned = typeof isStillOwned === "function" ? isStillOwned : () => true;
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    const clip = Boolean(isNonArrayObject(options) && readProp(options, "clip"));
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    const OfflineAudioContextCtor = getOfflineAudioContextConstructor();
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (!OfflineAudioContextCtor) {
-        throw new Error("OfflineAudioContext is not supported in this browser.");
-    }
-    // Offline contexts can decode too, and need no closing; Chrome limits how
-    // many realtime AudioContexts a page may hold.
-    const decodeContext = new OfflineAudioContextCtor(1, 1, VOICE_SAMPLE_RATE);
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    const decodeAudioData = decodeContext.decodeAudioData;
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (typeof decodeAudioData !== "function") {
-        throw new TypeError("decodeContext.decodeAudioData is not a function");
-    }
-    let decodePromise;
-    let decoded;
+    let ownershipThrew = false;
+    const checkOwned = () => {
+        ownershipThrew = true;
+        const owned = Boolean(isOwned());
+        ownershipThrew = false;
+        return owned;
+    };
     try {
-        decodePromise = decodeAudioData.call(decodeContext, audioData);
-        if (!isOwned()) {
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        const clip = Boolean(isNonArrayObject(options) && readProp(options, "clip"));
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        const OfflineAudioContextCtor = getOfflineAudioContextConstructor();
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (!OfflineAudioContextCtor) {
+            throw new Error("OfflineAudioContext is not supported in this browser.");
+        }
+        // Offline contexts can decode too, and need no closing; Chrome limits how
+        // many realtime AudioContexts a page may hold.
+        const decodeContext = new OfflineAudioContextCtor(1, 1, VOICE_SAMPLE_RATE);
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        const decodeAudioData = decodeContext.decodeAudioData;
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (typeof decodeAudioData !== "function") {
+            throw new TypeError("decodeContext.decodeAudioData is not a function");
+        }
+        let decodePromise;
+        let decoded;
+        try {
+            decodePromise = decodeAudioData.call(decodeContext, audioData);
+            if (!checkOwned()) {
+                suppressScriptNativePromiseRejection(decodePromise);
+                return { base64: "", durationS: 0 };
+            }
+            decoded = /** @type {AudioBuffer} */ (
+                (await awaitOwnedValue(decodePromise, checkOwned, { fallbackNativePromise: true })).value
+            );
+        } catch (error) {
             suppressScriptNativePromiseRejection(decodePromise);
-            return { base64: "", durationS: 0 };
+            throw error;
         }
-        decoded = /** @type {AudioBuffer} */ (
-            (await awaitOwnedValue(decodePromise, isOwned, { fallbackNativePromise: true })).value
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (!decoded || typeof decoded !== "object") {
+            throw new Error("it contains no audio.");
+        }
+        const decodedDuration = decoded.duration;
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (!Number.isFinite(decodedDuration) || decodedDuration <= 0) {
+            throw new Error("it contains no audio.");
+        }
+        if (decodedDuration > MAX_VOICE_SAMPLE_S && !clip) {
+            throw new Error(
+                `it is ${formatMinutes(decodedDuration)} long; samples are limited to ` +
+                `${formatMinutes(MAX_VOICE_SAMPLE_S)}.`
+            );
+        }
+        const durationS = Math.min(decodedDuration, MAX_VOICE_SAMPLE_S);
+        const frameCount = Math.ceil(durationS * VOICE_SAMPLE_RATE);
+        if (!Number.isSafeInteger(frameCount) || frameCount <= 0) {
+            throw new Error("it contains no audio.");
+        }
+        const offline = new OfflineAudioContextCtor(
+            1, // Mixing to a mono destination downmixes stereo input.
+            frameCount, // Rendering stops here, cutting longer audio.
+            VOICE_SAMPLE_RATE
         );
-    } catch (error) {
-        suppressScriptNativePromiseRejection(decodePromise);
-        throw error;
-    }
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (!decoded || typeof decoded !== "object") {
-        throw new Error("it contains no audio.");
-    }
-    const decodedDuration = decoded.duration;
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (!Number.isFinite(decodedDuration) || decodedDuration <= 0) {
-        throw new Error("it contains no audio.");
-    }
-    if (decodedDuration > MAX_VOICE_SAMPLE_S && !clip) {
-        throw new Error(
-            `it is ${formatMinutes(decodedDuration)} long; samples are limited to ` +
-            `${formatMinutes(MAX_VOICE_SAMPLE_S)}.`
-        );
-    }
-    const durationS = Math.min(decodedDuration, MAX_VOICE_SAMPLE_S);
-    const frameCount = Math.ceil(durationS * VOICE_SAMPLE_RATE);
-    if (!Number.isSafeInteger(frameCount) || frameCount <= 0) {
-        throw new Error("it contains no audio.");
-    }
-    const offline = new OfflineAudioContextCtor(
-        1, // Mixing to a mono destination downmixes stereo input.
-        frameCount, // Rendering stops here, cutting longer audio.
-        VOICE_SAMPLE_RATE
-    );
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    const createBufferSource = offline.createBufferSource;
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (typeof createBufferSource !== "function") {
-        throw new TypeError("offline.createBufferSource is not a function");
-    }
-    const source = createBufferSource.call(offline);
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    source.buffer = decoded;
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    const connectSource = /** @type {(destinationNode: AudioNode) => AudioNode} */ (source.connect);
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (typeof connectSource !== "function") {
-        throw new TypeError("source.connect is not a function");
-    }
-    const destination = offline.destination;
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    connectSource.call(source, destination);
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    const startSource = source.start;
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (typeof startSource !== "function") {
-        throw new TypeError("source.start is not a function");
-    }
-    startSource.call(source);
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    const startRendering = offline.startRendering;
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (typeof startRendering !== "function") {
-        throw new TypeError("offline.startRendering is not a function");
-    }
-    let renderPromise;
-    let rendered;
-    try {
-        renderPromise = startRendering.call(offline);
-        if (!isOwned()) {
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        const createBufferSource = offline.createBufferSource;
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (typeof createBufferSource !== "function") {
+            throw new TypeError("offline.createBufferSource is not a function");
+        }
+        const source = createBufferSource.call(offline);
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        source.buffer = decoded;
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        const connectSource = /** @type {(destinationNode: AudioNode) => AudioNode} */ (source.connect);
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (typeof connectSource !== "function") {
+            throw new TypeError("source.connect is not a function");
+        }
+        const destination = offline.destination;
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        connectSource.call(source, destination);
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        const startSource = source.start;
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (typeof startSource !== "function") {
+            throw new TypeError("source.start is not a function");
+        }
+        startSource.call(source);
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        const startRendering = offline.startRendering;
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (typeof startRendering !== "function") {
+            throw new TypeError("offline.startRendering is not a function");
+        }
+        let renderPromise;
+        let rendered;
+        try {
+            renderPromise = startRendering.call(offline);
+            if (!checkOwned()) {
+                suppressScriptNativePromiseRejection(renderPromise);
+                return { base64: "", durationS: 0 };
+            }
+            rendered = /** @type {AudioBuffer} */ (
+                (await awaitOwnedValue(renderPromise, checkOwned, { fallbackNativePromise: true })).value
+            );
+        } catch (error) {
             suppressScriptNativePromiseRejection(renderPromise);
-            return { base64: "", durationS: 0 };
+            throw error;
         }
-        rendered = /** @type {AudioBuffer} */ (
-            (await awaitOwnedValue(renderPromise, isOwned, { fallbackNativePromise: true })).value
-        );
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (!rendered || typeof rendered !== "object") {
+            throw new Error("it contains no audio.");
+        }
+        const wavBlob = bufferToWave(rendered);
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        const base64 = await blobToBase64(wavBlob, checkOwned);
+        if (!checkOwned()) return { base64: "", durationS: 0 };
+        if (!base64) {
+            throw new Error("it contains no audio.");
+        }
+        return { base64, durationS };
     } catch (error) {
-        suppressScriptNativePromiseRejection(renderPromise);
+        if (!ownershipThrew) {
+            try {
+                if (!isOwned()) {
+                    return { base64: "", durationS: 0 };
+                }
+            } catch {
+                // Preserve the original error if isOwned() also throws.
+            }
+        }
         throw error;
     }
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (!rendered || typeof rendered !== "object") {
-        throw new Error("it contains no audio.");
-    }
-    const wavBlob = bufferToWave(rendered);
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    const base64 = await blobToBase64(wavBlob, isOwned);
-    if (!isOwned()) return { base64: "", durationS: 0 };
-    if (!base64) {
-        throw new Error("it contains no audio.");
-    }
-    return { base64, durationS };
 }
 
 /**

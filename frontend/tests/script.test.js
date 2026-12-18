@@ -67624,3 +67624,412 @@ test("attachScriptNativePromiseHandlers(), attachOwnedRejectionHandler(), awaitO
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("toVoiceSample() resolves empty result on superseded sync throws and async rejections while preserving live errors and single-read ownership errors", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+    try {
+        // 1. Sync throw at every stage: superseded -> resolves {base64:"",durationS:0}; owned -> rejects with original error.
+        const syncStages = [
+            "decode-ctor",
+            "decode-getter",
+            "decode-call",
+            "decoded-duration-getter",
+            "render-ctor",
+            "createBufferSource-getter",
+            "createBufferSource-call",
+            "source.buffer",
+            "source.connect-getter",
+            "offline.destination",
+            "source.connect-call",
+            "source.start-getter",
+            "source.start-call",
+            "startRendering-getter",
+            "startRendering-call",
+            "bufferToWave",
+            "blobToBase64",
+        ];
+        for (const stage of syncStages) {
+            for (const supersede of [true, false]) {
+                let owned = true;
+                let hitStage = 0;
+                let ctorCalls = 0;
+                const boom = new Error(`voice-sync-${stage}-${supersede}`);
+                const fail = () => {
+                    hitStage++;
+                    if (supersede) owned = false;
+                    throw boom;
+                };
+                class StageThrowOfflineAudioContext {
+                    constructor() {
+                        ctorCalls++;
+                        if (stage === "decode-ctor" && ctorCalls === 1) fail();
+                        if (stage === "render-ctor" && ctorCalls === 2) fail();
+                    }
+                    get decodeAudioData() {
+                        if (stage === "decode-getter") fail();
+                        return () => {
+                            if (stage === "decode-call") fail();
+                            return Promise.resolve({
+                                get duration() {
+                                    if (stage === "decoded-duration-getter") fail();
+                                    return 2;
+                                },
+                            });
+                        };
+                    }
+                    get createBufferSource() {
+                        if (stage === "createBufferSource-getter") fail();
+                        return () => {
+                            if (stage === "createBufferSource-call") fail();
+                            return {
+                                set buffer(_v) {
+                                    if (stage === "source.buffer") fail();
+                                },
+                                get connect() {
+                                    if (stage === "source.connect-getter") fail();
+                                    return () => {
+                                        if (stage === "source.connect-call") fail();
+                                    };
+                                },
+                                get start() {
+                                    if (stage === "source.start-getter") fail();
+                                    return () => {
+                                        if (stage === "source.start-call") fail();
+                                    };
+                                },
+                            };
+                        };
+                    }
+                    get destination() {
+                        if (stage === "offline.destination") fail();
+                        return {};
+                    }
+                    get startRendering() {
+                        if (stage === "startRendering-getter") fail();
+                        return () => {
+                            if (stage === "startRendering-call") fail();
+                            return Promise.resolve({
+                                numberOfChannels: 1,
+                                length: 4,
+                                sampleRate: 24000,
+                                getChannelData() {
+                                    if (stage === "bufferToWave") fail();
+                                    return new Float32Array(4);
+                                },
+                            });
+                        };
+                    }
+                }
+                class StageThrowFileReader {
+                    constructor() {
+                        if (stage === "blobToBase64") fail();
+                    }
+                    readAsDataURL() {
+                        this.result = "data:audio/wav;base64,UklGRg==";
+                        queueMicrotask(() => this.onload && this.onload());
+                    }
+                }
+                const { context } = loadApp({
+                    OfflineAudioContext: StageThrowOfflineAudioContext,
+                    FileReader: StageThrowFileReader,
+                });
+                if (supersede) {
+                    const res = await context.toVoiceSample(new ArrayBuffer(8), {}, () => owned);
+                    assert.equal(hitStage, 1, `toVoiceSample(${stage}, superseded): stage ran`);
+                    assert.equal(res.base64, "", `toVoiceSample(${stage}, superseded): empty base64`);
+                    assert.equal(res.durationS, 0, `toVoiceSample(${stage}, superseded): 0 durationS`);
+                } else {
+                    await assert.rejects(() => context.toVoiceSample(new ArrayBuffer(8), {}, () => owned), boom);
+                    assert.equal(hitStage, 1, `toVoiceSample(${stage}, owned): stage ran`);
+                }
+            }
+        }
+
+        // 2. Async rejections of decodeAudioData() and startRendering() (native Promise and custom thenable)
+        //    resolve {base64:"",durationS:0} when superseded before settlement and reject when still owned.
+        for (const stage of ["decode", "render"]) {
+            for (const kind of ["native", "thenable"]) {
+                for (const supersede of [true, false]) {
+                    let owned = true;
+                    let rejectStage = null;
+                    let stageCalls = 0;
+                    const boom = new Error(`voice-async-${stage}-${kind}-${supersede}`);
+                    class AsyncOfflineAudioContext {
+                        constructor() {
+                            this.destination = {};
+                        }
+                        decodeAudioData() {
+                            if (stage === "decode") {
+                                stageCalls++;
+                                if (kind === "native") {
+                                    return new Promise((_, rej) => {
+                                        rejectStage = rej;
+                                    });
+                                }
+                                return {
+                                    then(_res, rej) {
+                                        rejectStage = rej;
+                                    },
+                                };
+                            }
+                            return Promise.resolve({ duration: 2 });
+                        }
+                        createBufferSource() {
+                            return { buffer: null, connect() {}, start() {} };
+                        }
+                        startRendering() {
+                            if (stage === "render") {
+                                stageCalls++;
+                                if (kind === "native") {
+                                    return new Promise((_, rej) => {
+                                        rejectStage = rej;
+                                    });
+                                }
+                                return {
+                                    then(_res, rej) {
+                                        rejectStage = rej;
+                                    },
+                                };
+                            }
+                            return Promise.resolve({
+                                numberOfChannels: 1,
+                                length: 4,
+                                sampleRate: 24000,
+                                getChannelData: () => new Float32Array(4),
+                            });
+                        }
+                    }
+                    const { context } = loadApp({ OfflineAudioContext: AsyncOfflineAudioContext });
+                    const pending = context.toVoiceSample(new ArrayBuffer(8), {}, () => owned);
+                    for (let i = 0; i < 8 && !rejectStage; i++) {
+                        await Promise.resolve();
+                    }
+                    assert.equal(stageCalls, 1, `async ${stage}/${kind}/${supersede}: entry mock ran`);
+                    assert.equal(typeof rejectStage, "function", `async ${stage}/${kind}/${supersede}: captured reject`);
+                    if (supersede) owned = false;
+                    rejectStage(boom);
+                    if (supersede) {
+                        const res = await pending;
+                        assert.equal(res.base64, "", `async ${stage}/${kind}: empty base64`);
+                        assert.equal(res.durationS, 0, `async ${stage}/${kind}: 0 durationS`);
+                    } else {
+                        await assert.rejects(() => pending, boom);
+                    }
+                }
+            }
+        }
+
+        // 3. Secondary isOwned() throw inside outer catch preserves the original decode/render/bufferToWave error.
+        for (const stage of ["decode-call", "render-call", "bufferToWave"]) {
+            const origBoom = new Error(`orig-${stage}`);
+            let stageThrew = false;
+            let catchOwnCalls = 0;
+            class SecondaryThrowContext {
+                constructor() {
+                    this.destination = {};
+                }
+                decodeAudioData() {
+                    if (stage === "decode-call") {
+                        stageThrew = true;
+                        throw origBoom;
+                    }
+                    return Promise.resolve({ duration: 2 });
+                }
+                createBufferSource() {
+                    return { buffer: null, connect() {}, start() {} };
+                }
+                startRendering() {
+                    if (stage === "render-call") {
+                        stageThrew = true;
+                        throw origBoom;
+                    }
+                    return Promise.resolve({
+                        numberOfChannels: 1,
+                        length: 4,
+                        sampleRate: 24000,
+                        getChannelData() {
+                            if (stage === "bufferToWave") {
+                                stageThrew = true;
+                                throw origBoom;
+                            }
+                            return new Float32Array(4);
+                        },
+                    });
+                }
+            }
+            const { context } = loadApp({ OfflineAudioContext: SecondaryThrowContext });
+            await assert.rejects(
+                () =>
+                    context.toVoiceSample(new ArrayBuffer(8), {}, () => {
+                        if (stageThrew) {
+                            catchOwnCalls++;
+                            throw new Error("secondary-ownership-boom");
+                        }
+                        return true;
+                    }),
+                origBoom
+            );
+            assert.equal(catchOwnCalls, 1, `secondary throw (${stage}): outer catch checked isOwned() once`);
+        }
+
+        // 4. Primary one-shot throwing isStillOwned (at entry, right after decodeAudioData/startRendering
+        //    returning a rejected native Promise, inside awaitOwnedValue, and inside blobToBase64) must NOT
+        //    be re-called in outer catch and must suppress abandoned native Promise rejections.
+        for (const throwAt of [
+            "entry",
+            "after-decode",
+            "inside-decode-await",
+            "after-render",
+            "inside-render-await",
+            "inside-blob",
+        ]) {
+            const ownBoom = new Error(`primary-own-${throwAt}`);
+            let ownCalls = 0;
+            let armed = throwAt === "entry";
+            let threw = false;
+            let ctorCalls = 0;
+            class PrimaryOwnContext {
+                constructor() {
+                    ctorCalls++;
+                    this.destination = {};
+                }
+                decodeAudioData() {
+                    if (throwAt === "after-decode") {
+                        armed = true;
+                        return Promise.reject(new Error("abandoned-decode-reject"));
+                    }
+                    if (throwAt === "inside-decode-await") {
+                        return {
+                            get then() {
+                                armed = true;
+                                return (res) => res({ duration: 2 });
+                            },
+                        };
+                    }
+                    return Promise.resolve({ duration: 2 });
+                }
+                createBufferSource() {
+                    return { buffer: null, connect() {}, start() {} };
+                }
+                startRendering() {
+                    if (throwAt === "after-render") {
+                        armed = true;
+                        return Promise.reject(new Error("abandoned-render-reject"));
+                    }
+                    if (throwAt === "inside-render-await") {
+                        return {
+                            get then() {
+                                armed = true;
+                                return (res) =>
+                                    res({
+                                        numberOfChannels: 1,
+                                        length: 4,
+                                        sampleRate: 24000,
+                                        getChannelData: () => new Float32Array(4),
+                                    });
+                            },
+                        };
+                    }
+                    return Promise.resolve({
+                        numberOfChannels: 1,
+                        length: 4,
+                        sampleRate: 24000,
+                        getChannelData: () => new Float32Array(4),
+                    });
+                }
+            }
+            class PrimaryOwnReader {
+                constructor() {
+                    if (throwAt === "inside-blob") {
+                        armed = true;
+                    }
+                }
+                readAsDataURL() {}
+            }
+            const { context } = loadApp({
+                OfflineAudioContext: PrimaryOwnContext,
+                FileReader: PrimaryOwnReader,
+            });
+            let callsAfterThrow = 0;
+            await assert.rejects(
+                () =>
+                    context.toVoiceSample(new ArrayBuffer(8), {}, () => {
+                        ownCalls++;
+                        if (threw) {
+                            callsAfterThrow++;
+                            return false;
+                        }
+                        if (armed) {
+                            threw = true;
+                            throw ownBoom;
+                        }
+                        return true;
+                    }),
+                ownBoom
+            );
+            assert.equal(threw, true, `primary own (${throwAt}): isStillOwned threw`);
+            assert.equal(callsAfterThrow, 0, `primary own (${throwAt}): outer catch did not re-call isStillOwned`);
+            if (throwAt === "entry") {
+                assert.equal(ownCalls, 1, "primary own (entry): called once");
+                assert.equal(ctorCalls, 0, "primary own (entry): OfflineAudioContext not constructed");
+            }
+        }
+
+        // 5. Async blobToBase64 rejection followed by microtask supersession resolves {base64:"",durationS:0}.
+        {
+            let owned = true;
+            let readerRef = null;
+            class BlobAsyncContext {
+                constructor() {
+                    this.destination = {};
+                }
+                decodeAudioData() {
+                    return Promise.resolve({ duration: 2 });
+                }
+                createBufferSource() {
+                    return { buffer: null, connect() {}, start() {} };
+                }
+                startRendering() {
+                    return Promise.resolve({
+                        numberOfChannels: 1,
+                        length: 4,
+                        sampleRate: 24000,
+                        getChannelData: () => new Float32Array(4),
+                    });
+                }
+            }
+            class BlobAsyncReader {
+                readAsDataURL() {
+                    readerRef = this;
+                }
+                get error() {
+                    return new Error("late-reader-fail");
+                }
+            }
+            const { context } = loadApp({
+                OfflineAudioContext: BlobAsyncContext,
+                FileReader: BlobAsyncReader,
+            });
+            const pending = context.toVoiceSample(new ArrayBuffer(8), {}, () => owned);
+            for (let i = 0; i < 8 && !readerRef; i++) {
+                await Promise.resolve();
+            }
+            assert.ok(readerRef, "blob microtask supersession: reached FileReader");
+            // Trigger onerror while still owned (so blobToBase64 rejects), then supersede synchronously
+            // before toVoiceSample's await resumes on the next microtask.
+            readerRef.onerror();
+            owned = false;
+            const res = await pending;
+            assert.equal(res.base64, "", "blob microtask supersession: empty base64");
+            assert.equal(res.durationS, 0, "blob microtask supersession: 0 durationS");
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
