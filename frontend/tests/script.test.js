@@ -64605,3 +64605,635 @@ test("startScreenCapture() stops stale screen capture on post-picker catch exits
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("startCameraCapture() stops stale webcam via cameraCaptureAttempt, onSupersededValue, and post-start try/catch teardown (876-F2)", async () => {
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Pending startWebcam() superseded asynchronously by cameraBtnClick(), endSession(), or a newer
+        //    startCameraCapture(): resolves true -> stops stale webcam unless a newer camera started; resolves false -> skips extra stop.
+        for (const scenario of [
+            "cameraBtnClickTrue",
+            "endSessionTrue",
+            "cameraBtnClickFalse",
+            "newerCameraTrue",
+        ]) {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            let startCalls = 0;
+            let stopCalls = 0;
+            let attachCalls = 0;
+            let frameCalls = 0;
+            const start1 = Promise.withResolvers();
+            const start2 = Promise.withResolvers();
+            context.AppState.liveVideoManager = {
+                deviceId: null,
+                intervalMs: 1000,
+                stream: { id: `cam-${scenario}` },
+                startWebcam() {
+                    startCalls++;
+                    return startCalls === 1 ? start1.promise : start2.promise;
+                },
+                stopWebcam() {
+                    stopCalls++;
+                },
+                startSendingFrames() {
+                    frameCalls++;
+                },
+            };
+            context.AppState.geminiLiveApi.transportMode = "webrtc";
+            context.AppState.geminiLiveApi.webRtcManager = {
+                closed: false,
+                attachVideoStream: async () => {
+                    attachCalls++;
+                },
+                detachVideoStream() {},
+            };
+
+            const p1 = context.startCameraCapture();
+            await settle();
+            assert.equal(startCalls, 1, `${scenario}: startWebcam ran`);
+
+            if (scenario === "newerCameraTrue") {
+                const p2 = context.startCameraCapture();
+                await settle();
+                start2.resolve(true);
+                await p2;
+                const stopsBeforeLate = stopCalls;
+                start1.resolve(true);
+                await p1;
+                await settle();
+                assert.equal(stopCalls, stopsBeforeLate, `${scenario}: late resolve did not stop newer camera`);
+                assert.equal(attachCalls, 1, `${scenario}: only newer camera attached`);
+            } else {
+                if (scenario === "endSessionTrue") {
+                    context.endSession();
+                } else {
+                    context.cameraBtnClick();
+                }
+                const stopsAfterSupersede = stopCalls;
+                start1.resolve(scenario !== "cameraBtnClickFalse");
+                await p1;
+                await settle();
+                assert.equal(
+                    stopCalls,
+                    scenario === "cameraBtnClickFalse" ? stopsAfterSupersede : stopsAfterSupersede + 1,
+                    `${scenario}: expected stale stopWebcam count`
+                );
+                assert.equal(attachCalls, 0, `${scenario}: skipped attachVideoStream`);
+                assert.equal(frameCalls, 0, `${scenario}: skipped startSendingFrames`);
+            }
+            assert.deepEqual(dialogs, [], `${scenario}: suppressed stale modal`);
+        }
+
+        // 2. awaitOwnedValue() onSupersededValue path: shadowed-.then native Promise and custom thenable whose .then getter supersedes.
+        for (const mode of ["shadowedThenTrue", "shadowedThenFalse", "getterSupersedesCustomThenable"]) {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            let stopCalls = 0;
+            let thenCalls = 0;
+            const deferred = Promise.withResolvers();
+            context.AppState.liveVideoManager = {
+                deviceId: null,
+                intervalMs: 1000,
+                stream: { id: `cam-${mode}` },
+                startWebcam() {
+                    if (mode === "getterSupersedesCustomThenable") {
+                        const thenable = {};
+                        Object.defineProperty(thenable, "then", {
+                            configurable: true,
+                            get() {
+                                context.cameraBtnClick();
+                                return (res) => {
+                                    thenCalls++;
+                                    res(true);
+                                };
+                            },
+                        });
+                        return thenable;
+                    }
+                    const p = deferred.promise;
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        value(_onFulfilled, onRejected) {
+                            context.cameraBtnClick();
+                            onRejected(new Error("shadowed reject"));
+                        },
+                    });
+                    return p;
+                },
+                stopWebcam() {
+                    stopCalls++;
+                },
+                startSendingFrames() {},
+            };
+
+            const pending = context.startCameraCapture();
+            await settle();
+            const stopsBeforeNativeResolve = stopCalls;
+            if (mode !== "getterSupersedesCustomThenable") {
+                deferred.resolve(mode === "shadowedThenTrue");
+            }
+            await pending;
+            await settle();
+
+            if (mode === "shadowedThenTrue") {
+                assert.equal(stopCalls, stopsBeforeNativeResolve + 1, `${mode}: onSupersededValue stopped late webcam`);
+            } else {
+                assert.equal(stopCalls, stopsBeforeNativeResolve, `${mode}: did not call extra stopWebcam`);
+            }
+            if (mode === "getterSupersedesCustomThenable") {
+                assert.equal(thenCalls, 0, `${mode}: skipped stale custom .then invocation`);
+            }
+            assert.deepEqual(dialogs, [], `${mode}: suppressed stale modal`);
+        }
+
+        // 3. Synchronous supersession inside startWebcam(): pending native Promise, plain truthy non-Promises,
+        //    newer startCameraCapture(), custom thenables, revoked Proxy, false/undefined, and hostile-.constructor rejected Promise.
+        for (const kind of [
+            "nativeTrue",
+            "nativeTrueEndSession",
+            "nativeFalse",
+            "nativeRejected",
+            "plainTrue",
+            "plainObject",
+            "plainNullThen",
+            "plainFunction",
+            "plainObjectNewerCamera",
+            "plainFalse",
+            "plainUndefined",
+            "customThenable",
+            "revokedProxy",
+            "nullThenHostileCtorRejected",
+        ]) {
+            const { context } = loadSession();
+            let startCalls = 0;
+            let stopCalls = 0;
+            let thenReads = 0;
+            let ctorReads = 0;
+            let stopsAfterSupersede = 0;
+            let revoked = null;
+            if (kind === "revokedProxy") {
+                revoked = Proxy.revocable({}, {});
+                revoked.revoke();
+            }
+            const nativeDeferred = Promise.withResolvers();
+            context.AppState.liveVideoManager = {
+                deviceId: null,
+                intervalMs: 1000,
+                startWebcam() {
+                    startCalls++;
+                    if (startCalls > 1) return Promise.resolve(false);
+                    if (kind === "plainObjectNewerCamera") {
+                        void context.startCameraCapture();
+                        stopsAfterSupersede = stopCalls;
+                        return { started: true };
+                    }
+                    if (kind === "nativeTrueEndSession") {
+                        context.endSession();
+                    } else {
+                        context.cameraBtnClick();
+                    }
+                    stopsAfterSupersede = stopCalls;
+                    if (kind === "nativeTrue" || kind === "nativeTrueEndSession" || kind === "nativeFalse") {
+                        return nativeDeferred.promise;
+                    }
+                    if (kind === "nativeRejected") return Promise.reject(new Error("sync-superseded-reject"));
+                    if (kind === "plainTrue") return true;
+                    if (kind === "plainObject") return { started: true };
+                    if (kind === "plainNullThen") return { started: true, then: null };
+                    if (kind === "plainFunction") return () => {};
+                    if (kind === "plainFalse") return false;
+                    if (kind === "plainUndefined") return undefined;
+                    if (kind === "customThenable") {
+                        const thenable = {};
+                        Object.defineProperty(thenable, "then", {
+                            configurable: true,
+                            get() {
+                                thenReads++;
+                                return () => {};
+                            },
+                        });
+                        return thenable;
+                    }
+                    if (kind === "revokedProxy") return revoked.proxy;
+                    const p = Promise.reject(new Error("cam-null-then-hostile-ctor"));
+                    Object.defineProperty(p, "then", { configurable: true, value: null });
+                    Object.defineProperty(p, "constructor", {
+                        configurable: true,
+                        get() {
+                            ctorReads++;
+                            if (ctorReads === 1) throw new Error("ctor boom");
+                            return Promise;
+                        },
+                    });
+                    return p;
+                },
+                stopWebcam() {
+                    stopCalls++;
+                },
+                startSendingFrames() {},
+            };
+
+            let pendingSettled = false;
+            const pending = context.startCameraCapture().finally(() => {
+                pendingSettled = true;
+            });
+            if (kind === "nativeTrue" || kind === "nativeTrueEndSession" || kind === "nativeFalse") {
+                await settle();
+                assert.equal(pendingSettled, false, `${kind}: awaits native Promise settlement before resolving`);
+                nativeDeferred.resolve(kind !== "nativeFalse");
+                await pending;
+                assert.equal(pendingSettled, true, `${kind}: resolved after native Promise settled`);
+            } else {
+                await pending;
+            }
+            await settle();
+            await settle();
+
+            assert.equal(startCalls, kind === "plainObjectNewerCamera" ? 2 : 1, `${kind}: startWebcam ran`);
+            const shouldStop =
+                kind === "nativeTrue" ||
+                kind === "nativeTrueEndSession" ||
+                kind === "plainTrue" ||
+                kind === "plainObject" ||
+                kind === "plainNullThen" ||
+                kind === "plainFunction";
+            assert.equal(
+                stopCalls,
+                shouldStop ? stopsAfterSupersede + 1 : stopsAfterSupersede,
+                `${kind}: expected post-supersession stopWebcam count`
+            );
+            if (kind === "customThenable") {
+                assert.equal(thenReads, 0, `${kind}: skipped stale .then getter`);
+            }
+            if (kind === "nullThenHostileCtorRejected") {
+                assert.equal(ctorReads, 2, `${kind}: fell back to native Promise rejection suppression`);
+            }
+        }
+
+        // 4. Post-startWebcam try stale exits (webRtcManager getter, camera.stream getter, attachVideoStream getter,
+        //    attachVideoStream resolve, and sendFramesIfWebSocket) stop the captured camera when superseded without
+        //    stopping a newer startCameraCapture().
+        for (const site of [
+            "webRtcGetter",
+            "streamGetter",
+            "attachGetter",
+            "attachResolve",
+            "sendFrames",
+            "attachResolveNewerCamera",
+        ]) {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            let cam1Starts = 0;
+            let cam1Stops = 0;
+            let cam2Stops = 0;
+            let attachCalls = 0;
+            let refreshCalls = 0;
+            let hooked = false;
+            const attachDeferred = Promise.withResolvers();
+            const cam2 = {
+                deviceId: null,
+                intervalMs: 1000,
+                stream: { id: "cam-2" },
+                async startWebcam() {
+                    return true;
+                },
+                stopWebcam() {
+                    cam2Stops++;
+                },
+                startSendingFrames() {},
+            };
+            const supersedeWithoutStoppingCam1 = () => {
+                hooked = true;
+                context.AppState.liveVideoManager = cam2;
+                context.cameraBtnClick();
+            };
+            const cam1 = {
+                deviceId: null,
+                intervalMs: 1000,
+                async startWebcam() {
+                    cam1Starts++;
+                    return true;
+                },
+                stopWebcam() {
+                    cam1Stops++;
+                },
+                startSendingFrames() {
+                    if (site === "sendFrames" && !hooked) {
+                        supersedeWithoutStoppingCam1();
+                    }
+                },
+            };
+            Object.defineProperty(cam1, "stream", {
+                configurable: true,
+                get() {
+                    if (site === "streamGetter" && !hooked) {
+                        supersedeWithoutStoppingCam1();
+                    }
+                    return { id: `cam1-${site}` };
+                },
+            });
+            context.AppState.liveVideoManager = cam1;
+            context.navigator.mediaDevices = {
+                async enumerateDevices() {
+                    refreshCalls++;
+                    return [];
+                },
+            };
+            const api = context.AppState.geminiLiveApi;
+            api.transportMode = site === "sendFrames" ? "websocket" : "webrtc";
+            const rtc = { closed: false, detachVideoStream() {} };
+            Object.defineProperty(rtc, "attachVideoStream", {
+                configurable: true,
+                get() {
+                    if (site === "attachGetter" && !hooked) {
+                        supersedeWithoutStoppingCam1();
+                    }
+                    return () => {
+                        attachCalls++;
+                        if (site === "attachResolve" || site === "attachResolveNewerCamera") {
+                            return attachDeferred.promise;
+                        }
+                        return Promise.resolve();
+                    };
+                },
+            });
+            let rtcReads = 0;
+            Object.defineProperty(api, "webRtcManager", {
+                configurable: true,
+                get() {
+                    rtcReads++;
+                    // Read #1 is pre-start sendFrames check; Read #2 is post-start webRtcManagerIfActive().
+                    if (site === "webRtcGetter" && rtcReads === 2 && !hooked) {
+                        supersedeWithoutStoppingCam1();
+                    }
+                    return site === "sendFrames" ? null : rtc;
+                },
+            });
+
+            const p1 = context.startCameraCapture();
+            if (site === "attachResolve" || site === "attachResolveNewerCamera") {
+                await settle();
+                assert.equal(attachCalls, 1, `${site}: attachVideoStream started`);
+                if (site === "attachResolveNewerCamera") {
+                    hooked = true;
+                    const p2 = context.startCameraCapture();
+                    await settle();
+                    attachDeferred.resolve();
+                    await p2;
+                } else {
+                    supersedeWithoutStoppingCam1();
+                    attachDeferred.resolve();
+                }
+            }
+            await p1;
+            await settle();
+
+            assert.equal(cam1Starts, site === "attachResolveNewerCamera" ? 2 : 1, `${site}: cam1 started`);
+            assert.equal(hooked, true, `${site}: supersession triggered`);
+            if (site === "attachResolveNewerCamera") {
+                // Pre-start cleanup ran once for p1 and once for p2; p1's stale exit must NOT stop p2's camera.
+                assert.equal(cam1Stops, 2, `${site}: stale exit did not stop newer camera`);
+            } else {
+                // Pre-start cleanup (1) + stale post-start stopWebcam (1) = 2.
+                assert.equal(cam1Stops, 2, `${site}: stale exit stopped captured cam1`);
+                assert.equal(refreshCalls, 0, `${site}: skipped stale refreshDeviceLists`);
+            }
+            assert.equal(cam2Stops, site === "attachResolveNewerCamera" ? 0 : 1, `${site}: cam2 stop count`);
+            assert.deepEqual(dialogs, [], `${site}: suppressed stale modal`);
+        }
+
+        // 5. Post-startWebcam catch stale exits (attachReject, streamThrow, videoOwnerSetter, consoleError)
+        //    call stopStaleCameraCapture(true) when videoAttempt is superseded within the same session,
+        //    and guard newer startCameraCapture(), endSession(), re-entrant stopWebcam getter, and cameraStarted === false.
+        for (const site of ["attachReject", "streamThrow", "videoOwnerSetter", "consoleError"]) {
+            let appRef = null;
+            let cam1Starts = 0;
+            let cam1Stops = 0;
+            let detachCalls = 0;
+            let attachCalls = 0;
+            let streamGetterCalls = 0;
+            let errorLogCalls = 0;
+            let hooked = false;
+            const attachDeferred = Promise.withResolvers();
+            const triggerSupersede = () => {
+                hooked = true;
+                appRef.context.AppState.liveVideoManager = { stopWebcam() {} };
+                appRef.context.cameraBtnClick();
+                detachCalls = 0;
+            };
+            const app = loadSession({
+                console: {
+                    log() {},
+                    warn() {},
+                    error(msg) {
+                        if (String(msg).includes("Failed to start camera:")) {
+                            errorLogCalls++;
+                            if (site === "consoleError" && !hooked) {
+                                triggerSupersede();
+                            }
+                        }
+                    },
+                },
+            });
+            appRef = app;
+            const dialogs = recordDialogs(app.context);
+            if (site === "videoOwnerSetter") {
+                let owner = null;
+                Object.defineProperty(app.context.AppState, "videoOwner", {
+                    configurable: true,
+                    get: () => owner,
+                    set(v) {
+                        owner = v;
+                        if (v === null && !hooked) {
+                            triggerSupersede();
+                        }
+                    },
+                });
+            }
+            const cam1 = {
+                deviceId: null,
+                intervalMs: 1000,
+                async startWebcam() {
+                    cam1Starts++;
+                    return true;
+                },
+                stopWebcam() {
+                    cam1Stops++;
+                },
+                startSendingFrames() {},
+                get stream() {
+                    streamGetterCalls++;
+                    if (site === "streamThrow") {
+                        triggerSupersede();
+                        throw new Error("cam stream getter boom");
+                    }
+                    return { id: `cam-${site}` };
+                },
+            };
+            app.context.AppState.liveVideoManager = cam1;
+            app.context.AppState.geminiLiveApi.transportMode = "webrtc";
+            app.context.AppState.geminiLiveApi.webRtcManager = {
+                closed: false,
+                attachVideoStream() {
+                    attachCalls++;
+                    if (site === "attachReject") return attachDeferred.promise;
+                    return Promise.reject(new Error(`cam attach boom ${site}`));
+                },
+                detachVideoStream() {
+                    detachCalls++;
+                },
+            };
+
+            const pending = app.context.startCameraCapture();
+            if (site === "attachReject") {
+                await settle();
+                triggerSupersede();
+                attachDeferred.reject(new Error("sender detached"));
+            }
+            await pending;
+            await settle();
+
+            assert.equal(cam1Starts, 1, `${site}: startWebcam ran`);
+            assert.equal(hooked, true, `${site}: supersession triggered`);
+            assert.equal(streamGetterCalls, 1, `${site}: stream getter ran`);
+            if (site !== "streamThrow") {
+                assert.equal(attachCalls, 1, `${site}: attachVideoStream ran`);
+            }
+            // Pre-start cleanup (1) + post-start catch stale stopWebcam (1) = 2.
+            assert.equal(cam1Stops, 2, `${site}: post-start catch stopped superseded cam1`);
+            assert.equal(detachCalls, 0, `${site}: did not detach active WebRTC video`);
+            assert.deepEqual(dialogs, [], `${site}: suppressed stale error modal`);
+            if (site === "videoOwnerSetter") {
+                assert.equal(errorLogCalls, 0, `${site}: exited before logging stale error`);
+            }
+        }
+
+        // 6. Post-start catch guards: newer startCameraCapture(), endSession(), re-entrant stopWebcam getter,
+        //    and pre-start failure (cameraStarted === false) do not stop replacement/ended/unstarted cameras.
+        for (const mode of [
+            "newerCamera",
+            "endSessionOnAttach",
+            "reentrantEndInStopGetter",
+            "reentrantNewCameraInStopGetter",
+            "preStartReject",
+        ]) {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            let startCalls = 0;
+            let staleStopCalls = 0;
+            let stopGetterReadsAfterEnd = 0;
+            let ended = false;
+            let reentered = false;
+            let inOuterPreStart = false;
+            const attach1 = Promise.withResolvers();
+            const attach2 = Promise.withResolvers();
+            const start1 = Promise.withResolvers();
+            let attachCalls = 0;
+            const cam = {
+                deviceId: null,
+                intervalMs: 1000,
+                stream: { id: `cam-${mode}` },
+                startWebcam() {
+                    startCalls++;
+                    if (mode === "preStartReject") return start1.promise;
+                    return Promise.resolve(true);
+                },
+                startSendingFrames() {},
+            };
+            let stopGets = 0;
+            Object.defineProperty(cam, "stopWebcam", {
+                configurable: true,
+                get() {
+                    stopGets++;
+                    if (ended) stopGetterReadsAfterEnd++;
+                    const isOuterReentrant =
+                        !reentered &&
+                        stopGets >= 2 &&
+                        (mode === "reentrantEndInStopGetter" || mode === "reentrantNewCameraInStopGetter");
+                    if (isOuterReentrant) {
+                        reentered = true;
+                        if (mode === "reentrantEndInStopGetter") {
+                            context.endSession();
+                            ended = true;
+                        } else {
+                            inOuterPreStart = true;
+                            try {
+                                void context.startCameraCapture();
+                            } finally {
+                                inOuterPreStart = false;
+                            }
+                        }
+                    }
+                    const isPreStart = stopGets === 1 || inOuterPreStart;
+                    return () => {
+                        if (!isPreStart && (mode === "newerCamera" || mode === "preStartReject" || isOuterReentrant)) {
+                            staleStopCalls++;
+                        }
+                    };
+                },
+            });
+            context.AppState.liveVideoManager = cam;
+            context.AppState.geminiLiveApi.transportMode = "webrtc";
+            context.AppState.geminiLiveApi.webRtcManager = {
+                closed: false,
+                attachVideoStream() {
+                    attachCalls++;
+                    return attachCalls === 1 ? attach1.promise : attach2.promise;
+                },
+                detachVideoStream() {},
+            };
+
+            const p1 = context.startCameraCapture();
+            await settle();
+
+            if (mode === "newerCamera") {
+                inOuterPreStart = true;
+                const p2 = context.startCameraCapture();
+                inOuterPreStart = false;
+                await settle();
+                attach2.resolve();
+                await p2;
+                assert.equal(staleStopCalls, 0, `${mode}: newer camera active`);
+                attach1.reject(new Error("old attach failed"));
+                await p1;
+                assert.equal(startCalls, 2, `${mode}: newer startCameraCapture ran`);
+                assert.equal(staleStopCalls, 0, `${mode}: stale catch did not stop newer camera`);
+            } else if (mode === "endSessionOnAttach") {
+                context.endSession();
+                ended = true;
+                stopGetterReadsAfterEnd = 0;
+                attach1.reject(new Error("attach failed after endSession"));
+                await p1;
+                assert.equal(stopGetterReadsAfterEnd, 0, `${mode}: skipped camera.stopWebcam getter after endSession`);
+            } else if (mode === "preStartReject") {
+                context.AppState.liveVideoManager = { stopWebcam() {} };
+                context.cameraBtnClick();
+                start1.reject(new Error("startWebcam denied after supersede"));
+                await p1;
+                assert.equal(staleStopCalls, 0, `${mode}: unstarted camera skipped stale stopWebcam in catch`);
+            } else {
+                context.AppState.liveVideoManager = { stopWebcam() {} };
+                context.cameraBtnClick();
+                context.AppState.liveVideoManager = cam;
+                attach1.reject(new Error("attach failed after cameraBtnClick"));
+                await p1;
+                if (mode === "reentrantNewCameraInStopGetter") {
+                    await settle();
+                    attach2.resolve();
+                }
+                assert.equal(reentered, true, `${mode}: stopWebcam getter triggered re-entrancy`);
+                assert.equal(staleStopCalls, 0, `${mode}: aborted stale stopWebcam invocation after re-entrancy`);
+            }
+            assert.deepEqual(dialogs, [], `${mode}: suppressed stale modal`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

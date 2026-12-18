@@ -4846,6 +4846,7 @@ let endSessionCount = 0;
 let abortFunctionCallsCount = 0;
 let connectAttempt = 0;
 let resumeAttempt = 0;
+let cameraCaptureAttempt = 0;
 let screenCaptureAttempt = 0;
 
 /** Aborts every in-flight function-simulator request for the current session. */
@@ -7199,6 +7200,7 @@ function showIntervalUsed(field, limits) {
 
 async function startCameraCapture() {
     const sessionAtStart = endSessionCount;
+    const cameraAttempt = ++cameraCaptureAttempt;
     const expectedAttemptCount = AppStateAttemptCounts.videoAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
@@ -7206,18 +7208,39 @@ async function startCameraCapture() {
     /** @type {LiveVideoManager | null | undefined} */
     let camera;
     let cameraRead = false;
+    let cameraStarted = false;
     const isStale = () =>
         endSessionCount !== sessionAtStart ||
+        cameraCaptureAttempt !== cameraAttempt ||
         isAttemptStale("videoAttempt", attempt, attemptCount) ||
-        endSessionCount !== sessionAtStart;
+        endSessionCount !== sessionAtStart ||
+        cameraCaptureAttempt !== cameraAttempt;
     const isSuperseded = () =>
         endSessionCount !== sessionAtStart ||
+        cameraCaptureAttempt !== cameraAttempt ||
         (hasAttempt
             ? isAttemptSuperseded("videoAttempt", attempt, attemptCount)
             : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount) ||
-        endSessionCount !== sessionAtStart;
+        endSessionCount !== sessionAtStart ||
+        cameraCaptureAttempt !== cameraAttempt;
     const isOwned = () => !isSuperseded();
     const isNotStale = () => !isStale();
+    const stopStaleCameraCapture = (requireSameSession = false) => {
+        const canStop = () =>
+            cameraAttempt === cameraCaptureAttempt && (!requireSameSession || endSessionCount === sessionAtStart);
+        if (!camera || !canStop()) return;
+        runCleanupStep(
+            "camera.stopWebcam",
+            () => {
+                const stopWebcam = camera?.stopWebcam;
+                if (!canStop()) return;
+                if (camera && typeof stopWebcam === "function") {
+                    stopWebcam.call(camera);
+                }
+            },
+            canStop
+        );
+    };
     let startPromise;
     let attachPromise;
     try {
@@ -7272,10 +7295,55 @@ async function startCameraCapture() {
         const sendFrames = !webRtcManagerIfActive();
         if (isStale()) return;
         startPromise = startWebcam.call(camera, { sendFrames });
+        if (isStale()) {
+            if (startPromise && (typeof startPromise === "object" || typeof startPromise === "function")) {
+                let isNative = false;
+                let suppressedNative = false;
+                /** @type {(() => void) | undefined} */
+                let done;
+                const settled = new Promise((resolve) => {
+                    done = () => resolve(undefined);
+                });
+                try {
+                    const chained = Promise.prototype.then.call(
+                        startPromise,
+                        (lateStarted) => {
+                            if (lateStarted) stopStaleCameraCapture();
+                            if (done) done();
+                        },
+                        () => {
+                            if (done) done();
+                        }
+                    );
+                    suppressScriptNativePromiseRejection(chained);
+                    isNative = true;
+                } catch {
+                    // Non-Promise thenable or hostile constructor: suppress any rejected native
+                    // Promise and skip stale invocation.
+                    suppressedNative = suppressScriptNativePromiseRejection(startPromise);
+                }
+                if (isNative) {
+                    await settled;
+                } else if (!suppressedNative && !hasPossibleScriptThenProperty(startPromise)) {
+                    stopStaleCameraCapture();
+                }
+            } else if (startPromise) {
+                stopStaleCameraCapture();
+            }
+            return;
+        }
         const started = (
-            await awaitOwnedValue(startPromise, isNotStale, { fallbackNativePromise: true })
+            await awaitOwnedValue(startPromise, isNotStale, {
+                fallbackNativePromise: true,
+                onSupersededValue: (lateStarted) => {
+                    if (lateStarted) stopStaleCameraCapture();
+                },
+            })
         ).value;
-        if (isStale()) return;
+        if (isStale()) {
+            if (started) stopStaleCameraCapture();
+            return;
+        }
         if (started === false) {
             writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
             if (isSuperseded()) return;
@@ -7296,37 +7364,62 @@ async function startCameraCapture() {
             );
             return;
         }
+        cameraStarted = true;
         // Re-check after the prompt: media may have fallen back to WebSocket
         // while the user answered it, so don't attach to a closed manager.
         const webRtcManager = webRtcManagerIfActive();
-        if (isStale()) return;
+        if (isStale()) {
+            stopStaleCameraCapture();
+            return;
+        }
         if (webRtcManager) {
             const stream = camera.stream;
-            if (isStale()) return;
+            if (isStale()) {
+                stopStaleCameraCapture();
+                return;
+            }
             const attachVideoStream = webRtcManager.attachVideoStream;
-            if (isStale()) return;
+            if (isStale()) {
+                stopStaleCameraCapture();
+                return;
+            }
             if (typeof attachVideoStream !== "function") {
                 throw new Error("WebRTC video attachment is not available");
             }
             attachPromise = attachVideoStream.call(webRtcManager, stream);
             await awaitOwnedValue(attachPromise, isNotStale, { fallbackNativePromise: true });
-            if (isStale()) return;
+            if (isStale()) {
+                stopStaleCameraCapture();
+                return;
+            }
             sendFramesIfWebSocket(camera);
         } else {
             sendFramesIfWebSocket(camera, null);
         }
-        if (isStale()) return;
+        if (isStale()) {
+            stopStaleCameraCapture();
+            return;
+        }
         refreshDeviceListsSafely();
     } catch (err) {
         suppressScriptNativePromiseRejection(startPromise);
         suppressScriptNativePromiseRejection(attachPromise);
-        if (isSuperseded()) return;
+        if (isSuperseded()) {
+            if (cameraStarted) stopStaleCameraCapture(true);
+            return;
+        }
         const modalOpenBeforeCatch = modalOpenAttemptCount;
         const dialogGenBeforeCatch = showModalGeneration;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
-        if (isSuperseded()) return;
+        if (isSuperseded()) {
+            if (cameraStarted) stopStaleCameraCapture(true);
+            return;
+        }
         errorScriptQuietly("Failed to start camera:", err);
-        if (isSuperseded()) return;
+        if (isSuperseded()) {
+            if (cameraStarted) stopStaleCameraCapture(true);
+            return;
+        }
         runCleanupStep(
             "camera.stopWebcam",
             () => {
