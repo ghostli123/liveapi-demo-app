@@ -2344,38 +2344,142 @@ function errorName(error) {
     }
 }
 
-function blobToBase64(blob) {
+/**
+ * Reads a Blob as a base64 string (without its data-URL prefix).
+ * When `isStillOwned` returns false, resolves to `""` without constructing or
+ * reading from `FileReader`.
+ * @param {Blob} blob
+ * @param {() => boolean} [isStillOwned]
+ * @returns {Promise<string>}
+ */
+function blobToBase64(blob, isStillOwned) {
+    const isOwned = typeof isStillOwned === "function" ? isStillOwned : () => true;
     return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-            try {
-                const rawResult = reader.result;
+        let settled = false;
+        /** @param {string} value */
+        const finishResolve = (value) => {
+            if (settled) return;
+            settled = true;
+            resolve(value);
+        };
+        /** @param {unknown} error */
+        const finishReject = (error) => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+        };
+        try {
+            if (!isOwned()) {
+                finishResolve("");
+                return;
+            }
+            const reader = new FileReader();
+            if (!isOwned()) {
+                finishResolve("");
+                return;
+            }
+            reader.onload = () => {
+                if (settled) return;
+                let owned;
+                try {
+                    owned = Boolean(isOwned());
+                } catch (error) {
+                    finishReject(error || new Error("could not read the file."));
+                    return;
+                }
+                if (!owned) {
+                    finishResolve("");
+                    return;
+                }
+                let rawResult;
+                try {
+                    rawResult = reader.result;
+                } catch (error) {
+                    try {
+                        if (!isOwned()) {
+                            finishResolve("");
+                            return;
+                        }
+                    } catch {
+                        // Preserve the reader.result error if isOwned() also throws.
+                    }
+                    finishReject(error || new Error("could not read the file."));
+                    return;
+                }
+                try {
+                    if (!isOwned()) {
+                        finishResolve("");
+                        return;
+                    }
+                } catch (error) {
+                    finishReject(error || new Error("could not read the file."));
+                    return;
+                }
                 const result = typeof rawResult === "string" ? rawResult : "";
                 const comma = result.indexOf(",");
-                resolve(comma === -1 ? "" : result.slice(comma + 1));
-            } catch (error) {
-                reject(error || new Error("could not read the file."));
+                finishResolve(comma === -1 ? "" : result.slice(comma + 1));
+            };
+            if (!isOwned()) {
+                finishResolve("");
+                return;
             }
-        };
-        reader.onerror = () => {
-            let error;
-            try {
-                error = reader.error;
-            } catch (readError) {
-                error = readError;
+            /** @param {string} fallbackMessage */
+            const handleFailure = (fallbackMessage) => {
+                if (settled) return;
+                let owned;
+                try {
+                    owned = Boolean(isOwned());
+                } catch (error) {
+                    finishReject(error || new Error(fallbackMessage));
+                    return;
+                }
+                if (!owned) {
+                    finishResolve("");
+                    return;
+                }
+                let error;
+                try {
+                    error = reader.error;
+                } catch (readError) {
+                    error = readError;
+                }
+                try {
+                    if (!isOwned()) {
+                        finishResolve("");
+                        return;
+                    }
+                } catch (ownershipError) {
+                    finishReject(error || ownershipError || new Error(fallbackMessage));
+                    return;
+                }
+                finishReject(error || new Error(fallbackMessage));
+            };
+            reader.onerror = () => handleFailure("could not read the file.");
+            if (!isOwned()) {
+                finishResolve("");
+                return;
             }
-            reject(error || new Error("could not read the file."));
-        };
-        reader.onabort = () => {
-            let error;
-            try {
-                error = reader.error;
-            } catch (readError) {
-                error = readError;
+            reader.onabort = () => handleFailure("the file read was aborted.");
+            if (!isOwned()) {
+                finishResolve("");
+                return;
             }
-            reject(error || new Error("the file read was aborted."));
-        };
-        reader.readAsDataURL(blob);
+            const readAsDataURL = reader.readAsDataURL;
+            if (!isOwned()) {
+                finishResolve("");
+                return;
+            }
+            if (typeof readAsDataURL !== "function") {
+                finishReject(new TypeError("reader.readAsDataURL is not a function"));
+                return;
+            }
+            readAsDataURL.call(reader, blob);
+            if (!settled && !isOwned()) {
+                finishResolve("");
+            }
+        } catch (error) {
+            finishReject(error);
+        }
     });
 }
 
@@ -2428,6 +2532,7 @@ function getOfflineAudioContextConstructor() {
  */
 async function toVoiceSample(audioData, options, isStillOwned) {
     const isOwned = typeof isStillOwned === "function" ? isStillOwned : () => true;
+    if (!isOwned()) return { base64: "", durationS: 0 };
     const clip = Boolean(isNonArrayObject(options) && readProp(options, "clip"));
     if (!isOwned()) return { base64: "", durationS: 0 };
     const OfflineAudioContextCtor = getOfflineAudioContextConstructor();
@@ -2437,12 +2542,17 @@ async function toVoiceSample(audioData, options, isStillOwned) {
     }
     // Offline contexts can decode too, and need no closing; Chrome limits how
     // many realtime AudioContexts a page may hold.
+    const decodeContext = new OfflineAudioContextCtor(1, 1, VOICE_SAMPLE_RATE);
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    const decodeAudioData = decodeContext.decodeAudioData;
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    if (typeof decodeAudioData !== "function") {
+        throw new TypeError("decodeContext.decodeAudioData is not a function");
+    }
     let decodePromise;
     let decoded;
     try {
-        decodePromise = new OfflineAudioContextCtor(1, 1, VOICE_SAMPLE_RATE).decodeAudioData(
-            audioData
-        );
+        decodePromise = decodeAudioData.call(decodeContext, audioData);
         if (!isOwned()) {
             suppressScriptNativePromiseRejection(decodePromise);
             return { base64: "", durationS: 0 };
@@ -2480,16 +2590,40 @@ async function toVoiceSample(audioData, options, isStillOwned) {
         VOICE_SAMPLE_RATE
     );
     if (!isOwned()) return { base64: "", durationS: 0 };
-    const source = offline.createBufferSource();
+    const createBufferSource = offline.createBufferSource;
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    if (typeof createBufferSource !== "function") {
+        throw new TypeError("offline.createBufferSource is not a function");
+    }
+    const source = createBufferSource.call(offline);
     if (!isOwned()) return { base64: "", durationS: 0 };
     source.buffer = decoded;
-    source.connect(offline.destination);
-    source.start();
     if (!isOwned()) return { base64: "", durationS: 0 };
+    const connectSource = /** @type {(destinationNode: AudioNode) => AudioNode} */ (source.connect);
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    if (typeof connectSource !== "function") {
+        throw new TypeError("source.connect is not a function");
+    }
+    const destination = offline.destination;
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    connectSource.call(source, destination);
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    const startSource = source.start;
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    if (typeof startSource !== "function") {
+        throw new TypeError("source.start is not a function");
+    }
+    startSource.call(source);
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    const startRendering = offline.startRendering;
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    if (typeof startRendering !== "function") {
+        throw new TypeError("offline.startRendering is not a function");
+    }
     let renderPromise;
     let rendered;
     try {
-        renderPromise = offline.startRendering();
+        renderPromise = startRendering.call(offline);
         if (!isOwned()) {
             suppressScriptNativePromiseRejection(renderPromise);
             return { base64: "", durationS: 0 };
@@ -2505,7 +2639,9 @@ async function toVoiceSample(audioData, options, isStillOwned) {
     if (!rendered || typeof rendered !== "object") {
         throw new Error("it contains no audio.");
     }
-    const base64 = await blobToBase64(bufferToWave(rendered));
+    const wavBlob = bufferToWave(rendered);
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    const base64 = await blobToBase64(wavBlob, isOwned);
     if (!isOwned()) return { base64: "", durationS: 0 };
     if (!base64) {
         throw new Error("it contains no audio.");
@@ -2708,22 +2844,23 @@ async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemp
     if (!blob || typeof blob !== "object") {
         throw new Error("use a PNG, JPEG or WebP image.");
     }
-    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
+    const isAvatarNotStale = () => !isAttemptStale("avatarAttempt", attempt, attemptCount);
+    if (!isAvatarNotStale()) return;
     const rawType = blob.type;
-    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
+    if (!isAvatarNotStale()) return;
     const mimeType = typeof rawType === "string" ? rawType.split(";", 1)[0].trim().toLowerCase() : "";
     if (!AVATAR_IMAGE_TYPES.has(mimeType)) {
         throw new Error("use a PNG, JPEG or WebP image.");
     }
     const blobSize = blob.size;
-    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
+    if (!isAvatarNotStale()) return;
     validateUploadSize(blobSize, {
         maxBytes: MAX_AVATAR_IMAGE_BYTES,
         kind: "image",
         formatLimit: formatMegabytes,
     });
-    const base64 = await blobToBase64(blob);
-    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
+    const base64 = await blobToBase64(blob, isAvatarNotStale);
+    if (!isAvatarNotStale()) return;
     if (!base64) {
         throw new Error("the image is empty.");
     }

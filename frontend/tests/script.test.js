@@ -65962,3 +65962,582 @@ test("nextAttempt(), bumpAttempt(), and snapshotAttempt() guard re-entrant overw
         assert.equal(Number.isFinite(context.AppState.micAttempt), true);
     }
 });
+
+test("toVoiceSample() and blobToBase64() guard re-entrant supersession across OfflineAudioContext, bufferToWave(), FileReader callbacks, and setAvatarImage()", async () => {
+    // 1. toVoiceSample(): supersession on entry, options.clip getter, OfflineAudioContext ctors,
+    //    source wiring, startRendering getter, and bufferToWave() short-circuits all subsequent stages.
+    const voiceStages = [
+        "entry",
+        "options.clip",
+        "decode-ctor",
+        "decode-getter",
+        "render-ctor",
+        "createBufferSource-getter",
+        "createBufferSource-call",
+        "source.buffer",
+        "source.connect-getter",
+        "offline.destination",
+        "source.connect-call",
+        "source.start-getter",
+        "source.start-call",
+        "startRendering-getter",
+        "bufferToWave",
+    ];
+    for (const stage of voiceStages) {
+        let owned = stage !== "entry";
+        const calls = {
+            clipGets: 0,
+            ctorCalls: 0,
+            decodeGets: 0,
+            decodeCalls: 0,
+            createSourceGets: 0,
+            createSourceCalls: 0,
+            bufferSets: 0,
+            connectGets: 0,
+            destinationGets: 0,
+            connectCalls: 0,
+            startGets: 0,
+            startCalls: 0,
+            renderGets: 0,
+            renderCalls: 0,
+            getChannelDataCalls: 0,
+            fileReaderCtors: 0,
+            readAsDataURLCalls: 0,
+            resultReads: 0,
+        };
+        const options = {
+            get clip() {
+                calls.clipGets++;
+                if (stage === "options.clip") owned = false;
+                return true;
+            },
+        };
+        class StageOfflineAudioContext {
+            constructor() {
+                calls.ctorCalls++;
+                const index = calls.ctorCalls;
+                if (stage === "decode-ctor" && index === 1) owned = false;
+                if (stage === "render-ctor" && index === 2) owned = false;
+            }
+            get decodeAudioData() {
+                calls.decodeGets++;
+                if (stage === "decode-getter") owned = false;
+                return () => {
+                    calls.decodeCalls++;
+                    return Promise.resolve({ duration: 2 });
+                };
+            }
+            get createBufferSource() {
+                calls.createSourceGets++;
+                if (stage === "createBufferSource-getter") owned = false;
+                return () => {
+                    calls.createSourceCalls++;
+                    if (stage === "createBufferSource-call") owned = false;
+                    return {
+                        set buffer(_v) {
+                            calls.bufferSets++;
+                            if (stage === "source.buffer") owned = false;
+                        },
+                        get connect() {
+                            calls.connectGets++;
+                            if (stage === "source.connect-getter") owned = false;
+                            return () => {
+                                calls.connectCalls++;
+                                if (stage === "source.connect-call") owned = false;
+                            };
+                        },
+                        get start() {
+                            calls.startGets++;
+                            if (stage === "source.start-getter") owned = false;
+                            return () => {
+                                calls.startCalls++;
+                                if (stage === "source.start-call") owned = false;
+                            };
+                        },
+                    };
+                };
+            }
+            get destination() {
+                calls.destinationGets++;
+                if (stage === "offline.destination") owned = false;
+                return {};
+            }
+            get startRendering() {
+                calls.renderGets++;
+                if (stage === "startRendering-getter") owned = false;
+                return () => {
+                    calls.renderCalls++;
+                    return Promise.resolve({
+                        numberOfChannels: 1,
+                        length: 4,
+                        sampleRate: 24000,
+                        getChannelData() {
+                            calls.getChannelDataCalls++;
+                            if (stage === "bufferToWave") owned = false;
+                            return new Float32Array(4);
+                        },
+                    });
+                };
+            }
+        }
+        class SpyFileReader {
+            constructor() {
+                calls.fileReaderCtors++;
+            }
+            get result() {
+                calls.resultReads++;
+                return "data:audio/wav;base64,UklGRg==";
+            }
+            readAsDataURL() {
+                calls.readAsDataURLCalls++;
+                queueMicrotask(() => this.onload && this.onload());
+            }
+        }
+        const { context } = loadApp({
+            OfflineAudioContext: StageOfflineAudioContext,
+            FileReader: SpyFileReader,
+        });
+        const res = await context.toVoiceSample(new ArrayBuffer(8), options, () => owned);
+        assert.equal(res.base64, "", `${stage}: returns empty base64`);
+        assert.equal(res.durationS, 0, `${stage}: returns 0 durationS`);
+        assert.equal(calls.fileReaderCtors, 0, `${stage}: never constructs FileReader`);
+        assert.equal(calls.readAsDataURLCalls, 0, `${stage}: never calls readAsDataURL`);
+        assert.equal(calls.resultReads, 0, `${stage}: never reads reader.result`);
+
+        if (stage === "entry") {
+            assert.equal(calls.clipGets, 0, "entry: skips options.clip");
+            assert.equal(calls.ctorCalls, 0, "entry: skips OfflineAudioContext");
+        } else if (stage === "options.clip") {
+            assert.equal(calls.clipGets, 1, "options.clip: entry mock ran");
+            assert.equal(calls.ctorCalls, 0, "options.clip: skips OfflineAudioContext");
+        } else if (stage === "decode-ctor") {
+            assert.equal(calls.ctorCalls, 1, "decode-ctor: entry mock ran");
+            assert.equal(calls.decodeGets, 0, "decode-ctor: skips decodeAudioData getter");
+            assert.equal(calls.decodeCalls, 0, "decode-ctor: skips decodeAudioData call");
+        } else if (stage === "decode-getter") {
+            assert.equal(calls.decodeGets, 1, "decode-getter: entry mock ran");
+            assert.equal(calls.decodeCalls, 0, "decode-getter: skips decodeAudioData call");
+        } else if (stage === "render-ctor") {
+            assert.equal(calls.ctorCalls, 2, "render-ctor: entry mock ran");
+            assert.equal(calls.createSourceGets, 0, "render-ctor: skips createBufferSource getter");
+        } else if (stage === "createBufferSource-getter") {
+            assert.equal(calls.createSourceGets, 1, "createBufferSource-getter: entry mock ran");
+            assert.equal(calls.createSourceCalls, 0, "createBufferSource-getter: skips createBufferSource call");
+        } else if (stage === "createBufferSource-call") {
+            assert.equal(calls.createSourceCalls, 1, "createBufferSource-call: entry mock ran");
+            assert.equal(calls.bufferSets, 0, "createBufferSource-call: skips source.buffer");
+        } else if (stage === "source.buffer") {
+            assert.equal(calls.bufferSets, 1, "source.buffer: entry mock ran");
+            assert.equal(calls.connectGets, 0, "source.buffer: skips source.connect getter");
+            assert.equal(calls.destinationGets, 0, "source.buffer: skips offline.destination");
+            assert.equal(calls.connectCalls, 0, "source.buffer: skips source.connect call");
+            assert.equal(calls.startCalls, 0, "source.buffer: skips source.start");
+            assert.equal(calls.renderCalls, 0, "source.buffer: skips startRendering");
+        } else if (stage === "source.connect-getter") {
+            assert.equal(calls.connectGets, 1, "source.connect-getter: entry mock ran");
+            assert.equal(calls.destinationGets, 0, "source.connect-getter: skips offline.destination");
+            assert.equal(calls.connectCalls, 0, "source.connect-getter: skips source.connect call");
+        } else if (stage === "offline.destination") {
+            assert.equal(calls.destinationGets, 1, "offline.destination: entry mock ran");
+            assert.equal(calls.connectCalls, 0, "offline.destination: skips source.connect call");
+            assert.equal(calls.startCalls, 0, "offline.destination: skips source.start");
+        } else if (stage === "source.connect-call") {
+            assert.equal(calls.connectCalls, 1, "source.connect-call: entry mock ran");
+            assert.equal(calls.startGets, 0, "source.connect-call: skips source.start getter");
+            assert.equal(calls.startCalls, 0, "source.connect-call: skips source.start call");
+        } else if (stage === "source.start-getter") {
+            assert.equal(calls.startGets, 1, "source.start-getter: entry mock ran");
+            assert.equal(calls.startCalls, 0, "source.start-getter: skips source.start call");
+        } else if (stage === "source.start-call") {
+            assert.equal(calls.startCalls, 1, "source.start-call: entry mock ran");
+            assert.equal(calls.renderGets, 0, "source.start-call: skips startRendering getter");
+            assert.equal(calls.renderCalls, 0, "source.start-call: skips startRendering call");
+        } else if (stage === "startRendering-getter") {
+            assert.equal(calls.renderGets, 1, "startRendering-getter: entry mock ran");
+            assert.equal(calls.renderCalls, 0, "startRendering-getter: skips startRendering call");
+        } else if (stage === "bufferToWave") {
+            assert.equal(calls.getChannelDataCalls, 1, "bufferToWave: entry mock ran");
+            assert.equal(calls.fileReaderCtors, 0, "bufferToWave: skips FileReader");
+        }
+    }
+
+    // 2. toVoiceSample(): non-function decodeAudioData/createBufferSource/connect/start/startRendering throws TypeError.
+    for (const missing of ["decodeAudioData", "createBufferSource", "connect", "start", "startRendering"]) {
+        class BrokenOfflineAudioContext {
+            constructor() {
+                this.destination = {};
+            }
+            get decodeAudioData() {
+                return missing === "decodeAudioData" ? null : () => Promise.resolve({ duration: 2 });
+            }
+            get createBufferSource() {
+                if (missing === "createBufferSource") return null;
+                return () => ({
+                    buffer: null,
+                    connect: missing === "connect" ? null : () => {},
+                    start: missing === "start" ? null : () => {},
+                });
+            }
+            get startRendering() {
+                if (missing === "startRendering") return null;
+                return () =>
+                    Promise.resolve({
+                        numberOfChannels: 1,
+                        length: 2,
+                        sampleRate: 24000,
+                        getChannelData: () => new Float32Array(2),
+                    });
+            }
+        }
+        const { context } = loadApp({ OfflineAudioContext: BrokenOfflineAudioContext });
+        await assert.rejects(() => context.toVoiceSample(new ArrayBuffer(8)), {
+            name: "TypeError",
+            message: /is not a function/,
+        });
+    }
+
+    // 2b. toVoiceSample(): passes isOwned into blobToBase64() so supersession while FileReader is
+    //     pending skips reader.result/reader.error across onload, onerror, and onabort.
+    for (const cb of ["onload", "onerror", "onabort"]) {
+        let owned = true;
+        let resultReads = 0;
+        let errorReads = 0;
+        let savedReader = null;
+        class PendingOfflineAudioContext {
+            constructor() {
+                this.destination = {};
+            }
+            decodeAudioData() {
+                return Promise.resolve({ duration: 2 });
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            startRendering() {
+                return Promise.resolve({
+                    numberOfChannels: 1,
+                    length: 2,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(2),
+                });
+            }
+        }
+        class PendingFileReader {
+            readAsDataURL() {
+                savedReader = this;
+            }
+            get result() {
+                resultReads++;
+                return "data:audio/wav;base64,UklGRg==";
+            }
+            get error() {
+                errorReads++;
+                return new Error("stale voice reader error");
+            }
+        }
+        const { context } = loadApp({
+            OfflineAudioContext: PendingOfflineAudioContext,
+            FileReader: PendingFileReader,
+        });
+        const pending = context.toVoiceSample(new ArrayBuffer(8), {}, () => owned);
+        // Wait for decodeAudioData + startRendering microtasks so FileReader is active.
+        for (let i = 0; i < 8 && !savedReader; i++) {
+            await Promise.resolve();
+        }
+        assert.ok(savedReader, `toVoiceSample(${cb}): entry mock reached FileReader`);
+        owned = false;
+        savedReader[cb]();
+        const res = await pending;
+        assert.equal(res.base64, "", `toVoiceSample(${cb}): empty base64`);
+        assert.equal(res.durationS, 0, `toVoiceSample(${cb}): 0 durationS`);
+        assert.equal(resultReads, 0, `toVoiceSample(${cb}): skips stale reader.result`);
+        assert.equal(errorReads, 0, `toVoiceSample(${cb}): skips stale reader.error`);
+    }
+
+    // 3. blobToBase64(): supersession before FileReader, during ctor/handler-wiring/readAsDataURL,
+    //    synchronously inside readAsDataURL without firing callbacks, and inside onload/onerror/onabort.
+    for (const stage of [
+        "entry",
+        "ctor",
+        "onload-set",
+        "onerror-set",
+        "onabort-set",
+        "readAsDataURL-get",
+        "readAsDataURL-sync-supersede",
+    ]) {
+        let owned = stage !== "entry";
+        const calls = {
+            ctors: 0,
+            onloadSets: 0,
+            onerrorSets: 0,
+            onabortSets: 0,
+            readGets: 0,
+            readCalls: 0,
+            resultReads: 0,
+            errorReads: 0,
+        };
+        let savedReader = null;
+        class StageFileReader {
+            constructor() {
+                calls.ctors++;
+                savedReader = this;
+                if (stage === "ctor") owned = false;
+            }
+            set onload(fn) {
+                calls.onloadSets++;
+                this._onload = fn;
+                if (stage === "onload-set") owned = false;
+            }
+            get onload() {
+                return this._onload;
+            }
+            set onerror(fn) {
+                calls.onerrorSets++;
+                this._onerror = fn;
+                if (stage === "onerror-set") owned = false;
+            }
+            get onerror() {
+                return this._onerror;
+            }
+            set onabort(fn) {
+                calls.onabortSets++;
+                this._onabort = fn;
+                if (stage === "onabort-set") owned = false;
+            }
+            get onabort() {
+                return this._onabort;
+            }
+            get readAsDataURL() {
+                calls.readGets++;
+                if (stage === "readAsDataURL-get") owned = false;
+                return () => {
+                    calls.readCalls++;
+                    if (stage === "readAsDataURL-sync-supersede") {
+                        owned = false;
+                    }
+                };
+            }
+            get result() {
+                calls.resultReads++;
+                return "data:audio/wav;base64,UklGRg==";
+            }
+            get error() {
+                calls.errorReads++;
+                return new Error("stale reader error");
+            }
+        }
+        const { context } = loadApp({ FileReader: StageFileReader });
+        const result = await context.blobToBase64({}, () => owned);
+        assert.equal(result, "", `blobToBase64(${stage}): resolves empty string`);
+        if (stage === "entry") {
+            assert.equal(calls.ctors, 0, "entry: never constructs FileReader");
+        } else if (stage === "ctor") {
+            assert.equal(calls.ctors, 1);
+            assert.equal(calls.onloadSets, 0);
+            assert.equal(calls.readCalls, 0);
+        } else if (stage === "onload-set") {
+            assert.equal(calls.onloadSets, 1);
+            assert.equal(calls.onerrorSets, 0);
+            assert.equal(calls.readCalls, 0);
+        } else if (stage === "onerror-set") {
+            assert.equal(calls.onerrorSets, 1);
+            assert.equal(calls.onabortSets, 0);
+            assert.equal(calls.readCalls, 0);
+        } else if (stage === "onabort-set") {
+            assert.equal(calls.onabortSets, 1);
+            assert.equal(calls.readGets, 0);
+            assert.equal(calls.readCalls, 0);
+        } else if (stage === "readAsDataURL-get") {
+            assert.equal(calls.readGets, 1);
+            assert.equal(calls.readCalls, 0);
+        } else if (stage === "readAsDataURL-sync-supersede") {
+            assert.equal(calls.readCalls, 1);
+            // Late callbacks after synchronous settlement must not read result or error.
+            savedReader.onload();
+            savedReader.onerror();
+            savedReader.onabort();
+            assert.equal(calls.resultReads, 0);
+            assert.equal(calls.errorReads, 0);
+        }
+    }
+
+    // 4. blobToBase64(): async onload/onerror/onabort after supersession (and supersession inside
+    //    reader.result / reader.error getters, returning or throwing) resolve "" without reading/rejecting.
+    for (const mode of [
+        "onload-superseded-before",
+        "onload-superseded-in-getter",
+        "onload-superseded-in-throwing-getter",
+        "onerror-superseded-before",
+        "onerror-superseded-in-getter",
+        "onerror-superseded-in-throwing-getter",
+        "onabort-superseded-before",
+        "onabort-superseded-in-getter",
+        "onabort-superseded-in-throwing-getter",
+    ]) {
+        let owned = true;
+        let resultReads = 0;
+        let errorReads = 0;
+        let savedReader = null;
+        class CallbackFileReader {
+            readAsDataURL() {
+                savedReader = this;
+            }
+            get result() {
+                resultReads++;
+                if (mode === "onload-superseded-in-getter") owned = false;
+                if (mode === "onload-superseded-in-throwing-getter") {
+                    owned = false;
+                    throw new Error("stale result throw");
+                }
+                return "data:image/png;base64,QUJD";
+            }
+            get error() {
+                errorReads++;
+                if (mode === "onerror-superseded-in-getter" || mode === "onabort-superseded-in-getter") {
+                    owned = false;
+                }
+                if (
+                    mode === "onerror-superseded-in-throwing-getter" ||
+                    mode === "onabort-superseded-in-throwing-getter"
+                ) {
+                    owned = false;
+                    throw new Error("stale error throw");
+                }
+                return new Error("stale reader error");
+            }
+        }
+        const { context } = loadApp({ FileReader: CallbackFileReader });
+        const pending = context.blobToBase64({}, () => owned);
+        assert.ok(savedReader, `${mode}: entry mock ran`);
+        if (mode.endsWith("-before")) {
+            owned = false;
+        }
+        if (mode.startsWith("onload")) savedReader.onload();
+        else if (mode.startsWith("onerror")) savedReader.onerror();
+        else savedReader.onabort();
+        const result = await pending;
+        assert.equal(result, "", `${mode}: resolves empty string instead of stale value or rejection`);
+        if (mode.endsWith("-before")) {
+            assert.equal(resultReads, 0, `${mode}: skipped reader.result`);
+            assert.equal(errorReads, 0, `${mode}: skipped reader.error`);
+        } else if (mode.startsWith("onload")) {
+            assert.equal(resultReads, 1, `${mode}: entry mock read reader.result once`);
+        } else {
+            assert.equal(errorReads, 1, `${mode}: entry mock read reader.error once`);
+        }
+    }
+
+    // 5. blobToBase64(): throwing isStillOwned inside onload/onerror/onabort rejects cleanly (no hang),
+    //    non-function readAsDataURL rejects TypeError, and double-fired onload skips second result read.
+    for (const cb of ["onload", "onerror", "onabort"]) {
+        let throwOnNext = false;
+        let savedReader = null;
+        class ThrowOwnedFileReader {
+            readAsDataURL() {
+                savedReader = this;
+            }
+            get result() {
+                return "data:image/png;base64,QUJD";
+            }
+            get error() {
+                return new Error("reader boom");
+            }
+        }
+        const { context } = loadApp({ FileReader: ThrowOwnedFileReader });
+        const pending = context.blobToBase64({}, () => {
+            if (throwOnNext) throw new Error(`${cb} owned boom`);
+            return true;
+        });
+        assert.ok(savedReader, `${cb}: entry mock ran`);
+        throwOnNext = true;
+        savedReader[cb]();
+        await assert.rejects(() => pending, new RegExp(`${cb} owned boom`));
+    }
+    {
+        class NoReadFileReader {
+            constructor() {
+                this.readAsDataURL = null;
+            }
+        }
+        const { context } = loadApp({ FileReader: NoReadFileReader });
+        await assert.rejects(() => context.blobToBase64({}), {
+            name: "TypeError",
+            message: /is not a function/,
+        });
+    }
+    {
+        let resultReads = 0;
+        let savedReader = null;
+        class DoubleLoadFileReader {
+            readAsDataURL() {
+                savedReader = this;
+            }
+            get result() {
+                resultReads++;
+                return "data:image/png;base64,QUJD";
+            }
+        }
+        const { context } = loadApp({ FileReader: DoubleLoadFileReader });
+        const pending = context.blobToBase64({});
+        savedReader.onload();
+        savedReader.onload();
+        savedReader.onerror();
+        assert.equal(await pending, "QUJD");
+        assert.equal(resultReads, 1, "double-fired onload only reads reader.result once");
+    }
+
+    // 6. setAvatarImage() passes isAvatarNotStale into blobToBase64(): supersession while FileReader is
+    //    pending skips reader.result/reader.error across onload/onerror/onabort, and supersession inside
+    //    reader.result preserves stock avatar state.
+    for (const cb of ["onload", "onerror", "onabort", "onload-in-getter"]) {
+        let resultReads = 0;
+        let errorReads = 0;
+        let savedReader = null;
+        let appRef = null;
+        class AvatarFileReader {
+            readAsDataURL() {
+                savedReader = this;
+            }
+            get result() {
+                resultReads++;
+                if (cb === "onload-in-getter") {
+                    appRef.context.useStockAvatar();
+                }
+                return "data:image/png;base64,QUJD";
+            }
+            get error() {
+                errorReads++;
+                return new Error("stale avatar error");
+            }
+        }
+        const app = loadApp({ FileReader: AvatarFileReader });
+        appRef = app;
+        const { attempt, count } = app.context.nextAttempt("avatarAttempt");
+        const pending = app.context.setAvatarImage(
+            { type: "image/png", size: 4 },
+            "stale.png",
+            attempt,
+            count
+        );
+        assert.ok(savedReader, `setAvatarImage(${cb}): entry mock ran`);
+        if (cb !== "onload-in-getter") {
+            app.context.useStockAvatar();
+            savedReader[cb]();
+        } else {
+            savedReader.onload();
+        }
+        await pending;
+        assert.equal(app.context.AppState.customAvatar.image, "", `setAvatarImage(${cb}): preserves stock avatar`);
+        assert.equal(
+            app.element("avatarName").textContent,
+            "Avatar: Piper (stock)",
+            `setAvatarImage(${cb}): preserves stock avatar label`
+        );
+        if (cb === "onload-in-getter") {
+            assert.equal(resultReads, 1, "setAvatarImage(onload-in-getter): entry mock read result once");
+        } else {
+            assert.equal(resultReads, 0, `setAvatarImage(${cb}): skips stale reader.result`);
+            assert.equal(errorReads, 0, `setAvatarImage(${cb}): skips stale reader.error`);
+        }
+    }
+});
