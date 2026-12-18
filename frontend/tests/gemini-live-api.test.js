@@ -40951,3 +40951,559 @@ test("postWithRetry(), initBackendService(), and setupFuncDeclarationToService()
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("connect(), resume(), and prepare() abandon superseded custom-thenable sessions, enforce full post-prepare counters, and keep real fetch errors on unreadable connectAttempt", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    const makeHarness = () => {
+        const posts = [];
+        const pending = new Set();
+        const sockets = [];
+        const errors = [];
+        const consoleLogs = [];
+        const consoleErrors = [];
+        let nextTimerId = 1;
+        const timers = [];
+
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.OPEN;
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+                this.onclose?.({ code });
+            }
+        }
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error", "TypeError"], {
+            AbortController,
+            DOMException,
+            WebSocket: FakeWebSocket,
+            setTimeout: (fn, ms) => {
+                const entry = { id: nextTimerId++, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: () => 999,
+            clearInterval: () => {},
+            performance: { now: () => 1000 },
+            console: {
+                log(...args) {
+                    consoleLogs.push(args.join(" "));
+                },
+                warn() {},
+                error(...args) {
+                    consoleErrors.push(args.join(" "));
+                },
+            },
+            fetch: async (url, init) => {
+                const body = init?.body ? JSON.parse(init.body) : null;
+                posts.push({ url, body });
+                if (url.endsWith("/api/control") && body?.command === "connect") {
+                    pending.add(body.session_id);
+                }
+                if (url.endsWith("/api/control") && body?.command === "disconnect") {
+                    pending.delete(body.session_id);
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "proj-1", idle_timeout_s: 0 }),
+                };
+            },
+        });
+
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.onErrorMessage = (msg) => errors.push(msg);
+        return { ctx, api, posts, pending, sockets, errors, consoleLogs, consoleErrors, timers };
+    };
+
+    try {
+        // 1a. 864-F2 (2a-i & 2a-ii): delegating custom-thenable prepare() superseded by disconnect()
+        //     (or returning false after prototype.prepare() succeeded) abandons sessionId in connect() and resume().
+        for (const flow of ["connect", "resume"]) {
+            for (const mode of ["superseded-thenable", "return-false"]) {
+                const h = makeHarness();
+                const origPrepare = h.ctx.GeminiLiveAPI.prototype.prepare;
+                let createdSid = null;
+                let protoRan = 0;
+                let openCalls = 0;
+                h.api.openPreparedWebSocket = () => {
+                    openCalls++;
+                };
+                h.api.prepare = function (attempt) {
+                    const p = origPrepare.call(this, attempt);
+                    if (mode === "return-false") {
+                        return p.then((ready) => {
+                            assert.equal(ready, true);
+                            protoRan++;
+                            createdSid = h.api.sessionId;
+                            return false;
+                        });
+                    }
+                    return {
+                        then(resolve, reject) {
+                            p.then((ready) => {
+                                protoRan++;
+                                createdSid = h.api.sessionId;
+                                h.api.disconnect();
+                                resolve({ then: (r) => r(ready) });
+                            }, reject);
+                        },
+                    };
+                };
+
+                if (flow === "connect") {
+                    await h.api.connect();
+                } else {
+                    await h.api.resume("h-f2-2a");
+                }
+                await settle();
+
+                assert.equal(protoRan, 1, `${flow}/${mode}: prototype.prepare succeeded`);
+                assert.ok(createdSid, `${flow}/${mode}: captured sessionId`);
+                assert.equal(openCalls, 0, `${flow}/${mode}: did not open WebSocket`);
+                assert.equal(
+                    h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === createdSid).length,
+                    1,
+                    `${flow}/${mode}: abandoned created backend session exactly once`
+                );
+                assert.equal(h.pending.has(createdSid), false, `${flow}/${mode}: backend session not leaked`);
+                assert.deepEqual(h.errors, [], `${flow}/${mode}: no spurious error`);
+            }
+        }
+
+        // 1b. Control: normal disconnect() during prototype.prepare() abandons once inside prepare(), not twice.
+        for (const flow of ["connect", "resume"]) {
+            const h = makeHarness();
+            let sid = null;
+            const origInit = h.api.initBackendService.bind(h.api);
+            h.api.initBackendService = async (sessionId, isCurrent, signal) => {
+                sid = sessionId;
+                const res = await origInit(sessionId, isCurrent, signal);
+                h.api.disconnect();
+                return res;
+            };
+            if (flow === "connect") {
+                await h.api.connect();
+            } else {
+                await h.api.resume("h-normal-cancel");
+            }
+            await settle();
+            assert.ok(sid);
+            assert.equal(
+                h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === sid).length,
+                1,
+                `${flow}/normal-cancel: abandoned exactly once`
+            );
+            assert.equal(h.pending.has(sid), false);
+        }
+
+        // 2a. 864-F2 (2b) in connect() and resume(): concurrent direct prepare() bumps prepareAttemptCounts
+        //     past prepareAtEntry + 1, so neither connect() nor resume() calls openPreparedWebSocket()
+        //     or reads connectAttempt post-prepare.
+        for (const flow of ["connect", "resume"]) {
+            const h = makeHarness();
+            const origPrepare = h.ctx.GeminiLiveAPI.prototype.prepare;
+            let outerCalls = 0;
+            let nestedRan = 0;
+            let openCalls = 0;
+            let firstSid = null;
+            let postPrepare = false;
+            let attemptReadsAfterPrepare = 0;
+            let attemptVal = 0;
+            Object.defineProperty(h.api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (postPrepare) attemptReadsAfterPrepare++;
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+            h.api.openPreparedWebSocket = () => {
+                openCalls++;
+            };
+            h.api.prepare = async function (attempt) {
+                outerCalls++;
+                const ready = await origPrepare.call(this, attempt);
+                if (outerCalls === 1) {
+                    firstSid = h.api.sessionId;
+                    nestedRan++;
+                    await origPrepare.call(this, attempt);
+                    postPrepare = true;
+                }
+                return ready;
+            };
+
+            if (flow === "connect") {
+                await h.api.connect();
+            } else {
+                await h.api.resume("h-f2-2b");
+            }
+            await settle();
+
+            assert.equal(nestedRan, 1, `${flow}: nested prepare ran`);
+            assert.equal(openCalls, 0, `${flow}: concurrent prepare prevents openPreparedWebSocket`);
+            assert.equal(attemptReadsAfterPrepare, 0, `${flow}: short-circuited on counter without reading connectAttempt`);
+            assert.equal(
+                h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === firstSid).length,
+                1,
+                `${flow}: orphaned session abandoned`
+            );
+            assert.equal(h.pending.has(firstSid), false);
+        }
+
+        // 2b. Concurrent setupWebSocketToService() during prepare() in connect() and resume():
+        //     different sessionId -> abandons our orphaned sessionId; same sessionId -> preserves live session.
+        for (const flow of ["connect", "resume"]) {
+            for (const sameSession of [false, true]) {
+                const h = makeHarness();
+                const origPrepare = h.ctx.GeminiLiveAPI.prototype.prepare;
+                let firstSid = null;
+                let openCalls = 0;
+                h.api.openPreparedWebSocket = () => {
+                    openCalls++;
+                };
+                h.api.prepare = async function (attempt) {
+                    const ready = await origPrepare.call(this, attempt);
+                    firstSid = h.api.sessionId;
+                    if (!sameSession) {
+                        h.api.sessionId = "s-other-live";
+                    }
+                    h.api.setupWebSocketToService();
+                    return ready;
+                };
+
+                if (flow === "connect") {
+                    await h.api.connect();
+                } else {
+                    await h.api.resume(`h-ws-${sameSession}`);
+                }
+                await settle();
+
+                assert.equal(openCalls, 0, `${flow}/same=${sameSession}: skipped duplicate openPreparedWebSocket`);
+                const disconnects = h.posts.filter(
+                    (p) => p.body?.command === "disconnect" && p.body?.session_id === firstSid
+                );
+                assert.equal(
+                    disconnects.length,
+                    sameSession ? 0 : 1,
+                    `${flow}/same=${sameSession}: ${sameSession ? "preserved live WS session" : "abandoned orphaned session"}`
+                );
+            }
+        }
+
+        // 2c. Direct connectAttempt bump and re-entrant cancelPrepare()/disconnect() inside connectAttempt getter
+        //     after prepare() in connect() and resume().
+        {
+            const h = makeHarness();
+            const origPrepare = h.ctx.GeminiLiveAPI.prototype.prepare;
+            let firstSid = null;
+            let openCalls = 0;
+            h.api.openPreparedWebSocket = () => {
+                openCalls++;
+            };
+            h.api.prepare = async function (attempt) {
+                const ready = await origPrepare.call(this, attempt);
+                firstSid = h.api.sessionId;
+                h.api.connectAttempt = attempt + 1;
+                return ready;
+            };
+            await h.api.connect();
+            await settle();
+            assert.equal(openCalls, 0, "connect(): direct connectAttempt bump blocks openPreparedWebSocket");
+            assert.equal(
+                h.consoleLogs.some((line) => line.includes("Preparation successful")),
+                false,
+                "connect(): direct connectAttempt bump suppresses stale Preparation successful log"
+            );
+            assert.equal(
+                h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === firstSid).length,
+                1,
+                "connect(): direct connectAttempt bump abandons session"
+            );
+        }
+        for (const flow of ["connect", "resume"]) {
+            for (const action of ["disconnect", "cancelPrepare"]) {
+                const h = makeHarness();
+                const origPrepare = h.ctx.GeminiLiveAPI.prototype.prepare;
+                let firstSid = null;
+                let openCalls = 0;
+                let postPrepare = false;
+                let attemptVal = 0;
+                let triggeredInGetter = false;
+                Object.defineProperty(h.api, "connectAttempt", {
+                    configurable: true,
+                    get() {
+                        if (postPrepare && !triggeredInGetter) {
+                            triggeredInGetter = true;
+                            const stale = attemptVal;
+                            if (action === "disconnect") {
+                                h.api.disconnect();
+                            } else {
+                                h.api.cancelPrepare();
+                            }
+                            return stale;
+                        }
+                        return attemptVal;
+                    },
+                    set(v) {
+                        attemptVal = v;
+                    },
+                });
+                h.api.openPreparedWebSocket = () => {
+                    openCalls++;
+                };
+                h.api.prepare = async function (attempt) {
+                    const ready = await origPrepare.call(this, attempt);
+                    firstSid = h.api.sessionId;
+                    postPrepare = true;
+                    return ready;
+                };
+                if (flow === "connect") {
+                    await h.api.connect();
+                } else {
+                    await h.api.resume(`h-getter-${action}`);
+                }
+                await settle();
+                assert.equal(triggeredInGetter, true, `${flow}/${action}: getter triggered re-entrant ${action}`);
+                assert.equal(openCalls, 0, `${flow}/${action}: re-entrant ${action} in connectAttempt getter blocks open`);
+                if (flow === "connect") {
+                    assert.equal(
+                        h.consoleLogs.some((line) => line.includes("Preparation successful")),
+                        false,
+                        `connect/${action}: suppresses stale Preparation successful log`
+                    );
+                }
+                assert.equal(
+                    h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === firstSid).length,
+                    1,
+                    `${flow}/${action}: re-entrant ${action} in connectAttempt getter abandons session`
+                );
+            }
+        }
+
+        // 2d. Control: transient one-shot connectAttempt getter throw after prepare() in connect() still opens WS.
+        {
+            const h = makeHarness();
+            const origPrepare = h.ctx.GeminiLiveAPI.prototype.prepare;
+            let attemptVal = 0;
+            let postPrepare = false;
+            let postReads = 0;
+            Object.defineProperty(h.api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (postPrepare) {
+                        postReads++;
+                        if (postReads === 1) throw new Error("transient connectAttempt throw");
+                    }
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+            h.api.prepare = async function (attempt) {
+                const ready = await origPrepare.call(this, attempt);
+                postPrepare = true;
+                return ready;
+            };
+            await h.api.connect();
+            await settle();
+            assert.equal(h.sockets.length, 1, "connect(): transient connectAttempt throw still opens WebSocket");
+            assert.equal(h.posts.filter((p) => p.body?.command === "disconnect").length, 0);
+            assert.deepEqual(h.errors, []);
+        }
+
+        // 3a. 864-F6: unreadable connectAttempt getter during failing fetch() preserves real error (non-transient & transient)
+        //     instead of masking it as "Could not start the session: cancelled".
+        for (const caseSpec of [
+            { label: "host-error", realm: "host", transient: false, kind: "throw" },
+            { label: "vm-error", realm: "vm", transient: false, kind: "throw" },
+            { label: "vm-typeerror", realm: "vm", transient: true, kind: "throw" },
+            { label: "http-503", realm: "vm", transient: true, kind: "http-503" },
+        ]) {
+            const h = makeHarness();
+            let fetchCalls = 0;
+            let throwAttempt = false;
+            Object.defineProperty(h.api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (throwAttempt) throw new Error("connectAttempt unreadable");
+                    return 1;
+                },
+            });
+            const ErrorCtor =
+                caseSpec.realm === "host"
+                    ? Error
+                    : caseSpec.transient
+                      ? h.ctx.TypeError
+                      : h.ctx.Error;
+            const expectedText =
+                caseSpec.kind === "http-503" ? "service overloaded" : `real-fetch-boom-${caseSpec.label}`;
+            h.ctx.fetch = async () => {
+                fetchCalls++;
+                throwAttempt = true;
+                if (caseSpec.kind === "http-503") {
+                    return {
+                        ok: false,
+                        status: 503,
+                        statusText: "Service Unavailable",
+                        headers: { get: () => "application/json" },
+                        json: async () => ({ error: "service overloaded" }),
+                    };
+                }
+                throw new ErrorCtor(expectedText);
+            };
+
+            const prepP = h.api.prepare(1).then(
+                () => ({ ok: true, error: null }),
+                (error) => ({ ok: false, error })
+            );
+            if (caseSpec.transient) {
+                for (let i = 0; i < 6; i++) {
+                    await settle();
+                    const next = h.timers.find((t) => !t.cleared);
+                    if (next) {
+                        next.cleared = true;
+                        next.fn();
+                    }
+                }
+            }
+            const outcome = await prepP;
+            assert.equal(outcome.ok, false, `${caseSpec.label}: prepare rejected`);
+            assert.match(
+                outcome.error.message,
+                new RegExp(`Could not start the session: .*${expectedText}`),
+                `${caseSpec.label}: preserved real fetch error`
+            );
+            assert.equal(
+                outcome.error.cancelled,
+                undefined,
+                `${caseSpec.label}: not misclassified as cancelled`
+            );
+            assert.equal(
+                fetchCalls,
+                caseSpec.transient ? 4 : 1,
+                `${caseSpec.label}: expected fetch attempts`
+            );
+            assert.equal(h.errors.length, 1, `${caseSpec.label}: reported once`);
+            assert.match(h.errors[0], new RegExp(`Could not start the session: .*${expectedText}`));
+            assert.doesNotMatch(h.errors[0], /cancelled/);
+            assert.ok(h.consoleErrors.some((e) => e.includes("Error in initBackendService:")));
+        }
+
+        // 3b. 864-F6 control: succeeding HTTP 200 fetch() while connectAttempt becomes unreadable STILL
+        //     abandons the created backend session and returns false via prepare()'s post-init !isCurrent().
+        {
+            const h = makeHarness();
+            h.api.sessionId = "s-f6-ok-unreadable";
+            let throwAttempt = false;
+            Object.defineProperty(h.api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (throwAttempt) throw new Error("connectAttempt unreadable");
+                    return 1;
+                },
+            });
+            const origFetch = h.ctx.fetch;
+            h.ctx.fetch = async (url, init) => {
+                const res = await origFetch(url, init);
+                const body = init?.body ? JSON.parse(init.body) : null;
+                if (body?.command === "connect") {
+                    throwAttempt = true;
+                }
+                return res;
+            };
+
+            const ready = await h.api.prepare(1);
+            await settle();
+            assert.equal(ready, false, "succeeding fetch with unreadable connectAttempt returns false");
+            assert.equal(
+                h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === "s-f6-ok-unreadable")
+                    .length,
+                1,
+                "created session abandoned"
+            );
+            assert.equal(h.pending.has("s-f6-ok-unreadable"), false);
+            assert.deepEqual(h.errors, []);
+        }
+
+        // 3c. 864-F6 control: connectAttempt getter that calls disconnect() synchronously and then throws
+        //     during failing fetch() OR direct initBackendService() rejection IS treated as superseded and returns false quietly.
+        for (const directInit of [false, true]) {
+            const h = makeHarness();
+            let triggerDisconnectThrow = false;
+            let disconnectedInGetter = false;
+            Object.defineProperty(h.api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (triggerDisconnectThrow) {
+                        if (!disconnectedInGetter) {
+                            disconnectedInGetter = true;
+                            h.api.disconnect();
+                        }
+                        throw new Error("connectAttempt threw after disconnect");
+                    }
+                    return 1;
+                },
+            });
+            if (directInit) {
+                h.api.initBackendService = async () => {
+                    triggerDisconnectThrow = true;
+                    throw new Error("direct-init-after-dc-boom");
+                };
+            } else {
+                h.ctx.fetch = async () => {
+                    triggerDisconnectThrow = true;
+                    throw new Error("fetch-after-dc-boom");
+                };
+            }
+
+            const ready = await h.api.prepare(1);
+            await settle();
+            assert.equal(disconnectedInGetter, true, `directInit=${directInit}: getter called disconnect`);
+            assert.equal(
+                ready,
+                false,
+                `directInit=${directInit}: disconnect inside throwing connectAttempt getter supersedes prepare()`
+            );
+            assert.deepEqual(
+                h.errors,
+                [],
+                `directInit=${directInit}: no stale error reported after re-entrant disconnect`
+            );
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

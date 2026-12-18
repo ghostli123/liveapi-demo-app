@@ -2549,14 +2549,17 @@ class GeminiLiveAPI {
         const isCurrent = () => {
             if (!hasAttempt || isCancelledByCounter()) return false;
             const current = readConnectAttempt();
+            if (isCancelledByCounter()) return false;
             return current.ok && current.value === targetAttempt;
         };
         const isSuperseded = () => {
             if (isCancelledByCounter()) return true;
             if (!hasAttempt) return false;
             const current = readConnectAttempt();
+            if (isCancelledByCounter()) return true;
             return current.ok && current.value !== targetAttempt;
         };
+        const isInitCurrent = () => hasAttempt && !isSuperseded();
         const isDataConnectAttemptChanged = () =>
             hasAttempt && isOwnApiDataFieldChanged(this, "connectAttempt", targetAttempt, connectAttemptHadOwnData);
         const isPrepareAwaitSuperseded = () => isCancelledByCounter() || isDataConnectAttemptChanged();
@@ -2643,7 +2646,7 @@ class GeminiLiveAPI {
             if (typeof initBackendService !== "function") {
                 throw new TypeError("initBackendService is not a function");
             }
-            const initPromise = initBackendService.call(this, sessionId, isCurrent, signal);
+            const initPromise = initBackendService.call(this, sessionId, isInitCurrent, signal);
             const control = (
                 await awaitOwnedApiValue(initPromise, () => !isPrepareAwaitSuperseded(), {
                     fallbackNativePromise: true,
@@ -3621,7 +3624,23 @@ class GeminiLiveAPI {
                 (allowOwnPrepare
                     ? getApiCounter(prepareAttemptCounts, this) > prepareAtEntry + 1
                     : getApiCounter(prepareAttemptCounts, this) !== prepareAtEntry);
+            const shouldAbandonAfterPrepare = () => {
+                if (
+                    getApiCounter(prepareSuccessCounts, this) === prepareSuccessBefore ||
+                    sessionAbandonRecord.abandoned
+                ) {
+                    return false;
+                }
+                if (getApiCounter(setupWsAttemptCounts, this) !== setupWsAtEntry) {
+                    const currentSessionId = readErrorProp(this, "sessionId");
+                    if (sessionAbandonRecord.abandoned || currentSessionId === sessionId) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             let invokingPrepare = false;
+            let ready;
             try {
                 const prepareFn = this.prepare;
                 if (isPrepareSuperseded(false)) {
@@ -3632,13 +3651,12 @@ class GeminiLiveAPI {
                 }
                 invokingPrepare = true;
                 const preparePromise = prepareFn.call(this, attempt);
-                const ready = (
+                ready = (
                     await awaitOwnedApiValue(preparePromise, () => !isPrepareSuperseded(true), {
                         fallbackNativePromise: true,
                         settleSupersededNativePromise: true,
                     })
                 ).value;
-                if (!ready) return; // Cancelled by disconnect().
             } catch (error) {
                 if (getApiCounter(supersededErrorCounts, this) !== supersededBeforePrepare) {
                     return;
@@ -3653,18 +3671,15 @@ class GeminiLiveAPI {
                     }
                     return;
                 }
-                const createdByProto =
-                    getApiCounter(prepareSuccessCounts, this) !== prepareSuccessBefore &&
-                    !sessionAbandonRecord.abandoned;
                 if (isPrepareSuperseded(invokingPrepare)) {
-                    if (createdByProto) {
+                    if (shouldAbandonAfterPrepare()) {
                         runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     }
                     return;
                 }
                 const prepareBeforeLog = getApiCounter(prepareAttemptCounts, this);
                 errorApiQuietly("connect(): Connection sequence failed.", error);
-                if (createdByProto && !sessionAbandonRecord.abandoned) {
+                if (shouldAbandonAfterPrepare()) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 }
                 if (
@@ -3680,16 +3695,24 @@ class GeminiLiveAPI {
                 );
                 return;
             }
-            if (
-                getApiCounter(sessionStartCounts, this) !== startGen ||
-                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
-                getApiCounter(sessionTeardownCounts, this) !== teardownAfterOwn ||
-                getApiCounter(cancelPrepareCounts, this) !== cancelAfterOwn
-            ) {
-                if (
-                    getApiCounter(prepareSuccessCounts, this) !== prepareSuccessBefore &&
-                    !sessionAbandonRecord.abandoned
-                ) {
+            if (!ready) {
+                if (shouldAbandonAfterPrepare()) {
+                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                }
+                return; // Cancelled by disconnect().
+            }
+            const isSupersededAfterPrepare = () => {
+                if (isPrepareSuperseded(true)) {
+                    return true;
+                }
+                const currentAttemptAfterPrepare = readErrorProp(this, "connectAttempt");
+                return (
+                    isPrepareSuperseded(true) ||
+                    (currentAttemptAfterPrepare !== undefined && currentAttemptAfterPrepare !== attempt)
+                );
+            };
+            if (isSupersededAfterPrepare()) {
+                if (shouldAbandonAfterPrepare()) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 }
                 return;
@@ -4402,7 +4425,13 @@ class GeminiLiveAPI {
                 return true;
             }
             const currentAttempt = readErrorProp(this, "connectAttempt");
-            return currentAttempt !== undefined && currentAttempt !== attempt;
+            return (
+                getApiCounter(sessionStartCounts, this) !== startGen ||
+                getApiCounter(cancelPrepareCounts, this) !== cancelBeforeClose ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBeforeClose ||
+                getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeClose ||
+                (currentAttempt !== undefined && currentAttempt !== attempt)
+            );
         };
         abandonOldIfConnecting();
         let finishClose = () => {};
@@ -4531,13 +4560,36 @@ class GeminiLiveAPI {
             const prepareSuccessBefore = getApiCounter(prepareSuccessCounts, this);
             const handledBeforePrepare = getApiCounter(handledSessionErrorCounts, this);
             const supersededBeforePrepare = getApiCounter(supersededErrorCounts, this);
-            const isResumePrepareSuperseded = (allowOwnPrepare = false) =>
-                isResumeCancelled() ||
-                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
-                getApiCounter(wsCloseCounts, this) !== wsCloseBeforePrepare ||
-                (allowOwnPrepare
-                    ? getApiCounter(prepareAttemptCounts, this) > prepareAtEntry + 1
-                    : getApiCounter(prepareAttemptCounts, this) !== prepareAtEntry);
+            const isResumePrepareSuperseded = (allowOwnPrepare = false) => {
+                const isExtraCounterSuperseded = () =>
+                    getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
+                    getApiCounter(wsCloseCounts, this) !== wsCloseBeforePrepare ||
+                    (allowOwnPrepare
+                        ? getApiCounter(prepareAttemptCounts, this) > prepareAtEntry + 1
+                        : getApiCounter(prepareAttemptCounts, this) !== prepareAtEntry);
+                return (
+                    isExtraCounterSuperseded() ||
+                    isResumeCancelled() ||
+                    isExtraCounterSuperseded()
+                );
+            };
+            /** @param {boolean} requireProtoSuccess */
+            const shouldAbandonAfterPrepare = (requireProtoSuccess) => {
+                if (
+                    (requireProtoSuccess &&
+                        getApiCounter(prepareSuccessCounts, this) === prepareSuccessBefore) ||
+                    sessionAbandonRecord.abandoned
+                ) {
+                    return false;
+                }
+                if (getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeClose) {
+                    const currentSessionId = readErrorProp(this, "sessionId");
+                    if (sessionAbandonRecord.abandoned || currentSessionId === sessionId) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             let invokingPrepare = false;
             let ready;
             try {
@@ -4574,16 +4626,13 @@ class GeminiLiveAPI {
                 if (getApiCounter(handledSessionErrorCounts, this) !== handledBeforePrepare) {
                     throw error;
                 }
-                const createdByProto =
-                    getApiCounter(prepareSuccessCounts, this) !== prepareSuccessBefore &&
-                    !sessionAbandonRecord.abandoned;
                 if (isResumePrepareSuperseded(invokingPrepare)) {
-                    if (createdByProto) {
+                    if (shouldAbandonAfterPrepare(true)) {
                         runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     }
                     return;
                 }
-                if (createdByProto) {
+                if (shouldAbandonAfterPrepare(true)) {
                     const prepareBeforeAbandon = getApiCounter(prepareAttemptCounts, this);
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     if (
@@ -4606,10 +4655,15 @@ class GeminiLiveAPI {
             } finally {
                 clearOwnedCancelResumeClose();
             }
-            if (!ready) return; // Cancelled by disconnect().
-            if (isResumeCancelled()) {
+            if (!ready) {
+                if (shouldAbandonAfterPrepare(true)) {
+                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                }
+                return; // Cancelled by disconnect().
+            }
+            if (isResumePrepareSuperseded(true)) {
                 // Cancelled while the old connection was still closing.
-                if (!sessionAbandonRecord.abandoned) {
+                if (shouldAbandonAfterPrepare(false)) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 }
                 return;
