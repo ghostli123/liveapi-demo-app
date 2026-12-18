@@ -45322,3 +45322,224 @@ test("updateBandwidthUsage(), startIdleTimer(), and setupWebSocketToService() di
         }
     }
 });
+
+test("onReceiveMessage() and wrapped webSocket.send normalize bytesIn, bytesOut, and calculateByteSize() outputs before arithmetic", () => {
+    const makeHarness = () => {
+        const sockets = [];
+        let bandwidthTick = null;
+        const elements = new Map();
+        class FakeWebSocket {
+            constructor() {
+                this.readyState = 1;
+                this.sent = [];
+                this.closed = false;
+                this.onopen = null;
+                this.onmessage = null;
+                this.onclose = null;
+                this.onerror = null;
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = 3;
+            }
+        }
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            TextEncoder,
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: (fn) => {
+                bandwidthTick = fn;
+                return 2;
+            },
+            clearInterval() {},
+            document: {
+                getElementById(id) {
+                    if (!elements.has(id)) elements.set(id, { textContent: "" });
+                    return elements.get(id);
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+        api.transportMode = "websocket";
+        api.sessionId = "s-bytes";
+        api.intervalMs = 1000;
+        api.setupWebSocketToService();
+        return {
+            api,
+            ws: sockets[sockets.length - 1],
+            getBandwidthTick: () => bandwidthTick,
+            getElement: (id) => elements.get(id),
+        };
+    };
+
+    const incomingPayload = JSON.stringify({ serverContent: { turnComplete: true } });
+    const incomingBytes = Buffer.byteLength(incomingPayload, "utf8");
+    const outgoingPayload = JSON.stringify({ clientContent: { turnComplete: true } });
+    const outgoingBytes = Buffer.byteLength(outgoingPayload, "utf8");
+
+    // 1. Deleted, non-finite, negative, non-numeric, Symbol, BigInt, and hostile valueOf()
+    //    on bytesIn / bytesOut heal to exact frame byte size without calling valueOf() or poisoning.
+    const badCounterCases = [
+        { label: "deleted", setup: (obj, key) => delete obj[key] },
+        { label: "NaN", setup: (obj, key) => { obj[key] = NaN; } },
+        { label: "negative", setup: (obj, key) => { obj[key] = -50; } },
+        { label: "Infinity", setup: (obj, key) => { obj[key] = Infinity; } },
+        { label: "-Infinity", setup: (obj, key) => { obj[key] = -Infinity; } },
+        { label: "string", setup: (obj, key) => { obj[key] = "100"; } },
+        { label: "null", setup: (obj, key) => { obj[key] = null; } },
+        { label: "Symbol", setup: (obj, key) => { obj[key] = Symbol("bytes"); } },
+        { label: "BigInt", setup: (obj, key) => { obj[key] = 10n; } },
+    ];
+    for (const c of badCounterCases) {
+        const { api, ws, getBandwidthTick, getElement } = makeHarness();
+        let received = 0;
+        api.onReceiveResponse = () => {
+            received++;
+        };
+        c.setup(api, "bytesIn");
+        ws.onmessage({ data: incomingPayload });
+        assert.equal(received, 1, `bytesIn/${c.label}: frame processed`);
+        assert.equal(api.bytesIn, incomingBytes, `bytesIn/${c.label}: healed to exact incoming bytes`);
+
+        c.setup(api, "bytesOut");
+        ws.send(outgoingPayload);
+        assert.equal(ws.sent.length, 1, `bytesOut/${c.label}: frame transmitted`);
+        assert.equal(api.bytesOut, outgoingBytes, `bytesOut/${c.label}: healed to exact outgoing bytes`);
+
+        getBandwidthTick()();
+        assert.equal(
+            getElement("download-speed").textContent,
+            (incomingBytes / 1024).toFixed(2),
+            `bytesIn/${c.label}: bandwidth readout positive`
+        );
+        assert.equal(
+            getElement("upload-speed").textContent,
+            (outgoingBytes / 1024).toFixed(2),
+            `bytesOut/${c.label}: bandwidth readout positive`
+        );
+    }
+
+    // 2. Hostile valueOf() on bytesIn / bytesOut never runs (cannot trigger disconnect() or throw).
+    for (const field of ["bytesIn", "bytesOut"]) {
+        const { api, ws } = makeHarness();
+        let valueOfCalls = 0;
+        let received = 0;
+        api.onReceiveResponse = () => {
+            received++;
+        };
+        api[field] = {
+            valueOf() {
+                valueOfCalls++;
+                api.disconnect();
+                return 10;
+            },
+        };
+        if (field === "bytesIn") {
+            ws.onmessage({ data: incomingPayload });
+            assert.equal(received, 1, "hostile bytesIn.valueOf: frame processed");
+            assert.equal(api.bytesIn, incomingBytes, "hostile bytesIn.valueOf: healed to incomingBytes");
+        } else {
+            ws.send(outgoingPayload);
+            assert.equal(ws.sent.length, 1, "hostile bytesOut.valueOf: frame transmitted");
+            assert.equal(api.bytesOut, outgoingBytes, "hostile bytesOut.valueOf: healed to outgoingBytes");
+        }
+        assert.equal(valueOfCalls, 0, `hostile ${field}.valueOf: valueOf never invoked`);
+        assert.equal(ws.closed, false, `hostile ${field}.valueOf: socket remained open`);
+    }
+
+    // 3. Invalid / hostile calculateByteSize() return values normalize to 0 without invoking valueOf().
+    let calcValueOfCalls = 0;
+    const badByteSizes = [
+        undefined,
+        null,
+        NaN,
+        -5,
+        Infinity,
+        -Infinity,
+        "25",
+        Symbol("sz"),
+        20n,
+        {
+            valueOf() {
+                calcValueOfCalls++;
+                return 5;
+            },
+        },
+    ];
+    for (const badSize of badByteSizes) {
+        const { api, ws } = makeHarness();
+        api.bytesIn = 120;
+        api.bytesOut = 240;
+        api.calculateByteSize = () => badSize;
+        ws.onmessage({ data: incomingPayload });
+        ws.send(outgoingPayload);
+        assert.equal(api.bytesIn, 120, `bad byteSize ${String(badSize)}: bytesIn preserved`);
+        assert.equal(api.bytesOut, 240, `bad byteSize ${String(badSize)}: bytesOut preserved`);
+    }
+    assert.equal(calcValueOfCalls, 0, "calculateByteSize hostile valueOf never invoked");
+
+    // 4. -0 normalizes to +0 and Number.MAX_VALUE overflow clamps to finite Number.MAX_VALUE.
+    {
+        const { api, ws } = makeHarness();
+        api.calculateByteSize = () => -0;
+        api.bytesIn = -0;
+        api.bytesOut = -0;
+        ws.onmessage({ data: incomingPayload });
+        ws.send(outgoingPayload);
+        assert.equal(Object.is(api.bytesIn, 0), true, "bytesIn -0 normalized to +0");
+        assert.equal(Object.is(api.bytesOut, 0), true, "bytesOut -0 normalized to +0");
+
+        api.calculateByteSize = () => Number.MAX_VALUE;
+        api.bytesIn = Number.MAX_VALUE;
+        api.bytesOut = Number.MAX_VALUE;
+        ws.onmessage({ data: incomingPayload });
+        ws.send(outgoingPayload);
+        assert.equal(api.bytesIn, Number.MAX_VALUE, "bytesIn overflow clamped to Number.MAX_VALUE");
+        assert.equal(api.bytesOut, Number.MAX_VALUE, "bytesOut overflow clamped to Number.MAX_VALUE");
+    }
+
+    // 5. Normal accumulation control and re-entrant bytesIn/bytesOut getter disconnect guard.
+    {
+        const { api, ws } = makeHarness();
+        ws.onmessage({ data: incomingPayload });
+        ws.onmessage({ data: incomingPayload });
+        ws.send(outgoingPayload);
+        ws.send(outgoingPayload);
+        assert.equal(api.bytesIn, incomingBytes * 2, "normal bytesIn accumulation");
+        assert.equal(api.bytesOut, outgoingBytes * 2, "normal bytesOut accumulation");
+
+        for (const field of ["bytesIn", "bytesOut"]) {
+            const h = makeHarness();
+            let stored = 50;
+            let reentered = false;
+            Object.defineProperty(h.api, field, {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        h.api.disconnect();
+                    }
+                    return stored;
+                },
+                set(v) {
+                    stored = v;
+                },
+            });
+            if (field === "bytesIn") {
+                h.ws.onmessage({ data: incomingPayload });
+            } else {
+                h.ws.send(outgoingPayload);
+            }
+            assert.equal(reentered, true, `getter disconnect/${field}: ran`);
+            assert.equal(stored, 0, `getter disconnect/${field}: reset value preserved`);
+        }
+    }
+});

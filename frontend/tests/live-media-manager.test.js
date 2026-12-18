@@ -77768,3 +77768,201 @@ test("MicLevelMeter.start() disarms rolled-back, cancelled, and duplicate reques
         assert.equal(levels.length, levelsAfterStop, "frame after stop() ignored");
     }
 });
+
+test("G3RtcWebRtcManager.startStatsPolling() normalizes lastBytesReceived and lastBytesSent before arithmetic without invoking valueOf()", async () => {
+    const makeHarness = () => {
+        let pollFn = null;
+        let now = 1000;
+        const warnings = [];
+        const elements = new Map();
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval(fn) {
+                pollFn = fn;
+                return 7;
+            },
+            clearInterval() {},
+            performance: { now: () => now },
+            document: {
+                getElementById(id) {
+                    if (!elements.has(id)) elements.set(id, { textContent: "" });
+                    return elements.get(id);
+                },
+            },
+            console: { log() {}, warn: (...args) => warnings.push(args.join(" ")), error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let currentStats = new Map();
+        rtc.pc = {
+            getStats: async () => currentStats,
+            close() {},
+        };
+        rtc.startStatsPolling();
+        return {
+            rtc,
+            poll: () => pollFn(),
+            setNow: (v) => {
+                now = v;
+            },
+            setStats: (s) => {
+                currentStats = s;
+            },
+            warnings,
+            getElement: (id) => elements.get(id),
+        };
+    };
+
+    // 1. Deleted, non-finite, negative, non-numeric, Symbol, BigInt, throwing valueOf(),
+    //    and re-entrant close() valueOf() on lastBytesReceived or lastBytesSent never call
+    //    valueOf(), never throw/warn, avoid bogus spikes, preserve the healthy direction,
+    //    and re-anchor cleanly for the next tick.
+    const badPrevCases = [
+        { label: "deleted", apply: (rtc, key) => delete rtc[key] },
+        { label: "NaN", apply: (rtc, key) => { rtc[key] = NaN; } },
+        { label: "negative", apply: (rtc, key) => { rtc[key] = -1024; } },
+        { label: "Infinity", apply: (rtc, key) => { rtc[key] = Infinity; } },
+        { label: "-Infinity", apply: (rtc, key) => { rtc[key] = -Infinity; } },
+        { label: "string", apply: (rtc, key) => { rtc[key] = "1024"; } },
+        { label: "null", apply: (rtc, key) => { rtc[key] = null; } },
+        { label: "Symbol", apply: (rtc, key) => { rtc[key] = Symbol("prev"); } },
+        { label: "BigInt", apply: (rtc, key) => { rtc[key] = 10n; } },
+        {
+            label: "throwing-valueOf",
+            apply: (rtc, key, onValueOf) => {
+                rtc[key] = {
+                    valueOf() {
+                        onValueOf();
+                        throw new Error("valueOf boom");
+                    },
+                };
+            },
+        },
+        {
+            label: "reentrant-close-valueOf",
+            apply: (rtc, key, onValueOf) => {
+                rtc[key] = {
+                    valueOf() {
+                        onValueOf();
+                        rtc.close();
+                        return 0;
+                    },
+                };
+            },
+        },
+    ];
+
+    for (const badField of ["lastBytesReceived", "lastBytesSent"]) {
+        for (const c of badPrevCases) {
+            const { rtc, poll, setNow, setStats, warnings, getElement } = makeHarness();
+            let valueOfCalls = 0;
+            c.apply(rtc, badField, () => {
+                valueOfCalls++;
+            });
+
+            // Tick 1 (elapsed 2 s): corrupted field reports 0.00 and re-anchors; healthy field computes exact rate.
+            setNow(3000);
+            setStats(
+                new Map([
+                    ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 4096, packetsLost: 2, framesPerSecond: 24.5 }],
+                    ["out", { type: "outbound-rtp", bytesSent: 2048 }],
+                ])
+            );
+            await poll();
+            assert.equal(valueOfCalls, 0, `${badField}/${c.label}: valueOf never called`);
+            assert.notEqual(rtc.pc, null, `${badField}/${c.label}: peer connection remained open`);
+            assert.deepEqual(warnings, [], `${badField}/${c.label}: zero warnings`);
+            assert.equal(
+                getElement("download-speed").textContent,
+                badField === "lastBytesReceived" ? "0.00" : "2.00",
+                `${badField}/${c.label}: download-speed`
+            );
+            assert.equal(
+                getElement("upload-speed").textContent,
+                badField === "lastBytesSent" ? "0.00" : "1.00",
+                `${badField}/${c.label}: upload-speed`
+            );
+            assert.equal(getElement("webrtc-fps").textContent, "24.5", `${badField}/${c.label}: fps updated`);
+            assert.equal(getElement("webrtc-packet-loss").textContent, "2", `${badField}/${c.label}: packet loss updated`);
+            assert.equal(rtc.lastBytesReceived, 4096, `${badField}/${c.label}: lastBytesReceived re-anchored`);
+            assert.equal(rtc.lastBytesSent, 2048, `${badField}/${c.label}: lastBytesSent re-anchored`);
+
+            // Tick 2 (elapsed 2 s): both directions compute accurate rates from the re-anchored baseline.
+            setNow(5000);
+            setStats(
+                new Map([
+                    ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 12288, packetsLost: 3, framesPerSecond: 25 }],
+                    ["out", { type: "outbound-rtp", bytesSent: 6144 }],
+                ])
+            );
+            await poll();
+            assert.equal(getElement("download-speed").textContent, "4.00", `${badField}/${c.label}: recovered download`);
+            assert.equal(getElement("upload-speed").textContent, "2.00", `${badField}/${c.label}: recovered upload`);
+            assert.equal(rtc.lastBytesReceived, 12288);
+            assert.equal(rtc.lastBytesSent, 6144);
+            assert.deepEqual(warnings, [], `${badField}/${c.label}: still zero warnings`);
+        }
+    }
+
+    // 2. Re-entrant getter calling rtc.close() still aborts before overwriting the closed counter or DOM.
+    for (const field of ["lastBytesReceived", "lastBytesSent"]) {
+        const { rtc, poll, setNow, setStats, getElement } = makeHarness();
+        let stored = 100;
+        let writes = 0;
+        let reentered = false;
+        Object.defineProperty(rtc, field, {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    rtc.close();
+                }
+                return stored;
+            },
+            set(v) {
+                writes++;
+                stored = v;
+            },
+        });
+        setNow(3000);
+        setStats(
+            new Map([
+                ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 4096, packetsLost: 1, framesPerSecond: 30 }],
+                ["out", { type: "outbound-rtp", bytesSent: 2048 }],
+            ])
+        );
+        await poll();
+        assert.equal(reentered, true, `getter close/${field}: ran`);
+        assert.equal(rtc.pc, null, `getter close/${field}: closed`);
+        assert.equal(writes, 0, `getter close/${field}: stale counter write skipped`);
+        assert.equal(stored, 100, `getter close/${field}: closed counter preserved`);
+        assert.equal(getElement("webrtc-fps").textContent, "--", `getter close/${field}: reset DOM preserved`);
+    }
+
+    // 3. Normal control: valid baseline computes exact speed and counter decrease clamps to 0.00.
+    {
+        const { rtc, poll, setNow, setStats, warnings, getElement } = makeHarness();
+        setNow(3000);
+        setStats(
+            new Map([
+                ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 8192, packetsLost: 0, framesPerSecond: 30 }],
+                ["out", { type: "outbound-rtp", bytesSent: 4096 }],
+            ])
+        );
+        await poll();
+        assert.equal(getElement("download-speed").textContent, "4.00");
+        assert.equal(getElement("upload-speed").textContent, "2.00");
+
+        setNow(5000);
+        setStats(
+            new Map([
+                ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 1024, packetsLost: 0, framesPerSecond: 30 }],
+                ["out", { type: "outbound-rtp", bytesSent: 512 }],
+            ])
+        );
+        await poll();
+        assert.equal(getElement("download-speed").textContent, "0.00");
+        assert.equal(getElement("upload-speed").textContent, "0.00");
+        assert.equal(rtc.lastBytesReceived, 1024);
+        assert.equal(rtc.lastBytesSent, 512);
+        assert.deepEqual(warnings, []);
+    }
+});

@@ -12519,11 +12519,17 @@ class G3RtcWebRtcManager {
                             if (hasFiniteClock) {
                                 const prevBytesReceived = this.lastBytesReceived;
                                 if (!isTickCurrent()) return;
-                                const candidate =
-                                    Math.max(0, bytesReceived - prevBytesReceived) /
-                                    1024 /
-                                    elapsedSec;
-                                if (Number.isFinite(candidate)) downKbps = candidate;
+                                if (
+                                    typeof prevBytesReceived === "number" &&
+                                    Number.isFinite(prevBytesReceived) &&
+                                    prevBytesReceived >= 0
+                                ) {
+                                    const candidate =
+                                        Math.max(0, bytesReceived - prevBytesReceived) /
+                                        1024 /
+                                        elapsedSec;
+                                    if (Number.isFinite(candidate)) downKbps = candidate;
+                                }
                                 this.lastBytesReceived = bytesReceived;
                                 if (!isTickCurrent()) return;
                             } else if (Number.isFinite(nowMs)) {
@@ -12537,11 +12543,17 @@ class G3RtcWebRtcManager {
                             if (hasFiniteClock) {
                                 const prevBytesSent = this.lastBytesSent;
                                 if (!isTickCurrent()) return;
-                                const candidate =
-                                    Math.max(0, bytesSent - prevBytesSent) /
-                                    1024 /
-                                    elapsedSec;
-                                if (Number.isFinite(candidate)) upKbps = candidate;
+                                if (
+                                    typeof prevBytesSent === "number" &&
+                                    Number.isFinite(prevBytesSent) &&
+                                    prevBytesSent >= 0
+                                ) {
+                                    const candidate =
+                                        Math.max(0, bytesSent - prevBytesSent) /
+                                        1024 /
+                                        elapsedSec;
+                                    if (Number.isFinite(candidate)) upKbps = candidate;
+                                }
                                 this.lastBytesSent = bytesSent;
                                 if (!isTickCurrent()) return;
                             } else if (Number.isFinite(nowMs)) {

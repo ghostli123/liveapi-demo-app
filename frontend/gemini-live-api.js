@@ -270,6 +270,16 @@ function retryBackoffMs(attempt) {
 }
 
 /**
+ * Normalizes a byte count to a finite non-negative number, returning `0` for
+ * `NaN`, non-finite, negative, or non-number values without invoking `valueOf()`.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function normalizeApiByteCount(value) {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
  * Normalizes a bandwidth-polling interval in milliseconds to a finite number
  * in `[1, MAX_TIMEOUT_MS]`, falling back to `DEFAULT_BANDWIDTH_INTERVAL_MS`
  * for non-number, non-finite, or non-positive values.
@@ -6182,11 +6192,12 @@ class GeminiLiveAPI {
         try {
             const calculateByteSize = this.calculateByteSize;
             if (!isBandwidthSuperseded() && typeof calculateByteSize === "function") {
-                const byteSize = calculateByteSize.call(this, data);
+                const byteSize = normalizeApiByteCount(calculateByteSize.call(this, data));
                 if (!isBandwidthSuperseded()) {
-                    const prevBytesIn = this.bytesIn;
+                    const prevBytesIn = normalizeApiByteCount(this.bytesIn);
                     if (!isBandwidthSuperseded()) {
-                        this.bytesIn = prevBytesIn + byteSize;
+                        const nextBytesIn = prevBytesIn + byteSize;
+                        this.bytesIn = Number.isFinite(nextBytesIn) ? nextBytesIn : Number.MAX_VALUE;
                     }
                 }
             }
@@ -7036,11 +7047,12 @@ class GeminiLiveAPI {
                     if (!isSendBandwidthOwned() || typeof calculateByteSize !== "function") {
                         return;
                     }
-                    const byteSize = calculateByteSize.call(this, data);
+                    const byteSize = normalizeApiByteCount(calculateByteSize.call(this, data));
                     if (!isSendBandwidthOwned()) return;
-                    const prevBytesOut = this.bytesOut;
+                    const prevBytesOut = normalizeApiByteCount(this.bytesOut);
                     if (!isSendBandwidthOwned()) return;
-                    this.bytesOut = prevBytesOut + byteSize;
+                    const nextBytesOut = prevBytesOut + byteSize;
+                    this.bytesOut = Number.isFinite(nextBytesOut) ? nextBytesOut : Number.MAX_VALUE;
                 } catch {
                     // Best-effort bandwidth accounting; the frame was already transmitted.
                 }
