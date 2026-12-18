@@ -10564,6 +10564,7 @@ class G3RtcWebRtcManager {
                     }
                 };
                 const isConnectTimerOwned = () =>
+                    !connectTimerFired &&
                     (g3RtcCloseCounts.get(this) || 0) === closeCount &&
                     (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
                     (g3RtcConnectTimerClearCounts.get(this) || 0) === clearCount &&
@@ -10607,22 +10608,22 @@ class G3RtcWebRtcManager {
                             }
                         }
                     }
-                    if (!armRecord.clearedTimers.has(targetTimer)) {
+                    if (!connectTimerFired && !armRecord.clearedTimers.has(targetTimer)) {
                         clearTimeoutQuietly(targetTimer);
                     }
                 };
                 try {
-                    timer = setTimeout(() => {
+                    const armedTimer = setTimeout(() => {
                         const isTimerSuperseded = () =>
                             connectTimerDisarmed ||
                             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
                             (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
                             (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
                             (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount;
+                        connectTimerFired = true;
                         if (isTimerSuperseded()) {
                             return;
                         }
-                        connectTimerFired = true;
                         let hasCurrentPc = false;
                         /** @type {RTCPeerConnection | null} */
                         let cachedCurrentPc = null;
@@ -10699,16 +10700,17 @@ class G3RtcWebRtcManager {
                             shouldRun: isTimeoutStillOwned,
                         });
                     }, WEBRTC_CONNECT_TIMEOUT_MS);
-                    if (connectTimerFired || !isStillOwned()) {
+                    if (!isStillOwned()) {
                         connectTimerDisarmed = true;
-                        if (!armRecord.clearedTimers.has(timer)) {
-                            clearTimeoutQuietly(timer);
+                        if (!connectTimerFired && !armRecord.clearedTimers.has(armedTimer)) {
+                            clearTimeoutQuietly(armedTimer);
                         }
                         if (shouldStopOwnedStats() && !pcStillMatches() && shouldStopOwnedStats()) {
                             runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                         }
                         return;
                     }
+                    timer = armedTimer;
                     try {
                         connectTimerAttempted = true;
                         this.connectTimer = timer;

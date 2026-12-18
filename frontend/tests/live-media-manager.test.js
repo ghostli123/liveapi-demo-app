@@ -33350,13 +33350,14 @@ test("G3RtcWebRtcManager.completeSession() re-checks ownership across re-entrant
         assert.deepEqual(env.clearedIntervals, [40]);
     }
 
-    // 1d. setTimeout() synchronously fires its callback before returning: does not store dead timer ID.
+    // 1d. setTimeout() synchronously fires its callback before returning: does not store dead timer ID or clearTimeout() it.
     {
         let failedCalls = 0;
         const env = makeEnv({
             firstIntervalId: 45,
             firstTimeoutId: 6,
-            onSetTimeout(_id, fn) {
+            onSetTimeout(id, fn) {
+                env.activeTimeouts.delete(id);
                 fn();
             },
         });
@@ -33369,7 +33370,7 @@ test("G3RtcWebRtcManager.completeSession() re-checks ownership across re-entrant
         assert.equal(failedCalls, 1);
         assert.equal(rtc.connectTimer, null);
         assert.deepEqual([...env.activeTimeouts], []);
-        assert.deepEqual(env.clearedTimeouts, [6]);
+        assert.deepEqual(env.clearedTimeouts, []);
     }
 
     // 1e. this.connectTimer setter synchronously calling close() or clearConnectTimer() (before or after storing, including ID 0)
@@ -71917,6 +71918,374 @@ test("G3RtcWebRtcManager.waitForIceGathering() tracks timerFired so normal and s
             assert.doesNotThrow(() => timers[0].fn(), `unfired/${timerId}/${trigger}: stray late timeout is a no-op`);
             assert.deepEqual(cleared, [timerId], `unfired/${timerId}/${trigger}: no extra clearTimeout`);
             assert.deepEqual(warnings, [], `unfired/${timerId}/${trigger}: no warnings`);
+        }
+    }
+});
+
+test("G3RtcWebRtcManager.completeSession() gates clearTimeoutQuietly and connectTimer storage on !connectTimerFired across synchronous and re-entrant fires", async () => {
+    const makePc = (connectionState = "connecting") => ({
+        connectionState,
+        closed: 0,
+        setRemoteDescription: async () => {},
+        getStats: async () => new Map(),
+        close() {
+            this.closed++;
+        },
+    });
+
+    // 1. Normal async connect timeout (ID 0 and positive ID): stores handle, clears field on fire without clearTimeout().
+    for (const timerId of [0, 42]) {
+        const timers = [];
+        const cleared = [];
+        const warnings = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            performance: { now: () => 1000 },
+            setInterval: () => 11,
+            clearInterval: () => {},
+            setTimeout(fn, ms) {
+                timers.push({ fn, ms });
+                return timerId;
+            },
+            clearTimeout(id) {
+                cleared.push(id);
+            },
+            console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let failedCalls = 0;
+        rtc.onConnectionFailed = () => {
+            failedCalls++;
+        };
+        rtc.pc = makePc("connecting");
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(timers.length, 1, `async/${timerId}: connectTimer armed`);
+        assert.equal(rtc.connectTimer, timerId, `async/${timerId}: handle stored`);
+        timers[0].fn();
+        assert.equal(failedCalls, 1, `async/${timerId}: onConnectionFailed ran once`);
+        assert.equal(rtc.connectTimer, null, `async/${timerId}: connectTimer cleared on fire`);
+        assert.deepEqual(cleared, [], `async/${timerId}: already-fired timer not passed to clearTimeout`);
+        assert.equal(warnings.length, 1, `async/${timerId}: timeout warning logged once`);
+        rtc.close();
+        assert.deepEqual(cleared, [], `async/${timerId}: close() does not clear already-fired timer`);
+    }
+
+    // 2. Synchronous setTimeout() firing callback before returning (ID 0 and positive ID):
+    //    skips clearTimeout(), skips writing this.connectTimer, disarms late stray invocations,
+    //    and stops stats polling if the callback clears this.pc without calling close().
+    for (const timerId of [0, 77]) {
+        for (const mode of ["keep-pc", "clear-pc", "already-connected"]) {
+            const cleared = [];
+            const clearedIntervals = [];
+            let savedFn = null;
+            let failedCalls = 0;
+            let timerSetCalls = 0;
+            let rtc;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                performance: { now: () => 1000 },
+                setInterval: () => 21,
+                clearInterval(id) {
+                    clearedIntervals.push(id);
+                },
+                setTimeout(fn) {
+                    savedFn = fn;
+                    if (mode === "already-connected") {
+                        rtc.hasConnected = true;
+                    }
+                    fn();
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            rtc = new G3RtcWebRtcManager(null);
+            rtc.onConnectionFailed = () => {
+                failedCalls++;
+                if (mode === "clear-pc") {
+                    rtc.pc = null;
+                }
+            };
+            let storedTimer = null;
+            Object.defineProperty(rtc, "connectTimer", {
+                configurable: true,
+                get() {
+                    return storedTimer;
+                },
+                set(v) {
+                    if (v !== null) timerSetCalls++;
+                    storedTimer = v;
+                },
+            });
+            rtc.pc = makePc("connecting");
+            await rtc.completeSession("v=0\r\n");
+            assert.equal(
+                failedCalls,
+                mode === "already-connected" ? 0 : 1,
+                `sync/${timerId}/${mode}: expected failure count`
+            );
+            assert.equal(timerSetCalls, 0, `sync/${timerId}/${mode}: skipped writing dead timer handle`);
+            assert.equal(storedTimer, null, `sync/${timerId}/${mode}: connectTimer stays null`);
+            assert.deepEqual(cleared, [], `sync/${timerId}/${mode}: already-fired timer not passed to clearTimeout`);
+            assert.deepEqual(
+                clearedIntervals,
+                mode === "clear-pc" ? [21] : [],
+                `sync/${timerId}/${mode}: statsInterval stopped only when pc cleared`
+            );
+            assert.doesNotThrow(() => savedFn(), `sync/${timerId}/${mode}: stray late callback is disarmed`);
+            assert.equal(
+                failedCalls,
+                mode === "already-connected" ? 0 : 1,
+                `sync/${timerId}/${mode}: stray late callback did not re-fail`
+            );
+        }
+    }
+
+    // 3. Synchronous setTimeout() superseding (close / clearConnectTimer / pc=null) WITH and WITHOUT firing callback:
+    //    unfired handles are cleared once; synchronously fired handles are NOT passed to clearTimeout().
+    for (const timerId of [0, 7]) {
+        for (const trigger of ["close", "clearConnectTimer", "clear-pc"]) {
+            for (const alsoFireCallback of [false, true]) {
+                const cleared = [];
+                const clearedIntervals = [];
+                let failedCalls = 0;
+                let rtc;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    performance: { now: () => 1000 },
+                    setInterval: () => 31,
+                    clearInterval(id) {
+                        clearedIntervals.push(id);
+                    },
+                    setTimeout(fn) {
+                        if (trigger === "close") {
+                            rtc.close();
+                        } else if (trigger === "clearConnectTimer") {
+                            rtc.clearConnectTimer();
+                        } else {
+                            rtc.pc = null;
+                        }
+                        if (alsoFireCallback) fn();
+                        return timerId;
+                    },
+                    clearTimeout(id) {
+                        cleared.push(id);
+                    },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                rtc = new G3RtcWebRtcManager(null);
+                rtc.onConnectionFailed = () => {
+                    failedCalls++;
+                };
+                rtc.pc = makePc("connecting");
+                await rtc.completeSession("v=0\r\n");
+                assert.equal(failedCalls, 0, `supersede/${timerId}/${trigger}/fire=${alsoFireCallback}: superseded callback skipped failure`);
+                assert.equal(rtc.connectTimer, null, `supersede/${timerId}/${trigger}/fire=${alsoFireCallback}: connectTimer null`);
+                assert.deepEqual(
+                    cleared,
+                    alsoFireCallback ? [] : [timerId],
+                    `supersede/${timerId}/${trigger}/fire=${alsoFireCallback}: clearTimeout matches !connectTimerFired`
+                );
+                assert.deepEqual(
+                    clearedIntervals,
+                    trigger === "clearConnectTimer" ? [] : [31],
+                    `supersede/${timerId}/${trigger}/fire=${alsoFireCallback}: statsInterval cleanup preserved`
+                );
+            }
+        }
+    }
+
+    // 4. Synchronous setTimeout() firing callback and then throwing stops stats polling without clearTimeout().
+    {
+        const cleared = [];
+        const clearedIntervals = [];
+        let failedCalls = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            performance: { now: () => 1000 },
+            setInterval: () => 41,
+            clearInterval(id) {
+                clearedIntervals.push(id);
+            },
+            setTimeout(fn) {
+                fn();
+                throw new Error("setTimeout boom after sync fire");
+            },
+            clearTimeout(id) {
+                cleared.push(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.onConnectionFailed = () => {
+            failedCalls++;
+        };
+        rtc.pc = makePc("connecting");
+        await assert.rejects(() => rtc.completeSession("v=0\r\n"), /setTimeout boom after sync fire/);
+        assert.equal(failedCalls, 1, "sync-fire-then-throw: onConnectionFailed ran once");
+        assert.equal(rtc.connectTimer, null, "sync-fire-then-throw: connectTimer null");
+        assert.deepEqual(cleared, [], "sync-fire-then-throw: no clearTimeout");
+        assert.deepEqual(clearedIntervals, [41], "sync-fire-then-throw: statsInterval stopped");
+    }
+
+    // 5. Re-entrant this.pc getter inside post-setTimeout isStillOwned() synchronously fires pending timer:
+    //    skips clearTimeout() and skips writing dead handle even when getter still returns pc.
+    for (const timerId of [0, 19]) {
+        for (const returnPc of [true, false]) {
+            const cleared = [];
+            const clearedIntervals = [];
+            let pendingFn = null;
+            let failedCalls = 0;
+            let timerSetCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                performance: { now: () => 1000 },
+                setInterval: () => 51,
+                clearInterval(id) {
+                    clearedIntervals.push(id);
+                },
+                setTimeout(fn) {
+                    pendingFn = fn;
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.onConnectionFailed = () => {
+                failedCalls++;
+            };
+            const pc = makePc("connecting");
+            let currentPc = pc;
+            let firedViaGetter = false;
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    if (pendingFn && !firedViaGetter) {
+                        firedViaGetter = true;
+                        pendingFn();
+                        if (!returnPc) {
+                            currentPc = null;
+                        }
+                    }
+                    return currentPc;
+                },
+                set(v) {
+                    currentPc = v;
+                },
+            });
+            let storedTimer = null;
+            Object.defineProperty(rtc, "connectTimer", {
+                configurable: true,
+                get() {
+                    return storedTimer;
+                },
+                set(v) {
+                    if (v !== null) timerSetCalls++;
+                    storedTimer = v;
+                },
+            });
+            await rtc.completeSession("v=0\r\n");
+            assert.equal(firedViaGetter, true, `pc-getter/${timerId}/returnPc=${returnPc}: getter fired callback`);
+            assert.equal(failedCalls, 1, `pc-getter/${timerId}/returnPc=${returnPc}: onConnectionFailed ran once`);
+            assert.equal(timerSetCalls, 0, `pc-getter/${timerId}/returnPc=${returnPc}: skipped dead handle store`);
+            assert.equal(storedTimer, null, `pc-getter/${timerId}/returnPc=${returnPc}: connectTimer null`);
+            assert.deepEqual(cleared, [], `pc-getter/${timerId}/returnPc=${returnPc}: no clearTimeout`);
+            assert.deepEqual(
+                clearedIntervals,
+                returnPc ? [] : [51],
+                `pc-getter/${timerId}/returnPc=${returnPc}: statsInterval stopped when pc cleared`
+            );
+        }
+    }
+
+    // 6. Custom this.connectTimer setter synchronously firing pending timer (before store, after store,
+    //    before throwing, or starting a replacement timer) vs throwing without firing (control).
+    for (const timerId of [0, 23]) {
+        for (const mode of ["fire-before-store", "fire-after-store", "fire-then-throw", "fire-replace", "throw-unfired"]) {
+            const cleared = [];
+            const clearedIntervals = [];
+            let pendingFn = null;
+            let failedCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                performance: { now: () => 1000 },
+                setInterval: () => 61,
+                clearInterval(id) {
+                    clearedIntervals.push(id);
+                },
+                setTimeout(fn) {
+                    pendingFn = fn;
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let storedTimer = null;
+            let tripped = false;
+            rtc.onConnectionFailed = () => {
+                failedCalls++;
+                if (mode === "fire-replace") {
+                    rtc.close();
+                    storedTimer = 999;
+                }
+            };
+            Object.defineProperty(rtc, "connectTimer", {
+                configurable: true,
+                get() {
+                    return storedTimer;
+                },
+                set(v) {
+                    if (v !== null && !tripped) {
+                        tripped = true;
+                        if (mode === "fire-before-store") {
+                            pendingFn();
+                            storedTimer = v;
+                            return;
+                        }
+                        if (mode === "fire-after-store" || mode === "fire-replace") {
+                            storedTimer = v;
+                            pendingFn();
+                            return;
+                        }
+                        if (mode === "fire-then-throw") {
+                            storedTimer = v;
+                            pendingFn();
+                            throw new Error("connectTimer setter boom after fire");
+                        }
+                        storedTimer = v;
+                        throw new Error("connectTimer setter boom unfired");
+                    }
+                    storedTimer = v;
+                },
+            });
+            rtc.pc = makePc("connecting");
+            if (mode === "fire-then-throw" || mode === "throw-unfired") {
+                await assert.rejects(() => rtc.completeSession("v=0\r\n"), /connectTimer setter boom/);
+            } else {
+                await rtc.completeSession("v=0\r\n");
+            }
+            assert.equal(
+                failedCalls,
+                mode === "throw-unfired" ? 0 : 1,
+                `setter/${timerId}/${mode}: expected failure count`
+            );
+            assert.equal(
+                storedTimer,
+                mode === "fire-replace" ? 999 : null,
+                `setter/${timerId}/${mode}: dead handle rolled back and replacement preserved`
+            );
+            assert.deepEqual(
+                cleared,
+                mode === "throw-unfired" ? [timerId] : [],
+                `setter/${timerId}/${mode}: clearTimeout only when unfired`
+            );
+            assert.deepEqual(
+                clearedIntervals,
+                mode === "fire-then-throw" || mode === "throw-unfired" || mode === "fire-replace" ? [61] : [],
+                `setter/${timerId}/${mode}: statsInterval cleanup matches`
+            );
         }
     }
 });
