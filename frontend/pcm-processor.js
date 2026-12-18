@@ -14,29 +14,37 @@ function warnPcmQuietly(...args) {
         if (typeof warn === "function") {
             const result = /** @type {unknown} */ (warn.apply(consoleObj, args));
             if (result && (typeof result === "object" || typeof result === "function")) {
-                try {
-                    const chained = Promise.prototype.then.call(
-                        result,
-                        () => {},
-                        () => {}
-                    );
+                for (let attempt = 0; attempt < 2; attempt += 1) {
+                    let chained;
+                    try {
+                        chained = Promise.prototype.then.call(
+                            result,
+                            () => {},
+                            () => {}
+                        );
+                    } catch {
+                        // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
+                        continue;
+                    }
                     if (
                         chained &&
                         chained !== result &&
                         (typeof chained === "object" || typeof chained === "function")
                     ) {
-                        try {
-                            Promise.prototype.then.call(
-                                chained,
-                                () => {},
-                                () => {}
-                            );
-                        } catch {
-                            // Non-Promise species return or hostile constructor on chained value.
+                        for (let chainedAttempt = 0; chainedAttempt < 2; chainedAttempt += 1) {
+                            try {
+                                Promise.prototype.then.call(
+                                    chained,
+                                    () => {},
+                                    () => {}
+                                );
+                                break;
+                            } catch {
+                                // Retry once in case a one-shot throwing .constructor getter on the chained species Promise succeeds on read #2.
+                            }
                         }
                     }
-                } catch {
-                    // Non-Promise result or hostile constructor: ignore.
+                    break;
                 }
             }
         }

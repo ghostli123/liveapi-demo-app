@@ -3487,7 +3487,9 @@ function tryReadProp(obj, key) {
 /**
  * Suppresses an unhandled rejection on a native Promise without reading its
  * `.then` property (which may throw or trigger side effects on a hostile or
- * superseded thenable). Returns `true` when `value` was handled as a native
+ * superseded thenable), retrying once on catch when a one-shot throwing
+ * `.constructor` getter succeeds on read #2 (and likewise for any chained
+ * species Promise). Returns `true` when `value` was handled as a native
  * Promise.
  * @param {unknown} value
  * @returns {boolean}
@@ -3496,28 +3498,35 @@ function suppressScriptNativePromiseRejection(value) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
         return false;
     }
-    try {
-        const chained = Promise.prototype.then.call(
-            value,
-            () => {},
-            () => {}
-        );
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        let chained;
+        try {
+            chained = Promise.prototype.then.call(
+                value,
+                () => {},
+                () => {}
+            );
+        } catch {
+            // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
+            continue;
+        }
         if (chained && chained !== value && (typeof chained === "object" || typeof chained === "function")) {
-            try {
-                Promise.prototype.then.call(
-                    chained,
-                    () => {},
-                    () => {}
-                );
-            } catch {
-                // Non-Promise species return or hostile constructor on chained value.
+            for (let chainedAttempt = 0; chainedAttempt < 2; chainedAttempt += 1) {
+                try {
+                    Promise.prototype.then.call(
+                        chained,
+                        () => {},
+                        () => {}
+                    );
+                    break;
+                } catch {
+                    // Retry once in case a one-shot throwing .constructor getter on the chained species Promise succeeds on read #2.
+                }
             }
         }
         return true;
-    } catch {
-        // Non-Promise thenable or hostile constructor: skip stale invocation.
-        return false;
     }
+    return false;
 }
 
 /**

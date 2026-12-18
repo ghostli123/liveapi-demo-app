@@ -613,3 +613,206 @@ test("warnPcmQuietly() suppresses rejected Symbol.species Promises across realms
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("warnPcmQuietly() retries once on one-shot throwing .constructor getters for both result and chained species Promises", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason && reason.message ? reason.message : String(reason));
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            let nextResult = null;
+            let warnCalls = 0;
+            let cls = null;
+            const ctx = loadScript("pcm-processor.js", ["warnPcmQuietly", "Promise", "Error"], {
+                Float32Array,
+                AudioWorkletProcessor: class {
+                    constructor() {
+                        this.port = {};
+                    }
+                },
+                registerProcessor: (_name, c) => {
+                    cls = c;
+                },
+                console: {
+                    warn: () => {
+                        warnCalls++;
+                        return nextResult;
+                    },
+                },
+            });
+            const PromiseCtor = realm === "vm" ? ctx.Promise : Promise;
+            const ErrorCtor = realm === "vm" ? ctx.Error : Error;
+            const processor = new cls();
+
+            // 1. Direct and onmessage rejected native Promise with one-shot throwing .constructor (failCount = 1).
+            for (const via of ["direct", "onmessage"]) {
+                let reads = 0;
+                const p = PromiseCtor.reject(new ErrorCtor(`pcm-oneshot-${via}-${realm}`));
+                Object.defineProperty(p, "then", { configurable: true, value: null });
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === 1) throw new ErrorCtor("pcm-ctor-boom-1");
+                        return PromiseCtor;
+                    },
+                });
+                nextResult = p;
+                if (via === "direct") {
+                    assert.doesNotThrow(() => ctx.warnPcmQuietly("direct-bad"));
+                } else {
+                    assert.doesNotThrow(() => processor.port.onmessage({ data: "bad-oneshot" }));
+                }
+                assert.equal(reads, 2, `${realm}/${via}: retried once on one-shot throwing .constructor`);
+            }
+
+            // 2. One-shot throwing .constructor on result returning rejecting Symbol.species whose chained Promise also has one-shot throwing .constructor.
+            {
+                let outerReads = 0;
+                let chainedReads = 0;
+                let speciesCalls = 0;
+                const pCombined = PromiseCtor.reject(new ErrorCtor(`pcm-combined-outer-${realm}`));
+                Object.defineProperty(pCombined, "constructor", {
+                    configurable: true,
+                    get() {
+                        outerReads++;
+                        if (outerReads === 1) throw new ErrorCtor("pcm-outer-boom-1");
+                        return {
+                            [Symbol.species]: class {
+                                constructor(exec) {
+                                    speciesCalls++;
+                                    exec(
+                                        () => {},
+                                        () => {}
+                                    );
+                                    const chained = PromiseCtor.reject(new ErrorCtor(`pcm-combined-chained-${realm}`));
+                                    Object.defineProperty(chained, "constructor", {
+                                        configurable: true,
+                                        get() {
+                                            chainedReads++;
+                                            if (chainedReads === 1) throw new ErrorCtor("pcm-chained-boom-1");
+                                            return PromiseCtor;
+                                        },
+                                    });
+                                    return chained;
+                                }
+                            },
+                        };
+                    },
+                });
+                nextResult = pCombined;
+                assert.doesNotThrow(() => processor.port.onmessage({ data: "bad-combined" }));
+                assert.equal(outerReads, 2, `${realm}/combined: outer retried once`);
+                assert.equal(speciesCalls, 1, `${realm}/combined: species called once`);
+                assert.equal(chainedReads, 2, `${realm}/combined: chained retried once`);
+            }
+
+            // 3. Normal outer .constructor with custom Symbol.species returning rejected chained Promise with one-shot throwing .constructor.
+            {
+                let chainedReads = 0;
+                const pChainedOnly = PromiseCtor.reject(new ErrorCtor(`pcm-chained-only-outer-${realm}`));
+                pChainedOnly.constructor = {
+                    [Symbol.species]: class {
+                        constructor(exec) {
+                            exec(
+                                () => {},
+                                () => {}
+                            );
+                            const chained = PromiseCtor.reject(new ErrorCtor(`pcm-chained-only-inner-${realm}`));
+                            Object.defineProperty(chained, "constructor", {
+                                configurable: true,
+                                get() {
+                                    chainedReads++;
+                                    if (chainedReads === 1) throw new ErrorCtor("pcm-chained-only-boom-1");
+                                    return PromiseCtor;
+                                },
+                            });
+                            return chained;
+                        }
+                    },
+                };
+                nextResult = pChainedOnly;
+                assert.doesNotThrow(() => ctx.warnPcmQuietly("chained-only"));
+                assert.equal(chainedReads, 2, `${realm}/chained-only: retried once on chained .constructor`);
+            }
+
+            // 4. One-shot throwing .constructor returning self-species (chained === result) on read #2 does not re-enter species.
+            {
+                let outerReads = 0;
+                let selfSpeciesCalls = 0;
+                const pSelf = PromiseCtor.reject(new ErrorCtor(`pcm-self-oneshot-${realm}`));
+                Object.defineProperty(pSelf, "constructor", {
+                    configurable: true,
+                    get() {
+                        outerReads++;
+                        if (outerReads === 1) throw new ErrorCtor("pcm-self-boom-1");
+                        return {
+                            [Symbol.species]: class {
+                                constructor(exec) {
+                                    selfSpeciesCalls++;
+                                    exec(
+                                        () => {},
+                                        () => {}
+                                    );
+                                    return pSelf;
+                                }
+                            },
+                        };
+                    },
+                });
+                nextResult = pSelf;
+                assert.doesNotThrow(() => ctx.warnPcmQuietly("self-oneshot"));
+                assert.equal(outerReads, 2, `${realm}/self-oneshot: read constructor twice`);
+                assert.equal(selfSpeciesCalls, 1, `${realm}/self-oneshot: species not re-entered`);
+            }
+
+            // 5. Two-shot throwing .constructor (fulfilled), plain object (0 reads), and revoked Proxy do not throw.
+            {
+                let twoShotReads = 0;
+                const pTwoShot = PromiseCtor.resolve("ok");
+                Object.defineProperty(pTwoShot, "constructor", {
+                    configurable: true,
+                    get() {
+                        twoShotReads++;
+                        throw new ErrorCtor(`pcm-twoshot-${twoShotReads}`);
+                    },
+                });
+                nextResult = pTwoShot;
+                assert.doesNotThrow(() => ctx.warnPcmQuietly("two-shot"));
+                assert.equal(twoShotReads, 2, `${realm}/two-shot: capped at 2 attempts`);
+
+                let plainReads = 0;
+                const plain = {};
+                Object.defineProperty(plain, "constructor", {
+                    configurable: true,
+                    get() {
+                        plainReads++;
+                        return PromiseCtor;
+                    },
+                });
+                nextResult = plain;
+                assert.doesNotThrow(() => ctx.warnPcmQuietly("plain"));
+                assert.equal(plainReads, 0, `${realm}/plain: never reads .constructor`);
+
+                const revoked = Proxy.revocable({}, {});
+                revoked.revoke();
+                nextResult = revoked.proxy;
+                assert.doesNotThrow(() => ctx.warnPcmQuietly("revoked"));
+            }
+
+            assert.equal(warnCalls, 8, `${realm}: console.warn ran for all 8 cases`);
+
+            // Processor still plays valid PCM chunks afterward.
+            processor.port.onmessage({ data: new Float32Array([0.25, -0.25]) });
+            assert.deepEqual(render(processor, 2), [0.25, -0.25]);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

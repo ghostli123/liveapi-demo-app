@@ -71209,7 +71209,7 @@ test("LiveAudioOutputManager.playAudioChunk() guards instanceof TypeError on hos
                 out.playAudioChunk(AUDIO_CHUNK);
                 await settle();
 
-                assert.equal(ctorReads, 3, `${realm}/always-throw: constructor read thrice (2 tries + suppress)`);
+                assert.equal(ctorReads, 4, `${realm}/always-throw: constructor read 4 times (2 tries + 2 suppress tries)`);
                 assert.equal(loggedArgs.length, 1, `${realm}/always-throw: logged error once`);
                 assert.equal(loggedArgs[0][0], "Error playing audio chunk:");
                 assert.equal(
@@ -73052,7 +73052,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 assert.equal(failures, 0, `${realm}: playAudioChunk did not trigger reportFailure`);
                 assert.deepEqual(errors, [], `${realm}: playAudioChunk logged 0 errors`);
 
-                // Superseded during read #1 skips retry (even when read #2 also throws, only 2 reads occur: attach + suppress).
+                // Superseded during read #1 skips retry (even when reads #2 and #3 also throw, only 3 reads occur: 1 attach + 2 suppress tries, not 4).
                 const supPosted = [];
                 let supFailures = 0;
                 const outSup = new ctx.LiveAudioOutputManager();
@@ -73061,7 +73061,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 };
                 const readySup = makeCtorPromise(PromiseCtor, {
                     resolveVal: { port: { postMessage: (msg) => supPosted.push(msg.length) } },
-                    failCount: 2,
+                    failCount: 3,
                     onFirstRead: () => {
                         outSup.close();
                     },
@@ -73070,7 +73070,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 outSup.audioContext = { state: "running" };
                 outSup.playAudioChunk(AUDIO_CHUNK);
                 await settle();
-                assert.equal(readySup.getReads(), 2, `${realm}: playAudioChunk superseded skipped retry and only suppressed once`);
+                assert.equal(readySup.getReads(), 3, `${realm}: playAudioChunk superseded skipped retry (3 reads, not 4)`);
                 assert.deepEqual(supPosted, [], `${realm}: playAudioChunk superseded did not post`);
                 assert.equal(supFailures, 0, `${realm}: playAudioChunk superseded did not reportFailure`);
                 assert.deepEqual(errors, [], `${realm}: playAudioChunk superseded logged 0 errors`);
@@ -73102,7 +73102,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 const chainedSup = makeCtorPromise(PromiseCtor, {
                     resolveVal: undefined,
                     prop: "catch",
-                    failCount: 2,
+                    failCount: 3,
                     onFirstRead: () => {
                         outSup.close();
                     },
@@ -73124,7 +73124,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 await settle();
                 assert.equal(chained1.getReads(), 2, `${realm}: chained 1-shot retried`);
                 assert.equal(chainedSpecies.getReads(), 2, `${realm}: chained species 1-shot retried`);
-                assert.equal(chainedSup.getReads(), 2, `${realm}: chained superseded skipped retry (2 reads, not 3)`);
+                assert.equal(chainedSup.getReads(), 3, `${realm}: chained superseded skipped retry (3 reads, not 4)`);
                 assert.equal(chained2.getReads(), 3, `${realm}: chained 2-shot fell back to suppression`);
                 assert.equal(errors.length, 2, `${realm}: chained logged only 1-shot and species rejections`);
                 assert.match(errors[0], new RegExp(`chunk-1shot-${realm}`));
@@ -73156,7 +73156,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 const outSup = new ctx.LiveAudioOutputManager();
                 const rSup = makeCtorPromise(PromiseCtor, {
                     resolveVal: { port: { postMessage: (m) => msgsSup.push(m) } },
-                    failCount: 2,
+                    failCount: 3,
                     onFirstRead: () => {
                         outSup.close();
                     },
@@ -73176,7 +73176,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 assert.deepEqual(msgs1, ["clear"], `${realm}: clear() posted 'clear' on 1-shot retry`);
                 assert.equal(rSpecies.getReads(), 2, `${realm}: clear() species 1-shot retried`);
                 assert.deepEqual(msgsSpecies, ["clear"], `${realm}: clear() posted 'clear' with rejecting species`);
-                assert.equal(rSup.getReads(), 2, `${realm}: clear() superseded skipped retry (2 reads, not 3)`);
+                assert.equal(rSup.getReads(), 3, `${realm}: clear() superseded skipped retry (3 reads, not 4)`);
                 assert.deepEqual(msgsSup, [], `${realm}: clear() superseded skipped posting`);
                 assert.equal(r2.getReads(), 3, `${realm}: clear() 2-shot fell back to suppression`);
             }
@@ -73196,7 +73196,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 const outSup = new ctx.LiveAudioOutputManager();
                 const resSup = makeCtorPromise(PromiseCtor, {
                     resolveVal: undefined,
-                    failCount: 2,
+                    failCount: 3,
                     onFirstRead: () => {
                         outSup.close();
                     },
@@ -73216,7 +73216,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 const srcSup = new ctx.LiveFrameSource({}, {});
                 const fSup = makeCtorPromise(PromiseCtor, {
                     resolveVal: undefined,
-                    failCount: 2,
+                    failCount: 3,
                     onFirstRead: () => {
                         srcSup._detach();
                     },
@@ -73236,7 +73236,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 let cbOwned = true;
                 const cbSup = makeCtorPromise(PromiseCtor, {
                     resolveVal: undefined,
-                    failCount: 2,
+                    failCount: 3,
                     onFirstRead: () => {
                         cbOwned = false;
                     },
@@ -73253,7 +73253,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 let pvOwned = true;
                 const pvSup = makeCtorPromise(PromiseCtor, {
                     resolveVal: undefined,
-                    failCount: 2,
+                    failCount: 3,
                     onFirstRead: () => {
                         pvOwned = false;
                     },
@@ -73270,7 +73270,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
                 await settle();
                 assert.deepEqual(
                     [res1.getReads(), resSup.getReads(), res2.getReads()],
-                    [2, 2, 3],
+                    [2, 3, 3],
                     `${realm}: _resumeAudioContext ctor reads`
                 );
                 assert.equal(warns.length, 1, `${realm}: _resumeAudioContext warned only for 1-shot`);
@@ -73278,12 +73278,12 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
 
                 assert.deepEqual(
                     [f1.getReads(), fSup.getReads(), f2.getReads()],
-                    [2, 2, 3],
+                    [2, 3, 3],
                     `${realm}: newFrame ctor reads`
                 );
                 assert.deepEqual(
                     [cb1.getReads(), cbSup.getReads(), cb2.getReads()],
-                    [2, 2, 3],
+                    [2, 3, 3],
                     `${realm}: invokeMediaCallbackIf ctor reads`
                 );
                 assert.equal(errors.length, 2, `${realm}: newFrame + invokeMediaCallbackIf logged only 1-shot`);
@@ -73292,7 +73292,7 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
 
                 assert.deepEqual(
                     [pv1.getReads(), pvSup.getReads(), pv2.getReads()],
-                    [2, 2, 3],
+                    [2, 3, 3],
                     `${realm}: playVideoElement ctor reads`
                 );
                 assert.deepEqual(playErrors, [`play-1shot-${realm}`], `${realm}: playVideoElement reported only 1-shot`);
@@ -75260,6 +75260,171 @@ test("LiveAudioOutputManager.processorFailed() marks custom-getter this.ready su
             assert.deepEqual(repPosts, ["clear"], "replacement ready stays usable after trap supersession");
         }
 
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("suppressNativePromiseRejection() retries once on one-shot throwing .constructor getters across direct and superseded callers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason && reason.message ? reason.message : String(reason));
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+
+    const makeOneShot = (PromiseCtor, ErrorCtor, msg, { failCount = 1, fulfilled = false, species = null } = {}) => {
+        const p = fulfilled ? PromiseCtor.resolve("ok") : PromiseCtor.reject(new ErrorCtor(msg));
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        let reads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads <= failCount) throw new ErrorCtor(`media-sup-ctor-${reads}`);
+                return species ? species(p) : PromiseCtor;
+            },
+        });
+        return { p, getReads: () => reads };
+    };
+
+    try {
+        let nextWarnReturn = undefined;
+        const ctx = loadScript(
+            "live-media-manager.js",
+            [
+                "suppressNativePromiseRejection",
+                "awaitOwnedMediaValue",
+                "toSafePromise",
+                "warnMediaQuietly",
+                "LiveAudioOutputManager",
+                "Promise",
+                "Error",
+            ],
+            {
+                console: {
+                    log() {},
+                    warn: () => nextWarnReturn,
+                    error() {},
+                },
+            }
+        );
+
+        for (const realm of ["host", "vm"]) {
+            const PromiseCtor = realm === "vm" ? ctx.Promise : Promise;
+            const ErrorCtor = realm === "vm" ? ctx.Error : Error;
+
+            // 1. Direct: one-shot throwing .constructor on rejected native Promise retries once and returns true.
+            {
+                const { p, getReads } = makeOneShot(PromiseCtor, ErrorCtor, `media-direct-1shot-${realm}`);
+                assert.equal(ctx.suppressNativePromiseRejection(p), true, `${realm}/direct: returns true`);
+                assert.equal(getReads(), 2, `${realm}/direct: retried once`);
+            }
+
+            // 2. Direct: combined one-shot throwing outer .constructor + rejecting Symbol.species with one-shot throwing chained .constructor.
+            {
+                let chainedReads = 0;
+                let speciesCalls = 0;
+                const { p, getReads } = makeOneShot(PromiseCtor, ErrorCtor, `media-combined-outer-${realm}`, {
+                    species: () => ({
+                        [Symbol.species]: class {
+                            constructor(exec) {
+                                speciesCalls++;
+                                exec(
+                                    () => {},
+                                    () => {}
+                                );
+                                const chained = PromiseCtor.reject(new ErrorCtor(`media-combined-chained-${realm}`));
+                                Object.defineProperty(chained, "constructor", {
+                                    configurable: true,
+                                    get() {
+                                        chainedReads++;
+                                        if (chainedReads === 1) throw new ErrorCtor("media-chained-boom-1");
+                                        return PromiseCtor;
+                                    },
+                                });
+                                return chained;
+                            }
+                        },
+                    }),
+                });
+                assert.equal(ctx.suppressNativePromiseRejection(p), true, `${realm}/combined: returns true`);
+                assert.equal(getReads(), 2, `${realm}/combined: outer retried once`);
+                assert.equal(speciesCalls, 1, `${realm}/combined: species invoked once`);
+                assert.equal(chainedReads, 2, `${realm}/combined: chained retried once`);
+            }
+
+            // 3. Direct: self-species on read #2 does not re-enter species; two-shot returns false; plain object does 0 reads; revoked Proxy returns false.
+            {
+                let selfCalls = 0;
+                const selfCase = makeOneShot(PromiseCtor, ErrorCtor, `media-self-1shot-${realm}`, {
+                    species: (selfP) => ({
+                        [Symbol.species]: class {
+                            constructor(exec) {
+                                selfCalls++;
+                                exec(
+                                    () => {},
+                                    () => {}
+                                );
+                                return selfP;
+                            }
+                        },
+                    }),
+                });
+                assert.equal(ctx.suppressNativePromiseRejection(selfCase.p), true, `${realm}/self: returns true`);
+                assert.equal(selfCase.getReads(), 2, `${realm}/self: read constructor twice`);
+                assert.equal(selfCalls, 1, `${realm}/self: did not re-enter species`);
+
+                const twoShot = makeOneShot(PromiseCtor, ErrorCtor, `media-twoshot-${realm}`, {
+                    failCount: 2,
+                    fulfilled: true,
+                });
+                assert.equal(ctx.suppressNativePromiseRejection(twoShot.p), false, `${realm}/two-shot: returns false`);
+                assert.equal(twoShot.getReads(), 2, `${realm}/two-shot: capped at 2 attempts`);
+
+                let plainReads = 0;
+                const plain = {};
+                Object.defineProperty(plain, "constructor", {
+                    configurable: true,
+                    get() {
+                        plainReads++;
+                        return PromiseCtor;
+                    },
+                });
+                assert.equal(ctx.suppressNativePromiseRejection(plain), false, `${realm}/plain: returns false`);
+                assert.equal(plainReads, 0, `${realm}/plain: never reads .constructor`);
+
+                const revoked = Proxy.revocable({}, {});
+                revoked.revoke();
+                assert.equal(ctx.suppressNativePromiseRejection(revoked.proxy), false, `${realm}/revoked: returns false`);
+            }
+
+            // 4. End-to-end superseded callers: awaitOwnedMediaValue(), toSafePromise(), warnMediaQuietly(), and _closeAudioContext().
+            {
+                const pAwait = makeOneShot(PromiseCtor, ErrorCtor, `media-await-sup-${realm}`);
+                const res = await ctx.awaitOwnedMediaValue(pAwait.p, () => false);
+                assert.equal(res.value, undefined, `${realm}/awaitOwnedMediaValue: returned undefined wrapper`);
+                assert.equal(pAwait.getReads(), 2, `${realm}/awaitOwnedMediaValue: retried suppression once`);
+
+                const pSafe = makeOneShot(PromiseCtor, ErrorCtor, `media-tosafe-sup-${realm}`);
+                const safeRes = await ctx.toSafePromise(pSafe.p, () => false);
+                assert.equal(safeRes, undefined, `${realm}/toSafePromise: returned undefined`);
+                assert.equal(pSafe.getReads(), 2, `${realm}/toSafePromise: retried suppression once`);
+
+                const pWarn = makeOneShot(PromiseCtor, ErrorCtor, `media-warn-sup-${realm}`);
+                nextWarnReturn = pWarn.p;
+                ctx.warnMediaQuietly("test-media-warn");
+                nextWarnReturn = undefined;
+                assert.equal(pWarn.getReads(), 2, `${realm}/warnMediaQuietly: retried suppression once`);
+
+                const pClose = makeOneShot(PromiseCtor, ErrorCtor, `media-close-sup-${realm}`);
+                const out = new ctx.LiveAudioOutputManager();
+                out._closeAudioContext({ state: "running", close: () => pClose.p });
+                assert.equal(pClose.getReads(), 2, `${realm}/_closeAudioContext: retried suppression once`);
+            }
+        }
+
+        await settle();
         await settle();
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {

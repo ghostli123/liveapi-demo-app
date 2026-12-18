@@ -67568,14 +67568,14 @@ test("attachScriptNativePromiseHandlers(), attachOwnedRejectionHandler(), awaitO
                 assert.equal(getSettleReads(), 2, `${realm}/await-settle-sup: settled via settleSuperseded`);
             }
 
-            // 4. window load whenDefined('md-dialog'): superseding modal on read #1 skips retry (2 reads, not 3), suppresses rejection, and skips insecure notice.
-            for (const failCount of [1, 2]) {
+            // 4. window load whenDefined('md-dialog'): superseding modal on read #1 skips retry (2 reads for failCount=1, 3 reads not 4 for failCount=2/3), suppresses rejection, and skips insecure notice.
+            for (const failCount of [1, 2, 3]) {
                 let loadHandler = null;
                 const warnings = [];
                 const modalCalls = [];
                 let loadAppRef = null;
                 const { p: pDef, getReads: getDefReads } = makeCtorPromise(PromiseCtor, {
-                    fulfilled: failCount === 2,
+                    fulfilled: failCount === 3,
                     errorMsg: `wd-sup-${realm}-${failCount}`,
                     failCount,
                     onRead: (n) => {
@@ -67604,7 +67604,11 @@ test("attachScriptNativePromiseHandlers(), attachOwnedRejectionHandler(), awaitO
                 assert.equal(typeof loadHandler, "function", `${realm}/load-${failCount}: registered load handler`);
                 loadHandler();
                 await settle();
-                assert.equal(getDefReads(), 2, `${realm}/load-${failCount}: skipped retry (2 reads, not 3)`);
+                assert.equal(
+                    getDefReads(),
+                    failCount === 1 ? 2 : 3,
+                    `${realm}/load-${failCount}: skipped retry (${failCount === 1 ? "2 reads" : "3 reads, not 4"})`
+                );
                 assert.deepEqual(
                     modalCalls,
                     ["other-modal"],
@@ -68027,6 +68031,163 @@ test("toVoiceSample() resolves empty result on superseded sync throws and async 
             assert.equal(res.durationS, 0, "blob microtask supersession: 0 durationS");
         }
 
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("suppressScriptNativePromiseRejection() retries once on one-shot throwing .constructor getters across direct and superseded callers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason && reason.message ? reason.message : String(reason));
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+
+    const makeOneShot = (PromiseCtor, ErrorCtor, msg, { failCount = 1, fulfilled = false, species = null } = {}) => {
+        const p = fulfilled ? PromiseCtor.resolve("ok") : PromiseCtor.reject(new ErrorCtor(msg));
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        let reads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads <= failCount) throw new ErrorCtor(`script-sup-ctor-${reads}`);
+                return species ? species(p) : PromiseCtor;
+            },
+        });
+        return { p, getReads: () => reads };
+    };
+
+    try {
+        let nextWarnReturn = undefined;
+        const app = loadApp({
+            console: {
+                log() {},
+                warn: () => nextWarnReturn,
+                error() {},
+            },
+        });
+        const suppress = app.context.globalThis.suppressScriptNativePromiseRejection;
+        const awaitOwned = app.context.globalThis.awaitOwnedValue;
+        const attachOwned = app.context.globalThis.attachOwnedRejectionHandler;
+        const warnQuietly = app.context.globalThis.warnScriptQuietly;
+
+        for (const realm of ["host", "vm"]) {
+            const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+            const ErrorCtor = realm === "vm" ? app.context.globalThis.Error : Error;
+
+            // 1. Direct: one-shot throwing .constructor on rejected native Promise retries once and returns true.
+            {
+                const { p, getReads } = makeOneShot(PromiseCtor, ErrorCtor, `script-direct-1shot-${realm}`);
+                assert.equal(suppress(p), true, `${realm}/direct: returns true`);
+                assert.equal(getReads(), 2, `${realm}/direct: retried once`);
+            }
+
+            // 2. Direct: combined one-shot throwing outer .constructor + rejecting Symbol.species with one-shot throwing chained .constructor.
+            {
+                let chainedReads = 0;
+                let speciesCalls = 0;
+                const { p, getReads } = makeOneShot(PromiseCtor, ErrorCtor, `script-combined-outer-${realm}`, {
+                    species: () => ({
+                        [Symbol.species]: class {
+                            constructor(exec) {
+                                speciesCalls++;
+                                exec(
+                                    () => {},
+                                    () => {}
+                                );
+                                const chained = PromiseCtor.reject(new ErrorCtor(`script-combined-chained-${realm}`));
+                                Object.defineProperty(chained, "constructor", {
+                                    configurable: true,
+                                    get() {
+                                        chainedReads++;
+                                        if (chainedReads === 1) throw new ErrorCtor("script-chained-boom-1");
+                                        return PromiseCtor;
+                                    },
+                                });
+                                return chained;
+                            }
+                        },
+                    }),
+                });
+                assert.equal(suppress(p), true, `${realm}/combined: returns true`);
+                assert.equal(getReads(), 2, `${realm}/combined: outer retried once`);
+                assert.equal(speciesCalls, 1, `${realm}/combined: species invoked once`);
+                assert.equal(chainedReads, 2, `${realm}/combined: chained retried once`);
+            }
+
+            // 3. Direct: self-species on read #2 does not re-enter species; two-shot returns false; plain object does 0 reads; revoked Proxy returns false.
+            {
+                let selfCalls = 0;
+                const selfCase = makeOneShot(PromiseCtor, ErrorCtor, `script-self-1shot-${realm}`, {
+                    species: (selfP) => ({
+                        [Symbol.species]: class {
+                            constructor(exec) {
+                                selfCalls++;
+                                exec(
+                                    () => {},
+                                    () => {}
+                                );
+                                return selfP;
+                            }
+                        },
+                    }),
+                });
+                assert.equal(suppress(selfCase.p), true, `${realm}/self: returns true`);
+                assert.equal(selfCase.getReads(), 2, `${realm}/self: read constructor twice`);
+                assert.equal(selfCalls, 1, `${realm}/self: did not re-enter species`);
+
+                const twoShot = makeOneShot(PromiseCtor, ErrorCtor, `script-twoshot-${realm}`, {
+                    failCount: 2,
+                    fulfilled: true,
+                });
+                assert.equal(suppress(twoShot.p), false, `${realm}/two-shot: returns false`);
+                assert.equal(twoShot.getReads(), 2, `${realm}/two-shot: capped at 2 attempts`);
+
+                let plainReads = 0;
+                const plain = {};
+                Object.defineProperty(plain, "constructor", {
+                    configurable: true,
+                    get() {
+                        plainReads++;
+                        return PromiseCtor;
+                    },
+                });
+                assert.equal(suppress(plain), false, `${realm}/plain: returns false`);
+                assert.equal(plainReads, 0, `${realm}/plain: never reads .constructor`);
+
+                const revoked = Proxy.revocable({}, {});
+                revoked.revoke();
+                assert.equal(suppress(revoked.proxy), false, `${realm}/revoked: returns false`);
+            }
+
+            // 4. End-to-end superseded callers: awaitOwnedValue(), attachOwnedRejectionHandler(), and warnScriptQuietly().
+            {
+                const pAwait = makeOneShot(PromiseCtor, ErrorCtor, `script-await-sup-${realm}`);
+                const res = await awaitOwned(pAwait.p, () => false);
+                assert.equal(res.value, undefined, `${realm}/awaitOwnedValue: returned undefined wrapper`);
+                assert.equal(pAwait.getReads(), 2, `${realm}/awaitOwnedValue: retried suppression once`);
+
+                const seenErrs = [];
+                const pAttach = makeOneShot(PromiseCtor, ErrorCtor, `script-aorh-sup-${realm}`);
+                attachOwned(
+                    pAttach.p,
+                    () => false,
+                    (err) => seenErrs.push(err)
+                );
+                assert.equal(pAttach.getReads(), 2, `${realm}/attachOwnedRejectionHandler: retried suppression once`);
+                assert.deepEqual(seenErrs, [], `${realm}/attachOwnedRejectionHandler: skipped onRejected when superseded`);
+
+                const pWarn = makeOneShot(PromiseCtor, ErrorCtor, `script-warn-sup-${realm}`);
+                nextWarnReturn = pWarn.p;
+                warnQuietly("test-script-warn");
+                nextWarnReturn = undefined;
+                assert.equal(pWarn.getReads(), 2, `${realm}/warnScriptQuietly: retried suppression once`);
+            }
+        }
+
+        await settle();
         await settle();
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {
