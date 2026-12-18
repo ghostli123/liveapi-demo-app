@@ -73305,3 +73305,785 @@ test("media helpers and LiveAudioOutputManager retry once via attachMediaNativeP
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("media managers guard generation, micGeneration, and videoGeneration against NaN poisoning, precision saturation, and re-entrant getter overwrites (882-F2)", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const corruptValues = [
+        { label: "deleted", apply: (obj, key) => delete obj[key] },
+        { label: "NaN", apply: (obj, key) => (obj[key] = NaN) },
+        { label: "Infinity", apply: (obj, key) => (obj[key] = Infinity) },
+        { label: "string", apply: (obj, key) => (obj[key] = "bad") },
+        { label: "saturated", apply: (obj, key) => (obj[key] = Number.MAX_SAFE_INTEGER + 1) },
+        {
+            label: "throwing-valueOf",
+            apply: (obj, key) =>
+                (obj[key] = {
+                    valueOf() {
+                        throw new Error("valueOf should not be called");
+                    },
+                }),
+        },
+    ];
+
+    const assertRepairedGeneration = (value, label) => {
+        assert.equal(typeof value === "number" && Number.isFinite(value), true, `${label} is finite number`);
+        assert.notEqual(value, Number.MAX_SAFE_INTEGER + 1, `${label} is not stuck at precision saturation`);
+    };
+
+    // 0. Direct claimMediaGeneration() without shouldWrite preserves a re-entrant bump via mediaGenerationCounts.
+    {
+        const lmm = loadScript("live-media-manager.js", ["claimMediaGeneration"], {});
+        const target = {};
+        let backing = 10;
+        let nested = false;
+        Object.defineProperty(target, "generation", {
+            configurable: true,
+            get() {
+                if (!nested) {
+                    nested = true;
+                    backing = 70;
+                    lmm.claimMediaGeneration(target, "generation");
+                    return 10;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        lmm.claimMediaGeneration(target, "generation");
+        assert.equal(nested, true, "claimMediaGeneration re-entrant getter ran");
+        assert.equal(backing, 71, "claimMediaGeneration skipped writing stale outer value over inner bump");
+    }
+
+    // 1. LiveAudioOutputManager: close(), resume() (failed), processorFailed(), and closed-context mid-load
+    //    repair corrupted generation, preserve re-entrant getter bumps, and avoid NaN self-supersession.
+    {
+        for (const variant of corruptValues) {
+            const posted = [];
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                atob,
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.destination = {};
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                    resume() {
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage: (msg) => posted.push(msg) };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+            });
+            const player = new lmm.LiveAudioOutputManager();
+            variant.apply(player, "generation");
+            player.close();
+            assertRepairedGeneration(player.generation, `LiveAudioOutputManager.close (${variant.label})`);
+            const afterClose = player.generation;
+            player.resume();
+            player.playAudioChunk("AAAAAA==");
+            await settle();
+            await settle();
+            assert.equal(player.generation, afterClose, `LiveAudioOutputManager healthy resume keeps ${variant.label}`);
+            assert.equal(posted.length, 1, `LiveAudioOutputManager (${variant.label}) delivers audio after close()`);
+
+            // Failed resume() branch bumps finite generation.
+            player.failed = Promise.reject(new Error("prior failure"));
+            player.failed.catch(() => {});
+            variant.apply(player, "generation");
+            player.resume();
+            assertRepairedGeneration(player.generation, `LiveAudioOutputManager.resume failed (${variant.label})`);
+
+            // processorFailed() branch bumps finite generation.
+            assert.ok(player.workletNode, `LiveAudioOutputManager.processorFailed (${variant.label}) entry workletNode`);
+            variant.apply(player, "generation");
+            player.processorFailed(player.workletNode, new Error("crash"));
+            assert.equal(player.workletNode, null, `LiveAudioOutputManager.processorFailed (${variant.label}) ran`);
+            assertRepairedGeneration(player.generation, `LiveAudioOutputManager.processorFailed (${variant.label})`);
+        }
+
+        // Externally closed context during addModule() repairs deleted generation via abortIfContextClosed.
+        {
+            let createdCtx;
+            let resolveAddModule;
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        createdCtx = this;
+                        this.state = "running";
+                        this.destination = {};
+                        this.audioWorklet = {
+                            addModule: () =>
+                                new Promise((resolve) => {
+                                    resolveAddModule = resolve;
+                                }),
+                        };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                    resume() {
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage() {} };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+            });
+            const player = new lmm.LiveAudioOutputManager();
+            delete player.generation;
+            const initPromise = player.initializeAudioContext();
+            let initError = null;
+            initPromise.catch((err) => {
+                initError = err;
+            });
+            createdCtx.state = "closed";
+            resolveAddModule();
+            await settle();
+            await settle();
+            assert.match(String(initError && initError.message), /Audio context closed during initialization/);
+            assert.equal(
+                typeof player.generation === "number" && Number.isFinite(player.generation),
+                true,
+                "abortIfContextClosed repairs deleted generation"
+            );
+        }
+
+        // Re-entrant close() inside generation getter is not overwritten with stale outer value.
+        {
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {});
+            const player = new lmm.LiveAudioOutputManager();
+            let backing = 10;
+            let nested = false;
+            Object.defineProperty(player, "generation", {
+                configurable: true,
+                get() {
+                    if (!nested) {
+                        nested = true;
+                        backing = 50;
+                        player.close();
+                        return 10;
+                    }
+                    return backing;
+                },
+                set(v) {
+                    backing = v;
+                },
+            });
+            player.close();
+            assert.equal(nested, true, "LiveAudioOutputManager.close re-entrant getter ran");
+            assert.equal(backing, 51, "LiveAudioOutputManager.close did not overwrite inner bump with stale 11");
+        }
+
+        // Pre-existing NaN generation still allows playAudioChunk() and clear() without self-supersession.
+        {
+            const posted = [];
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                atob,
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.destination = {};
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                    resume() {
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage: (msg) => posted.push(msg) };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+            });
+            const player = new lmm.LiveAudioOutputManager();
+            player.generation = NaN;
+            player.playAudioChunk("AAAAAA==");
+            await settle();
+            await settle();
+            assert.equal(posted.length, 1, "LiveAudioOutputManager with NaN generation still plays audio");
+            player.clear();
+            await settle();
+            assert.equal(posted[1], "clear", "LiveAudioOutputManager.clear() with NaN generation still clears");
+        }
+    }
+
+    // 2. LiveAudioInputManager: disconnectMicrophone() repairs corrupted generation & preserves re-entrant bumps;
+    //    connectMicrophone() with no-op disconnectMicrophone and NaN generation does not self-supersede.
+    {
+        for (const variant of corruptValues) {
+            let gumCalls = 0;
+            let stopCalls = 0;
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            gumCalls++;
+                            const track = {
+                                kind: "audio",
+                                readyState: "live",
+                                stop: () => stopCalls++,
+                                addEventListener() {},
+                            };
+                            return { getTracks: () => [track], getAudioTracks: () => [track] };
+                        },
+                    },
+                },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {}, disconnect() {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = {};
+                    }
+                    disconnect() {}
+                },
+                setInterval: () => 42,
+                clearInterval() {},
+            });
+            const input = new lmm.LiveAudioInputManager();
+            variant.apply(input, "generation");
+            input.disconnectMicrophone();
+            assert.equal(
+                typeof input.generation === "number" && Number.isFinite(input.generation),
+                true,
+                `LiveAudioInputManager.disconnectMicrophone (${variant.label}) repairs generation`
+            );
+            await input.connectMicrophone();
+            assert.equal(gumCalls, 1, `LiveAudioInputManager (${variant.label}) called getUserMedia`);
+            assert.ok(input.processor, `LiveAudioInputManager (${variant.label}) wired processor`);
+            assert.equal(stopCalls, 0, `LiveAudioInputManager (${variant.label}) kept live mic track`);
+            input.disconnectMicrophone();
+        }
+
+        // Re-entrant disconnectMicrophone() inside generation getter is not overwritten.
+        {
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {});
+            const input = new lmm.LiveAudioInputManager();
+            let backing = 10;
+            let nested = false;
+            Object.defineProperty(input, "generation", {
+                configurable: true,
+                get() {
+                    if (!nested) {
+                        nested = true;
+                        backing = 40;
+                        input.disconnectMicrophone();
+                        return 10;
+                    }
+                    return backing;
+                },
+                set(v) {
+                    backing = v;
+                },
+            });
+            input.disconnectMicrophone();
+            assert.equal(nested, true, "LiveAudioInputManager.disconnectMicrophone re-entrant getter ran");
+            assert.equal(backing, 41, "LiveAudioInputManager.disconnectMicrophone did not overwrite inner bump");
+        }
+
+        // Pre-existing NaN generation with no-op disconnectMicrophone override does not self-supersede.
+        {
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            const track = { kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+                            return { getTracks: () => [track], getAudioTracks: () => [track] };
+                        },
+                    },
+                },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {}, disconnect() {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = {};
+                    }
+                    disconnect() {}
+                },
+                setInterval: () => 43,
+                clearInterval() {},
+            });
+            const input = new lmm.LiveAudioInputManager();
+            input.disconnectMicrophone = () => {};
+            input.generation = NaN;
+            await input.connectMicrophone();
+            assert.ok(input.processor, "connectMicrophone() with pre-existing NaN generation still succeeds");
+        }
+    }
+
+    // 3. MicLevelMeter: start() repairs corrupted generation, preserves re-entrant start()/stop() inside getter,
+    //    and still throws strict TypeError when frozen.
+    {
+        for (const variant of corruptValues) {
+            let ctxCreates = 0;
+            const lmm = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                AudioContext: class {
+                    constructor() {
+                        ctxCreates++;
+                        this.state = "running";
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    createAnalyser() {
+                        return { fftSize: 256, getFloatTimeDomainData() {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+            });
+            const meter = new lmm.MicLevelMeter(() => {});
+            variant.apply(meter, "generation");
+            meter.start({ id: "s1" });
+            assert.equal(
+                typeof meter.generation === "number" && Number.isFinite(meter.generation),
+                true,
+                `MicLevelMeter.start (${variant.label}) repairs generation`
+            );
+            assert.equal(ctxCreates, 1, `MicLevelMeter.start (${variant.label}) created AudioContext`);
+        }
+
+        // Re-entrant start(s2) and start(s3) inside generation getter are not overwritten.
+        {
+            const contexts = [];
+            const lmm = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                        contexts.push(this);
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    createAnalyser() {
+                        return { fftSize: 256, getFloatTimeDomainData() {} };
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+            });
+            const meter = new lmm.MicLevelMeter(() => {});
+            let backed = 0;
+            let nested = false;
+            Object.defineProperty(meter, "generation", {
+                configurable: true,
+                get() {
+                    const v = backed;
+                    if (!nested) {
+                        nested = true;
+                        meter.start({ id: "s2" });
+                        meter.start({ id: "s3" });
+                    }
+                    return v;
+                },
+                set(v) {
+                    backed = v;
+                },
+            });
+            meter.start({ id: "s1" });
+            assert.equal(nested, true, "MicLevelMeter.start re-entrant getter ran");
+            assert.equal(backed, 2, "MicLevelMeter.start preserved inner generation (2) without stale overwrite");
+            assert.equal(contexts.length, 2, "only nested starts constructed AudioContexts");
+            assert.equal(contexts[1].closed, 0, "newest nested AudioContext remained open");
+        }
+
+        // Re-entrant stop() inside generation getter aborts start() cleanly even if later reads match generation.
+        {
+            let ctxCreates = 0;
+            const lmm = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                AudioContext: class {
+                    constructor() {
+                        ctxCreates++;
+                        this.state = "running";
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    createAnalyser() {
+                        return { fftSize: 256, getFloatTimeDomainData() {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+            });
+            const meter = new lmm.MicLevelMeter(() => {});
+            let backed = 3;
+            let reads = 0;
+            let writes = 0;
+            Object.defineProperty(meter, "generation", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1) {
+                        meter.stop();
+                        return 3;
+                    }
+                    // Simulate a subsequent read returning the outer generation value (4).
+                    return 4;
+                },
+                set(v) {
+                    writes++;
+                    backed = v;
+                },
+            });
+            meter.start({ id: "s1" });
+            assert.equal(reads, 1, "MicLevelMeter.start returned immediately after re-entrant stop() in getter");
+            assert.equal(writes, 0, "MicLevelMeter.start skipped write after re-entrant stop()");
+            assert.equal(backed, 3, "MicLevelMeter.start left backing generation untouched");
+            assert.equal(ctxCreates, 0, "MicLevelMeter.start aborted before constructing AudioContext");
+
+            // Frozen MicLevelMeter still throws strict TypeError on start().
+            const frozenMeter = new lmm.MicLevelMeter(() => {});
+            Object.freeze(frozenMeter);
+            assert.throws(() => frozenMeter.start({ id: "frozen" }), { name: "TypeError" });
+        }
+    }
+
+    // 4. LiveVideoManager & LiveScreenManager: start/stop repair corrupted generation, preserve re-entrant bumps,
+    //    and avoid detaching a re-entrantly started capture.
+    {
+        for (const variant of corruptValues) {
+            const makeStream = () => {
+                const track = { kind: "video", readyState: "live", stop() {}, addEventListener() {} };
+                return { getTracks: () => [track], getVideoTracks: () => [track] };
+            };
+            const lmm = loadScript("live-media-manager.js", ["LiveVideoManager", "LiveScreenManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeStream(),
+                        getDisplayMedia: async () => makeStream(),
+                    },
+                },
+                setInterval: () => 7,
+                clearInterval() {},
+            });
+            const cam = new lmm.LiveVideoManager(null, null);
+            variant.apply(cam, "generation");
+            assert.equal(await cam.startWebcam(), true, `LiveVideoManager.startWebcam (${variant.label}) succeeds`);
+            assert.equal(
+                typeof cam.generation === "number" && Number.isFinite(cam.generation),
+                true,
+                `LiveVideoManager.startWebcam (${variant.label}) repairs generation`
+            );
+            variant.apply(cam, "generation");
+            cam.stopWebcam();
+            assert.equal(
+                typeof cam.generation === "number" && Number.isFinite(cam.generation),
+                true,
+                `LiveVideoManager.stopWebcam (${variant.label}) repairs generation`
+            );
+
+            const scr = new lmm.LiveScreenManager(null, null);
+            variant.apply(scr, "generation");
+            assert.equal(await scr.startCapture(), true, `LiveScreenManager.startCapture (${variant.label}) succeeds`);
+            assert.equal(
+                typeof scr.generation === "number" && Number.isFinite(scr.generation),
+                true,
+                `LiveScreenManager.startCapture (${variant.label}) repairs generation`
+            );
+            variant.apply(scr, "generation");
+            scr.stopCapture();
+            assert.equal(
+                typeof scr.generation === "number" && Number.isFinite(scr.generation),
+                true,
+                `LiveScreenManager.stopCapture (${variant.label}) repairs generation`
+            );
+        }
+
+        // Re-entrant stopWebcam()/stopCapture() inside generation getter during start is not overwritten;
+        // re-entrant startWebcam()/startCapture() inside generation getter during stop is not overwritten or detached.
+        {
+            const makeStream = () => {
+                const track = { kind: "video", readyState: "live", stop() {}, addEventListener() {} };
+                return { getTracks: () => [track], getVideoTracks: () => [track] };
+            };
+            const lmm = loadScript("live-media-manager.js", ["LiveVideoManager", "LiveScreenManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeStream(),
+                        getDisplayMedia: async () => makeStream(),
+                    },
+                },
+                setInterval: () => 8,
+                clearInterval() {},
+            });
+
+            const cam = new lmm.LiveVideoManager(null, null);
+            let camBacking = 10;
+            let camNested = false;
+            Object.defineProperty(cam, "generation", {
+                configurable: true,
+                get() {
+                    if (!camNested) {
+                        camNested = true;
+                        camBacking = 30;
+                        cam.stopWebcam();
+                        return 10;
+                    }
+                    return camBacking;
+                },
+                set(v) {
+                    camBacking = v;
+                },
+            });
+            assert.equal(await cam.startWebcam(), false, "LiveVideoManager.startWebcam aborts on re-entrant stop");
+            assert.equal(camBacking, 31, "LiveVideoManager.startWebcam did not overwrite stopWebcam() bump");
+
+            const scr = new lmm.LiveScreenManager(null, null);
+            let scrBacking = 10;
+            let scrNested = false;
+            let nestedCapturePromise;
+            Object.defineProperty(scr, "generation", {
+                configurable: true,
+                get() {
+                    if (!scrNested) {
+                        scrNested = true;
+                        scrBacking = 40;
+                        nestedCapturePromise = scr.startCapture();
+                        return 10;
+                    }
+                    return scrBacking;
+                },
+                set(v) {
+                    scrBacking = v;
+                },
+            });
+            scr.stopCapture();
+            assert.equal(await nestedCapturePromise, true, "re-entrant startCapture inside stopCapture survives");
+            assert.equal(scrBacking, 41, "LiveScreenManager.stopCapture did not overwrite startCapture() bump");
+            assert.ok(scr.stream, "LiveScreenManager.stopCapture did not detach re-entrantly started stream");
+
+            // Frozen instances throw strict TypeError on start, swallow on stop.
+            const frozenCam = new lmm.LiveVideoManager(null, null);
+            Object.freeze(frozenCam);
+            await assert.rejects(() => frozenCam.startWebcam(), { name: "TypeError" });
+            assert.doesNotThrow(() => frozenCam.stopWebcam());
+        }
+    }
+
+    // 5. G3RtcWebRtcManager: stopMicrophone()/startMicrophone() and detachVideoStream()/attachVideoStream()
+    //    repair corrupted generation, preserve re-entrant bumps, and handle pre-existing NaN micGeneration.
+    {
+        for (const variant of corruptValues) {
+            let replaceAudioCalls = 0;
+            let replaceVideoCalls = 0;
+            let audioTrackStops = 0;
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            const track = {
+                                kind: "audio",
+                                readyState: "live",
+                                stop: () => audioTrackStops++,
+                                addEventListener() {},
+                            };
+                            return { getTracks: () => [track], getAudioTracks: () => [track] };
+                        },
+                    },
+                },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            rtc.audioSender = {
+                replaceTrack: async (t) => {
+                    replaceAudioCalls++;
+                    return t;
+                },
+            };
+            rtc.videoSender = {
+                replaceTrack: async (t) => {
+                    replaceVideoCalls++;
+                    return t;
+                },
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters: async () => {},
+            };
+
+            variant.apply(rtc, "micGeneration");
+            await rtc.startMicrophone();
+            assert.equal(
+                typeof rtc.micGeneration === "number" && Number.isFinite(rtc.micGeneration),
+                true,
+                `G3RtcWebRtcManager.startMicrophone (${variant.label}) repairs micGeneration`
+            );
+            assert.ok(rtc.micStream, `G3RtcWebRtcManager.startMicrophone (${variant.label}) keeps micStream`);
+            assert.equal(audioTrackStops, 0, `G3RtcWebRtcManager.startMicrophone (${variant.label}) keeps live track`);
+            assert.equal(
+                replaceAudioCalls,
+                2,
+                `G3RtcWebRtcManager.startMicrophone (${variant.label}) clears then sends track`
+            );
+
+            variant.apply(rtc, "videoGeneration");
+            const videoTrack = { kind: "video", readyState: "live", stop() {}, addEventListener() {} };
+            await rtc.attachVideoStream({ getVideoTracks: () => [videoTrack] });
+            assert.equal(
+                typeof rtc.videoGeneration === "number" && Number.isFinite(rtc.videoGeneration),
+                true,
+                `G3RtcWebRtcManager.attachVideoStream (${variant.label}) repairs videoGeneration`
+            );
+            assert.equal(
+                rtc.videoTrack,
+                videoTrack,
+                `G3RtcWebRtcManager.attachVideoStream (${variant.label}) sets videoTrack`
+            );
+            assert.equal(
+                replaceVideoCalls,
+                1,
+                `G3RtcWebRtcManager.attachVideoStream (${variant.label}) calls replaceTrack`
+            );
+
+            variant.apply(rtc, "videoGeneration");
+            rtc.detachVideoStream();
+            assert.equal(
+                typeof rtc.videoGeneration === "number" && Number.isFinite(rtc.videoGeneration),
+                true,
+                `G3RtcWebRtcManager.detachVideoStream (${variant.label}) repairs videoGeneration`
+            );
+        }
+
+        // Re-entrant detachVideoStream() inside attachVideoStream() videoGeneration getter and
+        // re-entrant stopMicrophone() inside stopMicrophone() micGeneration getter are not overwritten.
+        {
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {});
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            let videoBacking = 10;
+            let videoNested = false;
+            Object.defineProperty(rtc, "videoGeneration", {
+                configurable: true,
+                get() {
+                    if (!videoNested) {
+                        videoNested = true;
+                        videoBacking = 50;
+                        rtc.detachVideoStream();
+                        return 10;
+                    }
+                    return videoBacking;
+                },
+                set(v) {
+                    videoBacking = v;
+                },
+            });
+            const videoTrack = { kind: "video", readyState: "live", stop() {}, addEventListener() {} };
+            await rtc.attachVideoStream({ getVideoTracks: () => [videoTrack] });
+            assert.equal(videoNested, true, "attachVideoStream re-entrant videoGeneration getter ran");
+            assert.equal(videoBacking, 51, "attachVideoStream did not overwrite detachVideoStream() bump");
+            assert.equal(rtc.videoTrack, null, "attachVideoStream aborted after re-entrant detach");
+
+            let micBacking = 10;
+            let micNested = false;
+            Object.defineProperty(rtc, "micGeneration", {
+                configurable: true,
+                get() {
+                    if (!micNested) {
+                        micNested = true;
+                        micBacking = 60;
+                        rtc.stopMicrophone();
+                        return 10;
+                    }
+                    return micBacking;
+                },
+                set(v) {
+                    micBacking = v;
+                },
+            });
+            rtc.stopMicrophone();
+            assert.equal(micNested, true, "stopMicrophone re-entrant micGeneration getter ran");
+            assert.equal(micBacking, 61, "stopMicrophone did not overwrite nested stopMicrophone() bump");
+        }
+
+        // Pre-existing NaN micGeneration with no-op stopMicrophone override does not self-supersede;
+        // frozen instance throws strict TypeError on attachVideoStream() and swallows on detachVideoStream()/stopMicrophone().
+        {
+            let replaceCalls = 0;
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            const track = { kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+                            return { getTracks: () => [track], getAudioTracks: () => [track] };
+                        },
+                    },
+                },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            rtc.audioSender = {
+                replaceTrack: async (t) => {
+                    replaceCalls++;
+                    return t;
+                },
+            };
+            rtc.stopMicrophone = () => {};
+            rtc.micGeneration = NaN;
+            await rtc.startMicrophone();
+            assert.ok(rtc.micStream, "startMicrophone() with pre-existing NaN micGeneration keeps micStream");
+            assert.equal(replaceCalls, 1, "startMicrophone() with pre-existing NaN micGeneration sends track");
+
+            const frozenRtc = new lmm.G3RtcWebRtcManager(null);
+            Object.freeze(frozenRtc);
+            const track = { kind: "video", readyState: "live", stop() {}, addEventListener() {} };
+            await assert.rejects(() => frozenRtc.attachVideoStream({ getVideoTracks: () => [track] }), {
+                name: "TypeError",
+            });
+            assert.doesNotThrow(() => frozenRtc.detachVideoStream());
+            assert.doesNotThrow(() => frozenRtc.stopMicrophone());
+        }
+    }
+});

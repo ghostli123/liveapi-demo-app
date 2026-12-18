@@ -379,6 +379,18 @@ function hasOwnDataProperty(target, fieldName) {
 }
 
 /**
+ * Compares two values using SameValueZero semantics (`NaN` equals `NaN`, `-0`
+ * equals `+0`) so a pre-existing `NaN` generation snapshot does not falsely
+ * self-supersede while any change away from it is still detected.
+ * @param {unknown} a
+ * @param {unknown} b
+ * @returns {boolean}
+ */
+function isSameMediaGeneration(a, b) {
+    return a === b || (Number.isNaN(a) && Number.isNaN(b));
+}
+
+/**
  * Checks without invoking any property getter whether `target[fieldName]`
  * changed away from `expectedValue`. When `hadOwnData` is true, also detects
  * deleting the own property; own setter-only redefinitions are always detected
@@ -395,7 +407,7 @@ function isOwnDataFieldChanged(target, fieldName, expectedValue, hadOwnData, onE
         const desc = Object.getOwnPropertyDescriptor(target, fieldName);
         if (desc) {
             if ("value" in desc) {
-                return desc.value !== expectedValue;
+                return !isSameMediaGeneration(desc.value, expectedValue);
             }
             if (typeof desc.get !== "function") {
                 return expectedValue !== undefined;
@@ -1004,6 +1016,68 @@ function writeTeardownField(write) {
     } catch {
         // Best effort; continue teardown even if mutating state throws.
     }
+}
+
+/** @type {Record<"generation" | "micGeneration" | "videoGeneration", WeakMap<object, number>>} */
+const mediaGenerationCounts = {
+    generation: new WeakMap(),
+    micGeneration: new WeakMap(),
+    videoGeneration: new WeakMap(),
+};
+
+/**
+ * Computes the next finite monotonic generation number for a media manager
+ * field, recovering from deleted, non-numeric, non-finite, or
+ * precision-saturated (`raw + 1 === raw`) values via the private monotonic
+ * counter `count`.
+ * @param {unknown} raw
+ * @param {number} count
+ * @returns {number}
+ */
+function nextMediaGenerationValue(raw, count) {
+    const base = typeof raw === "number" && Number.isFinite(raw) && raw + 1 !== raw ? raw : count - 1;
+    return base + 1;
+}
+
+/**
+ * Advances a media manager generation counter to a finite monotonic number
+ * during strict start/claim flows, skipping the write if a re-entrant call
+ * superseded this claim while reading the getter.
+ * @param {object} target
+ * @param {"generation" | "micGeneration" | "videoGeneration"} key
+ * @param {(() => boolean) | null} [shouldWrite]
+ * @returns {number}
+ */
+function claimMediaGeneration(target, key, shouldWrite) {
+    "use strict";
+    const map = mediaGenerationCounts[key];
+    const count = isWeakKey(target) ? (map.get(target) || 0) + 1 : 1;
+    if (isWeakKey(target)) {
+        map.set(target, count);
+    }
+    const raw = /** @type {Record<string, unknown>} */ (target)[key];
+    const next = nextMediaGenerationValue(raw, count);
+    if ((isWeakKey(target) && map.get(target) !== count) || (typeof shouldWrite === "function" && !shouldWrite())) {
+        return next;
+    }
+    /** @type {Record<string, unknown>} */ (target)[key] = next;
+    return next;
+}
+
+/**
+ * Best-effort teardown/invalidation counterpart to `claimMediaGeneration()`:
+ * advances a media manager generation counter to a finite monotonic number,
+ * skips writing back if a re-entrant call superseded this bump while reading
+ * the getter, and swallows getter/setter/frozen-instance throws so teardown
+ * continues releasing resources.
+ * @param {object} target
+ * @param {"generation" | "micGeneration" | "videoGeneration"} key
+ * @param {(() => boolean) | null} [shouldWrite]
+ */
+function bumpMediaGeneration(target, key, shouldWrite = null) {
+    writeTeardownField(() => {
+        claimMediaGeneration(target, key, shouldWrite);
+    });
 }
 
 /**
@@ -1785,7 +1859,7 @@ class LiveAudioOutputManager {
                 const isStalePlayback = () =>
                     isPlaybackSuperseded() ||
                     (ready && supersededAudioOutputPromises.has(ready)) ||
-                    this.generation !== generation ||
+                    !isSameMediaGeneration(this.generation, generation) ||
                     isPlaybackSuperseded() ||
                     (ready && supersededAudioOutputPromises.has(ready)) ||
                     readAudioContextState(audioContext) === "closed" ||
@@ -1816,7 +1890,7 @@ class LiveAudioOutputManager {
                     } catch {
                         return false;
                     }
-                    return !isFailureSuperseded() && currentGeneration === generation;
+                    return !isFailureSuperseded() && isSameMediaGeneration(currentGeneration, generation);
                 };
                 runAudioOutputMethodIf(this, "reportFailure", isReportStillOwned);
             };
@@ -1886,7 +1960,7 @@ class LiveAudioOutputManager {
                     }
                     if (
                         isPlaybackSuperseded() ||
-                        currentGeneration !== generation ||
+                        !isSameMediaGeneration(currentGeneration, generation) ||
                         readAudioContextState(audioContext) === "closed" ||
                         isPlaybackSuperseded()
                     ) {
@@ -2002,7 +2076,7 @@ class LiveAudioOutputManager {
                 }
                 return (
                     isReadySuperseded() ||
-                    currentGeneration !== generation ||
+                    !isSameMediaGeneration(currentGeneration, generation) ||
                     readAudioContextState(audioContext) === "closed" ||
                     isReadySuperseded()
                 );
@@ -2072,9 +2146,7 @@ class LiveAudioOutputManager {
             (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
             (audioOutputBackOffCounts.get(this) || 0) !== backOffCount ||
             (audioOutputReportCounts.get(this) || 0) !== reportCount;
-        writeTeardownField(() => {
-            this.generation++;
-        });
+        bumpMediaGeneration(this, "generation", () => !isSuperseded());
         /** @type {AudioWorkletNode | null} */
         let workletNode = arguments.length >= 2 ? cachedWorkletNode || null : null;
         if (arguments.length < 2 && !isSuperseded()) {
@@ -2285,9 +2357,7 @@ class LiveAudioOutputManager {
                 if (existingFailed) {
                     expectedCloseCount += 1;
                     audioOutputCloseCounts.set(this, expectedCloseCount);
-                    writeTeardownField(() => {
-                        this.generation++;
-                    });
+                    bumpMediaGeneration(this, "generation", () => !isSuperseded());
                     if (isSuperseded()) return;
                 }
                 writeTeardownField(() => {
@@ -2845,7 +2915,7 @@ class LiveAudioOutputManager {
         const ready = loaded.then(() => {
             const abortIfSuperseded = () => {
                 const supersededBeforeGen = isSuperseded();
-                const generationMismatch = !supersededBeforeGen && this.generation !== generation;
+                const generationMismatch = !supersededBeforeGen && !isSameMediaGeneration(this.generation, generation);
                 if (generationMismatch) {
                     supersededByGeneration = true;
                 }
@@ -2862,11 +2932,7 @@ class LiveAudioOutputManager {
                 if (contextState === "closed") {
                     aborted = true;
                     supersededAudioOutputPromises.add(ready);
-                    try {
-                        this.generation++;
-                    } catch {
-                        // Best effort; aborted suppresses error reporting and backoff below.
-                    }
+                    bumpMediaGeneration(this, "generation", () => !isLifecycleSuperseded());
                     if (!isReplaced()) {
                         try {
                             this.audioContext = null;
@@ -2899,7 +2965,7 @@ class LiveAudioOutputManager {
             let workletNodeAttempted = false;
             const checkCurrent = () => {
                 const supersededBeforeGen = isSuperseded();
-                const generationMismatch = !supersededBeforeGen && this.generation !== generation;
+                const generationMismatch = !supersededBeforeGen && !isSameMediaGeneration(this.generation, generation);
                 if (generationMismatch) {
                     supersededByGeneration = true;
                 }
@@ -2984,7 +3050,7 @@ class LiveAudioOutputManager {
                     let sameGeneration = !isSuperseded();
                     if (sameGeneration) {
                         try {
-                            sameGeneration = this.generation === generation;
+                            sameGeneration = isSameMediaGeneration(this.generation, generation);
                         } catch {
                             // Best effort: getter threw, so treat this attempt as still current unless replaced.
                         }
@@ -3058,7 +3124,7 @@ class LiveAudioOutputManager {
                     }
                     return;
                 }
-                if (isSuperseded() || currentGeneration !== generation) return;
+                if (isSuperseded() || !isSameMediaGeneration(currentGeneration, generation)) return;
                 errorMediaQuietly("Could not load the audio player:", error);
                 if (isSuperseded()) return;
                 // Chrome and Firefox remember a failed module fetch per
@@ -3175,9 +3241,7 @@ class LiveAudioOutputManager {
             wasResetByCloseOrResume();
         errorMediaQuietly("The audio player stopped:", event);
         if (isSuperseded()) return;
-        writeTeardownField(() => {
-            this.generation++;
-        });
+        bumpMediaGeneration(this, "generation", () => !isSuperseded());
         if (isSuperseded()) return;
         const audioContext = readTeardownField(() => this.audioContext);
         if (isSuperseded()) return;
@@ -4280,7 +4344,7 @@ class LiveAudioInputManager {
             const disconnectedSince = releasePreStreamResources(null);
             if (disconnectedSince) return;
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && generation !== gen.value)) return;
+            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) return;
             throw error;
         }
         if (isDisconnected()) {
@@ -4351,7 +4415,7 @@ class LiveAudioInputManager {
             // open isn't reported: the caller would turn off the newer mic.
             if (disconnectedSince) return;
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && generation !== gen.value)) return;
+            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) return;
             throw error;
         }
         if (isDisconnected()) {
@@ -4364,7 +4428,7 @@ class LiveAudioInputManager {
             if (disconnectedSince) return;
             throw genAfterMic.error;
         }
-        if (generation !== genAfterMic.value || isDisconnected()) {
+        if (!isSameMediaGeneration(generation, genAfterMic.value) || isDisconnected()) {
             releasePreStreamResources(stream);
             return;
         }
@@ -4395,7 +4459,7 @@ class LiveAudioInputManager {
             });
             if (disconnectedSince || isDisconnected()) return;
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && generation !== gen.value)) return;
+            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) return;
             throw error;
         }
         if (isDisconnected()) {
@@ -4411,7 +4475,7 @@ class LiveAudioInputManager {
             cleanupOnFailure(false);
             throw genAfterStream.error;
         }
-        if (generation !== genAfterStream.value || isDisconnected()) {
+        if (!isSameMediaGeneration(generation, genAfterStream.value) || isDisconnected()) {
             releaseIfStillOwned();
             return;
         }
@@ -4437,7 +4501,7 @@ class LiveAudioInputManager {
                 return;
             }
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && generation !== gen.value)) {
+            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
                 releaseIfStillOwned();
                 return;
             }
@@ -4489,7 +4553,7 @@ class LiveAudioInputManager {
                 return;
             }
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && generation !== gen.value)) {
+            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
                 releaseIfStillOwned();
                 return;
             }
@@ -4509,7 +4573,7 @@ class LiveAudioInputManager {
             cleanupOnFailure(false);
             throw genAfterModule.error;
         }
-        if (generation !== genAfterModule.value || isDisconnected()) {
+        if (!isSameMediaGeneration(generation, genAfterModule.value) || isDisconnected()) {
             releaseIfStillOwned();
             return;
         }
@@ -4535,7 +4599,7 @@ class LiveAudioInputManager {
                 return;
             }
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && generation !== gen.value)) {
+            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
                 releaseIfStillOwned();
                 return;
             }
@@ -4567,7 +4631,7 @@ class LiveAudioInputManager {
                 return;
             }
             this.intervalMs = intervalMs;
-            if (isDisconnected() || generation !== this.generation || isDisconnected()) {
+            if (isDisconnected() || !isSameMediaGeneration(generation, this.generation) || isDisconnected()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -4613,7 +4677,7 @@ class LiveAudioInputManager {
             if (!genAfterProcessor.ok) {
                 throw genAfterProcessor.error;
             }
-            if (generation !== genAfterProcessor.value || isDisconnected()) {
+            if (!isSameMediaGeneration(generation, genAfterProcessor.value) || isDisconnected()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -4740,7 +4804,7 @@ class LiveAudioInputManager {
             if (!genBeforeInterval.ok) {
                 throw genBeforeInterval.error;
             }
-            if (generation !== genBeforeInterval.value || isDisconnected()) {
+            if (!isSameMediaGeneration(generation, genBeforeInterval.value) || isDisconnected()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -4799,7 +4863,7 @@ class LiveAudioInputManager {
                 clearIntervalQuietly(interval);
                 throw genAfterSetInterval.error;
             }
-            if (generation !== genAfterSetInterval.value || isDisconnected()) {
+            if (!isSameMediaGeneration(generation, genAfterSetInterval.value) || isDisconnected()) {
                 clearIntervalQuietly(interval);
                 releaseIfStillOwned();
                 return;
@@ -4817,7 +4881,7 @@ class LiveAudioInputManager {
                 rollbackInterval(interval);
                 throw genAfterAssign.error;
             }
-            if (generation !== genAfterAssign.value || isDisconnected()) {
+            if (!isSameMediaGeneration(generation, genAfterAssign.value) || isDisconnected()) {
                 rollbackInterval(interval);
                 releaseIfStillOwned();
                 return;
@@ -4828,7 +4892,7 @@ class LiveAudioInputManager {
                 return;
             }
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && generation !== gen.value)) {
+            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
                 releaseIfStillOwned();
                 return;
             }
@@ -5033,9 +5097,7 @@ class LiveAudioInputManager {
         const isSuperseded = () =>
             (audioInputDisconnectCounts.get(this) || 0) !== nextDisconnectCount ||
             (audioInputConnectCounts.get(this) || 0) !== connectCount;
-        writeTeardownField(() => {
-            this.generation++;
-        });
+        bumpMediaGeneration(this, "generation", () => !isSuperseded());
         /** @type {MediaStream | null} */
         let stream = null;
         if (!isSuperseded()) {
@@ -5299,8 +5361,15 @@ class MicLevelMeter {
     start(stream) {
         const startCount = (micLevelMeterStartCounts.get(this) || 0) + 1;
         micLevelMeterStartCounts.set(this, startCount);
-        const generation = ++this.generation;
-        runMicLevelMeterStop(this, () => (micLevelMeterStartCounts.get(this) || 0) === startCount);
+        const stopCountBeforeClaim = micLevelMeterStopCounts.get(this) || 0;
+        const isClaimCurrent = () =>
+            (micLevelMeterStartCounts.get(this) || 0) === startCount &&
+            (micLevelMeterStopCounts.get(this) || 0) === stopCountBeforeClaim;
+        const generation = claimMediaGeneration(this, "generation", isClaimCurrent);
+        if (!isClaimCurrent()) {
+            return;
+        }
+        runMicLevelMeterStop(this, isClaimCurrent);
         const startStopCount = micLevelMeterStopCounts.get(this) || 0;
         const isStartCurrent = () =>
             (micLevelMeterStartCounts.get(this) || 0) === startCount &&
@@ -6740,7 +6809,7 @@ class LiveVideoManager extends LiveFrameSource {
             (frameSourceStopCounts.get(this) || 0) !== stopCount ||
             (frameSourceStartCounts.get(this) || 0) !== startCount ||
             (frameSourceAttachCounts.get(this) || 0) !== attachCount;
-        const generation = ++this.generation;
+        const generation = claimMediaGeneration(this, "generation", () => !isSupersededByLifecycle());
         if (isSupersededByLifecycle()) {
             return false;
         }
@@ -6831,19 +6900,16 @@ class LiveVideoManager extends LiveFrameSource {
     stopWebcam() {
         const stopCount = (frameSourceStopCounts.get(this) || 0) + 1;
         frameSourceStopCounts.set(this, stopCount);
+        const startCount = frameSourceStartCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
         const detachCount = frameSourceDetachCounts.get(this) || 0;
-        writeTeardownField(() => {
-            this.generation++;
-        });
-        runFrameSourceDetach(
-            this,
-            null,
-            () =>
-                (frameSourceStopCounts.get(this) || 0) === stopCount &&
-                (frameSourceAttachCounts.get(this) || 0) === attachCount &&
-                (frameSourceDetachCounts.get(this) || 0) === detachCount
-        );
+        const isStopCurrent = () =>
+            (frameSourceStopCounts.get(this) || 0) === stopCount &&
+            (frameSourceStartCounts.get(this) || 0) === startCount &&
+            (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+            (frameSourceDetachCounts.get(this) || 0) === detachCount;
+        bumpMediaGeneration(this, "generation", isStopCurrent);
+        runFrameSourceDetach(this, null, isStopCurrent);
     }
 }
 
@@ -6870,7 +6936,7 @@ class LiveScreenManager extends LiveFrameSource {
             (frameSourceStopCounts.get(this) || 0) !== stopCount ||
             (frameSourceStartCounts.get(this) || 0) !== startCount ||
             (frameSourceAttachCounts.get(this) || 0) !== attachCount;
-        const generation = ++this.generation;
+        const generation = claimMediaGeneration(this, "generation", () => !isSupersededByLifecycle());
         if (isSupersededByLifecycle()) {
             return false;
         }
@@ -7035,19 +7101,16 @@ class LiveScreenManager extends LiveFrameSource {
     stopCapture() {
         const stopCount = (frameSourceStopCounts.get(this) || 0) + 1;
         frameSourceStopCounts.set(this, stopCount);
+        const startCount = frameSourceStartCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
         const detachCount = frameSourceDetachCounts.get(this) || 0;
-        writeTeardownField(() => {
-            this.generation++; // Abandons a startCapture() still in the picker.
-        });
-        runFrameSourceDetach(
-            this,
-            null,
-            () =>
-                (frameSourceStopCounts.get(this) || 0) === stopCount &&
-                (frameSourceAttachCounts.get(this) || 0) === attachCount &&
-                (frameSourceDetachCounts.get(this) || 0) === detachCount
-        );
+        const isStopCurrent = () =>
+            (frameSourceStopCounts.get(this) || 0) === stopCount &&
+            (frameSourceStartCounts.get(this) || 0) === startCount &&
+            (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+            (frameSourceDetachCounts.get(this) || 0) === detachCount;
+        bumpMediaGeneration(this, "generation", isStopCurrent);
+        runFrameSourceDetach(this, null, isStopCurrent);
     }
 }
 
@@ -10844,7 +10907,7 @@ class G3RtcWebRtcManager {
         const isSupersededOrGenerationChanged = () => {
             if (isStopped() || isSupersededByNewerStart()) return true;
             try {
-                if (generation !== this.micGeneration) return true;
+                if (!isSameMediaGeneration(generation, this.micGeneration)) return true;
             } catch {
                 // Treat unreadable generation as still current so the error surfaces.
             }
@@ -10905,7 +10968,7 @@ class G3RtcWebRtcManager {
             let superseded = isStopped() || isSupersededByNewerStart();
             if (!superseded) {
                 try {
-                    superseded = generation !== this.micGeneration;
+                    superseded = !isSameMediaGeneration(generation, this.micGeneration);
                 } catch {
                     // Treat unreadable generation as still current so the error surfaces.
                 }
@@ -10936,7 +10999,11 @@ class G3RtcWebRtcManager {
                 if (superseded) return;
                 throw error;
             }
-            if (isStopped() || isSupersededByNewerStart() || generation !== generationAfterMic) {
+            if (
+                isStopped() ||
+                isSupersededByNewerStart() ||
+                !isSameMediaGeneration(generation, generationAfterMic)
+            ) {
                 // stopMicrophone() (mic off, Disconnect) or a newer start ran
                 // while the permission prompt was open; don't send this one.
                 stopStreamOnce(() => false);
@@ -11039,7 +11106,7 @@ class G3RtcWebRtcManager {
                 if (superseded) return;
                 throw error;
             }
-            if (isStopped() || isSupersededByNewerStart() || generation !== currentGeneration) {
+            if (isStopped() || isSupersededByNewerStart() || !isSameMediaGeneration(generation, currentGeneration)) {
                 releaseIfStillOwned();
                 stopStreamOnce();
                 return;
@@ -11092,7 +11159,7 @@ class G3RtcWebRtcManager {
                         if (
                             isStopped() ||
                             isSupersededByNewerStart() ||
-                            generation !== preReplaceGeneration
+                            !isSameMediaGeneration(generation, preReplaceGeneration)
                         ) {
                             releaseIfStillOwned();
                             stopStreamOnce();
@@ -11141,7 +11208,7 @@ class G3RtcWebRtcManager {
                     let superseded = isStopped() || isSupersededByNewerStart();
                     if (!superseded) {
                         try {
-                            superseded = generation !== this.micGeneration;
+                            superseded = !isSameMediaGeneration(generation, this.micGeneration);
                         } catch {
                             // Treat unreadable generation as still current so the error surfaces.
                         }
@@ -11184,7 +11251,11 @@ class G3RtcWebRtcManager {
                         }
                         throw error;
                     }
-                    if (isStopped() || isSupersededByNewerStart() || generation !== postReplaceGeneration) {
+                    if (
+                        isStopped() ||
+                        isSupersededByNewerStart() ||
+                        !isSameMediaGeneration(generation, postReplaceGeneration)
+                    ) {
                         clearOwnedAudioSender();
                         if (isStopped() || isSupersededByNewerStart()) {
                             stopStreamOnce();
@@ -11471,9 +11542,7 @@ class G3RtcWebRtcManager {
         const isSuperseded = () =>
             (g3RtcMicStopCounts.get(this) || 0) !== stopCount ||
             (g3RtcMicStartCounts.get(this) || 0) !== startCount;
-        writeTeardownField(() => {
-            this.micGeneration++; // Abandons a startMicrophone() still in flight.
-        });
+        bumpMediaGeneration(this, "micGeneration", () => !isSuperseded());
         if (isSuperseded()) return;
         /** @type {MediaStream | null} */
         let micStream = null;
@@ -11518,7 +11587,7 @@ class G3RtcWebRtcManager {
         g3RtcVideoAttachCounts.set(this, attachCount);
         const isDetached = () => (g3RtcVideoDetachCounts.get(this) || 0) !== detachCount;
         const isNewerAttach = () => (g3RtcVideoAttachCounts.get(this) || 0) !== attachCount;
-        const generation = ++this.videoGeneration;
+        const generation = claimMediaGeneration(this, "videoGeneration", () => !isDetached() && !isNewerAttach());
         if (isDetached() || isNewerAttach()) {
             return;
         }
@@ -11786,9 +11855,7 @@ class G3RtcWebRtcManager {
         const isSuperseded = () =>
             (g3RtcVideoDetachCounts.get(this) || 0) !== detachCount ||
             (g3RtcVideoAttachCounts.get(this) || 0) !== attachCount;
-        writeTeardownField(() => {
-            this.videoGeneration++;
-        });
+        bumpMediaGeneration(this, "videoGeneration", () => !isSuperseded());
         if (isSuperseded()) return;
         writeTeardownField(() => {
             this.videoTrack = null;
