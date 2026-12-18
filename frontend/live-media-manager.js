@@ -5011,11 +5011,19 @@ class LiveAudioInputManager {
                 return;
             }
 
+            let intervalDisarmed = false;
+            const isIntervalOwned = () => {
+                if (intervalDisarmed || isDisconnected() || isDataGenerationChanged()) return false;
+                const gen = readGeneration();
+                if (!gen.ok || !isSameMediaGeneration(generation, gen.value)) return false;
+                return !intervalDisarmed && !isDisconnected() && !isDataGenerationChanged();
+            };
             const isTargetIntervalCleared = (targetInterval) => {
                 const cleared = audioInputClearedIntervals.get(this);
                 return Boolean(cleared && cleared.count > disconnectCount && cleared.interval === targetInterval);
             };
             const rollbackInterval = (targetInterval) => {
+                intervalDisarmed = true;
                 if (!isReplacedByNewerConnect()) {
                     const intervalState = readOwnedFieldState(
                         () => /** @type {unknown} */ (this.interval),
@@ -5056,16 +5064,18 @@ class LiveAudioInputManager {
             };
 
             const interval = setInterval(() => {
-                if (isDisconnected()) return;
-                invokeMediaCallbackIf(this, "recordChunk", () => !isDisconnected());
+                if (!isIntervalOwned()) return;
+                invokeMediaCallbackIf(this, "recordChunk", isIntervalOwned);
             }, intervalMs);
 
             const genAfterSetInterval = readGeneration();
             if (!genAfterSetInterval.ok) {
+                intervalDisarmed = true;
                 clearIntervalQuietly(interval);
                 throw genAfterSetInterval.error;
             }
             if (!isSameMediaGeneration(generation, genAfterSetInterval.value) || isDisconnected()) {
+                intervalDisarmed = true;
                 clearIntervalQuietly(interval);
                 releaseIfStillOwned();
                 return;
@@ -5074,16 +5084,19 @@ class LiveAudioInputManager {
             try {
                 this.interval = interval;
             } catch (error) {
+                intervalDisarmed = true;
                 rollbackInterval(interval);
                 throw error;
             }
 
             const genAfterAssign = readGeneration();
             if (!genAfterAssign.ok) {
+                intervalDisarmed = true;
                 rollbackInterval(interval);
                 throw genAfterAssign.error;
             }
             if (!isSameMediaGeneration(generation, genAfterAssign.value) || isDisconnected()) {
+                intervalDisarmed = true;
                 rollbackInterval(interval);
                 releaseIfStillOwned();
                 return;
@@ -6727,7 +6740,10 @@ class LiveFrameSource {
         /** @type {{ source: LiveFrameSource, clearedIntervals: Set<unknown> }} */
         const armRecord = { source: this, clearedIntervals: new Set() };
         activeFrameSourceTimerArms.push(armRecord);
+        let intervalDisarmed = false;
+        const isIntervalOwned = () => !intervalDisarmed && isOwned();
         const rollbackInterval = (targetInterval) => {
+            intervalDisarmed = true;
             const isIntervalReplaced = () =>
                 (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
                 (frameSourceTimerArmCounts.get(this) || 0) !== armCount;
@@ -6757,20 +6773,23 @@ class LiveFrameSource {
         };
         try {
             const nextInterval = setInterval(() => {
-                if (!isOwned()) return;
-                invokeMediaCallbackIf(this, "newFrame", isOwned);
+                if (!isIntervalOwned()) return;
+                invokeMediaCallbackIf(this, "newFrame", isIntervalOwned);
             }, intervalMs);
             if (!isOwned()) {
+                intervalDisarmed = true;
                 clearIntervalQuietly(nextInterval);
                 return;
             }
             try {
                 this.interval = nextInterval;
             } catch (error) {
+                intervalDisarmed = true;
                 rollbackInterval(nextInterval);
                 throw error;
             }
             if (!isOwned()) {
+                intervalDisarmed = true;
                 rollbackInterval(nextInterval);
             }
         } finally {

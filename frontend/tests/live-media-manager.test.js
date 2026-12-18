@@ -76310,3 +76310,429 @@ test("G3RtcWebRtcManager guards _micStartToken and _videoAttachToken against hos
         assert.equal(rtcV2.videoTrack, innerV2.track, "accessor videoGeneration + nested attach: inner track kept");
     }
 });
+
+test("LiveAudioInputManager.connectMicrophone() and LiveFrameSource.startSendingFrames() disarm rolled-back and generation-superseded setInterval() callbacks", async () => {
+    const makeAudioEnv = ({
+        firstIntervalId = 1,
+        onSetInterval = null,
+        onClearInterval = null,
+    } = {}) => {
+        const scheduled = [];
+        const cleared = [];
+        const contexts = [];
+        const tracks = [];
+        const processors = [];
+        let nextId = firstIntervalId;
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            setInterval(fn, ms) {
+                const id = nextId++;
+                const entry = { id, fn, ms };
+                scheduled.push(entry);
+                if (onSetInterval) onSetInterval(entry);
+                return id;
+            },
+            clearInterval(id) {
+                cleared.push(id);
+                if (onClearInterval) onClearInterval(id, scheduled);
+            },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    this.audioWorklet = { addModule: async () => {} };
+                    contexts.push(this);
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null, postMessage() {} };
+                    this.disconnected = 0;
+                    processors.push(this);
+                }
+                disconnect() {
+                    this.disconnected++;
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        const track = {
+                            kind: "audio",
+                            readyState: "live",
+                            stopped: 0,
+                            stop() {
+                                this.stopped++;
+                                this.readyState = "ended";
+                            },
+                            addEventListener() {},
+                            removeEventListener() {},
+                        };
+                        tracks.push(track);
+                        return { getTracks: () => [track], getAudioTracks: () => [track] };
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { LiveAudioInputManager, scheduled, cleared, contexts, tracks, processors };
+    };
+
+    // 1a. LiveAudioInputManager.connectMicrophone(): direct generation bump during setInterval()
+    //     with throwing clearInterval() disarms the rolled-back callback and releases resources.
+    {
+        let mgr;
+        let genAtArm;
+        const env = makeAudioEnv({
+            firstIntervalId: 0,
+            onSetInterval: () => {
+                genAtArm = mgr.generation;
+                mgr.generation += 1;
+            },
+            onClearInterval: (_id, scheduled) => {
+                // Restore generation before synchronously firing inside clearInterval() so only
+                // intervalDisarmed blocks the rolled-back callback.
+                mgr.generation = genAtArm;
+                scheduled[0].fn();
+                throw new Error("clearInterval failed");
+            },
+        });
+        mgr = new env.LiveAudioInputManager();
+        let recordCalls = 0;
+        mgr.recordChunk = () => {
+            recordCalls++;
+        };
+        await mgr.connectMicrophone();
+        assert.equal(env.scheduled.length, 1);
+        assert.equal(env.cleared.length, 1);
+        assert.equal(env.cleared[0], 0);
+        assert.equal(mgr.interval, null);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.processors[0].disconnected, 1);
+        // Generation is already restored to genAtArm; only intervalDisarmed blocks subsequent ticks.
+        env.scheduled[0].fn();
+        assert.equal(recordCalls, 0, "1a: rolled-back interval callback stays disarmed even if generation reverts");
+    }
+
+    // 1b. LiveAudioInputManager.connectMicrophone(): genAfterSetInterval throwing getter with
+    //     no-op clearInterval() and non-delegating disconnectMicrophone() still disarms callback
+    //     without re-reading the generation getter on disarmed ticks.
+    {
+        let mgr;
+        let throwGen = false;
+        let genReads = 0;
+        let readsDuringClearTick = -1;
+        const env = makeAudioEnv({
+            onSetInterval: () => {
+                throwGen = true;
+            },
+            onClearInterval: (_id, scheduled) => {
+                // Even if generation stops throwing inside clearInterval(), intervalDisarmed blocks the tick
+                // before re-reading the generation getter.
+                throwGen = false;
+                const readsBefore = genReads;
+                scheduled[0].fn();
+                readsDuringClearTick = genReads - readsBefore;
+            },
+        });
+        mgr = new env.LiveAudioInputManager();
+        let genVal = 0;
+        Object.defineProperty(mgr, "generation", {
+            configurable: true,
+            get() {
+                genReads++;
+                if (throwGen) throw new Error("genAfterSetInterval boom");
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        let recordCalls = 0;
+        mgr.recordChunk = () => {
+            recordCalls++;
+        };
+        mgr.disconnectMicrophone = () => {};
+        await assert.rejects(() => mgr.connectMicrophone(), /genAfterSetInterval boom/);
+        assert.equal(env.scheduled.length, 1);
+        assert.equal(readsDuringClearTick, 0, "1b: disarmed interval during clearInterval returns before re-reading generation");
+        const readsBeforeTick = genReads;
+        env.scheduled[0].fn();
+        assert.equal(genReads, readsBeforeTick, "1b: disarmed interval returns before re-reading generation");
+        assert.equal(recordCalls, 0, "1b: genAfterSetInterval throw disarms rolled-back interval");
+    }
+
+    // 1c. LiveAudioInputManager.connectMicrophone(): throwing this.interval setter with throwing
+    //     clearInterval() and non-delegating disconnectMicrophone() keeps callback disarmed.
+    {
+        const env = makeAudioEnv({
+            onClearInterval: (_id, scheduled) => {
+                scheduled[0].fn();
+                throw new Error("clearInterval failed");
+            },
+        });
+        const mgr = new env.LiveAudioInputManager();
+        let recordCalls = 0;
+        mgr.recordChunk = () => {
+            recordCalls++;
+        };
+        mgr.disconnectMicrophone = () => {};
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get: () => null,
+            set(v) {
+                if (v !== null) throw new Error("readonly interval");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /readonly interval/);
+        assert.equal(env.scheduled.length, 1);
+        assert.equal(env.cleared.length, 1);
+        env.scheduled[0].fn();
+        assert.equal(recordCalls, 0, "1c: throwing this.interval setter disarms rolled-back interval");
+    }
+
+    // 1d. LiveAudioInputManager.connectMicrophone(): genAfterAssign throw & mismatch with
+    //     throwing clearInterval() disarm callback synchronously and afterwards.
+    {
+        for (const mode of ["throw", "mismatch"]) {
+            let throwGen = false;
+            let genVal = 0;
+            const env = makeAudioEnv({
+                onClearInterval: (_id, scheduled) => {
+                    throwGen = false;
+                    genVal = 0;
+                    scheduled[0].fn();
+                    throw new Error("clearInterval failed");
+                },
+            });
+            const mgr = new env.LiveAudioInputManager();
+            let storedInterval = null;
+            Object.defineProperty(mgr, "interval", {
+                configurable: true,
+                get: () => storedInterval,
+                set(v) {
+                    storedInterval = v;
+                    if (v !== null) {
+                        if (mode === "throw") throwGen = true;
+                        else genVal = 99;
+                    }
+                },
+            });
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                get() {
+                    if (throwGen) throw new Error("genAfterAssign boom");
+                    return genVal;
+                },
+                set(v) {
+                    genVal = v;
+                },
+            });
+            let recordCalls = 0;
+            mgr.recordChunk = () => {
+                recordCalls++;
+            };
+            mgr.disconnectMicrophone = () => {};
+            if (mode === "throw") {
+                await assert.rejects(() => mgr.connectMicrophone(), /genAfterAssign boom/);
+            } else {
+                await mgr.connectMicrophone();
+            }
+            assert.equal(env.scheduled.length, 1, `1d(${mode}): interval scheduled`);
+            assert.equal(env.cleared.length, 1, `1d(${mode}): clearInterval attempted`);
+            env.scheduled[0].fn();
+            assert.equal(recordCalls, 0, `1d(${mode}): genAfterAssign rollback disarms callback`);
+        }
+    }
+
+    // 1e. LiveAudioInputManager.connectMicrophone(): live ticks (including timer ID 0) work,
+    //     post-connect generation mutation / throwing generation getter / re-entrant recordChunk
+    //     getter supersession all block recordChunk().
+    {
+        const env = makeAudioEnv({ firstIntervalId: 0 });
+        const mgr = new env.LiveAudioInputManager();
+        let recordCalls = 0;
+        mgr.recordChunk = () => {
+            recordCalls++;
+        };
+        await mgr.connectMicrophone();
+        assert.equal(mgr.interval, 0, "1e: timer ID 0 stored");
+        env.scheduled[0].fn();
+        assert.equal(recordCalls, 1, "1e: live tick invokes recordChunk()");
+
+        // Re-entrant recordChunk getter mutates generation before returning callback.
+        let getterRan = 0;
+        Object.defineProperty(mgr, "recordChunk", {
+            configurable: true,
+            get() {
+                getterRan++;
+                mgr.generation += 1;
+                return () => {
+                    recordCalls++;
+                };
+            },
+        });
+        env.scheduled[0].fn();
+        assert.equal(getterRan, 1, "1e: recordChunk getter ran once");
+        assert.equal(recordCalls, 1, "1e: generation bump inside recordChunk getter aborts invocation");
+
+        // Subsequent tick sees mutated generation immediately without reading recordChunk again.
+        env.scheduled[0].fn();
+        assert.equal(getterRan, 1, "1e: generation-superseded tick skips recordChunk getter");
+        assert.equal(recordCalls, 1);
+
+        // Throwing generation getter on a live manager skips tick quietly.
+        const env2 = makeAudioEnv();
+        const mgr2 = new env2.LiveAudioInputManager();
+        let recordCalls2 = 0;
+        mgr2.recordChunk = () => {
+            recordCalls2++;
+        };
+        let throwOnTick = false;
+        Object.defineProperty(mgr2, "generation", {
+            configurable: true,
+            get() {
+                if (throwOnTick) throw new Error("tick gen boom");
+                return 0;
+            },
+            set() {},
+        });
+        await mgr2.connectMicrophone();
+        env2.scheduled[0].fn();
+        assert.equal(recordCalls2, 1, "1e: live accessor-generation tick works");
+        throwOnTick = true;
+        assert.doesNotThrow(() => env2.scheduled[0].fn());
+        assert.equal(recordCalls2, 1, "1e: throwing generation getter suppresses tick without throwing");
+    }
+
+    // 2. LiveFrameSource.startSendingFrames(): rolled-back setInterval() callbacks stay disarmed
+    //    across throwing this.interval setter, sync setInterval supersession, and post-assign
+    //    supersession, while live ticks (including timer ID 0) continue to work.
+    {
+        // 2a. Throwing this.interval setter with throwing clearInterval() & timer ID 0.
+        const scheduled = [];
+        const cleared = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            setInterval(fn) {
+                scheduled.push(fn);
+                return 0;
+            },
+            clearInterval(id) {
+                cleared.push(id);
+                scheduled[0]();
+                throw new Error("clearInterval failed");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const src = new ctx.LiveFrameSource({}, {});
+        let frames = 0;
+        src.newFrame = () => {
+            frames++;
+        };
+        src.stream = {};
+        Object.defineProperty(src, "interval", {
+            configurable: true,
+            get: () => null,
+            set() {
+                throw new Error("readonly interval");
+            },
+        });
+        assert.throws(() => src.startSendingFrames(), /readonly interval/);
+        assert.equal(scheduled.length, 1);
+        assert.equal(cleared.length, 1);
+        assert.equal(cleared[0], 0);
+        scheduled[0]();
+        assert.equal(frames, 0, "2a: rolled-back LiveFrameSource interval stays disarmed");
+
+        // 2b. Synchronous _detach() inside setInterval() with throwing clearInterval().
+        const scheduled2 = [];
+        const cleared2 = [];
+        let src2;
+        const ctx2 = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            setInterval(fn) {
+                scheduled2.push(fn);
+                src2._detach();
+                return 7;
+            },
+            clearInterval(id) {
+                cleared2.push(id);
+                scheduled2[0]();
+                throw new Error("clearInterval failed");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        src2 = new ctx2.LiveFrameSource({}, {});
+        let frames2 = 0;
+        src2.newFrame = () => {
+            frames2++;
+        };
+        src2.stream = {};
+        src2.startSendingFrames();
+        assert.equal(scheduled2.length, 1);
+        assert.equal(cleared2.length, 1);
+        scheduled2[0]();
+        assert.equal(frames2, 0, "2b: superseded-in-setInterval LiveFrameSource callback stays disarmed");
+
+        // 2c. Post-assign supersession inside this.interval setter (non-throwing) + live control with timer ID 0.
+        const scheduled3 = [];
+        const cleared3 = [];
+        let nextId3 = 0;
+        const ctx3 = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            setInterval(fn) {
+                const id = nextId3++;
+                scheduled3.push({ id, fn });
+                return id;
+            },
+            clearInterval(id) {
+                cleared3.push(id);
+                throw new Error("clearInterval failed");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const src3 = new ctx3.LiveFrameSource({}, {});
+        let frames3 = 0;
+        src3.newFrame = () => {
+            frames3++;
+        };
+        src3.stream = {};
+        let stored3 = null;
+        let detachOnce = true;
+        Object.defineProperty(src3, "interval", {
+            configurable: true,
+            get: () => stored3,
+            set(v) {
+                stored3 = v;
+                if (v !== null && detachOnce) {
+                    detachOnce = false;
+                    src3._detach();
+                }
+            },
+        });
+        src3.startSendingFrames();
+        assert.equal(scheduled3.length, 1);
+        assert.equal(scheduled3[0].id, 0);
+        scheduled3[0].fn();
+        assert.equal(frames3, 0, "2c: post-assign superseded LiveFrameSource callback stays disarmed");
+
+        // Live control: re-attach stream and arm a live interval (timer ID 1) — ticks invoke newFrame().
+        src3.stream = {};
+        stored3 = null;
+        src3.startSendingFrames();
+        assert.equal(scheduled3.length, 2);
+        assert.equal(src3.interval, 1);
+        scheduled3[1].fn();
+        assert.equal(frames3, 1, "2c: live LiveFrameSource interval still invokes newFrame()");
+        src3._detach();
+        scheduled3[1].fn();
+        assert.equal(frames3, 1, "2c: detached LiveFrameSource stops invoking newFrame()");
+    }
+});
