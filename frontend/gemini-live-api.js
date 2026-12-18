@@ -5469,18 +5469,31 @@ class GeminiLiveAPI {
                 }
             }
         };
-        /** @param {number} ms */
-        const arm = (ms) => {
+        /**
+         * @param {number} ms
+         * @param {((seq: number) => void)=} onArmSeq
+         */
+        const arm = (ms, onArmSeq) => {
             hasArmedTimer = false;
             if (isSuperseded()) return;
             const armSeq = bumpApiCounter(idleTimerArmCounts, this);
+            if (onArmSeq) {
+                onArmSeq(armSeq);
+            }
             const armSuperseded = () =>
                 isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== armSeq;
             /** @type {{ api: unknown, cancelledTimers: Set<unknown> }} */
             const armRecord = { api: this, cancelledTimers: new Set() };
             activeIdleTimerArms.push(armRecord);
             try {
-                const timer = setTimeout(check, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
+                let timerFired = false;
+                const timer = setTimeout(() => {
+                    timerFired = true;
+                    check(armSeq);
+                }, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
+                if (timerFired) {
+                    return;
+                }
                 if (armSuperseded()) {
                     if (
                         timer !== null &&
@@ -5497,6 +5510,7 @@ class GeminiLiveAPI {
                 } catch (error) {
                     clearOwnedIdleTimer(timer, armSeq);
                     if (
+                        !timerFired &&
                         timer !== null &&
                         timer !== undefined &&
                         !armRecord.cancelledTimers.has(timer)
@@ -5505,6 +5519,10 @@ class GeminiLiveAPI {
                         armRecord.cancelledTimers.add(timer);
                     }
                     throw error;
+                }
+                if (timerFired) {
+                    clearOwnedIdleTimer(timer, armSeq);
+                    return;
                 }
                 if (armSuperseded()) {
                     clearOwnedIdleTimer(timer, armSeq);
@@ -5567,12 +5585,13 @@ class GeminiLiveAPI {
                 message
             );
         };
-        const check = () => {
-            if (isSuperseded() || (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== armedSeq)) {
+        /** @param {number} expectedArmSeq */
+        const check = (expectedArmSeq) => {
+            let checkArmSeq = expectedArmSeq;
+            if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                 return;
             }
-            const checkArmSeq = armedSeq;
-            if (hasArmedTimer) {
+            if (hasArmedTimer && armedSeq === checkArmSeq) {
                 clearOwnedIdleTimer(armedTimer, checkArmSeq);
                 if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                     return;
@@ -5583,20 +5602,22 @@ class GeminiLiveAPI {
             try {
                 // A resume's prepare() may have turned the timeout off.
                 currentIdleTimeoutMs = this.idleTimeoutMs;
-                if (isSuperseded() || (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)) {
+                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                     return;
                 }
                 if (!(currentIdleTimeoutMs > 0) || !Number.isFinite(currentIdleTimeoutMs)) return;
                 const currentLastActivityAt = this.lastActivityAt;
-                if (isSuperseded() || (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)) {
+                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                     return;
                 }
                 const now = readApiPerformanceNow();
-                if (isSuperseded() || (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)) {
+                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                     return;
                 }
                 if (!Number.isFinite(now)) {
-                    arm(currentIdleTimeoutMs);
+                    arm(currentIdleTimeoutMs, (nextSeq) => {
+                        checkArmSeq = nextSeq;
+                    });
                     return;
                 }
                 const last =
@@ -5605,21 +5626,17 @@ class GeminiLiveAPI {
                         : now;
                 const left = last + currentIdleTimeoutMs - now;
                 if (left > 0) {
-                    arm(left);
+                    arm(left, (nextSeq) => {
+                        checkArmSeq = nextSeq;
+                    });
                     return;
                 }
             } catch (error) {
-                if (
-                    isSuperseded() ||
-                    (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)
-                ) {
+                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                     return;
                 }
                 errorApiQuietly("Idle timer check failed:", error);
-                if (
-                    isSuperseded() ||
-                    (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)
-                ) {
+                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                     return;
                 }
                 stopSessionAndReport(
@@ -6202,6 +6219,7 @@ class GeminiLiveAPI {
         let setupTimerArmGen = 0;
         let webSocketAttempted = false;
         let setupTimerAttempted = false;
+        let setupTimerFired = false;
         /** @param {ReturnType<typeof setTimeout> | null} expectedTimer */
         const clearOwnedSetupTimer = (expectedTimer) => {
             const armBeforeClear = getApiCounter(setupTimerArmCounts, this);
@@ -6232,7 +6250,7 @@ class GeminiLiveAPI {
                 if (setupTimerAttempted) {
                     clearOwnedSetupTimer(setupTimer);
                 }
-                if (!setupRecord.cancelledTimers.has(setupTimer)) {
+                if (!setupTimerFired && !setupRecord.cancelledTimers.has(setupTimer)) {
                     clearTimeoutQuietly(setupTimer);
                     setupRecord.cancelledTimers.add(setupTimer);
                 }
@@ -6300,7 +6318,9 @@ class GeminiLiveAPI {
                 isSetupSuperseded() ||
                 getApiCounter(setupTimerClearCounts, this) !== clearSetupBefore ||
                 getApiCounter(setupTimerArmCounts, this) !== setupTimerArmGen;
-            setupTimer = setTimeout(() => {
+            setupTimerFired = false;
+            const armedSetupTimer = setTimeout(() => {
+                setupTimerFired = true;
                 if (isSetupTimerSuperseded()) return;
                 if (setupTimerAttempted) {
                     clearOwnedSetupTimer(setupTimer);
@@ -6315,23 +6335,28 @@ class GeminiLiveAPI {
                     "Timed out waiting for the server to set up the session."
                 );
             }, SETUP_TIMEOUT_MS);
+            if (!setupTimerFired) {
+                setupTimer = armedSetupTimer;
+            }
             if (isSetupSuperseded()) {
                 rollbackSetupTimer();
                 rollbackWebSocket();
                 return;
             }
-            if (isSetupTimerSuperseded()) {
-                rollbackSetupTimer();
-            } else {
-                setupTimerAttempted = true;
-                this.setupTimer = setupTimer;
-                if (isSetupSuperseded()) {
-                    rollbackSetupTimer();
-                    rollbackWebSocket();
-                    return;
-                }
+            if (!setupTimerFired) {
                 if (isSetupTimerSuperseded()) {
                     rollbackSetupTimer();
+                } else {
+                    setupTimerAttempted = true;
+                    this.setupTimer = setupTimer;
+                    if (isSetupSuperseded()) {
+                        rollbackSetupTimer();
+                        rollbackWebSocket();
+                        return;
+                    }
+                    if (setupTimerFired || isSetupTimerSuperseded()) {
+                        rollbackSetupTimer();
+                    }
                 }
             }
 
@@ -8457,14 +8482,22 @@ class GeminiLiveAPI {
                             backoffAborted = true;
                             settle(true);
                         };
+                        /** @type {ReturnType<typeof setTimeout>} */
+                        let armedTimer;
                         try {
-                            timer = setTimeout(() => settle(false), retryBackoffMs(attempt));
+                            armedTimer = setTimeout(() => settle(false), retryBackoffMs(attempt));
                         } catch {
-                            backoffFailed = true;
-                            settled = true;
-                            resolve();
+                            if (!settled) {
+                                backoffFailed = true;
+                                settled = true;
+                                resolve();
+                            }
                             return;
                         }
+                        if (settled) {
+                            return;
+                        }
+                        timer = armedTimer;
                         removeAbortListener = listenForAbort(signal, onAbort);
                         if (settled) {
                             removeAbortListener();

@@ -18646,7 +18646,8 @@ test("prepare(), resume(), startIdleTimer(), updateBandwidthUsage(), and setupTi
                 },
             });
             api.disconnect = () => {};
-            // Inside setTimeout, check() runs while idleTimeoutMs is 0 -> returns early; must not write null first.
+            // Inside setTimeout, check() runs while idleTimeoutMs is 0 -> returns early; must neither
+            // write null first nor store the already-fired handle 50.
             let reads = 0;
             Object.defineProperty(api, "idleTimeoutMs", {
                 configurable: true,
@@ -18656,7 +18657,7 @@ test("prepare(), resume(), startIdleTimer(), updateBandwidthUsage(), and setupTi
                 },
             });
             api.startIdleTimer();
-            assert.deepEqual(writes, [50]);
+            assert.deepEqual(writes, []);
         }
     }
 
@@ -39590,7 +39591,9 @@ test("postWithRetry() guards throwing isCurrent() at every site, cancels superse
             }
 
             // 3. Non-sticky EventTarget signal firing "abort" during retry backoff latches backoffAborted
-            //    and rejects { cancelled: true, timeouts } without starting attempt 2.
+            //    and rejects { cancelled: true, timeouts } without starting attempt 2; when setTimeout
+            //    settles synchronously while signal aborts, abort listener registration and clearTimeout
+            //    are both skipped.
             for (const mode of [
                 "async-503",
                 "async-timeout",
@@ -39624,7 +39627,7 @@ test("postWithRetry() guards throwing isCurrent() at every site, cancels superse
                                   if (ev === "abort") {
                                       added++;
                                       onAbort = fn;
-                                      if (mode === "sync-addEventListener" || mode === "sync-timer-and-abort") {
+                                      if (mode === "sync-addEventListener") {
                                           fn();
                                       }
                                   }
@@ -39645,6 +39648,7 @@ test("postWithRetry() guards throwing isCurrent() at every site, cancels superse
                     setTimeout: (fn) => {
                         timerArms++;
                         if (mode === "sync-timer-and-abort") {
+                            nonStickySignal.aborted = true;
                             fn();
                         } else if (mode === "async-503" || mode === "async-timeout") {
                             queueMicrotask(() => onAbort && onAbort());
@@ -39684,18 +39688,18 @@ test("postWithRetry() guards throwing isCurrent() at every site, cancels superse
                         `backoff-non-sticky-abort/${mode}/${realm}: hit pre-backoff aborted check`
                     );
                     assert.equal(timerArms, 0, `backoff-non-sticky-abort/${mode}/${realm}: timer not armed`);
+                } else if (mode === "sync-timer-and-abort") {
+                    assert.equal(added, 0, `backoff-non-sticky-abort/${mode}/${realm}: listener skipped after sync fire`);
+                    assert.equal(removed, 0, `backoff-non-sticky-abort/${mode}/${realm}: no listener to detach`);
+                    assert.deepEqual(cleared, [], `backoff-non-sticky-abort/${mode}/${realm}: timer already fired`);
                 } else {
                     assert.equal(added, 1, `backoff-non-sticky-abort/${mode}/${realm}: listener added once`);
                     assert.equal(removed, 1, `backoff-non-sticky-abort/${mode}/${realm}: listener detached`);
-                    if (mode === "sync-timer-and-abort") {
-                        assert.deepEqual(cleared, [], `backoff-non-sticky-abort/${mode}/${realm}: timer already fired`);
-                    } else {
-                        assert.deepEqual(
-                            cleared,
-                            [71],
-                            `backoff-non-sticky-abort/${mode}/${realm}: backoff timer cleared`
-                        );
-                    }
+                    assert.deepEqual(
+                        cleared,
+                        [71],
+                        `backoff-non-sticky-abort/${mode}/${realm}: backoff timer cleared`
+                    );
                 }
             }
 
@@ -41820,6 +41824,435 @@ test("sendPostRequest() snapshots abortedAtEntry before listenForAbort()/setTime
                 false,
                 `${realm}: throwing own constructor returns false`
             );
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("postWithRetry(), startIdleTimer(), and setupWebSocketToService() guard synchronous setTimeout() callbacks", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    try {
+        // 1. postWithRetry() backoff: synchronous setTimeout() skips listenForAbort(), never clears
+        //    the already-fired timer, ignores a post-fire throw, and still clears unfired timers (ID 0).
+        for (const timerId of [0, 101]) {
+            for (const mode of ["sync-fire", "sync-fire-then-throw", "sync-fire-with-abort", "unfired-sync-abort"]) {
+                let addCalls = 0;
+                let removeCalls = 0;
+                let postCalls = 0;
+                const cleared = [];
+                const signal = {
+                    aborted: false,
+                    addEventListener(ev, fn) {
+                        if (ev === "abort") {
+                            addCalls++;
+                            if (mode === "unfired-sync-abort") {
+                                fn();
+                            }
+                        }
+                    },
+                    removeEventListener(ev) {
+                        if (ev === "abort") removeCalls++;
+                    },
+                };
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    console: { log() {}, warn() {}, error() {} },
+                    setTimeout: (fn) => {
+                        if (mode === "sync-fire-with-abort") {
+                            signal.aborted = true;
+                        }
+                        if (mode !== "unfired-sync-abort") {
+                            fn();
+                        }
+                        if (mode === "sync-fire-then-throw") {
+                            throw new Error("post-fire setTimeout boom");
+                        }
+                        return timerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.sendPostRequest = async () => {
+                    postCalls++;
+                    if (postCalls === 1) throw Object.assign(new Error("HTTP 503"), { status: 503 });
+                    return { ok: true };
+                };
+
+                if (mode === "sync-fire-with-abort" || mode === "unfired-sync-abort") {
+                    await assert.rejects(
+                        () => api.postWithRetry("/api/control", {}, { signal, attempts: 2 }),
+                        (err) => err && err.cancelled === true && err.timeouts === 0,
+                        `postWithRetry/${mode}/${timerId}: cancelled`
+                    );
+                    assert.equal(postCalls, 1, `postWithRetry/${mode}/${timerId}: attempt 2 skipped`);
+                } else {
+                    const res = await api.postWithRetry("/api/control", {}, { signal, attempts: 2 });
+                    assert.deepEqual(plain(res), { ok: true }, `postWithRetry/${mode}/${timerId}: retried`);
+                    assert.equal(postCalls, 2, `postWithRetry/${mode}/${timerId}: attempt 2 ran`);
+                }
+
+                if (mode === "unfired-sync-abort") {
+                    assert.equal(addCalls, 1, `postWithRetry/${mode}/${timerId}: listener added`);
+                    assert.equal(removeCalls, 1, `postWithRetry/${mode}/${timerId}: listener detached`);
+                    assert.deepEqual(cleared, [timerId], `postWithRetry/${mode}/${timerId}: unfired timer cleared`);
+                } else {
+                    assert.equal(addCalls, 0, `postWithRetry/${mode}/${timerId}: listenForAbort skipped`);
+                    assert.equal(removeCalls, 0, `postWithRetry/${mode}/${timerId}: no listener to detach`);
+                    assert.deepEqual(cleared, [], `postWithRetry/${mode}/${timerId}: fired timer not cleared`);
+                }
+            }
+        }
+
+        // 2. startIdleTimer() arm(): synchronous setTimeout() skips clearTimeout() and dead-handle storage
+        //    on expiry, re-arm, and timeout-disabled early return, while still clearing unfired superseded timers.
+        for (const timerId of [0, 202]) {
+            // 2a. Sync expiry: fires onIdleTimeout once, idleTimer stays null, cleared is [].
+            {
+                const cleared = [];
+                let idleFired = 0;
+                let now = 1000;
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    performance: { now: () => now },
+                    setTimeout: (fn) => {
+                        now += 2000;
+                        fn();
+                        return timerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.idleTimeoutMs = 1000;
+                api.onIdleTimeout = () => {
+                    idleFired++;
+                };
+                api.startIdleTimer();
+                assert.equal(idleFired, 1, `idle-sync-expiry/${timerId}: idleFired`);
+                assert.equal(api.idleTimer, null, `idle-sync-expiry/${timerId}: no dead handle stored`);
+                assert.deepEqual(cleared, [], `idle-sync-expiry/${timerId}: fired handle not cleared`);
+            }
+
+            // 2b. Sync early tick (left > 0) re-arms asynchronously: outer fired handle is neither cleared
+            //     nor stored over the inner replacement timer.
+            {
+                const cleared = [];
+                let now = 1000;
+                let calls = 0;
+                const innerId = timerId + 1;
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    performance: { now: () => now },
+                    setTimeout: (fn) => {
+                        calls++;
+                        if (calls === 1) {
+                            now += 200;
+                            fn();
+                            return timerId;
+                        }
+                        return innerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.idleTimeoutMs = 1000;
+                api.startIdleTimer();
+                assert.equal(calls, 2, `idle-sync-rearm/${timerId}: re-armed once`);
+                assert.equal(api.idleTimer, innerId, `idle-sync-rearm/${timerId}: keeps inner handle`);
+                assert.deepEqual(cleared, [], `idle-sync-rearm/${timerId}: outer fired handle not cleared`);
+            }
+
+            // 2c. Sync tick when idleTimeoutMs becomes 0 (non-superseding early return): no dead handle stored.
+            {
+                const cleared = [];
+                let apiRef;
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    performance: { now: () => 1000 },
+                    setTimeout: (fn) => {
+                        apiRef.idleTimeoutMs = 0;
+                        fn();
+                        return timerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                apiRef = api;
+                api.idleTimeoutMs = 1000;
+                api.startIdleTimer();
+                assert.equal(api.idleTimer, null, `idle-sync-disabled/${timerId}: no dead handle stored`);
+                assert.deepEqual(cleared, [], `idle-sync-disabled/${timerId}: fired handle not cleared`);
+            }
+
+            // 2d. Unfired supersede inside setTimeout() still clears the live handle (including ID 0).
+            {
+                const cleared = [];
+                let apiRef;
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    performance: { now: () => 1000 },
+                    setTimeout: () => {
+                        apiRef.disconnect();
+                        return timerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                apiRef = api;
+                api.idleTimeoutMs = 1000;
+                api.startIdleTimer();
+                assert.equal(api.idleTimer, null, `idle-unfired-supersede/${timerId}: cleared slot`);
+                assert.deepEqual(cleared, [timerId], `idle-unfired-supersede/${timerId}: unfired handle cleared`);
+            }
+
+            // 2e. Custom idleTimer setter firing callback synchronously (return or throw) clears any
+            //     stored dead handle without calling clearTimeout() on the already-fired handle.
+            for (const setterThrows of [false, true]) {
+                const cleared = [];
+                let scheduledFn = null;
+                let now = 1000;
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    performance: { now: () => now },
+                    setTimeout: (fn) => {
+                        scheduledFn = fn;
+                        return timerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.idleTimeoutMs = 1000;
+                let stored = null;
+                let firedInSetter = false;
+                Object.defineProperty(api, "idleTimer", {
+                    configurable: true,
+                    get() {
+                        return stored;
+                    },
+                    set(v) {
+                        if (v !== null && !firedInSetter) {
+                            firedInSetter = true;
+                            api.idleTimeoutMs = 0;
+                            scheduledFn();
+                        }
+                        stored = v;
+                        if (v !== null && setterThrows) {
+                            throw new Error("idleTimer setter post-fire boom");
+                        }
+                    },
+                });
+                if (setterThrows) {
+                    assert.throws(
+                        () => api.startIdleTimer(),
+                        /idleTimer setter post-fire boom/,
+                        `idle-setter-sync/${setterThrows}/${timerId}`
+                    );
+                } else {
+                    api.startIdleTimer();
+                }
+                assert.equal(stored, null, `idle-setter-sync/${setterThrows}/${timerId}: dead handle cleared`);
+                assert.deepEqual(cleared, [], `idle-setter-sync/${setterThrows}/${timerId}: fired handle not cleared`);
+            }
+        }
+
+        // 3. setupWebSocketToService(): synchronous setTimeout() skips clearTimeout() and dead-handle
+        //    storage on timeout, post-fire throw, and already-complete early return, while still
+        //    clearing unfired superseded timers (including ID 0).
+        for (const timerId of [0, 303]) {
+            class FakeWS {
+                constructor(url) {
+                    this.url = url;
+                    this.readyState = 1;
+                    this.closedWith = [];
+                    this.onclose = null;
+                    this.onopen = null;
+                    this.onmessage = null;
+                    this.onerror = null;
+                }
+                send() {}
+                close(code) {
+                    this.closedWith.push(code);
+                    this.readyState = 3;
+                }
+            }
+
+            // 3a. Sync setup timeout: reports error once, closes socket, no dead handle, no clearTimeout().
+            {
+                const cleared = [];
+                const errors = [];
+                const sockets = [];
+                class TrackingWS extends FakeWS {
+                    constructor(url) {
+                        super(url);
+                        sockets.push(this);
+                    }
+                }
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    WebSocket: TrackingWS,
+                    URL,
+                    setTimeout: (fn) => {
+                        fn();
+                        return timerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.sessionId = "s-sync-setup";
+                api.onErrorMessage = (m) => errors.push(m);
+                api.setupWebSocketToService();
+                assert.equal(errors.length, 1, `setup-sync-timeout/${timerId}: error reported`);
+                assert.match(errors[0], /Timed out waiting for the server/);
+                assert.equal(sockets[0].closedWith.length, 1, `setup-sync-timeout/${timerId}: socket closed`);
+                assert.equal(api.setupTimer, null, `setup-sync-timeout/${timerId}: no dead handle stored`);
+                assert.deepEqual(cleared, [], `setup-sync-timeout/${timerId}: fired handle not cleared`);
+            }
+
+            // 3b. Sync setup callback when isSetupComplete is already true (non-superseding early return):
+            //     does not write this.setupTimer, does not call clearTimeout(), and still wires handlers.
+            {
+                const cleared = [];
+                const errors = [];
+                const sockets = [];
+                const postFireWrites = [];
+                let recordWrites = false;
+                let storedSetupTimer = null;
+                let apiRef;
+                class TrackingWS extends FakeWS {
+                    constructor(url) {
+                        super(url);
+                        sockets.push(this);
+                    }
+                }
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    WebSocket: TrackingWS,
+                    URL,
+                    setTimeout: (fn) => {
+                        apiRef.isSetupComplete = true;
+                        recordWrites = true;
+                        fn();
+                        return timerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                apiRef = api;
+                api.sessionId = "s-sync-complete";
+                api.onErrorMessage = (m) => errors.push(m);
+                Object.defineProperty(api, "setupTimer", {
+                    configurable: true,
+                    get() {
+                        return storedSetupTimer;
+                    },
+                    set(v) {
+                        if (recordWrites) postFireWrites.push(v);
+                        storedSetupTimer = v;
+                    },
+                });
+                api.setupWebSocketToService();
+                assert.deepEqual(errors, [], `setup-sync-complete/${timerId}: no error`);
+                assert.equal(api.setupTimer, null, `setup-sync-complete/${timerId}: no dead handle stored`);
+                assert.deepEqual(postFireWrites, [], `setup-sync-complete/${timerId}: setter skipped after sync fire`);
+                assert.deepEqual(cleared, [], `setup-sync-complete/${timerId}: fired handle not cleared`);
+                assert.equal(typeof sockets[0].onmessage, "function", `setup-sync-complete/${timerId}: handlers wired`);
+            }
+
+            // 3c. Sync setup callback followed by setTimeout() throw: closes socket without clearing fired ID.
+            {
+                const cleared = [];
+                const sockets = [];
+                class TrackingWS extends FakeWS {
+                    constructor(url) {
+                        super(url);
+                        sockets.push(this);
+                    }
+                }
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    WebSocket: TrackingWS,
+                    URL,
+                    setTimeout: (fn) => {
+                        fn();
+                        throw new Error("setup setTimeout post-fire boom");
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.sessionId = "s-sync-throw";
+                assert.throws(() => api.setupWebSocketToService(), /setup setTimeout post-fire boom/);
+                assert.equal(sockets[0].closedWith.length, 1, `setup-sync-throw/${timerId}: socket closed`);
+                assert.equal(api.setupTimer, null, `setup-sync-throw/${timerId}: no dead handle stored`);
+                assert.deepEqual(cleared, [], `setup-sync-throw/${timerId}: fired handle not cleared`);
+            }
+
+            // 3d. Unfired supersede inside setTimeout() still clears the live handle (including ID 0).
+            {
+                const cleared = [];
+                let apiRef;
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    WebSocket: FakeWS,
+                    URL,
+                    setTimeout: () => {
+                        apiRef.disconnect();
+                        return timerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                apiRef = api;
+                api.sessionId = "s-unfired-supersede";
+                api.setupWebSocketToService();
+                assert.equal(api.setupTimer, null, `setup-unfired-supersede/${timerId}: cleared slot`);
+                assert.deepEqual(cleared, [timerId], `setup-unfired-supersede/${timerId}: unfired handle cleared`);
+            }
+
+            // 3e. Custom setupTimer setter firing callback synchronously before storing (return or throw)
+            //     clears the dead stored handle without calling clearTimeout() on the fired handle.
+            for (const setterThrows of [false, true]) {
+                const cleared = [];
+                let scheduledFn = null;
+                const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    WebSocket: FakeWS,
+                    URL,
+                    setTimeout: (fn) => {
+                        scheduledFn = fn;
+                        return timerId;
+                    },
+                    clearTimeout: (id) => cleared.push(id),
+                });
+                const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.sessionId = "s-setter-sync";
+                let stored = null;
+                let firedInSetter = false;
+                Object.defineProperty(api, "setupTimer", {
+                    configurable: true,
+                    get() {
+                        return stored;
+                    },
+                    set(v) {
+                        if (v !== null && !firedInSetter) {
+                            firedInSetter = true;
+                            api.isSetupComplete = true;
+                            scheduledFn();
+                        }
+                        stored = v;
+                        if (v !== null && setterThrows) {
+                            throw new Error("setupTimer setter post-fire boom");
+                        }
+                    },
+                });
+                if (setterThrows) {
+                    assert.throws(
+                        () => api.setupWebSocketToService(),
+                        /setupTimer setter post-fire boom/,
+                        `setup-setter-sync/${setterThrows}/${timerId}`
+                    );
+                } else {
+                    api.setupWebSocketToService();
+                }
+                assert.equal(stored, null, `setup-setter-sync/${setterThrows}/${timerId}: dead handle cleared`);
+                assert.deepEqual(cleared, [], `setup-setter-sync/${setterThrows}/${timerId}: fired handle not cleared`);
+            }
         }
 
         await settle();
