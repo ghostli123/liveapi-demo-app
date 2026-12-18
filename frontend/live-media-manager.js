@@ -514,6 +514,22 @@ function toSafePromise(value, isOwned, options) {
 }
 
 /**
+ * Returns `true` when `proto` looks like a native `Promise.prototype` (own
+ * `[Symbol.toStringTag] === "Promise"` data property whose prototype is an
+ * `Object.prototype` with `null` prototype).
+ * @param {object} proto
+ * @returns {boolean}
+ */
+function isNativeMediaPromisePrototype(proto) {
+    const tagDesc = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);
+    if (!tagDesc || !("value" in tagDesc) || tagDesc.value !== "Promise") {
+        return false;
+    }
+    const baseProto = Object.getPrototypeOf(proto);
+    return Boolean(baseProto && Object.getPrototypeOf(baseProto) === null);
+}
+
+/**
  * Returns `true` when `then` is the native `Promise.prototype.then` from a
  * `Promise.prototype` on `target`'s prototype chain without invoking getters.
  * @param {unknown} target
@@ -533,14 +549,77 @@ function isCrossRealmNativeMediaPromiseThen(target, then) {
                 if (!("value" in desc) || desc.value !== then) {
                     return false;
                 }
-                const tagDesc = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);
-                if (!tagDesc || !("value" in tagDesc) || tagDesc.value !== "Promise") {
-                    return false;
-                }
-                const baseProto = Object.getPrototypeOf(proto);
-                return Boolean(baseProto && Object.getPrototypeOf(baseProto) === null);
+                return isNativeMediaPromisePrototype(proto);
             }
             proto = Object.getPrototypeOf(proto);
+        }
+    } catch {
+        // Ignore hostile prototypes or revoked Proxies.
+    }
+    return false;
+}
+
+/**
+ * Returns `true` when `catchFn` is native `Promise.prototype.catch` (same-realm
+ * or cross-realm on `target`'s prototype chain) and `target`'s nearest `.then`
+ * descriptor is an unmodified native `Promise.prototype.then` without invoking
+ * any getters (so shadowed `target.then` spies or getters still run through
+ * `catchFn`).
+ * @param {unknown} target
+ * @param {unknown} catchFn
+ * @returns {boolean}
+ */
+function hasUnmodifiedNativeMediaPromiseCatch(target, catchFn) {
+    if (!target || (typeof target !== "object" && typeof target !== "function")) return false;
+    if (typeof catchFn !== "function") return false;
+    try {
+        let isNativeCatch = catchFn === Promise.prototype.catch;
+        if (!isNativeCatch) {
+            if (
+                !/^function\s+catch\s*\(\s*\)\s*\{\s*\[native code\]\s*\}$/.test(
+                    Function.prototype.toString.call(catchFn)
+                )
+            ) {
+                return false;
+            }
+            let proto = Object.getPrototypeOf(target);
+            for (let depth = 0; proto && depth < 16; depth += 1) {
+                const desc = Object.getOwnPropertyDescriptor(proto, "catch");
+                if (desc) {
+                    if (!("value" in desc) || desc.value !== catchFn) {
+                        return false;
+                    }
+                    isNativeCatch = isNativeMediaPromisePrototype(proto);
+                    break;
+                }
+                proto = Object.getPrototypeOf(proto);
+            }
+        }
+        if (!isNativeCatch) return false;
+
+        let obj = /** @type {object | null} */ (target);
+        for (let depth = 0; obj && depth < 16; depth += 1) {
+            const desc = Object.getOwnPropertyDescriptor(obj, "then");
+            if (desc) {
+                if (!("value" in desc) || typeof desc.value !== "function") {
+                    return false;
+                }
+                if (desc.value === Promise.prototype.then) {
+                    return true;
+                }
+                if (depth === 0) {
+                    return false;
+                }
+                if (
+                    !/^function\s+then\s*\(\s*\)\s*\{\s*\[native code\]\s*\}$/.test(
+                        Function.prototype.toString.call(desc.value)
+                    )
+                ) {
+                    return false;
+                }
+                return isNativeMediaPromisePrototype(obj);
+            }
+            obj = Object.getPrototypeOf(obj);
         }
     } catch {
         // Ignore hostile prototypes or revoked Proxies.
@@ -2134,7 +2213,37 @@ class LiveAudioOutputManager {
                     }
                     errorMediaQuietly("Error playing audio chunk:", error);
                 };
-                if (typeof catchFn === "function") {
+                if (hasUnmodifiedNativeMediaPromiseCatch(chained, catchFn)) {
+                    /** @type {unknown} */
+                    let attachError;
+                    let hasAttachError = false;
+                    /** @type {unknown} */
+                    let catchResult = null;
+                    const attached = attachMediaNativePromiseHandlers(chained, () => {}, logChunkError, {
+                        suppressChained: false,
+                        shouldRetry: () => !isFailureSuperseded(),
+                        onChained: (value) => {
+                            catchResult = value;
+                        },
+                        onError: (error) => {
+                            hasAttachError = true;
+                            attachError = error;
+                        },
+                    });
+                    if (attached) {
+                        if (catchResult !== chained && catchResult !== ready) {
+                            suppressNativePromiseRejection(catchResult);
+                        }
+                    } else {
+                        if (isFailureSuperseded()) {
+                            if (chained !== ready) {
+                                suppressNativePromiseRejection(chained);
+                            }
+                            return;
+                        }
+                        throw hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers");
+                    }
+                } else if (typeof catchFn === "function") {
                     const catchResult = catchFn.call(chained, logChunkError);
                     if (chained !== ready) {
                         suppressNativePromiseRejection(chained);
@@ -2142,13 +2251,22 @@ class LiveAudioOutputManager {
                     if (catchResult !== chained && catchResult !== ready) {
                         suppressNativePromiseRejection(catchResult);
                     }
-                } else if (
-                    !attachMediaNativePromiseHandlers(chained, () => {}, logChunkError, {
+                } else {
+                    /** @type {unknown} */
+                    let catchResult = null;
+                    const attached = attachMediaNativePromiseHandlers(chained, () => {}, logChunkError, {
+                        suppressChained: false,
                         shouldRetry: () => !isFailureSuperseded(),
-                    })
-                ) {
-                    // Non-Promise value or hostile constructor: fall back to no-op suppression.
-                    if (chained !== ready) {
+                        onChained: (value) => {
+                            catchResult = value;
+                        },
+                    });
+                    if (attached) {
+                        if (catchResult !== chained && catchResult !== ready) {
+                            suppressNativePromiseRejection(catchResult);
+                        }
+                    } else if (chained !== ready) {
+                        // Non-Promise value or hostile constructor: fall back to no-op suppression.
                         suppressNativePromiseRejection(chained);
                     }
                 }

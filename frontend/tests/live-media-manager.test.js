@@ -76736,3 +76736,446 @@ test("LiveAudioInputManager.connectMicrophone() and LiveFrameSource.startSending
         assert.equal(frames3, 1, "2c: detached LiveFrameSource stops invoking newFrame()");
     }
 });
+
+test("LiveAudioOutputManager.playAudioChunk() retries unmodified chained.catch on one-shot throwing .constructor and avoids redundant self-species suppression", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const errors = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise", "Error"], {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+            atob: (s) => Buffer.from(s, "base64").toString("binary"),
+        });
+        const AUDIO_CHUNK = Buffer.from(new Int16Array([100, -100]).buffer).toString("base64");
+        const settle = () => new Promise((r) => setImmediate(r));
+
+        /**
+         * Wraps `ready` with a `Symbol.species` constructor that creates a distinct native
+         * Promise `chained` and passes it to `customizeChained(chained)`.
+         */
+        const makeReadyWithChained = (PromiseCtor, readyValue, customizeChained) => {
+            const ready = PromiseCtor.resolve(readyValue);
+            Object.defineProperty(ready, "constructor", {
+                configurable: true,
+                value: {
+                    [Symbol.species]: class {
+                        constructor(exec) {
+                            const chained = new PromiseCtor(exec);
+                            customizeChained(chained, ready);
+                            return chained;
+                        }
+                    },
+                },
+            });
+            return ready;
+        };
+
+        for (const [realm, PromiseCtor, ErrorCtor] of [
+            ["vm", ctx.Promise, ctx.Error],
+            ["outer", Promise, Error],
+        ]) {
+            // 1. Fulfilled distinct chained Promise with 1-shot throwing .constructor retries once without spurious error or reportFailure.
+            {
+                errors.length = 0;
+                const posted = [];
+                let reportCalls = 0;
+                let resumeCalls = 0;
+                let chainedReads = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                const ready = makeReadyWithChained(
+                    PromiseCtor,
+                    { port: { postMessage: (msg) => posted.push(msg) } },
+                    (chained) => {
+                        Object.defineProperty(chained, "constructor", {
+                            configurable: true,
+                            get() {
+                                chainedReads++;
+                                if (chainedReads === 1) throw new ErrorCtor(`chained-1shot-ok-${realm}`);
+                                return PromiseCtor;
+                            },
+                        });
+                    }
+                );
+                out._initializeAudioContext = () => ({
+                    ready,
+                    audioContext: {
+                        state: "suspended",
+                        resume: () => {
+                            resumeCalls++;
+                            return PromiseCtor.resolve();
+                        },
+                    },
+                });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(chainedReads, 2, `${realm}/1-shot fulfilled: retried once`);
+                assert.equal(posted.length, 1, `${realm}/1-shot fulfilled: posted PCM chunk`);
+                assert.equal(resumeCalls, 1, `${realm}/1-shot fulfilled: resumed audioContext`);
+                assert.equal(reportCalls, 0, `${realm}/1-shot fulfilled: no spurious reportFailure`);
+                assert.deepEqual(errors, [], `${realm}/1-shot fulfilled: no spurious error log`);
+            }
+
+            // 2. Rejected distinct chained Promise (postMessage throws) with 1-shot throwing .constructor logs real chunk error, not constructor error.
+            {
+                errors.length = 0;
+                let reportCalls = 0;
+                let chainedReads = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                const ready = makeReadyWithChained(
+                    PromiseCtor,
+                    {
+                        port: {
+                            postMessage() {
+                                throw new ErrorCtor(`real-post-boom-${realm}`);
+                            },
+                        },
+                    },
+                    (chained) => {
+                        Object.defineProperty(chained, "constructor", {
+                            configurable: true,
+                            get() {
+                                chainedReads++;
+                                if (chainedReads === 1) throw new ErrorCtor(`chained-1shot-rej-${realm}`);
+                                return PromiseCtor;
+                            },
+                        });
+                    }
+                );
+                out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(chainedReads, 2, `${realm}/1-shot rejected: retried once`);
+                assert.equal(reportCalls, 0, `${realm}/1-shot rejected: async chunk error does not call reportFailure`);
+                assert.equal(errors.length, 1, `${realm}/1-shot rejected: logged real chunk error once`);
+                assert.match(errors[0], new RegExp(`real-post-boom-${realm}`), `${realm}/1-shot rejected: real error logged`);
+            }
+
+            // 3. Superseded on chained.constructor read #1 (calls out.close()): skips retry, suppresses rejection, 0 errors/reportFailure.
+            {
+                errors.length = 0;
+                let reportCalls = 0;
+                let chainedReads = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                const ready = makeReadyWithChained(
+                    PromiseCtor,
+                    {
+                        port: {
+                            postMessage() {
+                                throw new ErrorCtor(`superseded-post-boom-${realm}`);
+                            },
+                        },
+                    },
+                    (chained) => {
+                        Object.defineProperty(chained, "constructor", {
+                            configurable: true,
+                            get() {
+                                chainedReads++;
+                                if (chainedReads === 1) {
+                                    out.close();
+                                    throw new ErrorCtor(`chained-superseded-ctor-${realm}`);
+                                }
+                                return PromiseCtor;
+                            },
+                        });
+                    }
+                );
+                out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(chainedReads, 2, `${realm}/superseded 1-shot: skipped retry, read #2 only for suppression`);
+                assert.equal(reportCalls, 0, `${realm}/superseded 1-shot: no reportFailure`);
+                assert.deepEqual(errors, [], `${realm}/superseded 1-shot: no error logged`);
+
+                // 3b. When chained === ready (via self-species on ready.then) and catch-attach read #1 supersedes,
+                //     shouldRetry skips read #2 completely (no redundant retry or ready suppression).
+                errors.length = 0;
+                let readyReads = 0;
+                let reportCalls3b = 0;
+                const out3b = new ctx.LiveAudioOutputManager();
+                out3b.reportFailure = () => {
+                    reportCalls3b++;
+                };
+                const ready3b = PromiseCtor.resolve({ port: { postMessage() {} } });
+                Object.defineProperty(ready3b, "constructor", {
+                    configurable: true,
+                    get() {
+                        readyReads++;
+                        if (readyReads === 1) {
+                            return {
+                                [Symbol.species]: class {
+                                    constructor(exec) {
+                                        exec(
+                                            () => {},
+                                            () => {}
+                                        );
+                                        return ready3b;
+                                    }
+                                },
+                            };
+                        }
+                        if (readyReads === 2) {
+                            out3b.close();
+                            throw new ErrorCtor(`chained-same-ready-superseded-${realm}`);
+                        }
+                        return PromiseCtor;
+                    },
+                });
+                out3b._initializeAudioContext = () => ({ ready: ready3b, audioContext: { state: "running" } });
+                out3b.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(readyReads, 2, `${realm}/superseded 1-shot (chained===ready): skipped retry read`);
+                assert.equal(reportCalls3b, 0, `${realm}/superseded 1-shot (chained===ready): no reportFailure`);
+                assert.deepEqual(errors, [], `${realm}/superseded 1-shot (chained===ready): no error logged`);
+
+                // 3c. Custom ready.then on a native Promise ready returning chained whose read #1 supersedes:
+                //     returns cleanly without re-suppressing ready a second time in outer catch.
+                errors.length = 0;
+                let readyCtorReads3c = 0;
+                const out3c = new ctx.LiveAudioOutputManager();
+                const chained3c = PromiseCtor.resolve();
+                Object.defineProperty(chained3c, "constructor", {
+                    configurable: true,
+                    get() {
+                        out3c.close();
+                        throw new ErrorCtor(`chained-custom-ready-superseded-${realm}`);
+                    },
+                });
+                const ready3c = PromiseCtor.resolve();
+                Object.defineProperty(ready3c, "then", {
+                    configurable: true,
+                    value: () => chained3c,
+                });
+                Object.defineProperty(ready3c, "constructor", {
+                    configurable: true,
+                    get() {
+                        readyCtorReads3c++;
+                        return PromiseCtor;
+                    },
+                });
+                out3c._initializeAudioContext = () => ({ ready: ready3c, audioContext: { state: "running" } });
+                out3c.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(readyCtorReads3c, 1, `${realm}/superseded 1-shot (custom ready.then): ready suppressed once`);
+                assert.deepEqual(errors, [], `${realm}/superseded 1-shot (custom ready.then): 0 errors`);
+            }
+
+            // 4. Two-shot throwing chained.constructor fails retry, suppresses rejection on read #3, logs error #2, and calls reportFailure.
+            {
+                errors.length = 0;
+                let reportCalls = 0;
+                let chainedReads = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                const ready = makeReadyWithChained(
+                    PromiseCtor,
+                    {
+                        port: {
+                            postMessage() {
+                                throw new ErrorCtor(`two-shot-post-boom-${realm}`);
+                            },
+                        },
+                    },
+                    (chained) => {
+                        Object.defineProperty(chained, "constructor", {
+                            configurable: true,
+                            get() {
+                                chainedReads++;
+                                if (chainedReads <= 2) {
+                                    throw new ErrorCtor(`chained-2shot-ctor-${chainedReads}-${realm}`);
+                                }
+                                return PromiseCtor;
+                            },
+                        });
+                    }
+                );
+                out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(chainedReads, 3, `${realm}/2-shot: tried twice then suppressed via read #3`);
+                assert.equal(reportCalls, 1, `${realm}/2-shot: called reportFailure once`);
+                assert.equal(errors.length, 1, `${realm}/2-shot: logged second attach error once`);
+                assert.match(errors[0], new RegExp(`chained-2shot-ctor-2-${realm}`), `${realm}/2-shot: logged read #2 error`);
+            }
+
+            // 5. Distinct chained Promise with self-returning Symbol.species (fulfilled & rejected) invokes species only ONCE.
+            for (const rejectChunk of [false, true]) {
+                errors.length = 0;
+                let reportCalls = 0;
+                let chainedSpeciesCalls = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                out.reportFailure = () => {
+                    reportCalls++;
+                };
+                const ready = makeReadyWithChained(
+                    PromiseCtor,
+                    {
+                        port: {
+                            postMessage() {
+                                if (rejectChunk) throw new ErrorCtor(`self-species-post-boom-${realm}`);
+                            },
+                        },
+                    },
+                    (chained) => {
+                        Object.defineProperty(chained, "constructor", {
+                            configurable: true,
+                            get() {
+                                return {
+                                    [Symbol.species]: class {
+                                        constructor(innerExec) {
+                                            chainedSpeciesCalls++;
+                                            innerExec(
+                                                () => {},
+                                                () => {}
+                                            );
+                                            return chained;
+                                        }
+                                    },
+                                };
+                            },
+                        });
+                    }
+                );
+                out._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(
+                    chainedSpeciesCalls,
+                    1,
+                    `${realm}/self-species (reject=${rejectChunk}): chained species invoked once`
+                );
+                assert.equal(reportCalls, 0, `${realm}/self-species (reject=${rejectChunk}): no reportFailure`);
+                assert.equal(
+                    errors.length,
+                    rejectChunk ? 1 : 0,
+                    `${realm}/self-species (reject=${rejectChunk}): expected error count`
+                );
+            }
+
+            // 6. Shadowed chained.then (own spy, own getter, and subclass prototype override) still runs through unmodified Promise.prototype.catch
+            //    without invoking getters during descriptor inspection, while suppressing rejected native chained.
+            {
+                // 6a. Own getter on chained.then: invoked only once (by Promise.prototype.catch), not during inspection.
+                errors.length = 0;
+                let getterCalls = 0;
+                let spyThenCalls = 0;
+                const out = new ctx.LiveAudioOutputManager();
+                const chained = PromiseCtor.reject(new ErrorCtor(`shadowed-getter-boom-${realm}`));
+                Object.defineProperty(chained, "then", {
+                    configurable: true,
+                    get() {
+                        getterCalls++;
+                        return () => {
+                            spyThenCalls++;
+                            return undefined;
+                        };
+                    },
+                });
+                out._initializeAudioContext = () => ({
+                    audioContext: { state: "running" },
+                    ready: { then: () => chained },
+                });
+                out.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(getterCalls, 1, `${realm}/shadowed getter: .then getter invoked once`);
+                assert.equal(spyThenCalls, 1, `${realm}/shadowed getter: shadowed .then invoked once`);
+
+                // 6b. Subclass prototype override of .then: still runs through Promise.prototype.catch.
+                let protoThenCalls = 0;
+                class CustomThenSubPromise extends PromiseCtor {
+                    then() {
+                        protoThenCalls++;
+                        return undefined;
+                    }
+                }
+                const subChained = new CustomThenSubPromise((_, reject) =>
+                    reject(new ErrorCtor(`sub-proto-then-boom-${realm}`))
+                );
+                const outSub = new ctx.LiveAudioOutputManager();
+                outSub._initializeAudioContext = () => ({
+                    audioContext: { state: "running" },
+                    ready: { then: () => subChained },
+                });
+                outSub.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(protoThenCalls, 1, `${realm}/subclass proto .then: override invoked once`);
+            }
+
+            // 7. Non-Promise object inheriting Promise.prototype preserves TypeError outer-catch + reportFailure;
+            //    custom chained.catch still runs; chained.catch=null with species returning ready avoids re-entering ready's species.
+            {
+                errors.length = 0;
+                let reportCalls = 0;
+                const outNonPromise = new ctx.LiveAudioOutputManager();
+                outNonPromise.reportFailure = () => {
+                    reportCalls++;
+                };
+                const fakeChained = Object.create(PromiseCtor.prototype);
+                outNonPromise._initializeAudioContext = () => ({
+                    audioContext: { state: "running" },
+                    ready: { then: () => fakeChained },
+                });
+                outNonPromise.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(reportCalls, 1, `${realm}/non-Promise inheriting Promise.prototype: called reportFailure`);
+                assert.equal(errors.length, 1, `${realm}/non-Promise inheriting Promise.prototype: logged TypeError`);
+
+                // chained.catch=null whose Symbol.species returns ready does not re-enter ready's species.
+                errors.length = 0;
+                let readySpeciesCalls = 0;
+                const outNullCatch = new ctx.LiveAudioOutputManager();
+                const ready = PromiseCtor.resolve({ port: { postMessage() {} } });
+                Object.defineProperty(ready, "constructor", {
+                    configurable: true,
+                    value: {
+                        [Symbol.species]: class {
+                            constructor(exec) {
+                                readySpeciesCalls++;
+                                const chained = new PromiseCtor(exec);
+                                Object.defineProperty(chained, "catch", { configurable: true, value: null });
+                                Object.defineProperty(chained, "constructor", {
+                                    configurable: true,
+                                    value: {
+                                        [Symbol.species]: class {
+                                            constructor(innerExec) {
+                                                innerExec(
+                                                    () => {},
+                                                    () => {}
+                                                );
+                                                return ready;
+                                            }
+                                        },
+                                    },
+                                });
+                                return chained;
+                            }
+                        },
+                    },
+                });
+                outNullCatch._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                outNullCatch.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(
+                    readySpeciesCalls,
+                    1,
+                    `${realm}/chained.catch=null species returning ready: ready species invoked once`
+                );
+                assert.deepEqual(errors, [], `${realm}/chained.catch=null species returning ready: 0 errors`);
+            }
+        }
+        assert.deepEqual(unhandled, [], "no unhandledRejection leaked across unmodified chained.catch tests");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
