@@ -37223,7 +37223,7 @@ test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises
                 assert.equal(thenReads, 0, `postWithRetry/${realm}/sup: .then never read`);
                 assert.equal(thenCalls, 0, `postWithRetry/${realm}/sup: .then never called`);
 
-                // Throwing isCurrent() inside awaitOwnedApiValue() rejects cancelled without triggering a spurious TypeError retry.
+                // Throwing isCurrent() inside awaitOwnedApiValue() rejects cancelled + abortedInFlight without a spurious retry.
                 let attemptsSeen = 0;
                 let throwCurrent = false;
                 api.sendPostRequest = () => {
@@ -37244,7 +37244,7 @@ test("overridable async method awaits in GeminiLiveAPI guard null-.then Promises
                                 return true;
                             },
                         }),
-                    (err) => err && err.cancelled === true && !err.abortedInFlight && err.timeouts === 0,
+                    (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
                     `postWithRetry/${realm}/throwing-isCurrent`
                 );
                 assert.equal(attemptsSeen, 1, `postWithRetry/${realm}/throwing-isCurrent: no spurious retry`);
@@ -37958,7 +37958,7 @@ test("sendPostRequest() and postWithRetry() re-check abort, timeout, and isCurre
                 }
 
                 // 2b. isCurrent=false or throwing across custom thenable, .then getter, nested thenable,
-                //     and async native Promise resolution -> rejects { cancelled: true, timeouts } without abortedInFlight.
+                //     and async native Promise resolution -> rejects { cancelled: true, abortedInFlight: true, timeouts }.
                 for (const mode of ["getter-false", "nested-false", "async-false", "async-throw"]) {
                     const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
                     let current = true;
@@ -38010,7 +38010,7 @@ test("sendPostRequest() and postWithRetry() re-check abort, timeout, and isCurre
                                     return current;
                                 },
                             }),
-                        (err) => err && err.cancelled === true && !err.abortedInFlight && err.timeouts === 0,
+                        (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
                         `postWithRetry/current/${mode}/${realm}`
                     );
                     assert.equal(calls, 1, `postWithRetry/current/${mode}/${realm}: no spurious retry`);
@@ -38122,7 +38122,7 @@ test("sendPostRequest() and postWithRetry() re-check abort, timeout, and isCurre
                                     return curResCalls !== 3;
                                 },
                             }),
-                        (err) => err && err.cancelled === true && !err.abortedInFlight && err.timeouts === 0,
+                        (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
                         `postWithRetry/oneshot-current-resolve/${realm}`
                     );
                     assert.equal(curResCalls, 3, `postWithRetry/oneshot-current-resolve/${realm}: no post-await re-read`);
@@ -38735,7 +38735,7 @@ test("initBackendService() and setupFuncDeclarationToService() re-check superses
             }
 
             // 1b. initBackendService(): disconnect(), isCurrent=false, or throwing isCurrent across
-            //     postWithRetry(), .then getter, native async resolution, and plain returns -> rejects cancelled, no abandon.
+            //     postWithRetry(), .then getter, native async resolution, and plain returns -> rejects cancelled + abandons.
             for (const trigger of ["disconnect", "not-current", "throw-current"]) {
                 for (const mode of ["custom-thenable", "then-getter", "native-async", "plain"]) {
                     const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
@@ -38795,10 +38795,14 @@ test("initBackendService() and setupFuncDeclarationToService() re-check superses
                         (err) =>
                             /Could not start the session: cancelled/.test(err && err.message) &&
                             err.cancelled === true &&
-                            !err.cause?.abortedInFlight,
+                            Boolean(err.cause && err.cause.abortedInFlight === true),
                         `initBackend/${trigger}/${mode}/${realm}`
                     );
-                    assert.deepEqual(abandoned, [], `initBackend/${trigger}/${mode}/${realm}: no abandon`);
+                    assert.deepEqual(
+                        abandoned,
+                        [`s-sup-${trigger}-${mode}`],
+                        `initBackend/${trigger}/${mode}/${realm}: abandoned`
+                    );
                     if (mode === "custom-thenable") {
                         assert.equal(thenReads, 0, `initBackend/${trigger}/${mode}/${realm}: .then not read`);
                     }
@@ -38932,9 +38936,11 @@ test("initBackendService() and setupFuncDeclarationToService() re-check superses
                 assert.equal(postRejCalls, 1, `initBackend/oneshot-sig-rej/${realm}: post called`);
                 assert.deepEqual(abandonedRej, [], `initBackend/oneshot-sig-rej/${realm}: no spurious abandon`);
 
-                // One-shot isCurrent=false or throwing during isOwned() on fulfilled native Promise -> rejects cancelled.
+                // One-shot isCurrent=false or throwing during isOwned() on fulfilled native Promise -> rejects cancelled + abandons.
                 for (const kind of ["false", "throw"]) {
                     const apiCurFul = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                    const abandonedCurFul = [];
+                    apiCurFul.abandonSession = (id) => abandonedCurFul.push(id);
                     let postCurFulCalls = 0;
                     let curFulReads = 0;
                     apiCurFul.postWithRetry = () => {
@@ -38956,10 +38962,15 @@ test("initBackendService() and setupFuncDeclarationToService() re-check superses
                         (err) =>
                             /Could not start the session: cancelled/.test(err && err.message) &&
                             err.cancelled === true &&
-                            !err.cause?.abortedInFlight,
+                            Boolean(err.cause && err.cause.abortedInFlight === true),
                         `initBackend/oneshot-cur-ful-${kind}/${realm}`
                     );
                     assert.equal(postCurFulCalls, 1, `initBackend/oneshot-cur-ful-${kind}/${realm}: post called`);
+                    assert.deepEqual(
+                        abandonedCurFul,
+                        [`s-oneshot-cur-ful-${kind}`],
+                        `initBackend/oneshot-cur-ful-${kind}/${realm}: abandoned`
+                    );
                 }
 
                 // One-shot isCurrent=false during isOwned() on rejected native Promise -> rejects cancelled, 0 logs.
@@ -39727,6 +39738,337 @@ test("postWithRetry() guards throwing isCurrent() at every site, cancels superse
                     (err) => err && !err.cancelled && err.status === 500 && err.timeouts === 0,
                     `control-500/${realm}`
                 );
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("postWithRetry() and initBackendService() mark post-HTTP-200 supersession abortedInFlight and release backend sessions", async () => {
+    const settle = () => new Promise((r) => setImmediate(r));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        for (const realm of ["host", "vm"]) {
+            const makeCtx = (fetchImpl, consoleOverrides = {}) => {
+                const errors = [];
+                const warnings = [];
+                const ctx = loadScript(
+                    "gemini-live-api.js",
+                    ["GeminiLiveAPI", "Promise", "Error", "TypeError", "SyntaxError"],
+                    {
+                        console: {
+                            log() {},
+                            warn(...args) {
+                                warnings.push(args.join(" "));
+                            },
+                            error(...args) {
+                                errors.push(args.join(" "));
+                            },
+                            ...consoleOverrides,
+                        },
+                        AbortController,
+                        setTimeout: (fn) => {
+                            setImmediate(fn);
+                            return 1;
+                        },
+                        clearTimeout() {},
+                        fetch: fetchImpl,
+                    }
+                );
+                const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+                const ErrorCtor = realm === "host" ? Error : ctx.Error;
+                const TypeErrorCtor = realm === "host" ? TypeError : ctx.TypeError;
+                const SyntaxErrorCtor = realm === "host" ? SyntaxError : ctx.SyntaxError;
+                return { ctx, errors, warnings, PromiseCtor, ErrorCtor, TypeErrorCtor, SyntaxErrorCtor };
+            };
+
+            // 1. End-to-end prepare() -> initBackendService() -> postWithRetry() -> sendPostRequest() HTTP 200
+            //    where api.connectAttempt bumps during response.json() without aborting signal:
+            //    must send 1 disconnect POST, release the pending session, return false, and report 0 errors.
+            {
+                const pending = new Set();
+                const posts = [];
+                let jsonCalls = 0;
+                const { ctx, errors, PromiseCtor } = makeCtx((url, init) => {
+                    const body = JSON.parse(init.body);
+                    posts.push({ url, body });
+                    if (url.endsWith("/api/control") && body.command === "connect") {
+                        pending.add(body.session_id);
+                    }
+                    if (url.endsWith("/api/control") && body.command === "disconnect") {
+                        pending.delete(body.session_id);
+                    }
+                    return PromiseCtor.resolve({
+                        ok: true,
+                        status: 200,
+                        statusText: "OK",
+                        headers: { get: () => "application/json" },
+                        json: () => {
+                            jsonCalls++;
+                            if (body.command === "connect") {
+                                api.connectAttempt = 2;
+                            }
+                            return PromiseCtor.resolve({ project_id: "p1", idle_timeout_s: 0 });
+                        },
+                    });
+                });
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const reported = [];
+                api.onErrorMessage = (msg) => reported.push(msg);
+                api.setTransportMode("websocket");
+                api.connectAttempt = 1;
+                api.sessionId = `s-prepare-200-${realm}`;
+
+                const ready = await api.prepare(1);
+                await settle();
+                await settle();
+
+                assert.equal(ready, false, `prepare-200/${realm}: returns false`);
+                assert.equal(jsonCalls, 2, `prepare-200/${realm}: connect and disconnect JSON ran`);
+                assert.equal(
+                    posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+                    1,
+                    `prepare-200/${realm}: sent exactly one disconnect POST`
+                );
+                assert.equal(pending.has(api.sessionId), false, `prepare-200/${realm}: backend session released`);
+                assert.deepEqual(reported, [], `prepare-200/${realm}: no error reported`);
+                assert.deepEqual(errors, [], `prepare-200/${realm}: no console.error`);
+            }
+
+            // 2. End-to-end prepare() HTTP 200 where response.json() rejects (TypeError or SyntaxError,
+            //    marked post-fetch without HTTP error status) while connectAttempt bumps without aborting signal:
+            //    must mark abortedInFlight: true, release the backend session, and report 0 errors.
+            for (const errKind of ["TypeError", "SyntaxError"]) {
+                const pending = new Set();
+                const posts = [];
+                const { ctx, errors, PromiseCtor, TypeErrorCtor, SyntaxErrorCtor } = makeCtx((url, init) => {
+                    const body = JSON.parse(init.body);
+                    posts.push({ url, body });
+                    if (url.endsWith("/api/control") && body.command === "connect") {
+                        pending.add(body.session_id);
+                        return PromiseCtor.resolve({
+                            ok: true,
+                            status: 200,
+                            statusText: "OK",
+                            headers: { get: () => "application/json" },
+                            json: () => {
+                                api.connectAttempt = 2;
+                                const err =
+                                    errKind === "TypeError"
+                                        ? new TypeErrorCtor("body stream disrupted")
+                                        : new SyntaxErrorCtor("Unexpected end of JSON input");
+                                return PromiseCtor.reject(err);
+                            },
+                        });
+                    }
+                    if (url.endsWith("/api/control") && body.command === "disconnect") {
+                        pending.delete(body.session_id);
+                    }
+                    return PromiseCtor.resolve({
+                        ok: true,
+                        status: 200,
+                        statusText: "OK",
+                        headers: { get: () => "application/json" },
+                        json: () => PromiseCtor.resolve({ ok: true }),
+                    });
+                });
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const reported = [];
+                api.onErrorMessage = (msg) => reported.push(msg);
+                api.setTransportMode("websocket");
+                api.connectAttempt = 1;
+                api.sessionId = `s-postfetch-${errKind}-${realm}`;
+
+                const ready = await api.prepare(1);
+                await settle();
+                await settle();
+
+                assert.equal(ready, false, `postfetch-${errKind}/${realm}: returns false`);
+                assert.equal(
+                    posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+                    1,
+                    `postfetch-${errKind}/${realm}: sent exactly one disconnect POST`
+                );
+                assert.equal(pending.has(api.sessionId), false, `postfetch-${errKind}/${realm}: session released`);
+                assert.deepEqual(reported, [], `postfetch-${errKind}/${realm}: no error reported`);
+                assert.deepEqual(errors, [], `postfetch-${errKind}/${realm}: no console.error`);
+            }
+
+            // 2b. One-shot isCurrent=false inside isOwned() on a post-fetch HTTP 200 rejection
+            //     hits postWithRetry() catch's supersededDuringSend branch and marks abortedInFlight: true.
+            {
+                const { ctx, PromiseCtor, TypeErrorCtor } = makeCtx(() =>
+                    PromiseCtor.resolve({
+                        ok: true,
+                        status: 200,
+                        statusText: "OK",
+                        headers: { get: () => "application/json" },
+                        json: () => PromiseCtor.reject(new TypeErrorCtor("sync-postfetch-body-fail")),
+                    })
+                );
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let currentCalls = 0;
+                await assert.rejects(
+                    () =>
+                        api.postWithRetry("/api/control", { command: "connect" }, {
+                            attempts: 3,
+                            isCurrent: () => {
+                                currentCalls++;
+                                // Calls 1 & 2 are pre-sendPostRequest; call 3 is inside isOwned().
+                                return currentCalls !== 3;
+                            },
+                        }),
+                    (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                    `postfetch-oneshot-isOwned/${realm}`
+                );
+                assert.equal(currentCalls, 3, `postfetch-oneshot-isOwned/${realm}: no post-await re-read`);
+            }
+
+            // 3. Direct initBackendService(sid, isCurrent): postWithRetry() resolves HTTP 200 creating sid,
+            //    then isCurrent() turns false or throws or disconnect()/cancelPrepare() supersedes:
+            //    rejects { cancelled: true } with cause.abortedInFlight === true and releases sid via real fetch().
+            for (const trigger of ["false", "throw", "disconnect", "cancelPrepare"]) {
+                const pending = new Set();
+                const posts = [];
+                const { ctx, errors, PromiseCtor, ErrorCtor } = makeCtx((url, init) => {
+                    const body = JSON.parse(init.body);
+                    posts.push({ url, body });
+                    if (url.endsWith("/api/control") && body.command === "disconnect") {
+                        pending.delete(body.session_id);
+                    }
+                    return PromiseCtor.resolve({
+                        ok: true,
+                        status: 200,
+                        statusText: "OK",
+                        headers: { get: () => "application/json" },
+                        json: () => PromiseCtor.resolve({ ok: true }),
+                    });
+                });
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let current = true;
+                let shouldThrow = false;
+                let postCalls = 0;
+                const sid = `s-direct-${trigger}-${realm}`;
+                api.postWithRetry = (_url, body) => {
+                    postCalls++;
+                    pending.add(body.session_id);
+                    return new PromiseCtor((resolve) => {
+                        setImmediate(() => {
+                            if (trigger === "false") current = false;
+                            else if (trigger === "throw") shouldThrow = true;
+                            else if (trigger === "disconnect") api.disconnect();
+                            else api.cancelPrepare();
+                            resolve({ project_id: "p2", idle_timeout_s: 0 });
+                        });
+                    });
+                };
+
+                await assert.rejects(
+                    () =>
+                        api.initBackendService(sid, () => {
+                            if (shouldThrow) throw new ErrorCtor("isCurrent-direct-boom");
+                            return current;
+                        }),
+                    (err) =>
+                        err &&
+                        err.cancelled === true &&
+                        Boolean(err.cause && err.cause.cancelled === true && err.cause.abortedInFlight === true),
+                    `direct-init/${trigger}/${realm}`
+                );
+                await settle();
+                await settle();
+
+                assert.equal(postCalls, 1, `direct-init/${trigger}/${realm}: postWithRetry ran once`);
+                assert.equal(
+                    posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === sid).length,
+                    1,
+                    `direct-init/${trigger}/${realm}: sent disconnect POST`
+                );
+                assert.equal(pending.has(sid), false, `direct-init/${trigger}/${realm}: backend session released`);
+                assert.deepEqual(errors, [], `direct-init/${trigger}/${realm}: no console.error`);
+            }
+
+            // 4. Negative controls: pre-fetch network TypeError, HTTP 500/503, serializationError, and
+            //    pre-post cancellation keep abortedInFlight falsy and send 0 disconnect POSTs;
+            //    post-timeout HTTP 200 supersession preserves both abortedInFlight: true and timeouts: 1.
+            {
+                const posts = [];
+                const { ctx, PromiseCtor, ErrorCtor, TypeErrorCtor } = makeCtx((url, init) => {
+                    const body = JSON.parse(init.body);
+                    posts.push({ url, body });
+                    return PromiseCtor.reject(new TypeErrorCtor("Failed to fetch"));
+                });
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let current = true;
+                let fetchAttempts = 0;
+                const origFetch = ctx.fetch;
+                ctx.fetch = (url, init) => {
+                    fetchAttempts++;
+                    current = false;
+                    return origFetch(url, init);
+                };
+                await assert.rejects(
+                    () => api.initBackendService(`s-net-fail-${realm}`, () => current),
+                    (err) => err && err.cancelled === true && !err.cause?.abortedInFlight,
+                    `control-prefetch-net/${realm}`
+                );
+                await settle();
+                assert.equal(fetchAttempts, 1, `control-prefetch-net/${realm}: no retry`);
+                assert.equal(
+                    posts.filter((p) => p.body.command === "disconnect").length,
+                    0,
+                    `control-prefetch-net/${realm}: no disconnect POST`
+                );
+
+                // Pre-post cancellation (before postWithRetry is invoked) sends 0 disconnect POSTs.
+                const abandonedPre = [];
+                api.abandonSession = (id) => abandonedPre.push(id);
+                let postCalls = 0;
+                api.postWithRetry = () => {
+                    postCalls++;
+                    return PromiseCtor.resolve({ project_id: "never" });
+                };
+                await assert.rejects(
+                    () => api.initBackendService(`s-pre-cancel-${realm}`, () => false),
+                    (err) => err && err.cancelled === true && !err.cause?.abortedInFlight,
+                    `control-pre-cancel/${realm}`
+                );
+                assert.equal(postCalls, 0, `control-pre-cancel/${realm}: postWithRetry not called`);
+                assert.deepEqual(abandonedPre, [], `control-pre-cancel/${realm}: no abandon`);
+
+                // Attempt 1 timeout + attempt 2 HTTP 200 superseded preserves both abortedInFlight: true and timeouts: 1.
+                const apiRetry = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let retryAttempt = 0;
+                let retryCurrent = true;
+                apiRetry.sendPostRequest = () => {
+                    retryAttempt++;
+                    if (retryAttempt === 1) {
+                        return PromiseCtor.reject(Object.assign(new ErrorCtor("timed out"), { timeout: true }));
+                    }
+                    return new PromiseCtor((resolve) => {
+                        setImmediate(() => {
+                            retryCurrent = false;
+                            resolve({ project_id: "p-retry", idle_timeout_s: 0 });
+                        });
+                    });
+                };
+                await assert.rejects(
+                    () =>
+                        apiRetry.postWithRetry("/api/control", {}, {
+                            attempts: 3,
+                            isCurrent: () => retryCurrent,
+                        }),
+                    (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 1,
+                    `retry-timeout-then-200-superseded/${realm}`
+                );
+                assert.equal(retryAttempt, 2, `retry-timeout-then-200-superseded/${realm}: ran 2 attempts`);
             }
         }
 

@@ -4873,7 +4873,11 @@ class GeminiLiveAPI {
                 });
             }
             if (ownedResult.superseded || supersededDuringPost || isLifecycleSuperseded()) {
-                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts: 0 });
+                throw Object.assign(new Error("cancelled"), {
+                    cancelled: true,
+                    abortedInFlight: true,
+                    timeouts: 0,
+                });
             }
             let stillCurrent = false;
             try {
@@ -4889,7 +4893,11 @@ class GeminiLiveAPI {
                 });
             }
             if (!stillCurrent || isLifecycleSuperseded()) {
-                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts: 0 });
+                throw Object.assign(new Error("cancelled"), {
+                    cancelled: true,
+                    abortedInFlight: true,
+                    timeouts: 0,
+                });
             }
             return /** @type {Object} */ (ownedResult.value);
         } catch (error) {
@@ -8027,7 +8035,7 @@ class GeminiLiveAPI {
      *     (non-function values default to `() => true`) returning false or
      *     `signal` aborting (e.g. after disconnect()) stops the request and
      *     retries; the error then has `cancelled` set, and `abortedInFlight`
-     *     if an active request was aborted.
+     *     if an active request was aborted or superseded after sending.
      * @returns {Promise<Object>} Rejects with the last error, whose `timeouts`
      *     counts the attempts that timed out (the server may still act on
      *     those).
@@ -8174,18 +8182,29 @@ class GeminiLiveAPI {
                         timeouts,
                     });
                 };
+                const makeSupersededError = () => {
+                    // If the failure happened after fetch() resolved without an
+                    // HTTP error status (e.g. response.json() rejected on HTTP
+                    // 200), the server may already have created a record.
+                    const abortedInFlight = !isTimeout && !status && !isSerializationError && isPostFetch;
+                    return Object.assign(new Error("cancelled"), {
+                        cancelled: true,
+                        ...(abortedInFlight ? { abortedInFlight: true } : {}),
+                        timeouts,
+                    });
+                };
                 if (abortedDuringSend || isSignalAborted(signal)) {
                     throw makeAbortedError();
                 }
                 if (supersededDuringSend) {
-                    throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                    throw makeSupersededError();
                 }
                 const stillCurrent = isStillCurrent();
                 if (isSignalAborted(signal)) {
                     throw makeAbortedError();
                 }
                 if (!stillCurrent) {
-                    throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                    throw makeSupersededError();
                 }
                 const transient =
                     (!isSerializationError && !isPostFetch && isTypeError) ||
@@ -8284,7 +8303,11 @@ class GeminiLiveAPI {
                 });
             }
             if (supersededDuringSend) {
-                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                throw Object.assign(new Error("cancelled"), {
+                    cancelled: true,
+                    abortedInFlight: true,
+                    timeouts,
+                });
             }
             const stillCurrent = isStillCurrent();
             if (isSignalAborted(signal)) {
@@ -8295,7 +8318,11 @@ class GeminiLiveAPI {
                 });
             }
             if (!stillCurrent) {
-                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                throw Object.assign(new Error("cancelled"), {
+                    cancelled: true,
+                    abortedInFlight: true,
+                    timeouts,
+                });
             }
             return /** @type {Object} */ (response);
         }
