@@ -43770,3 +43770,319 @@ test("suppressApiNativePromiseRejection() retries once on one-shot throwing .con
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("connect() abandons superseded non-delegating prepare() overrides on ready === true without spurious catch/false abandons (894-F1)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    const makeHarness = () => {
+        const posts = [];
+        const pending = new Set();
+        const sockets = [];
+        const errors = [];
+        const consoleLogs = [];
+        const consoleErrors = [];
+        const timers = [];
+        let nextTimerId = 1;
+
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.OPEN;
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+                this.onclose?.({ code });
+            }
+        }
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            DOMException,
+            WebSocket: FakeWebSocket,
+            setTimeout: (fn, ms) => {
+                const entry = { id: nextTimerId++, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: () => 999,
+            clearInterval: () => {},
+            performance: { now: () => 1000 },
+            console: {
+                log(...args) {
+                    consoleLogs.push(args.join(" "));
+                },
+                warn() {},
+                error(...args) {
+                    consoleErrors.push(args.join(" "));
+                },
+            },
+            fetch: async (url, init) => {
+                const body = init?.body ? JSON.parse(init.body) : null;
+                posts.push({ url, body });
+                if (url.endsWith("/api/control") && body?.command === "connect") {
+                    pending.add(body.session_id);
+                }
+                if (url.endsWith("/api/control") && body?.command === "disconnect") {
+                    pending.delete(body.session_id);
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "proj-1", idle_timeout_s: 0 }),
+                };
+            },
+        });
+
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.onErrorMessage = (msg) => errors.push(msg);
+        return { ctx, api, posts, pending, sockets, errors, consoleLogs, consoleErrors, timers };
+    };
+
+    try {
+        // 1. connect() & resume() parity: non-delegating prepare() creates backend session,
+        //    then gets superseded before resolving true -> abandons once, no leak, no WS open.
+        for (const flow of ["connect", "resume"]) {
+            for (const mode of [
+                "attempt-bump",
+                "cancelPrepare",
+                "disconnect-not-connecting",
+                "disconnect-while-connecting",
+            ]) {
+                const h = makeHarness();
+                let createdSid = null;
+                let openCalls = 0;
+                h.api.openPreparedWebSocket = () => {
+                    openCalls++;
+                };
+                h.api.prepare = async function (attempt) {
+                    createdSid = this.sessionId;
+                    await this.initBackendService(createdSid);
+                    if (mode === "attempt-bump") {
+                        this.connectAttempt = attempt + 1;
+                    } else if (mode === "cancelPrepare") {
+                        this.cancelPrepare();
+                    } else if (mode === "disconnect-not-connecting") {
+                        this.connecting = false;
+                        this.disconnect();
+                    } else {
+                        this.connecting = true;
+                        this.disconnect();
+                    }
+                    return true;
+                };
+
+                if (flow === "connect") {
+                    await h.api.connect();
+                } else {
+                    await h.api.resume(`h-${mode}`);
+                }
+                await settle();
+
+                assert.ok(createdSid, `${flow}/${mode}: backend session created`);
+                assert.equal(openCalls, 0, `${flow}/${mode}: openPreparedWebSocket skipped`);
+                assert.equal(
+                    h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === createdSid).length,
+                    1,
+                    `${flow}/${mode}: abandoned backend session exactly once`
+                );
+                assert.equal(h.pending.has(createdSid), false, `${flow}/${mode}: backend session not leaked`);
+                assert.deepEqual(h.errors, [], `${flow}/${mode}: no spurious error`);
+            }
+        }
+
+        // 2. Overlapping replacement connect() during non-delegating prepare() abandons the
+        //    superseded session once while allowing the replacement connect() to open its WS.
+        {
+            const h = makeHarness();
+            const createdSids = [];
+            const openedSids = [];
+            let firstReady = null;
+            h.api.openPreparedWebSocket = (sid) => {
+                openedSids.push(sid);
+            };
+            h.api.prepare = async function () {
+                const sid = this.sessionId;
+                createdSids.push(sid);
+                await this.initBackendService(sid);
+                if (createdSids.length === 1) {
+                    await new Promise((resolve) => {
+                        firstReady = resolve;
+                    });
+                }
+                return true;
+            };
+
+            const firstConnect = h.api.connect();
+            await settle();
+            assert.equal(createdSids.length, 1);
+            assert.equal(typeof firstReady, "function");
+
+            await h.api.connect();
+            firstReady();
+            await firstConnect;
+            await settle();
+
+            assert.equal(createdSids.length, 2);
+            assert.deepEqual(openedSids, [createdSids[1]], "only replacement session opened WS");
+            assert.equal(
+                h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === createdSids[0]).length,
+                1,
+                "superseded first session abandoned once"
+            );
+            assert.equal(
+                h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === createdSids[1]).length,
+                0,
+                "replacement session preserved"
+            );
+            assert.equal(h.pending.has(createdSids[0]), false);
+            assert.equal(h.pending.has(createdSids[1]), true);
+        }
+
+        // 3. Concurrent setupWebSocketToService() inside non-delegating prepare():
+        //    same sessionId preserves live WS; different sessionId abandons orphaned sessionId once.
+        for (const sameSession of [true, false]) {
+            const h = makeHarness();
+            let createdSid = null;
+            let openCalls = 0;
+            h.api.openPreparedWebSocket = () => {
+                openCalls++;
+            };
+            h.api.prepare = async function () {
+                createdSid = this.sessionId;
+                await this.initBackendService(createdSid);
+                if (!sameSession) {
+                    this.sessionId = "s-other-ws";
+                }
+                this.setupWebSocketToService();
+                return true;
+            };
+
+            await h.api.connect();
+            await settle();
+
+            assert.equal(openCalls, 0, `same=${sameSession}: skipped duplicate openPreparedWebSocket`);
+            assert.equal(
+                h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === createdSid).length,
+                sameSession ? 0 : 1,
+                `same=${sameSession}: ${sameSession ? "preserved live WS session" : "abandoned orphaned session once"}`
+            );
+            assert.equal(h.pending.has(createdSid), sameSession);
+        }
+
+        // 4. Re-entrant cancelPrepare() / disconnect() inside connectAttempt getter during
+        //    isSupersededAfterPrepare() after non-delegating prepare() resolves true.
+        for (const action of ["cancelPrepare", "disconnect"]) {
+            const h = makeHarness();
+            let createdSid = null;
+            let openCalls = 0;
+            let postPrepare = false;
+            let triggered = false;
+            let attemptVal = 0;
+            Object.defineProperty(h.api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (postPrepare && !triggered) {
+                        triggered = true;
+                        const stale = attemptVal;
+                        if (action === "disconnect") {
+                            h.api.disconnect();
+                        } else {
+                            h.api.cancelPrepare();
+                        }
+                        return stale;
+                    }
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+            h.api.openPreparedWebSocket = () => {
+                openCalls++;
+            };
+            h.api.prepare = async function () {
+                createdSid = this.sessionId;
+                await this.initBackendService(createdSid);
+                postPrepare = true;
+                return true;
+            };
+
+            await h.api.connect();
+            await settle();
+
+            assert.equal(triggered, true, `getter/${action}: ran re-entrant trigger`);
+            assert.equal(openCalls, 0, `getter/${action}: did not open WS`);
+            assert.equal(
+                h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === createdSid).length,
+                1,
+                `getter/${action}: abandoned session once`
+            );
+            assert.equal(h.pending.has(createdSid), false);
+        }
+
+        // 5. Controls: non-delegating prepare() returning false or throwing (active or superseded)
+        //    still enforces requireProtoSuccess = true and sends 0 spurious disconnect POSTs.
+        for (const mode of ["return-false", "throw-active", "throw-superseded"]) {
+            const h = makeHarness();
+            let prepareCalls = 0;
+            let openCalls = 0;
+            h.api.openPreparedWebSocket = () => {
+                openCalls++;
+            };
+            h.api.prepare = async function () {
+                prepareCalls++;
+                if (mode === "return-false") {
+                    return false;
+                }
+                if (mode === "throw-superseded") {
+                    this.cancelPrepare();
+                }
+                throw new Error(`non-delegating-${mode}`);
+            };
+
+            await h.api.connect();
+            await settle();
+
+            assert.equal(prepareCalls, 1, `control/${mode}: prepare ran`);
+            assert.equal(openCalls, 0, `control/${mode}: WS not opened`);
+            assert.equal(
+                h.posts.filter((p) => p.body?.command === "disconnect").length,
+                0,
+                `control/${mode}: no spurious disconnect POST`
+            );
+            assert.equal(
+                h.errors.length,
+                mode === "throw-active" ? 1 : 0,
+                `control/${mode}: expected error reporting`
+            );
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -3759,9 +3759,11 @@ class GeminiLiveAPI {
                 (allowOwnPrepare
                     ? getApiCounter(prepareAttemptCounts, this) > prepareAtEntry + 1
                     : getApiCounter(prepareAttemptCounts, this) !== prepareAtEntry);
-            const shouldAbandonAfterPrepare = () => {
+            /** @param {boolean} requireProtoSuccess */
+            const shouldAbandonAfterPrepare = (requireProtoSuccess) => {
                 if (
-                    getApiCounter(prepareSuccessCounts, this) === prepareSuccessBefore ||
+                    (requireProtoSuccess &&
+                        getApiCounter(prepareSuccessCounts, this) === prepareSuccessBefore) ||
                     sessionAbandonRecord.abandoned
                 ) {
                     return false;
@@ -3807,14 +3809,14 @@ class GeminiLiveAPI {
                     return;
                 }
                 if (isPrepareSuperseded(invokingPrepare)) {
-                    if (shouldAbandonAfterPrepare()) {
+                    if (shouldAbandonAfterPrepare(true)) {
                         runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     }
                     return;
                 }
                 const prepareBeforeLog = getApiCounter(prepareAttemptCounts, this);
                 errorApiQuietly("connect(): Connection sequence failed.", error);
-                if (shouldAbandonAfterPrepare()) {
+                if (shouldAbandonAfterPrepare(true)) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 }
                 if (
@@ -3831,7 +3833,7 @@ class GeminiLiveAPI {
                 return;
             }
             if (!ready) {
-                if (shouldAbandonAfterPrepare()) {
+                if (shouldAbandonAfterPrepare(true)) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 }
                 return; // Cancelled by disconnect().
@@ -3847,7 +3849,7 @@ class GeminiLiveAPI {
                 );
             };
             if (isSupersededAfterPrepare()) {
-                if (shouldAbandonAfterPrepare()) {
+                if (shouldAbandonAfterPrepare(false)) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 }
                 return;
