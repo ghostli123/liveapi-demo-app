@@ -42570,3 +42570,372 @@ test("runWithErrorHandler() and GeminiLiveAPI.abandonSession() retry once on one
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("GeminiLiveAPI connectAttempt increments guard against NaN poisoning, hostile coercion, and re-entrant overwrites", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHarness = () => {
+        const sockets = [];
+        const errors = [];
+        class FakeWebSocket {
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = 1;
+                this.sent = [];
+                this.closed = false;
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = 3;
+                if (typeof this.onclose === "function") {
+                    this.onclose({ code: 1000, reason: "" });
+                }
+            }
+        }
+        FakeWebSocket.CONNECTING = 0;
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSING = 2;
+        FakeWebSocket.CLOSED = 3;
+
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            AbortController,
+            URL,
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                headers: { get: () => "application/json" },
+                json: async () => ({ status: "ok", project_id: "p1", idle_timeout_s: 0 }),
+            }),
+            setTimeout,
+            clearTimeout,
+            setInterval,
+            clearInterval,
+        });
+        const api = new API("ws://localhost:1234/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.onErrorMessage = (msg) => errors.push(msg);
+        return { api, sockets, errors, FakeWebSocket };
+    };
+
+    const corruptModes = [
+        "delete",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "string",
+        "null",
+        "saturated",
+        "symbol",
+        "bigint",
+        "hostile-valueOf",
+    ];
+    const applyCorruption = (api, mode, onValueOf) => {
+        if (mode === "delete") {
+            delete api.connectAttempt;
+        } else if (mode === "NaN") {
+            api.connectAttempt = NaN;
+        } else if (mode === "Infinity") {
+            api.connectAttempt = Infinity;
+        } else if (mode === "-Infinity") {
+            api.connectAttempt = -Infinity;
+        } else if (mode === "string") {
+            api.connectAttempt = "oops";
+        } else if (mode === "null") {
+            api.connectAttempt = null;
+        } else if (mode === "saturated") {
+            api.connectAttempt = 1e20;
+        } else if (mode === "symbol") {
+            api.connectAttempt = Symbol("attempt");
+        } else if (mode === "bigint") {
+            api.connectAttempt = 5n;
+        } else if (mode === "hostile-valueOf") {
+            api.connectAttempt = {
+                valueOf() {
+                    onValueOf();
+                    throw new Error("valueOf boom");
+                },
+                toString() {
+                    onValueOf();
+                    throw new Error("toString boom");
+                },
+            };
+        }
+    };
+
+    try {
+        // 1. connect() recovers from deleted, non-numeric, non-finite, saturated, and hostile connectAttempt.
+        for (const mode of corruptModes) {
+            const { api, sockets, errors } = makeHarness();
+            let valueOfCalls = 0;
+            applyCorruption(api, mode, () => {
+                valueOfCalls++;
+            });
+            await api.connect();
+            assert.equal(valueOfCalls, 0, `connect/${mode}: valueOf/toString not invoked`);
+            assert.equal(Number.isFinite(api.connectAttempt), true, `connect/${mode}: connectAttempt finite`);
+            assert.equal(api.connectAttempt, 1, `connect/${mode}: recovered to monotonic 1`);
+            assert.equal(sockets.length, 1, `connect/${mode}: opened WebSocket`);
+            assert.deepEqual(errors, [], `connect/${mode}: no errors`);
+
+            // Repeated corruption stays strictly monotonic.
+            applyCorruption(api, mode, () => {
+                valueOfCalls++;
+            });
+            await api.connect();
+            assert.equal(valueOfCalls, 0, `connect-2/${mode}: valueOf/toString not invoked`);
+            assert.equal(api.connectAttempt, 2, `connect-2/${mode}: monotonic 2`);
+            assert.equal(sockets.length, 2, `connect-2/${mode}: opened second WebSocket`);
+            api.disconnect();
+        }
+
+        // 2. resume() recovers from corrupted connectAttempt and opens the resumed WebSocket.
+        for (const mode of corruptModes) {
+            const { api, sockets, errors } = makeHarness();
+            let valueOfCalls = 0;
+            applyCorruption(api, mode, () => {
+                valueOfCalls++;
+            });
+            await api.resume("handle-corrupt");
+            assert.equal(valueOfCalls, 0, `resume/${mode}: valueOf/toString not invoked`);
+            assert.equal(Number.isFinite(api.connectAttempt), true, `resume/${mode}: connectAttempt finite`);
+            assert.equal(api.connectAttempt, 1, `resume/${mode}: recovered to monotonic 1`);
+            assert.equal(sockets.length, 1, `resume/${mode}: opened WebSocket`);
+            assert.deepEqual(errors, [], `resume/${mode}: no errors`);
+            api.disconnect();
+        }
+
+        // 3. disconnect() recovers from corrupted connectAttempt without poisoning NaN or calling valueOf().
+        for (const mode of corruptModes) {
+            const { api, errors } = makeHarness();
+            let valueOfCalls = 0;
+            applyCorruption(api, mode, () => {
+                valueOfCalls++;
+            });
+            api.disconnect();
+            assert.equal(valueOfCalls, 0, `disconnect/${mode}: valueOf/toString not invoked`);
+            assert.equal(Number.isFinite(api.connectAttempt), true, `disconnect/${mode}: connectAttempt finite`);
+            assert.equal(api.connectAttempt, 1, `disconnect/${mode}: recovered to monotonic 1`);
+            assert.deepEqual(errors, [], `disconnect/${mode}: no errors`);
+        }
+
+        // 4. Re-entrant connect(), resume(), nested disconnect(), prepare(), and setupWebSocketToService()
+        //    inside disconnect()'s connectAttempt getter are never overwritten with stale outer + 1.
+        for (const mode of ["connect", "resume", "disconnect", "prepare", "setupWs"]) {
+            const { api, sockets, errors } = makeHarness();
+            let backing = 10;
+            let reads = 0;
+            const writes = [];
+            let reentrantPromise = null;
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1) {
+                        if (mode === "connect") {
+                            reentrantPromise = api.connect();
+                        } else if (mode === "resume") {
+                            reentrantPromise = api.resume("handle-reentrant");
+                        } else if (mode === "disconnect") {
+                            api.disconnect();
+                        } else if (mode === "prepare") {
+                            reentrantPromise = api.prepare(10);
+                        } else if (mode === "setupWs") {
+                            api.setupWebSocketToService();
+                        }
+                        return 0;
+                    }
+                    return backing;
+                },
+                set(v) {
+                    writes.push(v);
+                    backing = v;
+                },
+            });
+
+            api.disconnect();
+            if (reentrantPromise) {
+                await reentrantPromise;
+            }
+            if (mode === "connect" || mode === "resume") {
+                assert.equal(backing, 11, `disconnect->${mode}: inner attempt preserved`);
+                assert.deepEqual(writes, [11], `disconnect->${mode}: outer disconnect skipped stale write`);
+                assert.equal(sockets.length, 1, `disconnect->${mode}: inner session opened WebSocket`);
+            } else if (mode === "disconnect") {
+                assert.equal(backing, 11, "disconnect->disconnect: inner disconnect attempt preserved");
+                assert.deepEqual(writes, [11], "disconnect->disconnect: outer disconnect skipped stale write");
+            } else if (mode === "prepare") {
+                assert.equal(backing, 10, "disconnect->prepare: outer disconnect skipped write after replacement");
+                assert.deepEqual(writes, [], "disconnect->prepare: no stale write");
+            } else if (mode === "setupWs") {
+                assert.equal(backing, 10, "disconnect->setupWs: outer disconnect skipped write after replacement");
+                assert.deepEqual(writes, [], "disconnect->setupWs: no stale write");
+                assert.equal(sockets.length, 1, "disconnect->setupWs: replacement WebSocket kept");
+            }
+            assert.deepEqual(errors, [], `disconnect->${mode}: no errors`);
+            delete api.connectAttempt;
+            api.disconnect();
+        }
+
+        // 5. Re-entrant supersession inside connect() and resume()'s connectAttempt getter skips stale writes
+        //    and cleans up oldWebSocket in resume().
+        for (const entry of ["connect", "resume"]) {
+            for (const trigger of ["connect", "disconnect", "cancelPrepare"]) {
+                const { api, sockets, errors, FakeWebSocket } = makeHarness();
+                let backing = 20;
+                let reads = 0;
+                const writes = [];
+                let innerPromise = null;
+                let oldWs = null;
+                if (entry === "resume") {
+                    oldWs = new FakeWebSocket("ws://localhost:1234/ws?old=1");
+                    api.webSocket = oldWs;
+                }
+                Object.defineProperty(api, "connectAttempt", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === 1) {
+                            if (trigger === "connect") {
+                                innerPromise = api.connect();
+                            } else if (trigger === "disconnect") {
+                                api.disconnect();
+                            } else if (trigger === "cancelPrepare") {
+                                api.cancelPrepare();
+                            }
+                            return 0;
+                        }
+                        return backing;
+                    },
+                    set(v) {
+                        writes.push(v);
+                        backing = v;
+                    },
+                });
+
+                if (entry === "connect") {
+                    await api.connect();
+                } else {
+                    await api.resume("handle-outer");
+                }
+                if (innerPromise) {
+                    await innerPromise;
+                }
+                if (trigger === "connect" || trigger === "disconnect") {
+                    assert.equal(backing, 21, `${entry}->${trigger}: inner attempt preserved`);
+                    assert.deepEqual(writes, [21], `${entry}->${trigger}: outer skipped stale write`);
+                } else {
+                    assert.equal(backing, 20, `${entry}->${trigger}: outer skipped write after cancelPrepare`);
+                    assert.deepEqual(writes, [], `${entry}->${trigger}: no stale write`);
+                }
+                if (entry === "resume") {
+                    assert.equal(oldWs.closed, true, `resume->${trigger}: oldWebSocket closed`);
+                }
+                assert.equal(
+                    sockets.length,
+                    (entry === "resume" ? 1 : 0) + (trigger === "connect" ? 1 : 0),
+                    `${entry}->${trigger}: expected WebSocket count`
+                );
+                assert.deepEqual(errors, [], `${entry}->${trigger}: no errors`);
+                delete api.connectAttempt;
+                api.disconnect();
+            }
+        }
+
+        // 6. Frozen connectAttempt: connect() and resume() throw strictly and report; disconnect() still tears down.
+        {
+            const { api, errors } = makeHarness();
+            Object.defineProperty(api, "connectAttempt", {
+                value: NaN,
+                writable: false,
+                configurable: false,
+            });
+            await api.connect();
+            assert.equal(errors.length, 1, "frozen connectAttempt: connect() reported strict-write error");
+            assert.equal(Number.isNaN(api.connectAttempt), true, "frozen connectAttempt: unchanged");
+
+            let cancelCalled = 0;
+            const origCancel = api.cancelPrepare.bind(api);
+            api.cancelPrepare = () => {
+                cancelCalled++;
+                origCancel();
+            };
+            api.disconnect();
+            assert.equal(cancelCalled, 1, "frozen connectAttempt: disconnect() still ran cancelPrepare");
+        }
+
+        // 7. Pre-existing NaN connectAttempt does not self-supersede direct prepare(), onReceiveMessage(),
+        //    or setupWebSocketToService() 1001 reconnect, while a change away from NaN still supersedes.
+        {
+            const { api, sockets, errors } = makeHarness();
+            api.connectAttempt = NaN;
+            const ready = await api.prepare();
+            assert.equal(ready, true, "direct prepare() with NaN connectAttempt succeeds");
+
+            api.setupWebSocketToService();
+            assert.equal(sockets.length, 1, "direct setupWebSocketToService() with NaN connectAttempt opens socket");
+            const ws = sockets[0];
+
+            let setupStarted = 0;
+            api.onConnectionStarted = () => {
+                setupStarted++;
+            };
+            api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+            assert.equal(setupStarted, 1, "onReceiveMessage() with NaN connectAttempt delivers SETUP COMPLETE");
+
+            // 1001 reconnect with NaN connectAttempt invokes onReconnectNeeded rather than self-superseding.
+            api.enableSessionResumption = true;
+            api.latestResumptionHandle = "h-nan";
+            let reconnectCalls = 0;
+            api.onReconnectNeeded = () => {
+                reconnectCalls++;
+            };
+            ws.onclose({ code: 1001, reason: "restart" });
+            assert.equal(reconnectCalls, 1, "1001 onclose with NaN connectAttempt calls onReconnectNeeded");
+            assert.deepEqual(errors, [], "NaN direct-flow: no errors");
+
+            // Changing away from NaN via disconnect() supersedes an in-flight direct prepare().
+            const h2 = makeHarness();
+            let resolveFetch;
+            const { GeminiLiveAPI: API2 } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: h2.FakeWebSocket,
+                AbortController,
+                URL,
+                fetch: () =>
+                    new Promise((resolve) => {
+                        resolveFetch = () =>
+                            resolve({
+                                ok: true,
+                                status: 200,
+                                headers: { get: () => "application/json" },
+                                json: async () => ({ status: "ok", project_id: "p1", idle_timeout_s: 0 }),
+                            });
+                    }),
+                setTimeout,
+                clearTimeout,
+                setInterval,
+                clearInterval,
+            });
+            const api2 = new API2("ws://localhost:1234/ws", "/api/control", "/api/post_endpoint");
+            api2.connectAttempt = NaN;
+            const prepPromise = api2.prepare();
+            await settle();
+            api2.disconnect();
+            assert.equal(api2.connectAttempt, 1, "disconnect() repaired NaN to 1");
+            if (resolveFetch) resolveFetch();
+            assert.equal(await prepPromise, false, "disconnect() superseded in-flight NaN prepare()");
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

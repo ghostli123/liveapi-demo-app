@@ -738,6 +738,18 @@ function hasOwnApiDataProperty(target, fieldName) {
 }
 
 /**
+ * Compares two attempt values using SameValueZero semantics (`NaN` equals
+ * `NaN`, `-0` equals `+0`) so a pre-existing `NaN` snapshot does not falsely
+ * self-supersede while any change away from it is still detected.
+ * @param {unknown} a
+ * @param {unknown} b
+ * @returns {boolean}
+ */
+function isSameApiAttempt(a, b) {
+    return a === b || (Number.isNaN(a) && Number.isNaN(b));
+}
+
+/**
  * Checks without invoking any property getter whether `target[fieldName]`
  * changed away from `expectedValue`. When `hadOwnData` is true, also detects
  * deleting the own property; own setter-only redefinitions are always detected
@@ -753,7 +765,7 @@ function isOwnApiDataFieldChanged(target, fieldName, expectedValue, hadOwnData) 
         const desc = Object.getOwnPropertyDescriptor(target, fieldName);
         if (desc) {
             if ("value" in desc) {
-                return desc.value !== expectedValue;
+                return !isSameApiAttempt(desc.value, expectedValue);
             }
             if (typeof desc.get !== "function") {
                 return expectedValue !== undefined;
@@ -1560,6 +1572,51 @@ const prepareSuccessCounts = new WeakMap();
  * @type {WeakMap<object, number>}
  */
 const sessionStartCounts = new WeakMap();
+
+/**
+ * Counts `connectAttempt` claim/bump transitions per instance so recovery from
+ * deleted, non-numeric, non-finite, or precision-saturated `connectAttempt`
+ * values stays monotonic and re-entrant transitions inside custom getters are
+ * never overwritten by a stale outer write.
+ * @type {WeakMap<object, number>}
+ */
+const connectAttemptCounts = new WeakMap();
+
+/**
+ * Computes the next finite monotonic `connectAttempt` number, recovering from
+ * deleted, non-numeric, non-finite, or precision-saturated (`raw + 1 === raw`)
+ * values via the private monotonic counter `count`.
+ * @param {unknown} raw
+ * @param {number} count
+ * @returns {number}
+ */
+function nextApiAttemptValue(raw, count) {
+    const base = typeof raw === "number" && Number.isFinite(raw) && raw + 1 !== raw ? raw : count - 1;
+    return base + 1;
+}
+
+/**
+ * Advances `target.connectAttempt` to a finite monotonic number, skipping the
+ * write if a re-entrant transition or `shouldWrite()` superseded this claim
+ * while reading `target.connectAttempt`.
+ * @param {GeminiLiveAPI} target
+ * @param {(() => boolean) | null} [shouldWrite]
+ * @returns {number}
+ */
+function claimApiConnectAttempt(target, shouldWrite) {
+    "use strict";
+    const count = bumpApiCounter(connectAttemptCounts, target);
+    const raw = target.connectAttempt;
+    const next = nextApiAttemptValue(raw, count || 1);
+    if (
+        (count !== 0 && getApiCounter(connectAttemptCounts, target) !== count) ||
+        (typeof shouldWrite === "function" && !shouldWrite())
+    ) {
+        return next;
+    }
+    target.connectAttempt = next;
+    return next;
+}
 
 /**
  * Counts active `webSocket.onclose` runs per instance so `connect()` and
@@ -2588,14 +2645,14 @@ class GeminiLiveAPI {
             if (!hasAttempt || isCancelledByCounter()) return false;
             const current = readConnectAttempt();
             if (isCancelledByCounter()) return false;
-            return current.ok && current.value === targetAttempt;
+            return current.ok && isSameApiAttempt(current.value, targetAttempt);
         };
         const isSuperseded = () => {
             if (isCancelledByCounter()) return true;
             if (!hasAttempt) return false;
             const current = readConnectAttempt();
             if (isCancelledByCounter()) return true;
-            return current.ok && current.value !== targetAttempt;
+            return current.ok && !isSameApiAttempt(current.value, targetAttempt);
         };
         const isInitCurrent = () => hasAttempt && !isSuperseded();
         const isDataConnectAttemptChanged = () =>
@@ -2645,11 +2702,11 @@ class GeminiLiveAPI {
             signal = nextController.signal;
             sessionId = this.sessionId;
             const currentAttempt = hasAttempt ? readConnectAttempt() : { ok: false, value: undefined };
-            if (isCancelledByCounter() || (currentAttempt.ok && currentAttempt.value !== targetAttempt)) {
+            if (isCancelledByCounter() || (currentAttempt.ok && !isSameApiAttempt(currentAttempt.value, targetAttempt))) {
                 abortNextController();
                 return false;
             }
-            if (currentAttempt.ok && currentAttempt.value === targetAttempt) {
+            if (currentAttempt.ok && isSameApiAttempt(currentAttempt.value, targetAttempt)) {
                 const previousController = readErrorProp(this, "prepareController");
                 if (isCancelledByCounter()) {
                     abortNextController();
@@ -3539,10 +3596,7 @@ class GeminiLiveAPI {
             if (isPrePrepareSuperseded()) return;
             this.latestResumptionHandle = "";
             if (isPrePrepareSuperseded()) return;
-            const prevAttempt = this.connectAttempt;
-            if (isPrePrepareSuperseded()) return;
-            attempt = Number(prevAttempt) + 1;
-            this.connectAttempt = attempt;
+            attempt = claimApiConnectAttempt(this, () => !isPrePrepareSuperseded());
             if (isPrePrepareSuperseded()) return;
             this.autoResumeTimes = [];
             if (isPrePrepareSuperseded()) return;
@@ -4266,13 +4320,7 @@ class GeminiLiveAPI {
                 cleanupSupersededOldWebSocket();
                 return;
             }
-            const prevAttempt = this.connectAttempt;
-            if (isPrePrepareSuperseded()) {
-                cleanupSupersededOldWebSocket();
-                return;
-            }
-            attempt = Number(prevAttempt) + 1;
-            this.connectAttempt = attempt;
+            attempt = claimApiConnectAttempt(this, () => !isPrePrepareSuperseded());
             if (isPrePrepareSuperseded()) {
                 cleanupSupersededOldWebSocket();
                 return;
@@ -5312,7 +5360,7 @@ class GeminiLiveAPI {
         const shouldContinue = () => !isReplaced();
         try {
             try {
-                this.connectAttempt++; // Abandons a connect() or resume() in progress.
+                claimApiConnectAttempt(this, shouldContinue); // Abandons a connect() or resume() in progress.
             } catch {
                 // Best effort on frozen/hostile instances; still cancel prepare and tear down.
             }
@@ -5830,7 +5878,7 @@ class GeminiLiveAPI {
             }
             if (entryConnectAttempt.hasData) {
                 const cur = readOwnDataDescriptor("connectAttempt");
-                if (!cur.ok || !cur.hasData || cur.value !== entryConnectAttempt.value) return true;
+                if (!cur.ok || !cur.hasData || !isSameApiAttempt(cur.value, entryConnectAttempt.value)) return true;
             }
             return false;
         };
@@ -5910,7 +5958,7 @@ class GeminiLiveAPI {
                 return false;
             }
             const currentAttempt = readCurrentProp("connectAttempt");
-            return !isLifecycleSuperseded() && currentAttempt.ok && currentAttempt.value === connectAttempt;
+            return !isLifecycleSuperseded() && currentAttempt.ok && isSameApiAttempt(currentAttempt.value, connectAttempt);
         };
         for (const message of events) {
             if (!isCurrent()) return;
@@ -6548,7 +6596,7 @@ class GeminiLiveAPI {
                             return true;
                         }
                         return (
-                            (currentAttempt !== undefined && currentAttempt !== connectAttempt) ||
+                            (currentAttempt !== undefined && !isSameApiAttempt(currentAttempt, connectAttempt)) ||
                             (currentWs != null && currentWs !== webSocket)
                         );
                     };
