@@ -2368,13 +2368,20 @@ function blobToBase64(blob, isStillOwned) {
             settled = true;
             reject(error);
         };
+        let ownershipThrew = false;
+        const checkOwned = () => {
+            ownershipThrew = true;
+            const owned = Boolean(isOwned());
+            ownershipThrew = false;
+            return owned;
+        };
         try {
-            if (!isOwned()) {
+            if (!checkOwned()) {
                 finishResolve("");
                 return;
             }
             const reader = new FileReader();
-            if (!isOwned()) {
+            if (!checkOwned()) {
                 finishResolve("");
                 return;
             }
@@ -2419,7 +2426,7 @@ function blobToBase64(blob, isStillOwned) {
                 const comma = result.indexOf(",");
                 finishResolve(comma === -1 ? "" : result.slice(comma + 1));
             };
-            if (!isOwned()) {
+            if (!checkOwned()) {
                 finishResolve("");
                 return;
             }
@@ -2455,17 +2462,17 @@ function blobToBase64(blob, isStillOwned) {
                 finishReject(error || new Error(fallbackMessage));
             };
             reader.onerror = () => handleFailure("could not read the file.");
-            if (!isOwned()) {
+            if (!checkOwned()) {
                 finishResolve("");
                 return;
             }
             reader.onabort = () => handleFailure("the file read was aborted.");
-            if (!isOwned()) {
+            if (!checkOwned()) {
                 finishResolve("");
                 return;
             }
             const readAsDataURL = reader.readAsDataURL;
-            if (!isOwned()) {
+            if (!checkOwned()) {
                 finishResolve("");
                 return;
             }
@@ -2474,10 +2481,21 @@ function blobToBase64(blob, isStillOwned) {
                 return;
             }
             readAsDataURL.call(reader, blob);
-            if (!settled && !isOwned()) {
+            if (!settled && !checkOwned()) {
                 finishResolve("");
             }
         } catch (error) {
+            if (settled) return;
+            if (!ownershipThrew) {
+                try {
+                    if (!isOwned()) {
+                        finishResolve("");
+                        return;
+                    }
+                } catch {
+                    // Preserve the original FileReader error if isOwned() also throws.
+                }
+            }
             finishReject(error);
         }
     });
@@ -6466,11 +6484,12 @@ function startMicLevelMeter(stream) {
     const sessionAtStart = endSessionCount;
     const micAttemptCount = AppStateAttemptCounts.micAttempt;
     const initialMicAttempt = readProp(AppState, "micAttempt");
+    const hasFiniteInitialMicAttempt = typeof initialMicAttempt === "number" && Number.isFinite(initialMicAttempt);
     const isCounterStale = () =>
         endSessionCount !== sessionAtStart || AppStateAttemptCounts.micAttempt !== micAttemptCount;
     const isStale = () => {
         if (isCounterStale()) return true;
-        if (typeof initialMicAttempt === "number" && readProp(AppState, "micAttempt") !== initialMicAttempt) {
+        if (hasFiniteInitialMicAttempt && readProp(AppState, "micAttempt") !== initialMicAttempt) {
             return true;
         }
         return isCounterStale();
@@ -7647,7 +7666,7 @@ async function startScreenCapture() {
     let videoAttemptAtStart;
     try {
         const desc = Object.getOwnPropertyDescriptor(AppState, "videoAttempt");
-        if (desc && "value" in desc && typeof desc.value === "number") {
+        if (desc && "value" in desc && typeof desc.value === "number" && Number.isFinite(desc.value)) {
             videoAttemptAtStart = desc.value;
         }
     } catch {

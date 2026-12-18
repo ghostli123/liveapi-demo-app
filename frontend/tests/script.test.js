@@ -66786,3 +66786,287 @@ test("handleRecordClick() aborts and cleans up when limitTimerFired is true on a
         }
     }
 });
+
+test("startMicLevelMeter() and startScreenCapture() ignore non-finite attempt snapshots while still honoring private supersession counters", async () => {
+    // 1. startMicLevelMeter(): non-finite AppState.micAttempt (NaN, Infinity, -Infinity) must not self-supersede,
+    //    while endSession() / stopAudioInput() (private counter bumps) during start still suppress unhiding #micLevel.
+    for (const badAttempt of [NaN, Infinity, -Infinity]) {
+        const { context, element } = loadApp();
+        let startCalls = 0;
+        context.AppState.micLevelMeter = {
+            start: () => {
+                startCalls++;
+            },
+            stop() {},
+        };
+        context.AppState.micAttempt = badAttempt;
+        element("micLevel").hidden = true;
+        context.startMicLevelMeter({ id: `stream-${String(badAttempt)}` });
+        assert.equal(startCalls, 1, `startMicLevelMeter(${String(badAttempt)}): meter.start() runs`);
+        assert.equal(element("micLevel").hidden, false, `startMicLevelMeter(${String(badAttempt)}): #micLevel shown`);
+
+        for (const action of ["stopAudioInput", "endSession"]) {
+            const app = loadApp();
+            let supersededStarts = 0;
+            app.context.AppState.micLevelMeter = {
+                start: () => {
+                    supersededStarts++;
+                    if (action === "stopAudioInput") {
+                        app.context.stopAudioInput();
+                    } else {
+                        app.context.endSession();
+                    }
+                },
+                stop() {},
+            };
+            app.context.AppState.micAttempt = badAttempt;
+            app.element("micLevel").hidden = true;
+            app.context.startMicLevelMeter({ id: `superseded-${String(badAttempt)}-${action}` });
+            assert.equal(supersededStarts, 1, `startMicLevelMeter(${String(badAttempt)}, ${action}): meter.start() ran`);
+            assert.equal(
+                app.element("micLevel").hidden,
+                true,
+                `startMicLevelMeter(${String(badAttempt)}, ${action}): private counter supersession kept #micLevel hidden`
+            );
+        }
+    }
+
+    // 1b. startMicLevelMeter(): finite AppState.micAttempt still detects direct external mutation.
+    {
+        const { context, element } = loadApp();
+        let startCalls = 0;
+        context.AppState.micAttempt = 5;
+        context.AppState.micLevelMeter = {
+            start: () => {
+                startCalls++;
+                context.AppState.micAttempt = 6;
+            },
+            stop() {},
+        };
+        element("micLevel").hidden = true;
+        context.startMicLevelMeter({ id: "finite-mutated" });
+        assert.equal(startCalls, 1, "startMicLevelMeter(finite): meter.start() ran");
+        assert.equal(element("micLevel").hidden, true, "startMicLevelMeter(finite): direct mutation kept #micLevel hidden");
+    }
+
+    // 2. startScreenCapture(): non-finite AppState.videoAttempt (NaN, Infinity, -Infinity) must not abort in
+    //    isPrePickerStale() and gets repaired to a finite number by nextAttempt("videoAttempt").
+    for (const badAttempt of [NaN, Infinity, -Infinity]) {
+        const { context } = loadApp();
+        let captureCalls = 0;
+        let stopCalls = 0;
+        context.AppState.liveScreenManager = {
+            intervalMs: 1000,
+            stream: { id: `screen-${String(badAttempt)}` },
+            startCapture: async () => {
+                captureCalls++;
+                return true;
+            },
+            stopCapture: () => {
+                stopCalls++;
+            },
+        };
+        context.AppState.liveVideoManager = { stopWebcam() {} };
+        context.AppState.videoAttempt = badAttempt;
+        await context.startScreenCapture();
+        assert.equal(captureCalls, 1, `startScreenCapture(${String(badAttempt)}): startCapture() ran`);
+        assert.equal(stopCalls, 0, `startScreenCapture(${String(badAttempt)}): active capture not stopped`);
+        assert.equal(
+            typeof context.AppState.videoAttempt === "number" && Number.isFinite(context.AppState.videoAttempt),
+            true,
+            `startScreenCapture(${String(badAttempt)}): videoAttempt repaired to finite number`
+        );
+
+        // Supersession via endSession() or bumpAttempt("videoAttempt") while picker is pending still stops capture.
+        for (const action of ["endSession", "bumpVideo"]) {
+            const app = loadApp();
+            const deferred = Promise.withResolvers();
+            let pendingCaptureCalls = 0;
+            let pendingStopCalls = 0;
+            app.context.AppState.liveScreenManager = {
+                intervalMs: 1000,
+                startCapture: () => {
+                    pendingCaptureCalls++;
+                    return deferred.promise;
+                },
+                stopCapture: () => {
+                    pendingStopCalls++;
+                },
+            };
+            app.context.AppState.liveVideoManager = { stopWebcam() {} };
+            app.context.AppState.videoAttempt = badAttempt;
+            const running = app.context.startScreenCapture();
+            if (action === "endSession") {
+                app.context.endSession();
+            } else {
+                app.context.stopSendingVideoTrack();
+            }
+            deferred.resolve(true);
+            await running;
+            assert.equal(pendingCaptureCalls, 1, `startScreenCapture(${String(badAttempt)}, ${action}): startCapture() ran`);
+            assert.ok(pendingStopCalls >= 1, `startScreenCapture(${String(badAttempt)}, ${action}): stale capture stopped`);
+        }
+    }
+
+    // 2b. startScreenCapture(): finite AppState.videoAttempt still detects direct external mutation while picker is open.
+    {
+        const { context } = loadApp();
+        const deferred = Promise.withResolvers();
+        let captureCalls = 0;
+        let stopCalls = 0;
+        context.AppState.liveScreenManager = {
+            intervalMs: 1000,
+            startCapture: () => {
+                captureCalls++;
+                return deferred.promise;
+            },
+            stopCapture: () => {
+                stopCalls++;
+            },
+        };
+        context.AppState.liveVideoManager = { stopWebcam() {} };
+        context.AppState.videoAttempt = 7;
+        const running = context.startScreenCapture();
+        context.AppState.videoAttempt = 8;
+        deferred.resolve(true);
+        await running;
+        assert.equal(captureCalls, 1, "startScreenCapture(finite): startCapture() ran");
+        assert.equal(stopCalls, 1, "startScreenCapture(finite): direct videoAttempt mutation stopped stale capture");
+    }
+});
+
+test("blobToBase64() outer catch resolves empty string on superseded sync throws while preserving live errors and single-read ownership errors", async () => {
+    const stages = [
+        "ctor",
+        "onloadSetter",
+        "onerrorSetter",
+        "onabortSetter",
+        "readAsDataURLGetter",
+        "readAsDataURLCall",
+    ];
+    for (const stage of stages) {
+        for (const supersede of [true, false]) {
+            let owned = true;
+            let hitStage = 0;
+            const boom = new Error(`sync-${stage}-${supersede}`);
+            const fail = () => {
+                hitStage++;
+                if (supersede) owned = false;
+                throw boom;
+            };
+            class ThrowReader {
+                constructor() {
+                    if (stage === "ctor") fail();
+                    this._onload = null;
+                    this._onerror = null;
+                    this._onabort = null;
+                }
+                set onload(fn) {
+                    if (stage === "onloadSetter") fail();
+                    this._onload = fn;
+                }
+                get onload() {
+                    return this._onload;
+                }
+                set onerror(fn) {
+                    if (stage === "onerrorSetter") fail();
+                    this._onerror = fn;
+                }
+                get onerror() {
+                    return this._onerror;
+                }
+                set onabort(fn) {
+                    if (stage === "onabortSetter") fail();
+                    this._onabort = fn;
+                }
+                get onabort() {
+                    return this._onabort;
+                }
+                get readAsDataURL() {
+                    if (stage === "readAsDataURLGetter") fail();
+                    return () => {
+                        if (stage === "readAsDataURLCall") fail();
+                    };
+                }
+            }
+            const { context } = loadApp({ FileReader: ThrowReader });
+            if (supersede) {
+                const res = await context.blobToBase64({}, () => owned);
+                assert.equal(hitStage, 1, `blobToBase64(${stage}, superseded): stage ran`);
+                assert.equal(res, "", `blobToBase64(${stage}, superseded): resolves empty string`);
+            } else {
+                await assert.rejects(() => context.blobToBase64({}, () => owned), boom);
+                assert.equal(hitStage, 1, `blobToBase64(${stage}, owned): stage ran`);
+            }
+        }
+    }
+
+    // 2. When readAsDataURL throws and the catch's isOwned() check also throws, preserve the original FileReader error.
+    {
+        const readBoom = new Error("read-boom");
+        let calls = 0;
+        class ReadBoomReader {
+            readAsDataURL() {
+                throw readBoom;
+            }
+        }
+        const { context } = loadApp({ FileReader: ReadBoomReader });
+        await assert.rejects(
+            () =>
+                context.blobToBase64({}, () => {
+                    calls++;
+                    if (calls === 7) throw new Error("ownership-secondary-boom");
+                    return true;
+                }),
+            readBoom
+        );
+        assert.equal(calls, 7, "blobToBase64: catch checked isOwned() after readAsDataURL threw");
+    }
+
+    // 3. When isStillOwned itself throws (one-shot), outer catch must NOT re-call it and swallow the error.
+    {
+        const ownBoom = new Error("ownership-primary-boom");
+        let calls = 0;
+        let ctorCalls = 0;
+        class UnusedReader {
+            constructor() {
+                ctorCalls++;
+            }
+        }
+        const { context } = loadApp({ FileReader: UnusedReader });
+        await assert.rejects(
+            () =>
+                context.blobToBase64({}, () => {
+                    calls++;
+                    if (calls === 1) throw ownBoom;
+                    return false;
+                }),
+            ownBoom
+        );
+        assert.equal(calls, 1, "blobToBase64: throwing isStillOwned must not be re-called in outer catch");
+        assert.equal(ctorCalls, 0, "blobToBase64: FileReader was not constructed after isStillOwned threw");
+    }
+
+    // 4. When readAsDataURL synchronously fires onload and then throws, outer catch skips isOwned() because already settled.
+    {
+        let ownCalls = 0;
+        let readCalls = 0;
+        class SyncLoadThenThrowReader {
+            readAsDataURL() {
+                readCalls++;
+                this.result = "data:audio/wav;base64,QUJD";
+                this.onload();
+                throw new Error("post-onload-boom");
+            }
+        }
+        const { context } = loadApp({ FileReader: SyncLoadThenThrowReader });
+        const result = await context.blobToBase64({}, () => {
+            ownCalls++;
+            return true;
+        });
+        assert.equal(readCalls, 1, "entry check: readAsDataURL ran");
+        assert.equal(result, "QUJD", "sync onload result preserved despite post-onload throw");
+        // 6 pre-readAsDataURL checks + 2 checks inside onload = 8; catch must not add a 9th.
+        assert.equal(ownCalls, 8, "outer catch did not re-call isStillOwned after settlement");
+    }
+});
