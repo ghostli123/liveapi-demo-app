@@ -74087,3 +74087,482 @@ test("media managers guard generation, micGeneration, and videoGeneration agains
         }
     }
 });
+
+test("LiveVideoOutputManager.initMediaSource() tracks markUnplayable() in isStreamSuperseded() and rolls back sourceopen on processQueue getter supersession", () => {
+    function makeHarness() {
+        let sourceOpenCb = null;
+        let updateEndCb = null;
+        let errorCb = null;
+        let playCalls = 0;
+        const revokedUrls = [];
+        const errors = [];
+        const warns = [];
+        let sbIndex = 0;
+        const createdSbs = [];
+        let onAddSourceBuffer = null;
+        let onAddSourceOpen = null;
+        class FakeMediaSource {
+            static isTypeSupported() {
+                return true;
+            }
+            addEventListener(ev, fn) {
+                if (ev === "sourceopen") {
+                    sourceOpenCb = fn;
+                    if (onAddSourceOpen) onAddSourceOpen();
+                } else if (ev === "error") {
+                    errorCb = fn;
+                }
+            }
+            addSourceBuffer() {
+                const sb = {
+                    id: ++sbIndex,
+                    updating: false,
+                    addEventListener(ev, fn) {
+                        if (ev === "updateend") updateEndCb = fn;
+                    },
+                    appendBuffer() {},
+                };
+                createdSbs.push(sb);
+                if (onAddSourceBuffer) onAddSourceBuffer(sb);
+                return sb;
+            }
+        }
+        const video = {
+            src: "",
+            style: { display: "" },
+            addEventListener() {},
+            removeAttribute(name) {
+                if (name === "src") this.src = "";
+            },
+            play() {
+                playCalls++;
+                return Promise.resolve();
+            },
+        };
+        let urlSeq = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => `blob:test-${++urlSeq}`,
+                revokeObjectURL: (u) => revokedUrls.push(u),
+            },
+            document: { getElementById: (id) => (id === "video_player" ? video : null) },
+            console: {
+                log() {},
+                warn: (...args) => warns.push(args),
+                error: (...args) => errors.push(args),
+            },
+        });
+        const mgr = new ctx.LiveVideoOutputManager();
+        return {
+            mgr,
+            video,
+            revokedUrls,
+            errors,
+            warns,
+            createdSbs,
+            getPlayCalls: () => playCalls,
+            getSourceOpen: () => sourceOpenCb,
+            getUpdateEnd: () => updateEndCb,
+            getError: () => errorCb,
+            setOnAddSourceBuffer: (fn) => {
+                onAddSourceBuffer = fn;
+            },
+            setOnAddSourceOpen: (fn) => {
+                onAddSourceOpen = fn;
+            },
+        };
+    }
+
+    // 1. failPlayback() inside this.processQueue getter during sourceopen rolls back sourceBuffer and initialized.
+    {
+        const h = makeHarness();
+        h.mgr.initMediaSource();
+        let getterCalls = 0;
+        let processQueueCalls = 0;
+        Object.defineProperty(h.mgr, "processQueue", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                h.mgr.failPlayback("getter failed playback", "bad stream");
+                return () => {
+                    processQueueCalls++;
+                };
+            },
+        });
+        h.getSourceOpen()();
+        assert.equal(getterCalls, 1, "entry check: processQueue getter ran");
+        assert.equal(h.mgr.playbackFailed, true);
+        assert.equal(h.mgr.sourceBuffer, null, "sourceBuffer rolled back after failPlayback()");
+        assert.equal(h.mgr.initialized, false, "initialized rolled back after failPlayback()");
+        assert.equal(processQueueCalls, 0, "processQueue skipped after failPlayback()");
+    }
+
+    // 2. markUnplayable() with empty chunkQueue inside this.processQueue getter rolls back sourceopen and skips processQueue().
+    {
+        const h = makeHarness();
+        h.mgr.initMediaSource();
+        let getterCalls = 0;
+        let processQueueCalls = 0;
+        Object.defineProperty(h.mgr, "processQueue", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                h.mgr.markUnplayable("marked unplayable mid-sourceopen");
+                return () => {
+                    processQueueCalls++;
+                };
+            },
+        });
+        h.getSourceOpen()();
+        assert.equal(getterCalls, 1, "entry check: processQueue getter ran");
+        assert.equal(h.mgr.unplayableDetail, "marked unplayable mid-sourceopen");
+        assert.equal(h.mgr.playbackFailed, false, "entry check: empty chunkQueue did not trigger failPlayback()");
+        assert.equal(h.mgr.sourceBuffer, null, "sourceBuffer rolled back after markUnplayable()");
+        assert.equal(h.mgr.initialized, false, "initialized rolled back after markUnplayable()");
+        assert.equal(processQueueCalls, 0, "processQueue skipped after markUnplayable()");
+        // Late updateend and error events on the unplayable stream are ignored.
+        h.getUpdateEnd()();
+        h.getError()(new Error("late-ms-error"));
+        assert.equal(processQueueCalls, 0, "updateend skipped after markUnplayable()");
+        assert.deepEqual(h.errors, [], "MediaSource error ignored after markUnplayable()");
+    }
+
+    // 3. markUnplayable() inside addSourceBuffer() prevents storing sourceBuffer/initialized and invoking processQueue().
+    {
+        const h = makeHarness();
+        h.mgr.initMediaSource();
+        let processQueueCalls = 0;
+        h.mgr.processQueue = () => {
+            processQueueCalls++;
+        };
+        h.setOnAddSourceBuffer(() => {
+            h.mgr.markUnplayable("unplayable in addSourceBuffer");
+        });
+        h.getSourceOpen()();
+        assert.equal(h.createdSbs.length, 1, "entry check: addSourceBuffer ran");
+        assert.equal(h.mgr.unplayableDetail, "unplayable in addSourceBuffer");
+        assert.equal(h.mgr.sourceBuffer, null, "sourceBuffer not stored after markUnplayable()");
+        assert.equal(h.mgr.initialized, false, "initialized stays false after markUnplayable()");
+        assert.equal(processQueueCalls, 0, "processQueue not invoked after markUnplayable()");
+    }
+
+    // 4. markUnplayable() mid-initMediaSource() rolls back mediaSource/objectUrl/video.src and skips play().
+    {
+        const h = makeHarness();
+        h.setOnAddSourceOpen(() => {
+            h.mgr.markUnplayable("unplayable mid-init");
+        });
+        h.mgr.initMediaSource();
+        assert.equal(h.mgr.unplayableDetail, "unplayable mid-init");
+        assert.equal(h.mgr.mediaSource, null, "mediaSource rolled back on mid-init markUnplayable()");
+        assert.equal(h.mgr.objectUrl, null, "objectUrl rolled back on mid-init markUnplayable()");
+        assert.equal(h.video.src, "", "video.src cleared on mid-init markUnplayable()");
+        assert.deepEqual(h.revokedUrls, ["blob:test-1"], "objectUrl revoked on mid-init markUnplayable()");
+        assert.equal(h.getPlayCalls(), 0, "play() skipped after mid-init markUnplayable()");
+    }
+
+    // 5. Replacement initMediaSource() inside processQueue getter preserves the new stream's sourceBuffer/initialized.
+    {
+        const h = makeHarness();
+        h.mgr.initMediaSource();
+        const firstSourceOpen = h.getSourceOpen();
+        let replaced = false;
+        let replacementProcessQueueCalls = 0;
+        Object.defineProperty(h.mgr, "processQueue", {
+            configurable: true,
+            get() {
+                if (!replaced) {
+                    replaced = true;
+                    h.mgr.initMediaSource();
+                    const secondSourceOpen = h.getSourceOpen();
+                    secondSourceOpen();
+                }
+                return () => {
+                    replacementProcessQueueCalls++;
+                };
+            },
+        });
+        firstSourceOpen();
+        assert.equal(replaced, true, "entry check: replacement initMediaSource ran");
+        assert.equal(h.createdSbs.length, 2, "entry check: both sourceopen handlers created SourceBuffers");
+        assert.equal(h.mgr.sourceBuffer, h.createdSbs[1], "replacement stream sourceBuffer preserved");
+        assert.equal(h.mgr.initialized, true, "replacement stream initialized preserved");
+        assert.equal(replacementProcessQueueCalls, 1, "only replacement stream called processQueue()");
+    }
+});
+
+test("LiveAudioOutputManager.resume() and _initializeAudioContext() pass ready to close() on closed contexts while preserving workletNode teardown (882-F5)", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 25));
+    const defineOneShot = (obj, prop, initial) => {
+        const probe = { reads: 0 };
+        let value = initial;
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                const current = value;
+                value = null;
+                return current;
+            },
+            set(next) {
+                value = next;
+            },
+        });
+        return probe;
+    };
+
+    function makeAudioEnv() {
+        let createdContexts = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+            AudioContext: class {
+                constructor() {
+                    createdContexts++;
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                resume() {
+                    return Promise.resolve();
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                }
+                connect() {}
+                disconnect() {}
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { ctx, getCreatedContexts: () => createdContexts };
+    }
+
+    // 1. resume() with closed audioContext and custom read-only ready getter marks staleReady superseded
+    //    and disconnects existing workletNode with single reads of audioContext, ready, and workletNode.
+    {
+        const { ctx } = makeAudioEnv();
+        const player = new ctx.LiveAudioOutputManager();
+        const clearPosts = [];
+        let workletDisconnected = 0;
+        const fakeNode = {
+            port: { postMessage: (m) => clearPosts.push(m) },
+            disconnect() {
+                workletDisconnected++;
+            },
+        };
+        const staleReady = ctx.Promise.resolve(fakeNode);
+        let readyReads = 0;
+        Object.defineProperty(player, "ready", {
+            configurable: true,
+            get() {
+                readyReads++;
+                return staleReady;
+            },
+            set() {
+                throw new TypeError("ready is read-only");
+            },
+        });
+        let workletReads = 0;
+        Object.defineProperty(player, "workletNode", {
+            configurable: true,
+            get() {
+                workletReads++;
+                return fakeNode;
+            },
+            set() {
+                throw new TypeError("workletNode is read-only");
+            },
+        });
+        const closedCtx = { state: "closed", close: () => ctx.Promise.resolve() };
+        const acProbe = defineOneShot(player, "audioContext", closedCtx);
+        player.resumeContext = () => {};
+
+        player.resume();
+        assert.equal(acProbe.reads, 1, "resume() reads audioContext once");
+        assert.equal(readyReads, 1, "resume() reads custom ready once on closed context");
+        assert.equal(workletReads, 1, "resume() reads workletNode once and passes it to close()");
+        assert.equal(workletDisconnected, 1, "resume() disconnects stale workletNode");
+
+        player.audioContext = { state: "running" };
+        player.clear();
+        await settle();
+        assert.deepEqual(clearPosts, [], "resume() marked custom-getter staleReady superseded so clear() skips it");
+    }
+
+    // 2. resume() aborts cleanly if custom ready getter re-entrantly calls close() on a closed context.
+    {
+        const { ctx, getCreatedContexts } = makeAudioEnv();
+        const player = new ctx.LiveAudioOutputManager();
+        const closedCtx = { state: "closed", close: () => ctx.Promise.resolve() };
+        player.audioContext = closedCtx;
+        let getterRan = false;
+        Object.defineProperty(player, "ready", {
+            configurable: true,
+            get() {
+                getterRan = true;
+                player.close();
+                return null;
+            },
+            set() {},
+        });
+        player.resume();
+        assert.equal(getterRan, true, "entry check: ready getter ran");
+        assert.equal(getCreatedContexts(), 0, "re-entrant close() in ready getter aborted resume()");
+    }
+
+    // 3. 2-arg _initializeAudioContext(closedCtx, staleReady) and resumeContext(closedCtx, staleReady)
+    //    mark staleReady superseded AND still read and disconnect this.workletNode via close().
+    for (const via of ["initialize", "resumeContext"]) {
+        const { ctx } = makeAudioEnv();
+        const player = new ctx.LiveAudioOutputManager();
+        const clearPosts = [];
+        let workletDisconnected = 0;
+        const fakeNode = {
+            port: { postMessage: (m) => clearPosts.push(m) },
+            disconnect() {
+                workletDisconnected++;
+            },
+        };
+        const staleReady = ctx.Promise.resolve(fakeNode);
+        Object.defineProperty(player, "ready", {
+            configurable: true,
+            get() {
+                return staleReady;
+            },
+            set() {
+                throw new TypeError("ready is read-only");
+            },
+        });
+        const closedCtx = { state: "closed", close: () => ctx.Promise.resolve() };
+        player.audioContext = closedCtx;
+        player.workletNode = fakeNode;
+        if (via === "initialize") {
+            assert.throws(() => player._initializeAudioContext(closedCtx, staleReady), /ready is read-only/);
+        } else {
+            player.resumeContext(closedCtx, staleReady);
+        }
+        assert.equal(workletDisconnected, 1, `${via}: 2-arg closed context still disconnects this.workletNode`);
+        player.audioContext = { state: "running" };
+        player.clear();
+        await settle();
+        assert.deepEqual(clearPosts, [], `${via}: 2-arg closed context marked staleReady superseded`);
+        player.close();
+    }
+
+    // 4. 0-arg initializeAudioContext() and 1-arg _initializeAudioContext(closedCtx) read custom-getter ready
+    //    to mark it superseded, tolerate throwing ready getter, and abort on re-entrant close().
+    for (const arity of [0, 1]) {
+        const { ctx } = makeAudioEnv();
+        const player = new ctx.LiveAudioOutputManager();
+        const clearPosts = [];
+        let workletDisconnected = 0;
+        const fakeNode = {
+            port: { postMessage: (m) => clearPosts.push(m) },
+            disconnect() {
+                workletDisconnected++;
+            },
+        };
+        const staleReady = ctx.Promise.resolve(fakeNode);
+        Object.defineProperty(player, "ready", {
+            configurable: true,
+            get() {
+                return staleReady;
+            },
+            set() {
+                throw new TypeError("ready is read-only");
+            },
+        });
+        const closedCtx = { state: "closed", close: () => ctx.Promise.resolve() };
+        player.audioContext = closedCtx;
+        player.workletNode = fakeNode;
+        assert.throws(
+            () => (arity === 0 ? player._initializeAudioContext() : player._initializeAudioContext(closedCtx)),
+            /ready is read-only/
+        );
+        assert.equal(workletDisconnected, 1, `arity ${arity}: closed context still disconnects this.workletNode`);
+        player.audioContext = { state: "running" };
+        player.clear();
+        await settle();
+        assert.deepEqual(clearPosts, [], `arity ${arity}: closed context marked custom-getter staleReady superseded`);
+        player.close();
+    }
+
+    // Throwing ready getter and re-entrant close() inside ready getter during 0-arg closed-context init.
+    {
+        const { ctx, getCreatedContexts } = makeAudioEnv();
+        const player1 = new ctx.LiveAudioOutputManager();
+        player1.audioContext = { state: "closed", close: () => ctx.Promise.resolve() };
+        Object.defineProperty(player1, "ready", {
+            configurable: true,
+            get() {
+                throw new Error("ready-boom");
+            },
+            set() {},
+        });
+        const init1 = player1._initializeAudioContext();
+        init1.ready.catch(() => {});
+        assert.equal(getCreatedContexts(), 1, "throwing ready getter on closed context still rebuilds cleanly");
+        player1.close();
+
+        const player2 = new ctx.LiveAudioOutputManager();
+        player2.audioContext = { state: "closed", close: () => ctx.Promise.resolve() };
+        Object.defineProperty(player2, "ready", {
+            configurable: true,
+            get() {
+                player2.close();
+                return null;
+            },
+            set() {},
+        });
+        const init2 = player2._initializeAudioContext();
+        await assert.rejects(() => init2.ready, /superseded/);
+        assert.equal(getCreatedContexts(), 1, "re-entrant close() in ready getter aborts closed-context init");
+    }
+
+    // 5. close() treats explicit undefined cachedWorkletNode / cachedAudioContext as unread, while null skips reads.
+    {
+        const { ctx } = makeAudioEnv();
+        const player = new ctx.LiveAudioOutputManager();
+        let ctxClosed = 0;
+        let nodeDisconnected = 0;
+        const ac = {
+            state: "running",
+            close() {
+                ctxClosed++;
+                this.state = "closed";
+                return ctx.Promise.resolve();
+            },
+        };
+        const node = {
+            port: { postMessage() {} },
+            disconnect() {
+                nodeDisconnected++;
+            },
+        };
+        const acProbe = defineOneShot(player, "audioContext", ac);
+        const nodeProbe = defineOneShot(player, "workletNode", node);
+        player.close(undefined, undefined, null);
+        assert.equal(acProbe.reads, 1, "close(undefined, ...) reads this.audioContext");
+        assert.equal(nodeProbe.reads, 1, "close(..., undefined, ...) reads this.workletNode");
+        assert.equal(ctxClosed, 1, "close(undefined, ...) closes read audioContext");
+        assert.equal(nodeDisconnected, 1, "close(..., undefined, ...) disconnects read workletNode");
+
+        const player2 = new ctx.LiveAudioOutputManager();
+        let nodeReads2 = 0;
+        Object.defineProperty(player2, "workletNode", {
+            configurable: true,
+            get() {
+                nodeReads2++;
+                return node;
+            },
+            set() {},
+        });
+        player2.close(null, null, null);
+        assert.equal(nodeReads2, 0, "close(..., null, ...) does not re-read this.workletNode");
+    }
+});

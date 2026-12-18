@@ -2147,17 +2147,19 @@ class LiveAudioOutputManager {
             (audioOutputBackOffCounts.get(this) || 0) !== backOffCount ||
             (audioOutputReportCounts.get(this) || 0) !== reportCount;
         bumpMediaGeneration(this, "generation", () => !isSuperseded());
+        const hasCachedWorkletNode = arguments.length >= 2 && cachedWorkletNode !== undefined;
         /** @type {AudioWorkletNode | null} */
-        let workletNode = arguments.length >= 2 ? cachedWorkletNode || null : null;
-        if (arguments.length < 2 && !isSuperseded()) {
+        let workletNode = hasCachedWorkletNode ? cachedWorkletNode || null : null;
+        if (!hasCachedWorkletNode && !isSuperseded()) {
             const readWorklet = readTeardownField(() => this.workletNode);
             if (!isSuperseded()) {
                 workletNode = readWorklet;
             }
         }
+        const hasCachedAudioContext = arguments.length >= 1 && cachedAudioContext !== undefined;
         /** @type {AudioContext | null} */
-        let audioContext = arguments.length >= 1 ? cachedAudioContext || null : null;
-        if (arguments.length < 1 && !isSuperseded()) {
+        let audioContext = hasCachedAudioContext ? cachedAudioContext || null : null;
+        if (!hasCachedAudioContext && !isSuperseded()) {
             const readContext = readTeardownField(() => this.audioContext);
             if (!isSuperseded()) {
                 audioContext = readContext;
@@ -2328,59 +2330,54 @@ class LiveAudioOutputManager {
         // a prior connection so it starts cleanly.
         let audioContext = readTeardownField(() => this.audioContext);
         if (isSuperseded()) return;
-        /** @type {Promise<AudioWorkletNode> | null} */
-        let ready = null;
-        /** @type {AudioWorkletNode | null} */
-        let workletNode = null;
         const contextState = readAudioContextState(audioContext);
         if (isSuperseded()) return;
-        if (contextState === "closed") {
-            if (!runAudioOutputMethod(this, "close", audioContext)) return;
+        /** @type {Promise<AudioWorkletNode> | null} */
+        let ready = readTeardownField(() => this.ready) || null;
+        if (isSuperseded()) return;
+        /** @type {AudioWorkletNode | null} */
+        let workletNode = readTeardownField(() => this.workletNode) || null;
+        if (isSuperseded()) return;
+        if (
+            contextState === "closed" ||
+            (ready && !workletNode) ||
+            (!ready && (audioContext || workletNode))
+        ) {
+            if (!runAudioOutputMethod(this, "close", audioContext, workletNode, ready)) return;
             expectedCloseCount += 1;
             if (isSuperseded()) return;
             audioContext = null;
+            ready = null;
+            workletNode = null;
         } else {
-            ready = readTeardownField(() => this.ready) || null;
+            const existingFailed = readTeardownField(() => this.failed);
             if (isSuperseded()) return;
-            workletNode = readTeardownField(() => this.workletNode);
-            if (isSuperseded()) return;
-            if ((ready && !workletNode) || (!ready && (audioContext || workletNode))) {
-                if (!runAudioOutputMethod(this, "close", audioContext, workletNode, ready)) return;
+            if (existingFailed) {
                 expectedCloseCount += 1;
-                if (isSuperseded()) return;
-                audioContext = null;
-                ready = null;
-                workletNode = null;
-            } else {
-                const existingFailed = readTeardownField(() => this.failed);
-                if (isSuperseded()) return;
-                if (existingFailed) {
-                    expectedCloseCount += 1;
-                    audioOutputCloseCounts.set(this, expectedCloseCount);
-                    bumpMediaGeneration(this, "generation", () => !isSuperseded());
-                    if (isSuperseded()) return;
-                }
-                writeTeardownField(() => {
-                    this.failed = null;
-                });
-                if (isSuperseded()) return;
-                writeTeardownField(() => {
-                    this.retryAt = 0;
-                });
-                if (isSuperseded()) return;
-                writeTeardownField(() => {
-                    this.retryDelayMs = 0;
-                });
-                if (isSuperseded()) return;
-                writeTeardownField(() => {
-                    this.crashDelayMs = 0;
-                });
-                if (isSuperseded()) return;
-                writeTeardownField(() => {
-                    this.crashReported = false;
-                });
+                audioOutputCloseCounts.set(this, expectedCloseCount);
+                bumpMediaGeneration(this, "generation", () => !isSuperseded());
                 if (isSuperseded()) return;
             }
+            writeTeardownField(() => {
+                this.failed = null;
+            });
+            if (isSuperseded()) return;
+            writeTeardownField(() => {
+                this.retryAt = 0;
+            });
+            if (isSuperseded()) return;
+            writeTeardownField(() => {
+                this.retryDelayMs = 0;
+            });
+            if (isSuperseded()) return;
+            writeTeardownField(() => {
+                this.crashDelayMs = 0;
+            });
+            if (isSuperseded()) return;
+            writeTeardownField(() => {
+                this.crashReported = false;
+            });
+            if (isSuperseded()) return;
         }
         runAudioOutputMethod(this, "resumeContext", audioContext, ready, workletNode);
     }
@@ -2624,15 +2621,19 @@ class LiveAudioOutputManager {
             return { ready: rejectedSuperseded(), audioContext: null };
         }
         if (currentContextState === "closed") {
-            const ranClose = hasCachedWorkletNode
-                ? runAudioOutputMethod(
-                      this,
-                      "close",
-                      currentAudioContext,
-                      staleWorkletNode || null,
-                      existingReady || null
-                  )
-                : runAudioOutputMethod(this, "close", currentAudioContext);
+            if (!hasCachedReady) {
+                existingReady = readTeardownField(() => this.ready) || null;
+                if (isEntrySuperseded()) {
+                    return { ready: rejectedSuperseded(), audioContext: null };
+                }
+            }
+            const ranClose = runAudioOutputMethod(
+                this,
+                "close",
+                currentAudioContext,
+                hasCachedWorkletNode ? staleWorkletNode || null : undefined,
+                existingReady || null
+            );
             if (!ranClose) {
                 return { ready: rejectedSuperseded(), audioContext: null };
             }
@@ -7949,9 +7950,12 @@ class LiveVideoOutputManager {
             return;
         }
         const failBefore = videoOutputFailCounts.get(this) || 0;
+        const markUnplayableBefore = videoOutputMarkUnplayableCounts.get(this) || 0;
         const frameBefore = videoOutputFrameCounts.get(this) || 0;
         const isStreamSuperseded = () =>
-            isSuperseded() || (videoOutputFailCounts.get(this) || 0) !== failBefore;
+            isSuperseded() ||
+            (videoOutputFailCounts.get(this) || 0) !== failBefore ||
+            (videoOutputMarkUnplayableCounts.get(this) || 0) !== markUnplayableBefore;
 
         const MediaSourceClass = getMediaSourceClass();
         if (isStreamSuperseded()) return;
@@ -8110,7 +8114,10 @@ class LiveVideoOutputManager {
                         return;
                     }
                     const processQueue = this.processQueue;
-                    if (isStreamSuperseded()) return;
+                    if (isStreamSuperseded()) {
+                        rollbackSourceOpen();
+                        return;
+                    }
                     processQueue.call(this);
                 } catch (e) {
                     const needsRollback = (sourceBufferAttempted && Boolean(sourceBuffer)) || initializedAttempted;
