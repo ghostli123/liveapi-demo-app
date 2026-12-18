@@ -71156,3 +71156,405 @@ test("LiveAudioOutputManager.playAudioChunk() guards instanceof TypeError on hos
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager.clear() and playAudioChunk() skip supersededAudioOutputPromises across close(), processorFailed(), and _initializeAudioContext()", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => {
+        unhandled.push(err && err.message ? err.message : String(err));
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 25));
+    const AUDIO_CHUNK = Buffer.alloc(4).toString("base64");
+
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const loggedArgs = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "globalThis"], {
+            atob,
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => loggedArgs.push(args),
+            },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                resume() {
+                    return Promise.resolve();
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                }
+                connect() {}
+                disconnect() {}
+            },
+        });
+
+        // 1. Frozen/non-writable this.ready: control posts "clear" before close(); after close()
+        //    both clear() and playAudioChunk() skip superseded staleReady (without reading .then
+        //    or posting) and suppress rejected native Promises across host and VM realms.
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            const messages = [];
+            let thenReads = 0;
+            const staleNode = {
+                port: {
+                    postMessage(msg) {
+                        messages.push(msg);
+                    },
+                },
+            };
+            const staleReady = PromiseCtor.resolve(staleNode);
+            const origThen = staleReady.then;
+            Object.defineProperty(staleReady, "then", {
+                configurable: true,
+                get() {
+                    thenReads++;
+                    return origThen;
+                },
+            });
+            const mgr = new ctx.LiveAudioOutputManager();
+            Object.defineProperty(mgr, "ready", {
+                value: staleReady,
+                writable: false,
+                configurable: false,
+            });
+            mgr.audioContext = { state: "running", close: () => PromiseCtor.resolve() };
+
+            // Control: before close(), clear() posts "clear".
+            mgr.clear();
+            await settle();
+            assert.deepEqual(messages, ["clear"], `${realm}: control clear() posts before close()`);
+            const readsBeforeClose = thenReads;
+
+            messages.length = 0;
+            mgr.close();
+            mgr.clear();
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.deepEqual(messages, [], `${realm}: clear() and playAudioChunk() skip frozen ready after close()`);
+            assert.equal(thenReads, readsBeforeClose, `${realm}: clear() returns before reading superseded ready.then`);
+
+            // Rejected native staleReady with frozen this.ready after close() suppresses unhandledRejection
+            // independently for both clear() and playAudioChunk().
+            for (const op of ["clear", "play"]) {
+                loggedArgs.length = 0;
+                const rejMgr = new ctx.LiveAudioOutputManager();
+                let reportCalls = 0;
+                rejMgr.reportFailure = () => {
+                    reportCalls++;
+                };
+                const staleRejReady = PromiseCtor.reject(new Error(`frozen-closed-ready-${realm}-${op}`));
+                Object.defineProperty(rejMgr, "ready", {
+                    value: staleRejReady,
+                    writable: false,
+                    configurable: false,
+                });
+                rejMgr.audioContext = { state: "running", close: () => PromiseCtor.resolve() };
+                rejMgr.close();
+                if (op === "clear") {
+                    rejMgr.clear();
+                } else {
+                    rejMgr.playAudioChunk(AUDIO_CHUNK);
+                }
+                await settle();
+                assert.deepEqual(loggedArgs, [], `${realm}/${op}: no error logged for closed rejected ready`);
+                assert.equal(reportCalls, 0, `${realm}/${op}: no reportFailure for closed rejected ready`);
+            }
+        }
+
+        // 2. Frozen/non-writable this.ready + processorFailed(): marks ready superseded so
+        //    subsequent clear() and playAudioChunk() do not post to the crashed worklet.
+        {
+            const messages = [];
+            const staleNode = {
+                port: {
+                    postMessage(msg) {
+                        messages.push(msg);
+                    },
+                },
+                disconnect() {},
+            };
+            const staleReady = Promise.resolve(staleNode);
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr.workletNode = staleNode;
+            mgr.audioContext = { state: "running", close: () => Promise.resolve() };
+            Object.defineProperty(mgr, "ready", {
+                value: staleReady,
+                writable: false,
+                configurable: false,
+            });
+            mgr.processorFailed(staleNode, { type: "processorerror" });
+            mgr.clear();
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.deepEqual(messages, [], "clear() and playAudioChunk() skip frozen ready after processorFailed()");
+        }
+
+        // 3. _initializeAudioContext() rollbackSyncSetup() marks ready superseded when this.ready
+        //    setter stores then throws, so subsequent clear() skips ready without reading .then.
+        {
+            let resolveAddModule;
+            const posted = [];
+            const ctx3 = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                atob,
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.destination = {};
+                        this.audioWorklet = {
+                            addModule: () =>
+                                new Promise((r) => {
+                                    resolveAddModule = r;
+                                }),
+                        };
+                    }
+                    close() {
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = {
+                            postMessage(msg) {
+                                posted.push(msg);
+                            },
+                        };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+            });
+            const mgr = new ctx3.LiveAudioOutputManager();
+            let storedReady = null;
+            let setCount = 0;
+            Object.defineProperty(mgr, "ready", {
+                configurable: true,
+                get() {
+                    return storedReady;
+                },
+                set(v) {
+                    setCount++;
+                    if (setCount === 1) {
+                        storedReady = v;
+                        throw new Error("store-then-throw ready setter");
+                    }
+                    // Simulate failed rollback write leaving storedReady intact.
+                    throw new Error("rollback ready setter blocked");
+                },
+            });
+            assert.throws(() => mgr._initializeAudioContext(), /store-then-throw ready setter/);
+            assert.ok(storedReady, "store-then-throw left ready stored");
+            let thenReads = 0;
+            const origThen = storedReady.then;
+            Object.defineProperty(storedReady, "then", {
+                configurable: true,
+                get() {
+                    thenReads++;
+                    return origThen;
+                },
+            });
+            mgr.clear();
+            resolveAddModule();
+            await settle();
+            assert.equal(thenReads, 0, "clear() skips ready marked superseded by rollbackSyncSetup()");
+            assert.deepEqual(posted, [], "no clear posted to rolled-back worklet");
+        }
+
+        // 4. Mid-clear() supersession: if ready is added to supersededAudioOutputPromises while
+        //    clear() or playAudioChunk() is awaiting ready (e.g. via close() on a frozen instance
+        //    whose generation stays unchanged), isClearStale() and isStalePlayback() skip posting.
+        {
+            const messages = [];
+            let resolveReady;
+            const deferredReady = new Promise((r) => {
+                resolveReady = r;
+            });
+            const mgr = new ctx.LiveAudioOutputManager();
+            Object.defineProperty(mgr, "ready", {
+                value: deferredReady,
+                writable: false,
+                configurable: false,
+            });
+            Object.defineProperty(mgr, "generation", {
+                value: 0,
+                writable: false,
+                configurable: false,
+            });
+            mgr.audioContext = { state: "running", close: () => Promise.resolve() };
+            mgr.clear();
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            // close() marks deferredReady in supersededAudioOutputPromises even though generation is frozen.
+            mgr.close();
+            resolveReady({
+                port: {
+                    postMessage(msg) {
+                        messages.push(msg);
+                    },
+                },
+            });
+            await settle();
+            assert.deepEqual(messages, [], "in-flight clear() and playAudioChunk() skip posting after close() on frozen generation");
+        }
+
+        // 5a. close() does NOT invoke accessor getters on this.ready, avoiding infinite recursion
+        //     when a this.ready getter calls close() during clear().
+        {
+            const p = Promise.resolve({ port: { postMessage() {} } });
+            const mgr = new ctx.LiveAudioOutputManager();
+            let readyReads = 0;
+            Object.defineProperty(mgr, "ready", {
+                configurable: true,
+                get() {
+                    readyReads++;
+                    mgr.close();
+                    return p;
+                },
+                set() {},
+            });
+            mgr.clear();
+            await settle();
+            assert.equal(readyReads, 1, "clear() -> ready getter -> close() reads this.ready exactly once");
+        }
+
+        // 5b. Re-entrant this.audioContext getter during close() that starts a replacement session
+        //     does NOT mark the replacement ready as superseded.
+        {
+            const messages = [];
+            let reentered = false;
+            const replacementNode = {
+                port: {
+                    postMessage(msg) {
+                        messages.push(msg);
+                    },
+                },
+            };
+            const replacementReady = Promise.resolve(replacementNode);
+            const mgr = new ctx.LiveAudioOutputManager();
+            let currentContext = { state: "running", close: () => Promise.resolve() };
+            Object.defineProperty(mgr, "audioContext", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        mgr.ready = replacementReady;
+                        mgr.workletNode = replacementNode;
+                        mgr.resume();
+                        return currentContext;
+                    }
+                    return currentContext;
+                },
+                set(v) {
+                    currentContext = v;
+                },
+            });
+            mgr.close();
+            assert.equal(reentered, true, "re-entrant audioContext getter ran during close()");
+            mgr.audioContext = { state: "running", close: () => Promise.resolve() };
+            mgr.clear();
+            await settle();
+            assert.deepEqual(messages, ["clear"], "replacement ready started during close() getter stays usable");
+        }
+
+        // 5c. _initializeAudioContext() tracks audioOutputLastReady so close() supersedes its
+        //     ready promise even when this.ready is a getter + throwing setter (never calling the getter).
+        {
+            const posted = [];
+            const ctx5c = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                atob,
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.destination = {};
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    close() {
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = {
+                            postMessage(msg) {
+                                posted.push(msg);
+                            },
+                        };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+            });
+            const mgr = new ctx5c.LiveAudioOutputManager();
+            let stored = null;
+            let readyGetterCalls = 0;
+            Object.defineProperty(mgr, "ready", {
+                configurable: true,
+                get() {
+                    readyGetterCalls++;
+                    return stored;
+                },
+                set(v) {
+                    if (v === null) throw new Error("ready clear setter boom");
+                    stored = v;
+                },
+            });
+            const { ready } = mgr._initializeAudioContext();
+            await ready;
+            const readsBeforeClose = readyGetterCalls;
+            mgr.close();
+            assert.equal(readyGetterCalls, readsBeforeClose, "close() did not invoke this.ready getter");
+            posted.length = 0;
+            mgr.clear();
+            await settle();
+            assert.deepEqual(posted, [], "clear() skips audioOutputLastReady superseded by close()");
+        }
+
+        // 6. resume() with in-flight one-shot ready still reads this.ready once AND marks that ready
+        //    superseded via close(audioContext, workletNode, ready).
+        {
+            const messages = [];
+            const inFlightReady = Promise.resolve({
+                port: {
+                    postMessage(msg) {
+                        messages.push(msg);
+                    },
+                },
+            });
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr.audioContext = { state: "running", close: () => Promise.resolve() };
+            let reads = 0;
+            Object.defineProperty(mgr, "ready", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1) return inFlightReady;
+                    return inFlightReady;
+                },
+                set() {
+                    // Simulate non-storing setter leaving inFlightReady readable.
+                },
+            });
+            mgr.resume();
+            assert.equal(reads, 1, "resume() -> close(ac, wn, ready) reads this.ready only once");
+            mgr.clear();
+            await settle();
+            assert.deepEqual(messages, [], "clear() skips in-flight ready superseded by resume() -> close()");
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandledRejection leaked across supersededAudioOutputPromises tests");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
