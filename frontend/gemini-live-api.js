@@ -7999,6 +7999,7 @@ class GeminiLiveAPI {
             // AbortController also shields fetch() from non-AbortSignal or hostile
             // caller signals even when no timeout is configured.
             const controller = new AbortController();
+            let settled = false;
             let timedOut = false;
             let callerAborted = false;
             let hasAbortError = false;
@@ -8022,6 +8023,7 @@ class GeminiLiveAPI {
                     timeout: true,
                 });
             const forwardAbort = () => {
+                if (settled || callerAborted) return;
                 callerAborted = true;
                 state.callerAborted = true;
                 clearTimer();
@@ -8058,9 +8060,10 @@ class GeminiLiveAPI {
                 if (hasTimeout && !callerAborted) {
                     let timerFired = false;
                     const armedTimer = setTimeout(() => {
+                        if (settled) return;
                         timerFired = true;
                         timer = null;
-                        if (!callerAborted) {
+                        if (!callerAborted && !timedOut) {
                             timedOut = true;
                             try {
                                 controller.abort();
@@ -8152,6 +8155,7 @@ class GeminiLiveAPI {
                 }
                 throw error;
             } finally {
+                settled = true;
                 clearTimer();
                 removeAbortListener();
             }
@@ -8588,6 +8592,7 @@ class GeminiLiveAPI {
                             resolve();
                         };
                         const onAbort = () => {
+                            if (settled) return;
                             backoffAborted = true;
                             settle(true);
                         };

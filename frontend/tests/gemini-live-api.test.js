@@ -43067,3 +43067,542 @@ test("awaitOwnedApiValue() honors shouldRetry ownership checks on one-shot throw
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("sendPostRequest() ignores timeout and abort callbacks after settlement and duplicate pre-settlement fires", async () => {
+    for (const realm of ["host", "vm"]) {
+        // 1. Success path: throwing clearTimeout & removeEventListener, then stale timer and abort fires.
+        {
+            let scheduledTimer = null;
+            let abortListener = null;
+            let internalAborts = 0;
+            let reasonReads = 0;
+            class TrackingAbortController {
+                constructor() {
+                    this.signal = { aborted: false, reason: undefined };
+                }
+                abort(reason) {
+                    internalAborts++;
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                }
+            }
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "getSendPostRequestState", "globalThis"], {
+                AbortController: TrackingAbortController,
+                setTimeout(fn) {
+                    scheduledTimer = fn;
+                    return 11;
+                },
+                clearTimeout() {
+                    throw new Error("clearTimeout boom");
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.fetchJson = () => PromiseCtor.resolve({ ok: true });
+            let sigAborted = false;
+            let sigReason = undefined;
+            const callerSignal = {
+                get aborted() {
+                    return sigAborted;
+                },
+                get reason() {
+                    reasonReads++;
+                    return sigReason;
+                },
+                addEventListener(type, fn) {
+                    if (type === "abort") abortListener = fn;
+                },
+                removeEventListener() {
+                    throw new Error("removeEventListener boom");
+                },
+            };
+            const req = api.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000, signal: callerSignal });
+            const state = ctx.getSendPostRequestState(req);
+            const res = await req;
+            assert.deepEqual(plain(res), { ok: true }, `${realm}/success: resolved`);
+            assert.equal(internalAborts, 0, `${realm}/success: no aborts before stale fires`);
+            assert.equal(state.callerAborted, false, `${realm}/success: callerAborted false`);
+
+            scheduledTimer();
+            assert.equal(internalAborts, 0, `${realm}/success: stale timeout ignored after settlement`);
+
+            sigAborted = true;
+            sigReason = "late-abort";
+            abortListener();
+            assert.equal(internalAborts, 0, `${realm}/success: stale forwardAbort ignored after settlement`);
+            assert.equal(reasonReads, 0, `${realm}/success: signal.reason not read after settlement`);
+            assert.equal(state.callerAborted, false, `${realm}/success: state.callerAborted untouched`);
+            assert.equal(state.hasAbortReason, false, `${realm}/success: state.hasAbortReason untouched`);
+            assert.equal(state.abortReason, undefined, `${realm}/success: state.abortReason untouched`);
+        }
+
+        // 2. Success path inside postWithRetry(): removeEventListener & clearTimeout synchronously
+        //    re-invoke forwardAbort() and the timer callback inside sendPostRequest()'s finally.
+        {
+            let scheduledTimer = null;
+            let abortListener = null;
+            let internalAborts = 0;
+            let reasonReads = 0;
+            class TrackingAbortController {
+                constructor() {
+                    this.signal = { aborted: false, reason: undefined };
+                }
+                abort(reason) {
+                    internalAborts++;
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                }
+            }
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                AbortController: TrackingAbortController,
+                setTimeout(fn) {
+                    scheduledTimer = fn;
+                    return 12;
+                },
+                clearTimeout() {
+                    if (scheduledTimer) scheduledTimer();
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.fetchJson = () => PromiseCtor.resolve({ ok: "clean" });
+            const hostileSignal = {
+                aborted: false,
+                get reason() {
+                    reasonReads++;
+                    return "finally-abort";
+                },
+                addEventListener(type, fn) {
+                    if (type === "abort") abortListener = fn;
+                },
+                removeEventListener() {
+                    if (abortListener) abortListener();
+                },
+            };
+            const res = await api.postWithRetry("/api/control", { a: 1 }, {
+                attempts: 2,
+                timeoutMs: 5000,
+                signal: hostileSignal,
+                isCurrent: () => true,
+            });
+            assert.deepEqual(plain(res), { ok: "clean" }, `${realm}/finally-reinvoke-ok: postWithRetry succeeded`);
+            assert.equal(internalAborts, 0, `${realm}/finally-reinvoke-ok: no internal aborts`);
+            assert.equal(reasonReads, 0, `${realm}/finally-reinvoke-ok: signal.reason unread`);
+        }
+
+        // 3. Transient rejection & timeout rejection inside postWithRetry(): hostile cleanup firing
+        //    stale forwardAbort() / timer during finally does not poison sendState.callerAborted or abort again.
+        for (const mode of ["network", "timeout"]) {
+            const postTimers = [];
+            let abortListener = null;
+            let internalAborts = 0;
+            let attempts = 0;
+            class TrackingAbortController {
+                constructor() {
+                    this.signal = { aborted: false, reason: undefined };
+                }
+                abort(reason) {
+                    internalAborts++;
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                }
+            }
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                AbortController: TrackingAbortController,
+                setTimeout(fn, delay) {
+                    if (delay >= 4000) {
+                        postTimers.push(fn);
+                        return 20 + postTimers.length;
+                    }
+                    queueMicrotask(() => fn());
+                    return 99;
+                },
+                clearTimeout(id) {
+                    if (id === 21 && postTimers[0]) {
+                        postTimers[0]();
+                    }
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const TypeErrorCtor = ctx.globalThis.TypeError;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.fetchJson = (_url, _data, sig) => {
+                attempts++;
+                if (attempts === 1) {
+                    if (mode === "network") {
+                        return PromiseCtor.reject(new TypeErrorCtor("transient-net"));
+                    }
+                    return new PromiseCtor((_resolve, reject) => {
+                        queueMicrotask(() => {
+                            postTimers[0]();
+                            assert.equal(sig.aborted, true, `${realm}/${mode}: timed out controller`);
+                            reject(new TypeErrorCtor("aborted-by-timeout"));
+                        });
+                    });
+                }
+                return PromiseCtor.resolve({ ok: `retried-${mode}` });
+            };
+            const hostileSignal = {
+                aborted: false,
+                reason: "stale-finally-reason",
+                addEventListener(type, fn) {
+                    if (type === "abort") abortListener = fn;
+                },
+                removeEventListener() {
+                    if (abortListener) abortListener();
+                },
+            };
+            const res = await api.postWithRetry("/api/control", { a: 1 }, {
+                attempts: 2,
+                timeoutMs: 5000,
+                signal: hostileSignal,
+                isCurrent: () => true,
+            });
+            assert.deepEqual(plain(res), { ok: `retried-${mode}` }, `${realm}/${mode}: retried cleanly`);
+            assert.equal(attempts, 2, `${realm}/${mode}: ran attempt 2`);
+            assert.equal(
+                internalAborts,
+                mode === "timeout" ? 1 : 0,
+                `${realm}/${mode}: stale finally callbacks did not invoke extra controller.abort()`
+            );
+            // Firing stale timer and abort listener again after completion remains a no-op.
+            postTimers[0]();
+            abortListener();
+            assert.equal(
+                internalAborts,
+                mode === "timeout" ? 1 : 0,
+                `${realm}/${mode}: post-settlement callbacks ignored`
+            );
+        }
+
+        // 4. Duplicate pre-settlement abort & duplicate pre-settlement timeout fire controller.abort() only once.
+        {
+            let abortListener = null;
+            let internalAborts = 0;
+            let reasonReads = 0;
+            class TrackingAbortController {
+                constructor() {
+                    this.signal = { aborted: false, reason: undefined };
+                }
+                abort(reason) {
+                    internalAborts++;
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                }
+            }
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "getSendPostRequestState", "globalThis"], {
+                AbortController: TrackingAbortController,
+                setTimeout() {
+                    return 31;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            let rejectFetch;
+            api.fetchJson = () =>
+                new PromiseCtor((_resolve, reject) => {
+                    rejectFetch = reject;
+                });
+            let sigReason = "first-reason";
+            const dupSignal = {
+                aborted: false,
+                get reason() {
+                    reasonReads++;
+                    return sigReason;
+                },
+                addEventListener(type, fn) {
+                    if (type === "abort") abortListener = fn;
+                },
+                removeEventListener() {
+                    if (abortListener) abortListener();
+                },
+            };
+            const req = api.sendPostRequest("/api/control", {}, { timeoutMs: 5000, signal: dupSignal });
+            const state = ctx.getSendPostRequestState(req);
+            dupSignal.aborted = true;
+            abortListener();
+            sigReason = "second-reason";
+            abortListener();
+            rejectFetch(new Error("aborted"));
+            await assert.rejects(() => req, /aborted/);
+            assert.equal(internalAborts, 1, `${realm}/dup-abort: controller.abort called once`);
+            assert.equal(reasonReads, 1, `${realm}/dup-abort: signal.reason read once`);
+            assert.equal(state.abortReason, "first-reason", `${realm}/dup-abort: kept first abortReason`);
+        }
+        {
+            let timerFn = null;
+            let internalAborts = 0;
+            class TrackingAbortController {
+                constructor() {
+                    this.signal = { aborted: false, reason: undefined };
+                }
+                abort(reason) {
+                    internalAborts++;
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                }
+            }
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                AbortController: TrackingAbortController,
+                setTimeout(fn) {
+                    timerFn = fn;
+                    return 32;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            let rejectFetch;
+            api.fetchJson = () =>
+                new PromiseCtor((_resolve, reject) => {
+                    rejectFetch = reject;
+                });
+            const req = api.sendPostRequest("/api/control", {}, { timeoutMs: 5000 });
+            timerFn();
+            timerFn();
+            rejectFetch(new Error("timed-out"));
+            await assert.rejects(() => req, (err) => err && err.timeout === true);
+            assert.equal(internalAborts, 1, `${realm}/dup-timeout: controller.abort called once`);
+        }
+
+        // 5. Caller abort occurring AFTER timeout fired but BEFORE sendPostRequest() settles still latches
+        //    state.callerAborted so postWithRetry() cancels instead of retrying.
+        {
+            let timerFn = null;
+            let abortListener = null;
+            let attempts = 0;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                AbortController,
+                setTimeout(fn) {
+                    timerFn = fn;
+                    return 41;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            let rejectFetch;
+            api.fetchJson = () => {
+                attempts++;
+                return new PromiseCtor((_resolve, reject) => {
+                    rejectFetch = reject;
+                });
+            };
+            const nonStickySignal = {
+                aborted: false,
+                reason: "user-cancel",
+                addEventListener(type, fn) {
+                    if (type === "abort") abortListener = fn;
+                },
+                removeEventListener() {},
+            };
+            const retryPromise = api.postWithRetry("/api/control", {}, {
+                attempts: 2,
+                timeoutMs: 5000,
+                signal: nonStickySignal,
+                isCurrent: () => true,
+            });
+            timerFn();
+            abortListener();
+            rejectFetch(new Error("aborted"));
+            await assert.rejects(
+                () => retryPromise,
+                (err) => err && err.cancelled === true && err.timeouts === 1,
+                `${realm}/abort-after-timeout-before-settle: postWithRetry cancelled`
+            );
+            assert.equal(attempts, 1, `${realm}/abort-after-timeout-before-settle: no retry`);
+        }
+    }
+});
+
+test("postWithRetry() backoff onAbort() ignores post-settlement fires during and after removeEventListener()", async () => {
+    for (const realm of ["host", "vm"]) {
+        // 1. removeEventListener() synchronously invokes onAbort() inside settle(false) after timer fires.
+        for (const failureKind of ["network", "status-503", "timeout"]) {
+            let listener = null;
+            let attempts = 0;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                AbortController,
+                setTimeout(fn) {
+                    Promise.resolve().then(() => fn());
+                    return 1;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const TypeErrorCtor = ctx.globalThis.TypeError;
+            const ErrorCtor = realm === "host" ? Error : ctx.globalThis.Error;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sendPostRequest = () => {
+                attempts++;
+                if (attempts === 1) {
+                    if (failureKind === "network") {
+                        return PromiseCtor.reject(new TypeErrorCtor("transient-network"));
+                    }
+                    if (failureKind === "status-503") {
+                        return PromiseCtor.reject(Object.assign(new ErrorCtor("HTTP 503"), { status: 503 }));
+                    }
+                    return PromiseCtor.reject(Object.assign(new ErrorCtor("timed out"), { timeout: true }));
+                }
+                return PromiseCtor.resolve({ ok: failureKind });
+            };
+            const fakeSignal = {
+                aborted: false,
+                addEventListener(type, fn) {
+                    if (type === "abort") listener = fn;
+                },
+                removeEventListener() {
+                    if (listener) listener();
+                },
+            };
+            const res = await api.postWithRetry("/api/control", {}, {
+                attempts: 2,
+                signal: fakeSignal,
+                isCurrent: () => true,
+            });
+            assert.deepEqual(plain(res), { ok: failureKind }, `${realm}/sync-remove/${failureKind}: retried`);
+            assert.equal(attempts, 2, `${realm}/sync-remove/${failureKind}: ran attempt 2`);
+        }
+
+        // 2. Throwing or no-op removeEventListener() + stale onAbort() firing right after settle(false)
+        //    before the backoff await microtask resumes does not falsely cancel the retry.
+        for (const removeMode of ["throw", "noop"]) {
+            let listener = null;
+            let attempts = 0;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                AbortController,
+                setTimeout(fn) {
+                    Promise.resolve().then(() => {
+                        fn();
+                        // Fire stale onAbort() synchronously after settle(false) resolved, before await resumes.
+                        if (listener) listener();
+                    });
+                    return 2;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const TypeErrorCtor = ctx.globalThis.TypeError;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sendPostRequest = () => {
+                attempts++;
+                if (attempts === 1) {
+                    return PromiseCtor.reject(new TypeErrorCtor("transient-network"));
+                }
+                return PromiseCtor.resolve({ ok: removeMode });
+            };
+            const fakeSignal = {
+                aborted: false,
+                addEventListener(type, fn) {
+                    if (type === "abort") listener = fn;
+                },
+                removeEventListener() {
+                    if (removeMode === "throw") throw new Error("removeEventListener boom");
+                },
+            };
+            const res = await api.postWithRetry("/api/control", {}, {
+                attempts: 2,
+                signal: fakeSignal,
+                isCurrent: () => true,
+            });
+            assert.deepEqual(plain(res), { ok: removeMode }, `${realm}/late-onAbort/${removeMode}: retried`);
+            assert.equal(attempts, 2, `${realm}/late-onAbort/${removeMode}: ran attempt 2`);
+        }
+
+        // 3. Sticky signal.aborted flipping to true after settle(false) still cancels at top of next loop iteration.
+        {
+            let listener = null;
+            let attempts = 0;
+            const stickySignal = {
+                aborted: false,
+                addEventListener(type, fn) {
+                    if (type === "abort") listener = fn;
+                },
+                removeEventListener() {},
+            };
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                AbortController,
+                setTimeout(fn) {
+                    Promise.resolve().then(() => {
+                        fn();
+                        stickySignal.aborted = true;
+                        if (listener) listener();
+                    });
+                    return 3;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const TypeErrorCtor = ctx.globalThis.TypeError;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sendPostRequest = () => {
+                attempts++;
+                return PromiseCtor.reject(new TypeErrorCtor("transient-network"));
+            };
+            await assert.rejects(
+                () => api.postWithRetry("/api/control", {}, { attempts: 2, signal: stickySignal, isCurrent: () => true }),
+                (err) => err && err.cancelled === true && !err.abortedInFlight && err.timeouts === 0,
+                `${realm}/sticky-after-settle: still cancels before attempt 2`
+            );
+            assert.equal(attempts, 1, `${realm}/sticky-after-settle: attempt 2 skipped`);
+        }
+
+        // 4. Genuine abort during backoff with re-entrant removeEventListener() clears timer once and cancels.
+        {
+            let listener = null;
+            let timerFn = null;
+            let attempts = 0;
+            const cleared = [];
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                AbortController,
+                setTimeout(fn) {
+                    timerFn = fn;
+                    return 44;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const TypeErrorCtor = ctx.globalThis.TypeError;
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            api.sendPostRequest = () => {
+                attempts++;
+                return PromiseCtor.reject(new TypeErrorCtor("transient-network"));
+            };
+            const fakeSignal = {
+                aborted: false,
+                addEventListener(type, fn) {
+                    if (type === "abort") {
+                        listener = fn;
+                        queueMicrotask(() => {
+                            fn();
+                            if (timerFn) timerFn();
+                        });
+                    }
+                },
+                removeEventListener() {
+                    if (listener) listener();
+                },
+            };
+            await assert.rejects(
+                () => api.postWithRetry("/api/control", {}, { attempts: 2, signal: fakeSignal, isCurrent: () => true }),
+                (err) => err && err.cancelled === true && !err.abortedInFlight && err.timeouts === 0,
+                `${realm}/genuine-abort-reentrant: cancelled`
+            );
+            assert.equal(attempts, 1, `${realm}/genuine-abort-reentrant: attempt 2 skipped`);
+            assert.deepEqual(cleared, [44], `${realm}/genuine-abort-reentrant: timer cleared once`);
+        }
+    }
+});
