@@ -64174,10 +64174,9 @@ test("simulateFunctionResponse() and handleRecordClick() track timerFired and sk
         }
 
         // 2b. Synchronous setTimeout when isRecording is false (normal pre-start state) never stores or clears
-        //     the fired handle across normal stop or recorder.start() failure.
-        for (const startThrows of [false, true]) {
+        //     the fired handle and aborts cleanly before recorder.start() (including when setTimeout also throws).
+        for (const timerThrows of [false, true]) {
             const cleared = [];
-            let nowMs = 1000;
             const recorders = [];
             const devices = fakeRecordingDevices();
             class SyncTimerRecorder {
@@ -64193,7 +64192,6 @@ test("simulateFunctionResponse() and handleRecordClick() track timerFired and sk
                 }
                 start() {
                     this.startCalls++;
-                    if (startThrows) throw new Error("start boom");
                     this.state = "recording";
                 }
                 stop() {
@@ -64208,9 +64206,10 @@ test("simulateFunctionResponse() and handleRecordClick() track timerFired and sk
                 Blob,
                 FileReader: FakeFileReader,
                 OfflineAudioContext: fakeOfflineAudioContext(12),
-                performance: { now: () => nowMs },
+                performance: { now: () => 1000 },
                 setTimeout: (fn) => {
                     fn();
+                    if (timerThrows) throw new Error("timer boom");
                     return timerId;
                 },
                 clearTimeout: (id) => cleared.push(id),
@@ -64220,19 +64219,22 @@ test("simulateFunctionResponse() and handleRecordClick() track timerFired and sk
             const click = context.handleRecordClick();
             devices.prompts[0].grant();
             await click;
-            assert.equal(recorders[0].startCalls, 1);
-            if (!startThrows) {
-                nowMs = 15_000;
-                await context.handleRecordClick();
-                await flush();
-                assert.equal(recorders[0].stopCalls, 1);
-            }
+            assert.equal(recorders[0].startCalls, 0, `sync pre-start (timerThrows=${timerThrows}) ID ${timerId}: aborted before start`);
+            assert.equal(recorders[0].stopCalls, 0);
             assert.equal(devices.prompts[0].track.stopped, true);
             assert.equal(context.AppState.isRecording, false);
+            assert.equal(context.AppState.mediaRecorder, null);
+            assert.equal(context.AppState.cleanupRecording, null);
+            assert.equal(context.AppState.cancelRecording, null);
+            if (timerThrows) {
+                assert.match(element("dialogMessage").textContent, /Could not start recording:.*timer boom/);
+            } else {
+                assert.equal(element("dialogMessage").textContent ?? "", "");
+            }
             assert.deepEqual(
                 cleared,
                 [],
-                `sync pre-start (startThrows=${startThrows}) ID ${timerId}: clearTimeout must not run`
+                `sync pre-start (timerThrows=${timerThrows}) ID ${timerId}: clearTimeout must not run`
             );
         }
 
@@ -66538,6 +66540,249 @@ test("toVoiceSample() and blobToBase64() guard re-entrant supersession across Of
         } else {
             assert.equal(resultReads, 0, `setAvatarImage(${cb}): skips stale reader.result`);
             assert.equal(errorReads, 0, `setAvatarImage(${cb}): skips stale reader.error`);
+        }
+    }
+});
+
+test("handleRecordClick() aborts and cleans up when limitTimerFired is true on a fresh take before or during startup", async () => {
+    // 1. Fresh take (isRecording === false): synchronous setTimeout firing aborts before recorder.start()
+    //    for both timer ID 0 and positive IDs, stops the stream, clears AppState fields, and never calls clearTimeout.
+    for (const timerId of [0, 42]) {
+        const cleared = [];
+        const recorders = [];
+        let setTimeoutCalls = 0;
+        const devices = fakeRecordingDevices();
+        class FreshRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.startCalls = 0;
+                this.stopCalls = 0;
+                this.ondataavailable = null;
+                this.onstop = null;
+                recorders.push(this);
+            }
+            start() {
+                this.startCalls++;
+            }
+            stop() {
+                this.stopCalls++;
+                if (this.onstop) this.onstop();
+            }
+        }
+        const { context, element } = loadApp({
+            ...devices.globals,
+            MediaRecorder: FreshRecorder,
+            Blob,
+            setTimeout: (fn) => {
+                setTimeoutCalls++;
+                fn();
+                return timerId;
+            },
+            clearTimeout: (id) => cleared.push(id),
+        });
+        context.openModal();
+        element("newVoiceName").value = `SyncLimitFresh${timerId}`;
+        assert.equal(context.AppState.isRecording, false);
+        let cleanupRecordingWrites = 0;
+        let cleanupRecordingVal = context.AppState.cleanupRecording;
+        Object.defineProperty(context.AppState, "cleanupRecording", {
+            configurable: true,
+            enumerable: true,
+            get: () => cleanupRecordingVal,
+            set: (next) => {
+                if (next !== null) cleanupRecordingWrites++;
+                cleanupRecordingVal = next;
+            },
+        });
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await click;
+        assert.equal(setTimeoutCalls, 1, `fresh sync ID ${timerId}: setTimeout ran`);
+        assert.equal(recorders.length, 1, `fresh sync ID ${timerId}: MediaRecorder constructed`);
+        assert.equal(cleanupRecordingWrites, 0, `fresh sync ID ${timerId}: aborted before registering cleanupRecording`);
+        assert.equal(recorders[0].startCalls, 0, `fresh sync ID ${timerId}: must abort before recorder.start()`);
+        assert.equal(recorders[0].stopCalls, 0, `fresh sync ID ${timerId}: must not call recorder.stop()`);
+        assert.equal(devices.prompts[0].track.stopped, true, `fresh sync ID ${timerId}: mic track stopped`);
+        assert.equal(context.AppState.isRecording, false, `fresh sync ID ${timerId}: isRecording stays false`);
+        assert.equal(context.AppState.mediaRecorder, null, `fresh sync ID ${timerId}: mediaRecorder cleared`);
+        assert.equal(context.AppState.cleanupRecording, null, `fresh sync ID ${timerId}: cleanupRecording cleared`);
+        assert.equal(context.AppState.cancelRecording, null, `fresh sync ID ${timerId}: cancelRecording cleared`);
+        assert.equal(element("recordStatus").textContent, "", `fresh sync ID ${timerId}: recordStatus untouched`);
+        assert.deepEqual(cleared, [], `fresh sync ID ${timerId}: clearTimeout skipped on fired timer`);
+    }
+
+    // 2. Late pre-start and post-start limitTimer fires while isRecording reads false (before setAppState
+    //    or via a false-returning getter) still abort, cancel/stop any started recorder, reset UI, and skip clearTimeout.
+    for (const stage of [
+        "cleanupRecordingSetter",
+        "cancelRecordingSetter",
+        "recorderStartGetter",
+        "recorderStartCall",
+        "performanceNow",
+        "recordingStartTimeSetter",
+        "isRecordingGetter",
+        "recordButtonWrite",
+        "recordStatusWrite",
+    ]) {
+        const cleared = [];
+        const recorders = [];
+        let savedTimerFn = null;
+        let fired = false;
+        const fireLimitOnce = () => {
+            if (!fired && savedTimerFn) {
+                fired = true;
+                savedTimerFn();
+            }
+        };
+        const devices = fakeRecordingDevices();
+        class StageRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.startCalls = 0;
+                this.stopCalls = 0;
+                this.ondataavailable = null;
+                this.onstop = null;
+                recorders.push(this);
+            }
+            get start() {
+                if (stage === "recorderStartGetter") fireLimitOnce();
+                return () => {
+                    this.startCalls++;
+                    if (stage === "recorderStartCall") fireLimitOnce();
+                };
+            }
+            stop() {
+                this.stopCalls++;
+                if (this.onstop) this.onstop();
+            }
+        }
+        const { context, document, element } = loadApp({
+            ...devices.globals,
+            MediaRecorder: StageRecorder,
+            Blob,
+            performance: {
+                now: () => {
+                    if (stage === "performanceNow") fireLimitOnce();
+                    return 1000;
+                },
+            },
+            setTimeout: (fn) => {
+                savedTimerFn = fn;
+                return 7;
+            },
+            clearTimeout: (id) => cleared.push(id),
+        });
+        context.openModal();
+        element("newVoiceName").value = `Stage_${stage}`;
+
+        let trackedIsRecordingVal = null;
+        if (stage === "cleanupRecordingSetter" || stage === "cancelRecordingSetter" || stage === "recordingStartTimeSetter") {
+            const prop =
+                stage === "cleanupRecordingSetter"
+                    ? "cleanupRecording"
+                    : stage === "cancelRecordingSetter"
+                      ? "cancelRecording"
+                      : "recordingStartTime";
+            let val = context.AppState[prop];
+            Object.defineProperty(context.AppState, prop, {
+                configurable: true,
+                enumerable: true,
+                get: () => val,
+                set: (next) => {
+                    val = next;
+                    if (next !== null && next !== 0) fireLimitOnce();
+                },
+            });
+        } else if (stage === "isRecordingGetter") {
+            trackedIsRecordingVal = false;
+            let setTrueSeen = false;
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                enumerable: true,
+                get: () => {
+                    if (setTrueSeen && !fired) {
+                        fireLimitOnce();
+                        return false;
+                    }
+                    return fired ? false : trackedIsRecordingVal;
+                },
+                set: (next) => {
+                    trackedIsRecordingVal = next;
+                    if (next === true) setTrueSeen = true;
+                },
+            });
+        } else if (stage === "recordButtonWrite" || stage === "recordStatusWrite") {
+            document.createTextNode = (text) => ({ textContent: String(text) });
+            trackedIsRecordingVal = false;
+            let readCount = 0;
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                enumerable: true,
+                get: () => {
+                    readCount++;
+                    // Return false inside the fired limitTimer so reachedLimit stays false.
+                    return fired && readCount >= 3 ? false : trackedIsRecordingVal;
+                },
+                set: (next) => {
+                    trackedIsRecordingVal = next;
+                },
+            });
+            const recordBtn = element("recordButton");
+            recordBtn.children = [];
+            recordBtn.replaceChildren = (...nodes) => {
+                recordBtn.children = nodes;
+            };
+            recordBtn.appendChild = (node) => {
+                recordBtn.children.push(node);
+                if (stage === "recordButtonWrite" && node && node.textContent === " Stop Recording") {
+                    fireLimitOnce();
+                }
+            };
+            if (stage === "recordStatusWrite") {
+                const statusEl = element("recordStatus");
+                let textVal = statusEl.textContent;
+                Object.defineProperty(statusEl, "textContent", {
+                    configurable: true,
+                    enumerable: true,
+                    get: () => textVal,
+                    set: (next) => {
+                        textVal = next;
+                        if (typeof next === "string" && next.startsWith("Recording...")) {
+                            fireLimitOnce();
+                        }
+                    },
+                });
+            }
+        }
+
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await click;
+        assert.equal(fired, true, `${stage}: entry hook fired limitTimer`);
+        const startedBeforeFire =
+            stage === "recorderStartCall" ||
+            stage === "performanceNow" ||
+            stage === "recordingStartTimeSetter" ||
+            stage === "isRecordingGetter" ||
+            stage === "recordButtonWrite" ||
+            stage === "recordStatusWrite";
+        assert.equal(recorders[0].startCalls, startedBeforeFire ? 1 : 0, `${stage}: expected startCalls`);
+        assert.equal(recorders[0].stopCalls, startedBeforeFire ? 1 : 0, `${stage}: started recorder must be cancelled/stopped`);
+        assert.equal(devices.prompts[0].track.stopped, true, `${stage}: mic track stopped`);
+        assert.equal(context.AppState.isRecording, false, `${stage}: isRecording is false`);
+        if (trackedIsRecordingVal !== null) {
+            assert.equal(trackedIsRecordingVal, false, `${stage}: stored isRecording was cleared to false`);
+        }
+        assert.equal(context.AppState.mediaRecorder, null, `${stage}: mediaRecorder cleared`);
+        assert.equal(context.AppState.cleanupRecording, null, `${stage}: cleanupRecording cleared`);
+        assert.equal(context.AppState.cancelRecording, null, `${stage}: cancelRecording cleared`);
+        assert.deepEqual(cleared, [], `${stage}: clearTimeout must not run on fired timer`);
+        if (stage === "recordButtonWrite" || stage === "recordStatusWrite") {
+            assert.equal(element("recordStatus").textContent ?? "", "", `${stage}: recordStatus reset`);
+            const btnLabels = element("recordButton").children.map((n) => (typeof n === "string" ? n : n.textContent || n.data || ""));
+            assert.ok(btnLabels.some((t) => t.includes("Record reference voice")), `${stage}: recordButton reset (${JSON.stringify(btnLabels)})`);
         }
     }
 });

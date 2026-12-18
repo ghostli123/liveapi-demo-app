@@ -10193,6 +10193,7 @@ async function handleRecordClick() {
         let abandonCountAtStart = recordingAbandonCount;
         const isTakeScalarSuperseded = () =>
             cancelled ||
+            limitTimerFired ||
             recordingAbandonCount !== abandonCountAtStart ||
             (takeToken !== 0 && !isCurrentTake());
         const isTakeSuperseded = () =>
@@ -10374,7 +10375,7 @@ async function handleRecordClick() {
             cleanupTakeHook = () => {
                 if (cleanupTake) cleanupTake();
             };
-            if (isTakeSuperseded() || reachedLimit) {
+            if (isTakeSuperseded() || reachedLimit || limitTimerFired) {
                 abortSupersededTake();
                 return;
             }
@@ -10688,9 +10689,15 @@ async function handleRecordClick() {
                 abortSupersededTake();
                 return;
             }
-            setAppState("isRecording", true);
-            if (recordingStopCount !== stopCountAtStart) return;
-            if (isTakeSuperseded() || cleanedUp) {
+            /** @param {number} [expectedUiGen] */
+            const abortLiveTakeAfterIsRecordingSet = (expectedUiGen = 0) => {
+                const shouldResetUi =
+                    expectedUiGen !== 0 &&
+                    limitTimerFired &&
+                    !reachedLimit &&
+                    isCurrentTake() &&
+                    recordButtonUiGeneration === expectedUiGen &&
+                    recordingAbandonCount === abandonCountAtStart;
                 if (isCurrentTake()) {
                     writeAppStateWithFallback(
                         "isRecording",
@@ -10700,11 +10707,28 @@ async function handleRecordClick() {
                     );
                 }
                 abortSupersededTake();
+                if (
+                    shouldResetUi &&
+                    isCurrentTake() &&
+                    recordButtonUiGeneration === expectedUiGen &&
+                    recordingAbandonCount === abandonCountAtStart
+                ) {
+                    resetRecordButton();
+                }
+            };
+            setAppState("isRecording", true);
+            if (recordingStopCount !== stopCountAtStart) return;
+            if (isTakeSuperseded() || cleanedUp) {
+                abortLiveTakeAfterIsRecordingSet();
                 return;
             }
             if (!isTakeStillRecording()) {
                 if (recordingStopCount === stopCountAtStart && (isTakeSuperseded() || cleanedUp)) {
-                    abortSupersededTake();
+                    if (limitTimerFired && !reachedLimit) {
+                        abortLiveTakeAfterIsRecordingSet();
+                    } else {
+                        abortSupersededTake();
+                    }
                 }
                 return;
             }
@@ -10724,20 +10748,16 @@ async function handleRecordClick() {
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording", isRecordingUiOwned);
             if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
-                if (isCurrentTake()) {
-                    writeAppStateWithFallback(
-                        "isRecording",
-                        false,
-                        "clear isRecording",
-                        () => isCurrentTake() && recordingStopCount === stopCountAtStart
-                    );
-                }
-                abortSupersededTake();
+                abortLiveTakeAfterIsRecordingSet(recordingUiGen);
                 return;
             }
             if (!isRecordingUiOwned()) {
                 if (recordingStopCount === stopCountAtStart && (isTakeSuperseded() || cleanedUp)) {
-                    abortSupersededTake();
+                    if (limitTimerFired && !reachedLimit) {
+                        abortLiveTakeAfterIsRecordingSet(recordingUiGen);
+                    } else {
+                        abortSupersededTake();
+                    }
                 }
                 return;
             }
@@ -10747,6 +10767,10 @@ async function handleRecordClick() {
                 `Recording... (Please speak for at least 10 seconds; it stops at ${formatMinutes(MAX_VOICE_SAMPLE_S)})`,
                 isRecordingUiOwned
             );
+            if (recordingStopCount === stopCountAtStart && limitTimerFired && !reachedLimit) {
+                abortLiveTakeAfterIsRecordingSet(recordingUiGen);
+                return;
+            }
         } catch (error) {
             const alreadyCancelled = cancelled;
             cancelled = true;
