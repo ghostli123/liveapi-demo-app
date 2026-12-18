@@ -2880,35 +2880,53 @@ function selectBrandedVoice(selectedValue) {
 // --- Custom avatar image ---
 /** Sets the avatar image, unless a later avatar choice than `attempt` was made meanwhile. */
 async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemptCounts.avatarAttempt) {
-    if (!blob || typeof blob !== "object") {
-        throw new Error("use a PNG, JPEG or WebP image.");
-    }
     const isAvatarNotStale = () => !isAttemptStale("avatarAttempt", attempt, attemptCount);
-    if (!isAvatarNotStale()) return;
-    const rawType = blob.type;
-    if (!isAvatarNotStale()) return;
-    const mimeType = typeof rawType === "string" ? rawType.split(";", 1)[0].trim().toLowerCase() : "";
-    if (!AVATAR_IMAGE_TYPES.has(mimeType)) {
-        throw new Error("use a PNG, JPEG or WebP image.");
+    let ownershipThrew = false;
+    const checkOwned = () => {
+        ownershipThrew = true;
+        const owned = isAvatarNotStale();
+        ownershipThrew = false;
+        return owned;
+    };
+    try {
+        if (!checkOwned()) return;
+        if (!blob || typeof blob !== "object") {
+            throw new Error("use a PNG, JPEG or WebP image.");
+        }
+        const rawType = blob.type;
+        if (!checkOwned()) return;
+        const mimeType = typeof rawType === "string" ? rawType.split(";", 1)[0].trim().toLowerCase() : "";
+        if (!AVATAR_IMAGE_TYPES.has(mimeType)) {
+            throw new Error("use a PNG, JPEG or WebP image.");
+        }
+        const blobSize = blob.size;
+        if (!checkOwned()) return;
+        validateUploadSize(blobSize, {
+            maxBytes: MAX_AVATAR_IMAGE_BYTES,
+            kind: "image",
+            formatLimit: formatMegabytes,
+        });
+        const base64 = await blobToBase64(blob, checkOwned);
+        if (!checkOwned()) return;
+        if (!base64) {
+            throw new Error("the image is empty.");
+        }
+        setAppState("customAvatar", { image: base64, mimeType });
+        const isAvatarOwned = () => !isAttemptSuperseded("avatarAttempt", attempt, attemptCount);
+        if (!isAvatarOwned()) return;
+        setOwnedText(AppUI, "avatarName", `Avatar: ${name}`, isAvatarOwned);
+        if (!isAvatarOwned()) return;
+        setOwnedHidden(AppUI, "avatarStockLink", false, isAvatarOwned);
+    } catch (error) {
+        if (!ownershipThrew) {
+            try {
+                if (!isAvatarNotStale()) return;
+            } catch {
+                // Preserve the original error if isAvatarNotStale() also throws.
+            }
+        }
+        throw error;
     }
-    const blobSize = blob.size;
-    if (!isAvatarNotStale()) return;
-    validateUploadSize(blobSize, {
-        maxBytes: MAX_AVATAR_IMAGE_BYTES,
-        kind: "image",
-        formatLimit: formatMegabytes,
-    });
-    const base64 = await blobToBase64(blob, isAvatarNotStale);
-    if (!isAvatarNotStale()) return;
-    if (!base64) {
-        throw new Error("the image is empty.");
-    }
-    setAppState("customAvatar", { image: base64, mimeType });
-    const isAvatarOwned = () => !isAttemptSuperseded("avatarAttempt", attempt, attemptCount);
-    if (!isAvatarOwned()) return;
-    setOwnedText(AppUI, "avatarName", `Avatar: ${name}`, isAvatarOwned);
-    if (!isAvatarOwned()) return;
-    setOwnedHidden(AppUI, "avatarStockLink", false, isAvatarOwned);
 }
 
 /**

@@ -68194,3 +68194,366 @@ test("suppressScriptNativePromiseRejection() retries once on one-shot throwing .
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("setAvatarImage() guards entry, superseded sync throws, and microtask-superseded rejections while preserving live and single-read ownership errors", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Stale direct calls with null, undefined, or primitive blobs return undefined cleanly
+        //    (via useStockAvatar(), direct AppState.avatarAttempt++, and stale explicit attemptCount),
+        //    while live calls with invalid blobs still reject with the image-type error.
+        for (const badBlob of [null, undefined, "png", 42]) {
+            const { context } = loadApp();
+            context.useStockAvatar(); // avatarAttempt === 1, count === 1
+            assert.equal(await context.setAvatarImage(badBlob, "stale.png", 0), undefined);
+            assert.equal(await context.setAvatarImage(badBlob, "stale-count.png", 1, 0), undefined);
+
+            const { context: ctxDirect } = loadApp();
+            ctxDirect.AppState.avatarAttempt += 1;
+            assert.equal(await ctxDirect.setAvatarImage(badBlob, "direct-stale.png", 0), undefined);
+
+            const { context: ctxLive } = loadApp();
+            await assert.rejects(
+                () => ctxLive.setAvatarImage(badBlob, "live.png", ctxLive.AppState.avatarAttempt),
+                /use a PNG, JPEG or WebP image\./
+            );
+        }
+        {
+            // Entry ownership check runs before !blob validation: a throwing avatarAttempt getter
+            // propagates its error on read #1 instead of throwing the image-type error.
+            const { context } = loadApp();
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            let reads = 0;
+            Object.defineProperty(context.AppState, "avatarAttempt", {
+                configurable: true,
+                get() {
+                    reads++;
+                    throw new Error("entry-ownership-before-blob");
+                },
+            });
+            await assert.rejects(
+                () => context.setAvatarImage(null, "bad.png", attempt, count),
+                /entry-ownership-before-blob/
+            );
+            assert.equal(reads, 1, "entry check ran before !blob validation without re-reading in catch");
+        }
+
+        // 2. Throwing blob.type / blob.size getters that supersede avatarAttempt resolve undefined
+        //    without mutating state; live throwing getters still reject with the original error.
+        for (const mode of ["useStockAvatar", "directBump"]) {
+            for (const field of ["type", "size"]) {
+                let reads = 0;
+                const { context, element } = loadApp();
+                element("avatarName").textContent = "Avatar: Piper (stock)";
+                element("avatarStockLink").hidden = true;
+                const { attempt, count } = context.nextAttempt("avatarAttempt");
+                const blob =
+                    field === "type"
+                        ? {
+                              get type() {
+                                  reads++;
+                                  if (mode === "useStockAvatar") context.useStockAvatar();
+                                  else context.AppState.avatarAttempt += 1;
+                                  throw new Error(`superseded-${field}-${mode}`);
+                              },
+                              size: 16,
+                          }
+                        : {
+                              type: "image/png",
+                              get size() {
+                                  reads++;
+                                  if (mode === "useStockAvatar") context.useStockAvatar();
+                                  else context.AppState.avatarAttempt += 1;
+                                  throw new Error(`superseded-${field}-${mode}`);
+                              },
+                          };
+                assert.equal(await context.setAvatarImage(blob, "x.png", attempt, count), undefined);
+                assert.equal(reads, 1, `entry check (${field}/${mode}): getter ran once`);
+                assert.equal(context.AppState.customAvatar.image, "", `(${field}/${mode}): customAvatar untouched`);
+                assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+                assert.equal(element("avatarStockLink").hidden, true);
+            }
+        }
+        {
+            const { context } = loadApp();
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            let typeReads = 0;
+            let sizeReads = 0;
+            await assert.rejects(
+                () =>
+                    context.setAvatarImage(
+                        {
+                            get type() {
+                                typeReads++;
+                                throw new Error("live-type-boom");
+                            },
+                            size: 16,
+                        },
+                        "live.png",
+                        attempt,
+                        count
+                    ),
+                /live-type-boom/
+            );
+            assert.equal(typeReads, 1, "live blob.type getter ran");
+            await assert.rejects(
+                () =>
+                    context.setAvatarImage(
+                        {
+                            type: "image/png",
+                            get size() {
+                                sizeReads++;
+                                throw new Error("live-size-boom");
+                            },
+                        },
+                        "live.png",
+                        attempt,
+                        count
+                    ),
+                /live-size-boom/
+            );
+            assert.equal(sizeReads, 1, "live blob.size getter ran");
+        }
+
+        // 3. Throwing AppState.customAvatar setter and throwing name.toString() that supersede
+        //    avatarAttempt resolve undefined; live throws still reject.
+        {
+            class InstantPngReader {
+                readAsDataURL() {
+                    this.result = "data:image/png;base64,AAAA";
+                    queueMicrotask(() => this.onload?.());
+                }
+            }
+            const { context, element } = loadApp({ FileReader: InstantPngReader });
+            element("avatarName").textContent = "Avatar: Piper (stock)";
+            element("avatarStockLink").hidden = true;
+            let storedAvatar = context.AppState.customAvatar;
+            let setCalls = 0;
+            Object.defineProperty(context.AppState, "customAvatar", {
+                configurable: true,
+                get() {
+                    return storedAvatar;
+                },
+                set(v) {
+                    setCalls++;
+                    if (v && v.image) {
+                        context.useStockAvatar();
+                        throw new Error("superseded-customAvatar-set-boom");
+                    }
+                    storedAvatar = v;
+                },
+            });
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            assert.equal(
+                await context.setAvatarImage({ type: "image/png", size: 4 }, "a.png", attempt, count),
+                undefined
+            );
+            assert.ok(setCalls >= 1, "entry check: customAvatar setter ran");
+            assert.equal(context.AppState.customAvatar.image, "");
+            assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+            assert.equal(element("avatarStockLink").hidden, true);
+        }
+        {
+            class InstantPngReader {
+                readAsDataURL() {
+                    this.result = "data:image/png;base64,AAAA";
+                    queueMicrotask(() => this.onload?.());
+                }
+            }
+            const { context, element } = loadApp({ FileReader: InstantPngReader });
+            element("avatarName").textContent = "Avatar: Piper (stock)";
+            element("avatarStockLink").hidden = true;
+            let toStringCalls = 0;
+            const hostileName = {
+                toString() {
+                    toStringCalls++;
+                    context.useStockAvatar();
+                    throw new Error("superseded-name-boom");
+                },
+            };
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            assert.equal(
+                await context.setAvatarImage({ type: "image/png", size: 4 }, hostileName, attempt, count),
+                undefined
+            );
+            assert.equal(toStringCalls, 1, "entry check: name.toString ran");
+            assert.equal(context.AppState.customAvatar.image, "");
+            assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+            assert.equal(element("avatarStockLink").hidden, true);
+
+            let liveToStringCalls = 0;
+            const liveHostileName = {
+                toString() {
+                    liveToStringCalls++;
+                    throw new Error("live-name-boom");
+                },
+            };
+            const live = context.nextAttempt("avatarAttempt");
+            await assert.rejects(
+                () =>
+                    context.setAvatarImage(
+                        { type: "image/png", size: 4 },
+                        liveHostileName,
+                        live.attempt,
+                        live.count
+                    ),
+                /live-name-boom/
+            );
+            assert.equal(liveToStringCalls, 1, "entry check: live name.toString ran");
+        }
+
+        // 4. Async blobToBase64() rejections (onerror, onabort, throwing reader.result) followed by
+        //    same-turn microtask supersession resolve undefined; live async rejections still reject.
+        for (const kind of ["onerror", "onabort", "resultThrow"]) {
+            for (const superseded of [true, false]) {
+                let readerRef = null;
+                class ControlledReader {
+                    readAsDataURL() {
+                        readerRef = this;
+                    }
+                    get error() {
+                        return new Error(`async-${kind}-fail`);
+                    }
+                    get result() {
+                        if (kind === "resultThrow") {
+                            throw new Error("async-resultThrow-fail");
+                        }
+                        return "data:image/png;base64,AAAA";
+                    }
+                }
+                const { context } = loadApp({ FileReader: ControlledReader });
+                const { attempt, count } = context.nextAttempt("avatarAttempt");
+                const pending = context.setAvatarImage({ type: "image/png", size: 16 }, "a.png", attempt, count);
+                for (let i = 0; i < 8 && !readerRef; i++) await Promise.resolve();
+                assert.ok(readerRef, `entry check (${kind}/${superseded}): reached FileReader`);
+                if (kind === "onerror") readerRef.onerror();
+                else if (kind === "onabort") readerRef.onabort();
+                else readerRef.onload();
+                if (superseded) {
+                    context.useStockAvatar();
+                    assert.equal(await pending, undefined, `${kind}: microtask-superseded rejection returns undefined`);
+                } else {
+                    await assert.rejects(() => pending, new RegExp(`async-${kind}-fail`));
+                }
+            }
+        }
+
+        // 5. Secondary isAvatarNotStale() throw in outer catch preserves the original sync or async error.
+        {
+            const { context } = loadApp();
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            let attemptReads = 0;
+            let failAttemptReads = false;
+            Object.defineProperty(context.AppState, "avatarAttempt", {
+                configurable: true,
+                get() {
+                    attemptReads++;
+                    if (failAttemptReads) throw new Error("secondary-ownership-boom");
+                    return attempt;
+                },
+            });
+            await assert.rejects(
+                () =>
+                    context.setAvatarImage(
+                        {
+                            get type() {
+                                failAttemptReads = true;
+                                throw new Error("primary-type-boom");
+                            },
+                            size: 16,
+                        },
+                        "sec.png",
+                        attempt,
+                        count
+                    ),
+                /primary-type-boom/
+            );
+            assert.equal(attemptReads, 2, "secondary catch check ran once after entry check");
+        }
+        {
+            let readerRef = null;
+            class AsyncErrReader {
+                readAsDataURL() {
+                    readerRef = this;
+                }
+                get error() {
+                    return new Error("primary-reader-boom");
+                }
+            }
+            const { context } = loadApp({ FileReader: AsyncErrReader });
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            let failAttemptReads = false;
+            Object.defineProperty(context.AppState, "avatarAttempt", {
+                configurable: true,
+                get() {
+                    if (failAttemptReads) throw new Error("secondary-async-ownership-boom");
+                    return attempt;
+                },
+            });
+            const pending = context.setAvatarImage({ type: "image/png", size: 16 }, "sec-async.png", attempt, count);
+            for (let i = 0; i < 8 && !readerRef; i++) await Promise.resolve();
+            assert.ok(readerRef, "entry check: reached AsyncErrReader");
+            readerRef.onerror();
+            failAttemptReads = true;
+            await assert.rejects(() => pending, /primary-reader-boom/);
+        }
+
+        // 6. Primary one-shot throwing AppState.avatarAttempt getter at every checkOwned() stage
+        //    (entry, after blob.type, after blob.size, every blobToBase64 check, and post-await)
+        //    propagates the ownership error directly without re-calling the getter in outer catch.
+        for (const throwOnRead of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
+            class SyncMicrotaskPngReader {
+                readAsDataURL() {
+                    this.result = "data:image/png;base64,AAAA";
+                    queueMicrotask(() => this.onload?.());
+                }
+            }
+            const { context } = loadApp({ FileReader: SyncMicrotaskPngReader });
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            let reads = 0;
+            Object.defineProperty(context.AppState, "avatarAttempt", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === throwOnRead) {
+                        throw new Error(`one-shot-ownership-boom-${throwOnRead}`);
+                    }
+                    return attempt;
+                },
+            });
+            await assert.rejects(
+                () => context.setAvatarImage({ type: "image/png", size: 16 }, "oneshot.png", attempt, count),
+                new RegExp(`one-shot-ownership-boom-${throwOnRead}`)
+            );
+            assert.equal(
+                reads,
+                throwOnRead,
+                `one-shot throw on read #${throwOnRead}: outer catch did not re-read avatarAttempt`
+            );
+        }
+
+        // 7. Happy path still sets customAvatar, #avatarName, and unhides #avatarStockLink.
+        {
+            class HappyPngReader {
+                readAsDataURL() {
+                    this.result = "data:image/png;base64,QUFB";
+                    queueMicrotask(() => this.onload?.());
+                }
+            }
+            const { context, element } = loadApp({ FileReader: HappyPngReader });
+            element("avatarStockLink").hidden = true;
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            await context.setAvatarImage({ type: "IMAGE/PNG; charset=utf-8", size: 3 }, "hero.png", attempt, count);
+            assert.equal(context.AppState.customAvatar.image, "QUFB");
+            assert.equal(context.AppState.customAvatar.mimeType, "image/png");
+            assert.equal(element("avatarName").textContent, "Avatar: hero.png");
+            assert.equal(element("avatarStockLink").hidden, false);
+        }
+
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
