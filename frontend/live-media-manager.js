@@ -1579,6 +1579,35 @@ const supersededAudioOutputPromises = new WeakSet();
 const audioOutputLastReady = new WeakMap();
 
 /**
+ * Tracks managers currently executing a `this.ready` read inside
+ * `LiveAudioOutputManager` so a re-entrant `close()` invoked from a custom
+ * `this.ready` getter does not re-enter the getter or recurse infinitely.
+ * @type {WeakSet<object>}
+ */
+const readingAudioOutputReady = new WeakSet();
+
+/**
+ * Reads `manager.ready` inside `readTeardownField()` while guarding against
+ * re-entrant `this.ready` reads from `close()`.
+ * @param {LiveAudioOutputManager} manager
+ * @returns {Promise<AudioWorkletNode> | null}
+ */
+function readAudioOutputReady(manager) {
+    const track = isWeakKey(manager);
+    const alreadyReading = track && readingAudioOutputReady.has(manager);
+    if (track && !alreadyReading) {
+        readingAudioOutputReady.add(manager);
+    }
+    try {
+        return readTeardownField(() => manager.ready);
+    } finally {
+        if (track && !alreadyReading) {
+            readingAudioOutputReady.delete(manager);
+        }
+    }
+}
+
+/**
  * Marks a manager's current ready promise as superseded without invoking
  * accessor getters on `this.ready` (which may be one-shot or re-entrantly call
  * `close()`).
@@ -2315,7 +2344,7 @@ class LiveAudioOutputManager {
             (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
             (audioOutputInitCounts.get(this) || 0) !== initCount ||
             (audioOutputCrashCounts.get(this) || 0) !== crashCount;
-        const ready = readTeardownField(() => this.ready);
+        const ready = readAudioOutputReady(this);
         if (isSuperseded()) {
             suppressNativePromiseRejection(ready);
             return;
@@ -2461,7 +2490,9 @@ class LiveAudioOutputManager {
                 audioContext = readContext;
             }
         }
-        const passedReady = arguments.length >= 3 ? cachedReady || null : null;
+        const hasCachedReady = arguments.length >= 3 && cachedReady !== undefined;
+        /** @type {Promise<AudioWorkletNode> | null} */
+        let passedReady = hasCachedReady ? cachedReady || null : null;
         const closeRecord = {
             audioContext,
             closed: false,
@@ -2481,11 +2512,28 @@ class LiveAudioOutputManager {
                 });
             }
             if (!isSuperseded()) {
-                markAudioOutputReadySuperseded(this, passedReady, () => !isSuperseded());
+                if (
+                    !hasCachedReady &&
+                    (!isWeakKey(this) || (!audioOutputLastReady.has(this) && !readingAudioOutputReady.has(this)))
+                ) {
+                    let hasOwnDataReady = false;
+                    try {
+                        const readyDesc = Object.getOwnPropertyDescriptor(this, "ready");
+                        hasOwnDataReady = Boolean(readyDesc && "value" in readyDesc);
+                    } catch {
+                        // Proxy with throwing getOwnPropertyDescriptor trap; fall through to guarded read.
+                    }
+                    if (!isSuperseded() && !hasOwnDataReady) {
+                        passedReady = readAudioOutputReady(this) || null;
+                    }
+                }
                 if (!isSuperseded()) {
-                    writeTeardownField(() => {
-                        this.ready = null;
-                    });
+                    markAudioOutputReadySuperseded(this, passedReady, () => !isSuperseded());
+                    if (!isSuperseded()) {
+                        writeTeardownField(() => {
+                            this.ready = null;
+                        });
+                    }
                 }
             }
             if (!isSuperseded()) {
@@ -2629,7 +2677,7 @@ class LiveAudioOutputManager {
         const contextState = readAudioContextState(audioContext);
         if (isSuperseded()) return;
         /** @type {Promise<AudioWorkletNode> | null} */
-        let ready = readTeardownField(() => this.ready) || null;
+        let ready = readAudioOutputReady(this) || null;
         if (isSuperseded()) return;
         /** @type {AudioWorkletNode | null} */
         let workletNode = readTeardownField(() => this.workletNode) || null;
@@ -2938,7 +2986,7 @@ class LiveAudioOutputManager {
         }
         if (currentContextState === "closed") {
             if (!hasCachedReady) {
-                existingReady = readTeardownField(() => this.ready) || null;
+                existingReady = readAudioOutputReady(this) || null;
                 if (isEntrySuperseded()) {
                     return { ready: rejectedSuperseded(), audioContext: null };
                 }
@@ -2965,7 +3013,17 @@ class LiveAudioOutputManager {
             staleWorkletNode = null;
         }
         if (!hasCachedReady) {
-            existingReady = this.ready;
+            const trackReadyRead = isWeakKey(this) && !readingAudioOutputReady.has(this);
+            if (trackReadyRead) {
+                readingAudioOutputReady.add(this);
+            }
+            try {
+                existingReady = this.ready;
+            } finally {
+                if (trackReadyRead) {
+                    readingAudioOutputReady.delete(this);
+                }
+            }
             if (isEntrySuperseded()) {
                 return { ready: rejectedSuperseded(), audioContext: null };
             }
@@ -3419,6 +3477,10 @@ class LiveAudioOutputManager {
                     let readyReadable = false;
                     let readyReplaced = false;
                     let clearReady = false;
+                    const trackRollbackReadyRead = isWeakKey(this) && !readingAudioOutputReady.has(this);
+                    if (trackRollbackReadyRead) {
+                        readingAudioOutputReady.add(this);
+                    }
                     try {
                         const currentReady = this.ready;
                         readyReadable = true;
@@ -3426,6 +3488,10 @@ class LiveAudioOutputManager {
                         readyReplaced = Boolean(currentReady) && currentReady !== ready;
                     } catch {
                         // Unreadable; fall back below unless audioContext shows a replacement session.
+                    } finally {
+                        if (trackRollbackReadyRead) {
+                            readingAudioOutputReady.delete(this);
+                        }
                     }
                     if (isSuperseded()) return;
                     if (clearAudioContext || (!audioContextReadable && !readyReplaced)) {
@@ -3591,7 +3657,7 @@ class LiveAudioOutputManager {
                 });
             }
             if (!isSuperseded()) {
-                const ready = readTeardownField(() => this.ready) || null;
+                const ready = readAudioOutputReady(this) || null;
                 if (!isSuperseded()) {
                     markAudioOutputReadySuperseded(this, ready, () => !isSuperseded());
                     if (!isSuperseded()) {
@@ -11876,13 +11942,14 @@ class G3RtcWebRtcManager {
             } else {
                 let updatedAny = false;
                 const length = encodings.length;
-                if (isAborted()) return;
+                if (isAborted() || !Number.isFinite(length) || length < 0) return;
                 if (length > 0) {
                     for (const encoding of encodings) {
                         if (isAborted()) return;
                         if (encoding && typeof encoding === "object") {
                             encoding.maxFramerate = maxFramerate;
                             updatedAny = true;
+                            if (isAborted()) return;
                         }
                     }
                     if (isAborted()) return;
