@@ -72289,3 +72289,336 @@ test("G3RtcWebRtcManager.completeSession() gates clearTimeoutQuietly and connect
         }
     }
 });
+
+test("MicLevelMeter.start() tracks frameFired so synchronous and re-entrant requestAnimationFrame() fires skip cancelAnimationFrame() and dead handle storage", () => {
+    const makeAudioContextClass = () =>
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+            }
+            createMediaStreamSource() {
+                return { connect() {}, disconnect() {} };
+            }
+            createAnalyser() {
+                return {
+                    fftSize: 256,
+                    getFloatTimeDomainData(buf) {
+                        buf.fill(0);
+                    },
+                    disconnect() {},
+                };
+            }
+            resume() {
+                return Promise.resolve();
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        };
+
+    // 1. Normal async requestAnimationFrame() (ID 0 and positive ID): stores handle, ticks cleanly,
+    //    and stop() cancels only the unfired handle once (control).
+    for (const firstId of [0, 101]) {
+        const scheduled = [];
+        const cancelled = [];
+        let levels = 0;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: makeAudioContextClass(),
+            requestAnimationFrame(fn) {
+                const id = scheduled.length === 0 ? firstId : 202;
+                scheduled.push({ id, fn });
+                return id;
+            },
+            cancelAnimationFrame(id) {
+                cancelled.push(id);
+            },
+        });
+        const meter = new MicLevelMeter(() => {
+            levels++;
+        });
+        meter.start({});
+        assert.equal(scheduled.length, 1, `async/${firstId}: scheduled first frame`);
+        assert.equal(meter.frame, firstId, `async/${firstId}: stored first frame handle`);
+        assert.deepEqual(cancelled, [], `async/${firstId}: nothing cancelled while active`);
+        scheduled[0].fn();
+        assert.equal(scheduled.length, 2, `async/${firstId}: tick scheduled next frame`);
+        assert.equal(meter.frame, 202, `async/${firstId}: stored replacement frame`);
+        assert.deepEqual(cancelled, [], `async/${firstId}: fired frame was not cancelled`);
+        meter.stop();
+        assert.equal(meter.frame, null, `async/${firstId}: stop cleared frame`);
+        assert.deepEqual(cancelled, [202], `async/${firstId}: stop cancelled only unfired frame`);
+        assert.equal(levels, 4, `async/${firstId}: stop(0) + start + tick + stop(0)`);
+    }
+
+    // 2. Synchronous requestAnimationFrame() firing (re-arm, stop-then-fire, stop-unfired control,
+    //    and fire-then-throw) for both frame ID 0 and positive ID 101.
+    for (const firstId of [0, 101]) {
+        for (const mode of ["sync-rearm", "stop-then-fire", "stop-unfired", "fire-then-throw"]) {
+            const cancelled = [];
+            let rafCalls = 0;
+            let levels = 0;
+            let frameWriteNonNull = [];
+            const FakeAudioContext = makeAudioContextClass();
+            let createdCtx = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class extends FakeAudioContext {
+                    constructor() {
+                        super();
+                        createdCtx = this;
+                    }
+                },
+                requestAnimationFrame(fn) {
+                    rafCalls++;
+                    if (rafCalls === 1) {
+                        if (mode === "sync-rearm") {
+                            fn();
+                            return firstId;
+                        }
+                        if (mode === "stop-then-fire") {
+                            meter.stop();
+                            fn();
+                            return firstId;
+                        }
+                        if (mode === "stop-unfired") {
+                            meter.stop();
+                            return firstId;
+                        }
+                        if (mode === "fire-then-throw") {
+                            fn();
+                            throw new Error("raf boom after fire");
+                        }
+                    }
+                    return 202;
+                },
+                cancelAnimationFrame(id) {
+                    cancelled.push(id);
+                },
+            });
+            const meter = new MicLevelMeter(() => {
+                levels++;
+            });
+            let frameBacking = null;
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get() {
+                    return frameBacking;
+                },
+                set(v) {
+                    if (v !== null) frameWriteNonNull.push(v);
+                    frameBacking = v;
+                },
+            });
+            if (mode === "fire-then-throw") {
+                assert.throws(() => meter.start({}), /raf boom after fire/);
+                assert.equal(rafCalls, 2, `${mode}/${firstId}: inner tick armed replacement frame`);
+                assert.equal(frameBacking, null, `${mode}/${firstId}: outer catch stopped replacement frame`);
+                assert.deepEqual(cancelled, [202], `${mode}/${firstId}: only unfired replacement cancelled`);
+                assert.equal(createdCtx.closed, 1, `${mode}/${firstId}: context closed on throw`);
+            } else {
+                meter.start({});
+                if (mode === "sync-rearm") {
+                    assert.equal(rafCalls, 2, `${mode}/${firstId}: rAF ran twice`);
+                    assert.equal(levels, 3, `${mode}/${firstId}: onLevel ran for stop(0), initial, sync tick`);
+                    assert.deepEqual(frameWriteNonNull, [202], `${mode}/${firstId}: skipped storing dead outer handle`);
+                    assert.equal(frameBacking, 202, `${mode}/${firstId}: replacement frame preserved`);
+                    assert.deepEqual(cancelled, [], `${mode}/${firstId}: fired outer handle not cancelled`);
+                    meter.stop();
+                    assert.deepEqual(cancelled, [202], `${mode}/${firstId}: stop cancelled only replacement frame`);
+                } else if (mode === "stop-then-fire") {
+                    assert.equal(rafCalls, 1, `${mode}/${firstId}: rAF ran once`);
+                    assert.deepEqual(frameWriteNonNull, [], `${mode}/${firstId}: never stored dead handle`);
+                    assert.equal(frameBacking, null, `${mode}/${firstId}: frame stayed null`);
+                    assert.deepEqual(cancelled, [], `${mode}/${firstId}: fired handle not cancelled`);
+                } else {
+                    assert.equal(rafCalls, 1, `${mode}/${firstId}: rAF ran once`);
+                    assert.deepEqual(frameWriteNonNull, [], `${mode}/${firstId}: never stored superseded handle`);
+                    assert.equal(frameBacking, null, `${mode}/${firstId}: frame stayed null`);
+                    assert.deepEqual(cancelled, [firstId], `${mode}/${firstId}: unfired superseded handle cancelled`);
+                }
+            }
+        }
+    }
+
+    // 3. Re-entrant this.context getter during stillOwned check: firing callback before returning
+    //    context, firing callback before throwing, vs throwing without firing (control).
+    for (const firstId of [0, 101]) {
+        for (const mode of ["fire-and-return", "fire-and-throw", "throw-unfired"]) {
+            const cancelled = [];
+            let pendingFn = null;
+            let rafCalls = 0;
+            let getterTripped = false;
+            let frameWriteNonNull = [];
+            const FakeAudioContext = makeAudioContextClass();
+            let createdCtx = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class extends FakeAudioContext {
+                    constructor() {
+                        super();
+                        createdCtx = this;
+                    }
+                },
+                requestAnimationFrame(fn) {
+                    rafCalls++;
+                    if (rafCalls === 1) {
+                        pendingFn = fn;
+                        return firstId;
+                    }
+                    return 202;
+                },
+                cancelAnimationFrame(id) {
+                    cancelled.push(id);
+                },
+            });
+            const meter = new MicLevelMeter(() => {});
+            let ctxBacking = null;
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get() {
+                    if (pendingFn && !getterTripped) {
+                        getterTripped = true;
+                        const fn = pendingFn;
+                        pendingFn = null;
+                        if (mode !== "throw-unfired") {
+                            fn();
+                        }
+                        if (mode !== "fire-and-return") {
+                            throw new Error("context getter boom");
+                        }
+                    }
+                    return ctxBacking;
+                },
+                set(v) {
+                    ctxBacking = v;
+                },
+            });
+            let frameBacking = null;
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get() {
+                    return frameBacking;
+                },
+                set(v) {
+                    if (v !== null) frameWriteNonNull.push(v);
+                    frameBacking = v;
+                },
+            });
+            if (mode === "fire-and-return") {
+                meter.start({});
+                assert.equal(getterTripped, true, `ctx-getter/${mode}/${firstId}: getter tripped`);
+                assert.equal(rafCalls, 2, `ctx-getter/${mode}/${firstId}: inner tick armed 202`);
+                assert.deepEqual(frameWriteNonNull, [202], `ctx-getter/${mode}/${firstId}: dead outer handle not stored`);
+                assert.equal(frameBacking, 202, `ctx-getter/${mode}/${firstId}: replacement 202 preserved`);
+                assert.deepEqual(cancelled, [], `ctx-getter/${mode}/${firstId}: fired outer handle not cancelled`);
+                meter.stop();
+                assert.deepEqual(cancelled, [202], `ctx-getter/${mode}/${firstId}: stop cancelled only 202`);
+            } else {
+                assert.throws(() => meter.start({}), /context getter boom/);
+                assert.equal(getterTripped, true, `ctx-getter/${mode}/${firstId}: getter tripped`);
+                assert.equal(frameBacking, null, `ctx-getter/${mode}/${firstId}: frame cleaned up`);
+                assert.equal(createdCtx.closed, 1, `ctx-getter/${mode}/${firstId}: context closed`);
+                assert.deepEqual(
+                    cancelled,
+                    mode === "fire-and-throw" ? [202] : [firstId],
+                    `ctx-getter/${mode}/${firstId}: cancelAnimationFrame only on unfired handle`
+                );
+            }
+        }
+    }
+
+    // 4. Custom this.frame setter firing pending callback synchronously (re-arm, stale early-return
+    //    without re-arm, fire-then-throw) vs throwing unfired (control).
+    for (const firstId of [0, 101]) {
+        for (const mode of ["fire-after-store", "fire-stale-no-rearm", "fire-then-throw", "throw-unfired"]) {
+            const cancelled = [];
+            let pendingFn = null;
+            let rafCalls = 0;
+            let setterTripped = false;
+            const FakeAudioContext = makeAudioContextClass();
+            let createdCtx = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class extends FakeAudioContext {
+                    constructor() {
+                        super();
+                        createdCtx = this;
+                    }
+                },
+                requestAnimationFrame(fn) {
+                    rafCalls++;
+                    if (rafCalls === 1) {
+                        pendingFn = fn;
+                        return firstId;
+                    }
+                    return 202;
+                },
+                cancelAnimationFrame(id) {
+                    cancelled.push(id);
+                },
+            });
+            const meter = new MicLevelMeter(() => {});
+            let frameBacking = null;
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get() {
+                    return frameBacking;
+                },
+                set(v) {
+                    frameBacking = v;
+                    if (v !== null && pendingFn && !setterTripped) {
+                        setterTripped = true;
+                        const fn = pendingFn;
+                        pendingFn = null;
+                        if (mode === "fire-after-store") {
+                            fn();
+                            return;
+                        }
+                        if (mode === "fire-stale-no-rearm") {
+                            const savedCtx = meter.context;
+                            meter.context = { state: "running" };
+                            fn();
+                            meter.context = savedCtx;
+                            return;
+                        }
+                        if (mode === "fire-then-throw") {
+                            fn();
+                            throw new Error("frame setter boom after fire");
+                        }
+                        throw new Error("frame setter boom unfired");
+                    }
+                },
+            });
+            if (mode === "fire-then-throw" || mode === "throw-unfired") {
+                assert.throws(() => meter.start({}), /frame setter boom/);
+                assert.equal(setterTripped, true, `setter/${mode}/${firstId}: setter tripped`);
+                assert.equal(frameBacking, null, `setter/${mode}/${firstId}: frame cleared`);
+                assert.equal(createdCtx.closed, 1, `setter/${mode}/${firstId}: context closed`);
+                assert.deepEqual(
+                    cancelled,
+                    mode === "fire-then-throw" ? [202] : [firstId],
+                    `setter/${mode}/${firstId}: cancelAnimationFrame only on unfired handle`
+                );
+            } else {
+                meter.start({});
+                assert.equal(setterTripped, true, `setter/${mode}/${firstId}: setter tripped`);
+                assert.deepEqual(cancelled, [], `setter/${mode}/${firstId}: fired outer handle not cancelled`);
+                if (mode === "fire-after-store") {
+                    assert.equal(rafCalls, 2, `setter/${mode}/${firstId}: inner tick armed 202`);
+                    assert.equal(frameBacking, 202, `setter/${mode}/${firstId}: replacement 202 preserved`);
+                    meter.stop();
+                    assert.deepEqual(cancelled, [202], `setter/${mode}/${firstId}: stop cancelled only 202`);
+                } else {
+                    assert.equal(rafCalls, 1, `setter/${mode}/${firstId}: stale onFrame returned without re-arming`);
+                    assert.equal(frameBacking, null, `setter/${mode}/${firstId}: rollbackFrame cleared dead handle`);
+                    meter.stop();
+                    assert.deepEqual(cancelled, [], `setter/${mode}/${firstId}: stop had no frame to cancel`);
+                }
+            }
+        }
+    }
+});

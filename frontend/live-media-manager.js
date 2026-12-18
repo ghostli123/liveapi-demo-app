@@ -5377,8 +5377,11 @@ class MicLevelMeter {
                     } else if (isStartCurrent()) {
                         const armCount = (micLevelMeterFrameArmCounts.get(this) || 0) + 1;
                         micLevelMeterFrameArmCounts.set(this, armCount);
+                        let frameFired = false;
                         const isFrameArmOwned = () =>
-                            isStartCurrent() && (micLevelMeterFrameArmCounts.get(this) || 0) === armCount;
+                            !frameFired &&
+                            isStartCurrent() &&
+                            (micLevelMeterFrameArmCounts.get(this) || 0) === armCount;
                         /** @type {{ meter: MicLevelMeter, cancelledFrames: Set<unknown> }} */
                         const armRecord = { meter: this, cancelledFrames: new Set() };
                         activeMicLevelFrameArms.push(armRecord);
@@ -5410,12 +5413,15 @@ class MicLevelMeter {
                                     }
                                 }
                             }
-                            if (!armRecord.cancelledFrames.has(targetFrame)) {
+                            if (!frameFired && !armRecord.cancelledFrames.has(targetFrame)) {
                                 cancelAnimationFrameQuietly(targetFrame);
                             }
                         };
                         try {
-                            const frame = requestAnimationFrame(onFrame);
+                            const frame = requestAnimationFrame(() => {
+                                frameFired = true;
+                                onFrame();
+                            });
                             let stillOwned = false;
                             try {
                                 stillOwned =
@@ -5425,11 +5431,15 @@ class MicLevelMeter {
                                     readAudioContextState(context) !== "closed" &&
                                     isFrameArmOwned();
                             } catch (error) {
-                                cancelAnimationFrameQuietly(frame);
+                                if (!frameFired && !armRecord.cancelledFrames.has(frame)) {
+                                    cancelAnimationFrameQuietly(frame);
+                                }
                                 throw error;
                             }
                             if (!stillOwned) {
-                                cancelAnimationFrameQuietly(frame);
+                                if (!frameFired && !armRecord.cancelledFrames.has(frame)) {
+                                    cancelAnimationFrameQuietly(frame);
+                                }
                                 if (
                                     isFrameArmOwned() &&
                                     readTeardownField(() => this.context) === context &&
