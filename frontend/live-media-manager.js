@@ -5849,6 +5849,7 @@ class MicLevelMeter {
                         const armCount = (micLevelMeterFrameArmCounts.get(this) || 0) + 1;
                         micLevelMeterFrameArmCounts.set(this, armCount);
                         let frameFired = false;
+                        let frameDisarmed = false;
                         const isFrameArmOwned = () =>
                             !frameFired &&
                             isStartCurrent() &&
@@ -5857,6 +5858,7 @@ class MicLevelMeter {
                         const armRecord = { meter: this, cancelledFrames: new Set() };
                         activeMicLevelFrameArms.push(armRecord);
                         const rollbackFrame = (targetFrame) => {
+                            frameDisarmed = true;
                             const isFrameReplaced = () =>
                                 (micLevelMeterStartCounts.get(this) || 0) !== startCount ||
                                 (micLevelMeterFrameArmCounts.get(this) || 0) !== armCount;
@@ -5889,10 +5891,18 @@ class MicLevelMeter {
                             }
                         };
                         try {
-                            const frame = requestAnimationFrame(() => {
-                                frameFired = true;
-                                onFrame();
-                            });
+                            /** @type {ReturnType<typeof requestAnimationFrame>} */
+                            let frame;
+                            try {
+                                frame = requestAnimationFrame(() => {
+                                    if (frameDisarmed || frameFired) return;
+                                    frameFired = true;
+                                    onFrame();
+                                });
+                            } catch (error) {
+                                frameDisarmed = true;
+                                throw error;
+                            }
                             let stillOwned = false;
                             try {
                                 stillOwned =
@@ -5902,12 +5912,14 @@ class MicLevelMeter {
                                     readAudioContextState(context) !== "closed" &&
                                     isFrameArmOwned();
                             } catch (error) {
+                                frameDisarmed = true;
                                 if (!frameFired && !armRecord.cancelledFrames.has(frame)) {
                                     cancelAnimationFrameQuietly(frame);
                                 }
                                 throw error;
                             }
                             if (!stillOwned) {
+                                frameDisarmed = true;
                                 if (!frameFired && !armRecord.cancelledFrames.has(frame)) {
                                     cancelAnimationFrameQuietly(frame);
                                 }

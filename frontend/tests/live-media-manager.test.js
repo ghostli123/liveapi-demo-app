@@ -77179,3 +77179,592 @@ test("LiveAudioOutputManager.playAudioChunk() retries unmodified chained.catch o
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("MicLevelMeter.start() disarms rolled-back, cancelled, and duplicate requestAnimationFrame() callbacks", () => {
+    function makeAudioContextCtor(state = "running", onClose = null) {
+        return class AsyncCloseAudioContext {
+            constructor() {
+                this.state = state;
+                this.closeCalls = 0;
+            }
+            createMediaStreamSource() {
+                return { connect() {}, disconnect() {} };
+            }
+            createAnalyser() {
+                return {
+                    fftSize: 0,
+                    getFloatTimeDomainData(buf) {
+                        buf.fill(0.5);
+                    },
+                };
+            }
+            close() {
+                this.closeCalls++;
+                if (onClose) onClose(this);
+                return new Promise(() => {});
+            }
+        };
+    }
+
+    // 1. Throwing this.frame setter (frame ID 0 and non-zero) with throwing, no-op, or sync-firing
+    //    cancelAnimationFrame() plus unreadable generation and failing context clear.
+    for (const frameId of [0, 7]) {
+        for (const cancelMode of ["throw", "noop", "sync-fire"]) {
+            const rafCallbacks = [];
+            const cancelled = [];
+            const levels = [];
+            let closeCalls = 0;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                AudioContext: makeAudioContextCtor("running", () => {
+                    closeCalls++;
+                }),
+                requestAnimationFrame(cb) {
+                    rafCallbacks.push(cb);
+                    return rafCallbacks.length === 1 ? frameId : frameId + rafCallbacks.length;
+                },
+                cancelAnimationFrame(id) {
+                    cancelled.push(id);
+                    if (cancelMode === "throw") throw new Error("cancel-boom");
+                    if (cancelMode === "sync-fire" && rafCallbacks[0]) rafCallbacks[0]();
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const meter = new MicLevelMeter((v) => levels.push(v));
+            let genThrow = false;
+            let genBacking = 0;
+            Object.defineProperty(meter, "generation", {
+                configurable: true,
+                get() {
+                    if (genThrow) throw new Error("gen-boom");
+                    return genBacking;
+                },
+                set(v) {
+                    genBacking = v;
+                },
+            });
+            let ctxBacking = null;
+            let ctxWrites = 0;
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get: () => ctxBacking,
+                set(v) {
+                    ctxWrites++;
+                    if (ctxWrites === 1) ctxBacking = v;
+                    else throw new Error("ctx-clear-boom");
+                },
+            });
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get: () => null,
+                set(v) {
+                    if (v !== null) {
+                        genThrow = true;
+                        throw new Error("frame-set-boom");
+                    }
+                },
+            });
+            assert.throws(() => meter.start({}), /frame-set-boom/);
+            assert.equal(closeCalls, 1, `frameId=${frameId}/${cancelMode}: start() catch closed AudioContext`);
+            assert.deepEqual(cancelled, [frameId], `frameId=${frameId}/${cancelMode}: cancelAnimationFrame attempted`);
+            assert.equal(rafCallbacks.length, 1, `frameId=${frameId}/${cancelMode}: exactly 1 rAF armed`);
+            const levelsBefore = levels.length;
+            rafCallbacks[0]();
+            assert.equal(
+                levels.length,
+                levelsBefore,
+                `frameId=${frameId}/${cancelMode}: rolled-back rAF did not emit`
+            );
+            assert.equal(
+                rafCallbacks.length,
+                1,
+                `frameId=${frameId}/${cancelMode}: rolled-back rAF did not re-arm`
+            );
+        }
+    }
+
+    // 2. rollbackFrame() sets frameDisarmed before reading this.frame, blocking sync fire inside getter.
+    {
+        const rafCallbacks = [];
+        const levels = [];
+        let firedInGetter = false;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: makeAudioContextCtor("running"),
+            requestAnimationFrame(cb) {
+                rafCallbacks.push(cb);
+                return rafCallbacks.length;
+            },
+            cancelAnimationFrame() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        let genThrow = false;
+        let genBacking = 0;
+        Object.defineProperty(meter, "generation", {
+            configurable: true,
+            get() {
+                if (genThrow) throw new Error("gen-boom");
+                return genBacking;
+            },
+            set(v) {
+                genBacking = v;
+            },
+        });
+        let ctxBacking = null;
+        let ctxWrites = 0;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get: () => ctxBacking,
+            set(v) {
+                ctxWrites++;
+                if (ctxWrites === 1) ctxBacking = v;
+                else throw new Error("ctx-clear-boom");
+            },
+        });
+        let throwingSetDone = false;
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                if (throwingSetDone && !firedInGetter) {
+                    firedInGetter = true;
+                    rafCallbacks[0]();
+                }
+                return null;
+            },
+            set(v) {
+                if (v !== null) {
+                    genThrow = true;
+                    throwingSetDone = true;
+                    throw new Error("frame-set-getter-fire");
+                }
+            },
+        });
+        assert.throws(() => meter.start({}), /frame-set-getter-fire/);
+        assert.equal(firedInGetter, true, "entry mock ran inside rollbackFrame this.frame getter");
+        assert.equal(rafCallbacks.length, 1, "sync fire inside rollbackFrame getter did not re-arm rAF");
+    }
+
+    // 3. requestAnimationFrame() throwing after capturing callback disarms late invocation.
+    {
+        let captured = null;
+        const levels = [];
+        let closeCalls = 0;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: makeAudioContextCtor("running", () => {
+                closeCalls++;
+            }),
+            requestAnimationFrame(cb) {
+                if (!captured) {
+                    captured = cb;
+                    genThrow = true;
+                    throw new Error("raf-boom");
+                }
+                return 99;
+            },
+            cancelAnimationFrame() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let genThrow = false;
+        let genBacking = 0;
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        Object.defineProperty(meter, "generation", {
+            configurable: true,
+            get() {
+                if (genThrow) throw new Error("gen-boom");
+                return genBacking;
+            },
+            set(v) {
+                genBacking = v;
+            },
+        });
+        let ctxBacking = null;
+        let ctxWrites = 0;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get: () => ctxBacking,
+            set(v) {
+                ctxWrites++;
+                if (ctxWrites === 1) ctxBacking = v;
+                else throw new Error("ctx-clear-boom");
+            },
+        });
+        assert.throws(() => meter.start({}), /raf-boom/);
+        assert.equal(typeof captured, "function", "requestAnimationFrame captured callback before throwing");
+        assert.equal(closeCalls, 1, "AudioContext closed on raf-boom");
+        const levelsBefore = levels.length;
+        captured();
+        assert.equal(levels.length, levelsBefore, "disarmed callback from throwing rAF did not emit");
+    }
+
+    // 4. stillOwned catch (this.context throws after rAF) disarms callback across frame ID 0 and sync-firing cancel.
+    for (const frameId of [0, 3]) {
+        const rafCallbacks = [];
+        const cancelled = [];
+        const levels = [];
+        let closeCalls = 0;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: makeAudioContextCtor("running", () => {
+                closeCalls++;
+            }),
+            requestAnimationFrame(cb) {
+                rafCallbacks.push(cb);
+                return rafCallbacks.length === 1 ? frameId : frameId + rafCallbacks.length;
+            },
+            cancelAnimationFrame(id) {
+                cancelled.push(id);
+                if (rafCallbacks[0]) rafCallbacks[0]();
+                throw new Error("cancel-boom");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        let genThrow = false;
+        let genBacking = 0;
+        Object.defineProperty(meter, "generation", {
+            configurable: true,
+            get() {
+                if (genThrow) throw new Error("gen-boom");
+                return genBacking;
+            },
+            set(v) {
+                genBacking = v;
+            },
+        });
+        let ctxBacking = null;
+        let ctxReads = 0;
+        let ctxWrites = 0;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (ctxBacking) {
+                    ctxReads++;
+                    // read 1 = setup, read 2 = runTick entry, read 3 = post-emit, read 4 = stillOwned
+                    if (ctxReads === 4) {
+                        genThrow = true;
+                        throw new Error("stillOwned-ctx-boom");
+                    }
+                }
+                return ctxBacking;
+            },
+            set(v) {
+                ctxWrites++;
+                if (ctxWrites === 1) ctxBacking = v;
+                else throw new Error("ctx-clear-boom");
+            },
+        });
+        assert.throws(() => meter.start({}), /stillOwned-ctx-boom/);
+        assert.equal(closeCalls, 1, `stillOwned catch frameId=${frameId}: closed AudioContext`);
+        assert.deepEqual(cancelled, [frameId], `stillOwned catch frameId=${frameId}: cancel attempted`);
+        const levelsBefore = levels.length;
+        rafCallbacks[0]();
+        assert.equal(levels.length, levelsBefore, `stillOwned catch frameId=${frameId}: callback disarmed`);
+        assert.equal(rafCallbacks.length, 1, `stillOwned catch frameId=${frameId}: no re-arm`);
+    }
+
+    // 5a. !stillOwned when this.context transiently returns mismatch disarms callback even if cancelAnimationFrame throws.
+    {
+        const rafCallbacks = [];
+        const cancelled = [];
+        const levels = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: makeAudioContextCtor("running"),
+            requestAnimationFrame(cb) {
+                rafCallbacks.push(cb);
+                return rafCallbacks.length;
+            },
+            cancelAnimationFrame(id) {
+                cancelled.push(id);
+                if (rafCallbacks[0]) rafCallbacks[0]();
+                throw new Error("cancel-boom");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        let ctxBacking = null;
+        let ctxReads = 0;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (ctxBacking) {
+                    ctxReads++;
+                    if (ctxReads === 4) return {};
+                }
+                return ctxBacking;
+            },
+            set(v) {
+                ctxBacking = v;
+            },
+        });
+        meter.start({});
+        assert.deepEqual(cancelled, [1], "!stillOwned mismatch: cancel attempted");
+        assert.equal(rafCallbacks.length, 1, "!stillOwned mismatch: 1 rAF armed");
+        const levelsBefore = levels.length;
+        rafCallbacks[0]();
+        assert.equal(levels.length, levelsBefore, "!stillOwned mismatch: callback disarmed");
+        assert.equal(rafCallbacks.length, 1, "!stillOwned mismatch: no re-arm");
+    }
+
+    // 5b. !stillOwned when context.state === "closed" still calls runMicLevelMeterStop() AND disarms callback.
+    {
+        const rafCallbacks = [];
+        const cancelled = [];
+        const levels = [];
+        let createdCtx = null;
+        const BaseCtx = makeAudioContextCtor("running");
+        class ClosingInRafAudioContext extends BaseCtx {
+            constructor() {
+                super();
+                createdCtx = this;
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: ClosingInRafAudioContext,
+            requestAnimationFrame(cb) {
+                rafCallbacks.push(cb);
+                createdCtx.state = "closed";
+                return rafCallbacks.length;
+            },
+            cancelAnimationFrame(id) {
+                cancelled.push(id);
+                throw new Error("cancel-boom");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        meter.start({});
+        assert.deepEqual(cancelled, [1], "!stillOwned closed: cancel attempted");
+        assert.equal(meter.context, null, "!stillOwned closed: runMicLevelMeterStop cleared context");
+        assert.equal(levels[levels.length - 1], 0, "!stillOwned closed: runMicLevelMeterStop emitted 0");
+        const levelsBefore = levels.length;
+        rafCallbacks[0]();
+        assert.equal(levels.length, levelsBefore, "!stillOwned closed: disarmed callback did not emit");
+        assert.equal(rafCallbacks.length, 1, "!stillOwned closed: no re-arm");
+    }
+
+    // 6. ownedAfterAssign catch and !ownedAfterAssign (transient mismatch & closed context).
+    {
+        // 6a. ownedAfterAssign throws
+        const rafCallbacks = [];
+        const cancelled = [];
+        const levels = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: makeAudioContextCtor("running"),
+            requestAnimationFrame(cb) {
+                rafCallbacks.push(cb);
+                return rafCallbacks.length;
+            },
+            cancelAnimationFrame(id) {
+                cancelled.push(id);
+                if (rafCallbacks[0]) rafCallbacks[0]();
+                throw new Error("cancel-boom");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        let genThrow = false;
+        let genBacking = 0;
+        Object.defineProperty(meter, "generation", {
+            configurable: true,
+            get() {
+                if (genThrow) throw new Error("gen-boom");
+                return genBacking;
+            },
+            set(v) {
+                genBacking = v;
+            },
+        });
+        let ctxBacking = null;
+        let ctxReads = 0;
+        let ctxWrites = 0;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (ctxBacking) {
+                    ctxReads++;
+                    // read 5 = ownedAfterAssign
+                    if (ctxReads === 5) {
+                        genThrow = true;
+                        throw new Error("ownedAfterAssign-ctx-boom");
+                    }
+                }
+                return ctxBacking;
+            },
+            set(v) {
+                ctxWrites++;
+                if (ctxWrites === 1) ctxBacking = v;
+                else throw new Error("ctx-clear-boom");
+            },
+        });
+        assert.throws(() => meter.start({}), /ownedAfterAssign-ctx-boom/);
+        assert.deepEqual(cancelled, [1], "ownedAfterAssign catch: cancel attempted");
+        const levelsBefore = levels.length;
+        rafCallbacks[0]();
+        assert.equal(levels.length, levelsBefore, "ownedAfterAssign catch: callback disarmed");
+        assert.equal(rafCallbacks.length, 1, "ownedAfterAssign catch: no re-arm");
+    }
+
+    {
+        // 6b. !ownedAfterAssign transient mismatch
+        const rafCallbacks = [];
+        const cancelled = [];
+        const levels = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: makeAudioContextCtor("running"),
+            requestAnimationFrame(cb) {
+                rafCallbacks.push(cb);
+                return rafCallbacks.length;
+            },
+            cancelAnimationFrame(id) {
+                cancelled.push(id);
+                if (rafCallbacks[0]) rafCallbacks[0]();
+                throw new Error("cancel-boom");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        let ctxBacking = null;
+        let ctxReads = 0;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (ctxBacking) {
+                    ctxReads++;
+                    if (ctxReads === 5) return {};
+                }
+                return ctxBacking;
+            },
+            set(v) {
+                ctxBacking = v;
+            },
+        });
+        meter.start({});
+        assert.deepEqual(cancelled, [1], "!ownedAfterAssign mismatch: cancel attempted");
+        const levelsBefore = levels.length;
+        rafCallbacks[0]();
+        assert.equal(levels.length, levelsBefore, "!ownedAfterAssign mismatch: callback disarmed");
+        assert.equal(rafCallbacks.length, 1, "!ownedAfterAssign mismatch: no re-arm");
+    }
+
+    {
+        // 6c. !ownedAfterAssign closed context still runs runMicLevelMeterStop() and disarms callback
+        const rafCallbacks = [];
+        const cancelled = [];
+        const levels = [];
+        let createdCtx = null;
+        const BaseCtx = makeAudioContextCtor("running");
+        class ClosingInFrameSetAudioContext extends BaseCtx {
+            constructor() {
+                super();
+                createdCtx = this;
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: ClosingInFrameSetAudioContext,
+            requestAnimationFrame(cb) {
+                rafCallbacks.push(cb);
+                return rafCallbacks.length;
+            },
+            cancelAnimationFrame(id) {
+                cancelled.push(id);
+                throw new Error("cancel-boom");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        let frameBacking = null;
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get: () => frameBacking,
+            set(v) {
+                frameBacking = v;
+                if (v !== null && createdCtx) createdCtx.state = "closed";
+            },
+        });
+        meter.start({});
+        assert.deepEqual(cancelled, [1], "!ownedAfterAssign closed: cancel attempted");
+        assert.equal(meter.context, null, "!ownedAfterAssign closed: runMicLevelMeterStop cleared context");
+        assert.equal(levels[levels.length - 1], 0, "!ownedAfterAssign closed: runMicLevelMeterStop emitted 0");
+        const levelsBefore = levels.length;
+        rafCallbacks[0]();
+        assert.equal(levels.length, levelsBefore, "!ownedAfterAssign closed: disarmed callback did not emit");
+        assert.equal(rafCallbacks.length, 1, "!ownedAfterAssign closed: no re-arm");
+    }
+
+    // 7. Subsequent onFrame() tick rollback disarms tick 2's rAF even if cancelAnimationFrame throws.
+    {
+        const rafCallbacks = [];
+        const levels = [];
+        const errors = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: makeAudioContextCtor("running"),
+            requestAnimationFrame(cb) {
+                rafCallbacks.push(cb);
+                return rafCallbacks.length;
+            },
+            cancelAnimationFrame() {
+                throw new Error("cancel-boom");
+            },
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        let frameSets = 0;
+        let frameBacking = null;
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get: () => frameBacking,
+            set(v) {
+                if (v !== null) {
+                    frameSets++;
+                    if (frameSets === 2) throw new Error("tick2-frame-boom");
+                }
+                frameBacking = v;
+            },
+        });
+        meter.start({});
+        assert.equal(rafCallbacks.length, 1, "tick 1 armed");
+        rafCallbacks[0]();
+        assert.equal(rafCallbacks.length, 2, "tick 2 armed before throwing");
+        assert.ok(errors.some((e) => e.includes("Error in MicLevelMeter tick:")), "tick 2 error logged");
+        const levelsBefore = levels.length;
+        rafCallbacks[1]();
+        assert.equal(levels.length, levelsBefore, "tick 2 rolled-back rAF disarmed");
+        assert.equal(rafCallbacks.length, 2, "tick 2 rolled-back rAF did not re-arm");
+    }
+
+    // 8. Duplicate invocation (sync and async) of the same rAF callback only executes onFrame() once.
+    {
+        const rafCallbacks = [];
+        const levels = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: makeAudioContextCtor("running"),
+            requestAnimationFrame(cb) {
+                rafCallbacks.push(cb);
+                if (rafCallbacks.length === 1) {
+                    // Sync double-fire on first arm
+                    cb();
+                    cb();
+                }
+                return rafCallbacks.length;
+            },
+            cancelAnimationFrame() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        meter.start({});
+        assert.equal(rafCallbacks.length, 2, "sync double-fire only ran onFrame() once");
+        const levelsAfterStart = levels.length;
+        // Async duplicate fire of already-fired callback 0 is ignored
+        rafCallbacks[0]();
+        assert.equal(levels.length, levelsAfterStart, "async duplicate fire of frame 0 ignored");
+        assert.equal(rafCallbacks.length, 2, "async duplicate fire of frame 0 did not re-arm");
+        // Normal control: frame 1 runs once, arms frame 2, and stop() stops cleanly
+        rafCallbacks[1]();
+        assert.equal(levels.length, levelsAfterStart + 1, "normal frame 1 emitted");
+        assert.equal(rafCallbacks.length, 3, "normal frame 1 armed frame 2");
+        rafCallbacks[1]();
+        assert.equal(levels.length, levelsAfterStart + 1, "duplicate fire of frame 1 ignored");
+        meter.stop();
+        const levelsAfterStop = levels.length;
+        rafCallbacks[2]();
+        assert.equal(levels.length, levelsAfterStop, "frame after stop() ignored");
+    }
+});
