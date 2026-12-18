@@ -40537,3 +40537,417 @@ test("initBackendService() guards throwing isCurrent() and latches cancelled:tru
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("postWithRetry(), initBackendService(), and setupFuncDeclarationToService() recognize non-sticky EventTarget aborts during sendPostRequest()", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            // 1. postWithRetry() cancels without retrying across Error, TypeError, dynamic TypeError getter,
+            //    primitive/falsy reasons, stale resolved fetchJson, post-fetch response.json() aborts,
+            //    async sendPostRequest wrappers, genuine network TypeErrors, and toJSON() serialization aborts.
+            for (const mode of [
+                "error",
+                "typeerror",
+                "dynamic-typeerror",
+                "string",
+                "null",
+                "zero",
+                "undefined",
+                "stale-resolve",
+                "post-fetch-json",
+                "async-wrapper",
+                "network-typeerror",
+                "tojson-undefined",
+            ]) {
+                let fetchCalls = 0;
+                let warns = 0;
+                let added = 0;
+                let removed = 0;
+                const listeners = new Set();
+                const timers = [];
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error", "TypeError", "Promise"], {
+                    console: {
+                        log() {},
+                        warn() {
+                            warns++;
+                        },
+                        error() {},
+                    },
+                    AbortController,
+                    DOMException,
+                    setTimeout: (fn, ms) => {
+                        timers.push({ fn, ms, cleared: false });
+                        return timers.length;
+                    },
+                    clearTimeout: (id) => {
+                        if (timers[id - 1]) timers[id - 1].cleared = true;
+                    },
+                    fetch: (_url, init) => {
+                        fetchCalls++;
+                        if (mode === "post-fetch-json") {
+                            return Promise.resolve({
+                                ok: true,
+                                status: 200,
+                                statusText: "OK",
+                                headers: { get: () => "application/json" },
+                                json: () =>
+                                    new Promise((_resolve, reject) => {
+                                        init.signal.addEventListener("abort", () =>
+                                            reject(new TypeErrorCtor("body stream aborted"))
+                                        );
+                                        queueMicrotask(fireAbort);
+                                    }),
+                            });
+                        }
+                        if (mode === "network-typeerror") {
+                            return new Promise((_resolve, reject) => {
+                                queueMicrotask(() => {
+                                    fireAbort();
+                                    reject(new ctx.TypeError("Failed to fetch"));
+                                });
+                            });
+                        }
+                        return new Promise((_resolve, reject) => {
+                            init.signal.addEventListener("abort", () => reject(init.signal.reason));
+                            queueMicrotask(fireAbort);
+                        });
+                    },
+                });
+                const ErrorCtor = realm === "host" ? Error : ctx.Error;
+                const TypeErrorCtor = realm === "host" ? TypeError : ctx.TypeError;
+                const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+                let reasonReads = 0;
+                const fixedReason =
+                    mode === "error" || mode === "async-wrapper"
+                        ? new ErrorCtor(`non-sticky-${mode}-${realm}`)
+                        : mode === "typeerror" || mode === "stale-resolve"
+                          ? new TypeErrorCtor(`non-sticky-${mode}-${realm}`)
+                          : mode === "string"
+                            ? "non-sticky-stop"
+                            : mode === "null"
+                              ? null
+                              : mode === "zero"
+                                ? 0
+                                : mode === "undefined"
+                                  ? undefined
+                                  : new ErrorCtor(`other-reason-${mode}-${realm}`);
+                const nonStickySignal = {
+                    aborted: false,
+                    get reason() {
+                        reasonReads++;
+                        if (mode === "dynamic-typeerror") {
+                            return new TypeErrorCtor(`dynamic-non-sticky-${reasonReads}`);
+                        }
+                        return fixedReason;
+                    },
+                    addEventListener(type, fn) {
+                        if (type === "abort") {
+                            added++;
+                            listeners.add(fn);
+                        }
+                    },
+                    removeEventListener(type, fn) {
+                        if (type === "abort" && listeners.delete(fn)) {
+                            removed++;
+                        }
+                    },
+                };
+                const fireAbort = () => {
+                    for (const fn of [...listeners]) fn();
+                };
+
+                const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+                if (mode === "stale-resolve") {
+                    api.fetchJson = () => {
+                        fetchCalls++;
+                        return new PromiseCtor((resolve) => {
+                            queueMicrotask(() => {
+                                fireAbort();
+                                resolve({ stale: true });
+                            });
+                        });
+                    };
+                } else if (mode === "async-wrapper") {
+                    const origSendPost = ctx.GeminiLiveAPI.prototype.sendPostRequest;
+                    api.sendPostRequest = async function (...args) {
+                        return await origSendPost.apply(this, args);
+                    };
+                }
+                const payload =
+                    mode === "tojson-undefined"
+                        ? {
+                              toJSON() {
+                                  fireAbort();
+                                  return undefined;
+                              },
+                          }
+                        : { command: "connect" };
+                const expectInFlight = mode !== "network-typeerror" && mode !== "tojson-undefined";
+
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", payload, { attempts: 4, signal: nonStickySignal }),
+                    (err) =>
+                        err instanceof ctx.Error &&
+                        err.message === "cancelled" &&
+                        err.cancelled === true &&
+                        err.abortedInFlight === expectInFlight &&
+                        err.timeouts === 0,
+                    `postWithRetry/${mode}/${realm}: cancelled with abortedInFlight=${expectInFlight}`
+                );
+                assert.equal(
+                    fetchCalls,
+                    mode === "tojson-undefined" ? 0 : 1,
+                    `postWithRetry/${mode}/${realm}: no retry attempts`
+                );
+                assert.equal(warns, 0, `postWithRetry/${mode}/${realm}: no retry warnings`);
+                assert.equal(added, 1, `postWithRetry/${mode}/${realm}: single abort listener attached`);
+                assert.equal(removed, 1, `postWithRetry/${mode}/${realm}: abort listener detached`);
+                assert.equal(
+                    timers.every((t) => t.cleared),
+                    true,
+                    `postWithRetry/${mode}/${realm}: timers cleared`
+                );
+            }
+
+            // 2. Negative control: reusing a previously caller-aborted Error/TypeError with an unrelated
+            //    non-aborted signal or no signal does not falsely treat the later failure as cancelled.
+            {
+                let phase = "abort";
+                let fetchCalls = 0;
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error", "TypeError"], {
+                    console: { log() {}, warn() {}, error() {} },
+                    AbortController,
+                    DOMException,
+                    setTimeout: (fn, ms) => {
+                        if (ms < 10000) queueMicrotask(fn);
+                        return 1;
+                    },
+                    clearTimeout() {},
+                    fetch: (_url, init) => {
+                        fetchCalls++;
+                        if (phase === "abort") {
+                            return new Promise((_resolve, reject) => {
+                                init.signal.addEventListener("abort", () => reject(init.signal.reason));
+                                queueMicrotask(() => et1.dispatchEvent(new Event("abort")));
+                            });
+                        }
+                        return Promise.reject(sharedTypeError);
+                    },
+                });
+                const sharedTypeError = new ctx.TypeError(`shared-err-${realm}`);
+                const et1 = new EventTarget();
+                et1.aborted = false;
+                et1.reason = sharedTypeError;
+                const et2 = new EventTarget();
+                et2.aborted = false;
+                const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", {}, { attempts: 3, signal: et1 }),
+                    (err) => err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                    `shared-error/abort/${realm}: first call cancelled`
+                );
+                assert.equal(fetchCalls, 1, `shared-error/abort/${realm}: no retry`);
+
+                phase = "unrelated";
+                fetchCalls = 0;
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", {}, { attempts: 2, signal: et2 }),
+                    (err) => err === sharedTypeError && err.cancelled === undefined && err.timeouts === 0,
+                    `shared-error/unrelated-signal/${realm}: not falsely cancelled`
+                );
+                assert.equal(fetchCalls, 2, `shared-error/unrelated-signal/${realm}: retried normally`);
+
+                fetchCalls = 0;
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", {}, { attempts: 2 }),
+                    (err) => err === sharedTypeError && err.cancelled === undefined && err.timeouts === 0,
+                    `shared-error/no-signal/${realm}: not falsely cancelled`
+                );
+                assert.equal(fetchCalls, 2, `shared-error/no-signal/${realm}: retried normally`);
+            }
+
+            // 3. initBackendService() with a non-sticky EventTarget abort suppresses console.error,
+            //    rejects { cancelled: true }, and abandons the backend session.
+            {
+                const posts = [];
+                const errors = [];
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error", "TypeError"], {
+                    console: {
+                        log() {},
+                        warn() {},
+                        error(...args) {
+                            errors.push(args.join(" "));
+                        },
+                    },
+                    AbortController,
+                    DOMException,
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    fetch: (url, init) => {
+                        const body = JSON.parse(init.body);
+                        posts.push({ url, body });
+                        if (body.command === "disconnect") {
+                            return Promise.resolve({
+                                ok: true,
+                                status: 200,
+                                statusText: "OK",
+                                headers: { get: () => "application/json" },
+                                json: async () => ({ removed: true }),
+                            });
+                        }
+                        return new Promise((_resolve, reject) => {
+                            init.signal.addEventListener("abort", () => reject(init.signal.reason));
+                            queueMicrotask(() => et.dispatchEvent(new Event("abort")));
+                        });
+                    },
+                });
+                const TypeErrorCtor = realm === "host" ? TypeError : ctx.TypeError;
+                const et = new EventTarget();
+                et.aborted = false;
+                et.reason = new TypeErrorCtor(`init-non-sticky-${realm}`);
+                const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+                await assert.rejects(
+                    () => api.initBackendService(`s-init-non-sticky-${realm}`, () => true, et),
+                    (err) =>
+                        err instanceof ctx.Error &&
+                        err.cancelled === true &&
+                        /Could not start the session: cancelled/.test(err.message),
+                    `initBackendService/non-sticky/${realm}: rejects cancelled`
+                );
+                await settle();
+                assert.deepEqual(errors, [], `initBackendService/non-sticky/${realm}: 0 console.error logs`);
+                assert.equal(
+                    posts.filter((p) => p.body.command === "connect").length,
+                    1,
+                    `initBackendService/non-sticky/${realm}: single connect attempt`
+                );
+                assert.equal(
+                    posts.filter(
+                        (p) => p.body.command === "disconnect" && p.body.session_id === `s-init-non-sticky-${realm}`
+                    ).length,
+                    1,
+                    `initBackendService/non-sticky/${realm}: abandons backend session`
+                );
+            }
+
+            // 4. setupFuncDeclarationToService() recognizes non-sticky EventTarget aborts during
+            //    sendPostRequest() across Error, TypeError, primitive reasons, stale resolves, and
+            //    async wrappers, suppressing console.error and setting wrapped.cancelled = true,
+            //    while preserving logs and uncancelled rejection on unrelated failures.
+            for (const mode of ["error", "typeerror", "string", "null", "stale-resolve", "async-wrapper", "http-500"]) {
+                const errors = [];
+                let fetchCalls = 0;
+                let added = 0;
+                let removed = 0;
+                const listeners = new Set();
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error", "TypeError", "Promise"], {
+                    console: {
+                        log() {},
+                        warn() {},
+                        error(...args) {
+                            errors.push(args.join(" "));
+                        },
+                    },
+                    AbortController,
+                    DOMException,
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    fetch: (_url, init) => {
+                        fetchCalls++;
+                        if (mode === "http-500") {
+                            return Promise.resolve({
+                                ok: false,
+                                status: 500,
+                                statusText: "Internal Server Error",
+                                headers: { get: () => "application/json" },
+                                json: async () => ({ error: "server exploded" }),
+                            });
+                        }
+                        return new Promise((_resolve, reject) => {
+                            init.signal.addEventListener("abort", () => reject(init.signal.reason));
+                            queueMicrotask(fireAbort);
+                        });
+                    },
+                });
+                const ErrorCtor = realm === "host" ? Error : ctx.Error;
+                const TypeErrorCtor = realm === "host" ? TypeError : ctx.TypeError;
+                const PromiseCtor = realm === "host" ? Promise : ctx.Promise;
+                const reason =
+                    mode === "error" || mode === "async-wrapper"
+                        ? new ErrorCtor(`fc-non-sticky-${mode}-${realm}`)
+                        : mode === "typeerror" || mode === "stale-resolve"
+                          ? new TypeErrorCtor(`fc-non-sticky-${mode}-${realm}`)
+                          : mode === "string"
+                            ? "fc-non-sticky-str"
+                            : null;
+                const nonStickySignal = {
+                    aborted: false,
+                    reason,
+                    addEventListener(type, fn) {
+                        if (type === "abort") {
+                            added++;
+                            listeners.add(fn);
+                        }
+                    },
+                    removeEventListener(type, fn) {
+                        if (type === "abort" && listeners.delete(fn)) {
+                            removed++;
+                        }
+                    },
+                };
+                const fireAbort = () => {
+                    for (const fn of [...listeners]) fn();
+                };
+
+                const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.setFunctionCall([{ name: "lookup_tool" }]);
+                if (mode === "stale-resolve") {
+                    api.fetchJson = () => {
+                        fetchCalls++;
+                        return new PromiseCtor((resolve) => {
+                            queueMicrotask(() => {
+                                fireAbort();
+                                resolve({ ok: true });
+                            });
+                        });
+                    };
+                } else if (mode === "async-wrapper") {
+                    const origSendPost = ctx.GeminiLiveAPI.prototype.sendPostRequest;
+                    api.sendPostRequest = async function (...args) {
+                        return await origSendPost.apply(this, args);
+                    };
+                }
+
+                const expectCancelled = mode !== "http-500";
+                await assert.rejects(
+                    () => api.setupFuncDeclarationToService(`s-fc-${mode}-${realm}`, nonStickySignal),
+                    (err) =>
+                        err instanceof ctx.Error &&
+                        err.message.includes("Could not set up function declarations:") &&
+                        (expectCancelled ? err.cancelled === true : err.cancelled === undefined),
+                    `setupFuncDeclarationToService/${mode}/${realm}: cancelled=${expectCancelled}`
+                );
+                assert.equal(fetchCalls, 1, `setupFuncDeclarationToService/${mode}/${realm}: fetch ran once`);
+                assert.equal(
+                    errors.length,
+                    expectCancelled ? 0 : 1,
+                    `setupFuncDeclarationToService/${mode}/${realm}: console.error count`
+                );
+                assert.equal(added, 1, `setupFuncDeclarationToService/${mode}/${realm}: single abort listener`);
+                assert.equal(removed, 1, `setupFuncDeclarationToService/${mode}/${realm}: abort listener detached`);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
