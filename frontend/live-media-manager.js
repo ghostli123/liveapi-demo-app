@@ -3343,11 +3343,14 @@ class LiveAudioOutputManager {
                 });
             }
             if (!isSuperseded()) {
-                markAudioOutputReadySuperseded(this, null, () => !isSuperseded());
+                const ready = readTeardownField(() => this.ready) || null;
                 if (!isSuperseded()) {
-                    writeTeardownField(() => {
-                        this.ready = null;
-                    });
+                    markAudioOutputReadySuperseded(this, ready, () => !isSuperseded());
+                    if (!isSuperseded()) {
+                        writeTeardownField(() => {
+                            this.ready = null;
+                        });
+                    }
                 }
             }
             disconnectOnce();
