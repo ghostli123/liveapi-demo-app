@@ -8789,9 +8789,16 @@ class LiveVideoOutputManager {
                     const bufferedEnd = buffered.end;
                     if (!isPlayActive()) return;
                     const liveEdge = bufferedEnd.call(buffered, bufferedLength - 1);
-                    if (!isPlayActive() || !Number.isFinite(liveEdge)) return;
+                    if (typeof liveEdge !== "number" || !Number.isFinite(liveEdge) || !isPlayActive()) return;
                     const currentTime = video.currentTime;
-                    if (isPlayActive() && liveEdge - currentTime > VIDEO_MAX_LAG_S) {
+                    if (
+                        typeof currentTime !== "number" ||
+                        !Number.isFinite(currentTime) ||
+                        !isPlayActive()
+                    ) {
+                        return;
+                    }
+                    if (liveEdge - currentTime > VIDEO_MAX_LAG_S) {
                         video.currentTime = liveEdge - 0.3;
                     }
                 } catch {
@@ -9147,7 +9154,13 @@ class LiveVideoOutputManager {
      */
     _removeBufferRange(sourceBuffer, bufferStart, removeEnd) {
         const isSuperseded = trackVideoOutputLifecycle(this);
-        if (!Number.isFinite(bufferStart) || !Number.isFinite(removeEnd) || removeEnd <= bufferStart) {
+        if (
+            typeof bufferStart !== "number" ||
+            !Number.isFinite(bufferStart) ||
+            typeof removeEnd !== "number" ||
+            !Number.isFinite(removeEnd) ||
+            removeEnd <= bufferStart
+        ) {
             return false;
         }
         try {
@@ -9170,6 +9183,7 @@ class LiveVideoOutputManager {
      * @returns {boolean} Whether a removal started (wait for updateend).
      */
     trimBuffer(keepSeconds, bufferedRanges = null, sourceBuffer = null) {
+        if (typeof keepSeconds !== "number" || !Number.isFinite(keepSeconds)) return false;
         const isSuperseded = trackVideoOutputLifecycle(this);
         const video = getAvatarVideoElement(() => !isSuperseded());
         if (isSuperseded()) return false;
@@ -9182,10 +9196,11 @@ class LiveVideoOutputManager {
         const start = buffered.start;
         if (isSuperseded()) return false;
         const bufferStart = start.call(buffered, 0);
-        if (isSuperseded()) return false;
+        if (isSuperseded() || typeof bufferStart !== "number" || !Number.isFinite(bufferStart)) return false;
         const currentTime = readVideoCurrentTime(video, () => !isSuperseded());
         if (isSuperseded() || currentTime === null) return false;
         const removeEnd = currentTime - keepSeconds;
+        if (!Number.isFinite(removeEnd) || removeEnd <= bufferStart) return false;
         const removeBufferRange = this._removeBufferRange;
         if (isSuperseded()) return false;
         return removeBufferRange.call(this, sb, bufferStart, removeEnd);
@@ -9406,13 +9421,13 @@ class LiveVideoOutputManager {
         const start = buffered.start;
         if (isSuperseded()) return false;
         const bufferStart = start.call(buffered, 0);
-        if (isSuperseded()) return false;
+        if (isSuperseded() || typeof bufferStart !== "number" || !Number.isFinite(bufferStart)) return false;
         const end = buffered.end;
         if (isSuperseded()) return false;
         const liveEdge = end.call(buffered, bufferedLength - 1);
-        if (isSuperseded()) return false;
+        if (isSuperseded() || typeof liveEdge !== "number" || !Number.isFinite(liveEdge)) return false;
         const removeEnd = liveEdge - VIDEO_BACK_BUFFER_S;
-        if (!Number.isFinite(bufferStart) || !Number.isFinite(removeEnd) || removeEnd <= bufferStart) {
+        if (!Number.isFinite(removeEnd) || removeEnd <= bufferStart) {
             return false;
         }
         try {
@@ -9427,7 +9442,12 @@ class LiveVideoOutputManager {
         if (isSuperseded()) return false;
         try {
             const currentTime = video.currentTime;
-            if (!isSuperseded() && currentTime < removeEnd) {
+            if (
+                !isSuperseded() &&
+                typeof currentTime === "number" &&
+                Number.isFinite(currentTime) &&
+                currentTime < removeEnd
+            ) {
                 video.currentTime = liveEdge - 0.3;
             }
         } catch (e) {
@@ -9457,11 +9477,10 @@ class LiveVideoOutputManager {
         const start = buffered.start;
         if (isSuperseded()) return false;
         const bufferStart = start.call(buffered, 0);
-        if (isSuperseded()) return false;
+        if (isSuperseded() || typeof bufferStart !== "number" || !Number.isFinite(bufferStart)) return false;
         const currentTime = readVideoCurrentTime(video, () => !isSuperseded());
         if (
             isSuperseded() ||
-            !Number.isFinite(bufferStart) ||
             currentTime === null ||
             currentTime - bufferStart < 2 * VIDEO_BACK_BUFFER_S
         ) {

@@ -77966,3 +77966,496 @@ test("G3RtcWebRtcManager.startStatsPolling() normalizes lastBytesReceived and la
         assert.deepEqual(warnings, []);
     }
 });
+
+test("LiveVideoOutputManager buffer helpers and 'play' listener validate finite numeric bounds, currentTime, and keepSeconds without invoking valueOf()", () => {
+    function makeBadValues(onValueOf, numericReturn) {
+        return [
+            { label: "Symbol", value: Symbol("bad") },
+            { label: "BigInt", value: BigInt(numericReturn) },
+            {
+                label: "hostile valueOf",
+                value: {
+                    valueOf() {
+                        onValueOf();
+                        return numericReturn;
+                    },
+                },
+            },
+            { label: "numeric string", value: String(numericReturn) },
+            { label: "empty string", value: "" },
+            { label: "null", value: null },
+            { label: "undefined", value: undefined },
+            { label: "boolean", value: false },
+            { label: "NaN", value: Number.NaN },
+            { label: "+Infinity", value: Number.POSITIVE_INFINITY },
+            { label: "-Infinity", value: Number.NEGATIVE_INFINITY },
+        ];
+    }
+
+    // 1. dropStaleBuffer(): hostile bufferStart, liveEdge, and video.currentTime.
+    {
+        for (const target of ["bufferStart", "liveEdge", "currentTime"]) {
+            let valueOfCalls = 0;
+            let mgr;
+            const badCases = makeBadValues(
+                () => {
+                    valueOfCalls++;
+                    if (mgr) mgr.resetPlayer();
+                },
+                target === "liveEdge" ? 100 : 0
+            );
+
+            for (const c of badCases) {
+                valueOfCalls = 0;
+                const seeks = [];
+                const removed = [];
+                const warnings = [];
+                let endCalls = 0;
+                let currentTimeReads = 0;
+                const videoEl = {
+                    srcObject: null,
+                    src: "",
+                    addEventListener() {},
+                    removeAttribute() {},
+                    load() {},
+                    pause() {},
+                };
+                Object.defineProperty(videoEl, "currentTime", {
+                    configurable: true,
+                    get() {
+                        currentTimeReads++;
+                        return target === "currentTime" ? c.value : 0;
+                    },
+                    set(v) {
+                        seeks.push(v);
+                    },
+                });
+                const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                    document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                    console: {
+                        log() {},
+                        warn: (...args) => warnings.push(args),
+                        error() {},
+                    },
+                });
+                mgr = new LiveVideoOutputManager();
+                const sb = {
+                    buffered: {
+                        length: 1,
+                        start: () => (target === "bufferStart" ? c.value : 0),
+                        end: () => {
+                            endCalls++;
+                            return target === "liveEdge" ? c.value : 100;
+                        },
+                    },
+                    remove(s, e) {
+                        removed.push([s, e]);
+                    },
+                };
+                const result = mgr.dropStaleBuffer(sb);
+                assert.equal(valueOfCalls, 0, `dropStaleBuffer/${target}/${c.label}: valueOf never called`);
+                assert.deepEqual(seeks, [], `dropStaleBuffer/${target}/${c.label}: playhead not sought`);
+                assert.deepEqual(warnings, [], `dropStaleBuffer/${target}/${c.label}: zero warnings`);
+                if (target === "currentTime") {
+                    assert.equal(result, true, `dropStaleBuffer/currentTime/${c.label}: removal still succeeded`);
+                    assert.deepEqual(removed, [[0, 90]], `dropStaleBuffer/currentTime/${c.label}: removed stale range`);
+                    assert.equal(currentTimeReads, 1, `dropStaleBuffer/currentTime/${c.label}: read currentTime once`);
+                } else {
+                    assert.equal(result, false, `dropStaleBuffer/${target}/${c.label}: returns false`);
+                    assert.deepEqual(removed, [], `dropStaleBuffer/${target}/${c.label}: sb.remove skipped`);
+                    assert.equal(currentTimeReads, 0, `dropStaleBuffer/${target}/${c.label}: currentTime unread`);
+                    if (target === "bufferStart") {
+                        assert.equal(endCalls, 0, `dropStaleBuffer/bufferStart/${c.label}: buffered.end skipped`);
+                    }
+                }
+            }
+        }
+
+        // Re-entrant video.currentTime getter calling resetPlayer() skips seeking.
+        {
+            const seeks = [];
+            let mgr;
+            let getterRuns = 0;
+            const videoEl = {
+                srcObject: null,
+                src: "",
+                removeAttribute() {},
+                load() {},
+                pause() {},
+            };
+            Object.defineProperty(videoEl, "currentTime", {
+                configurable: true,
+                get() {
+                    getterRuns++;
+                    mgr.resetPlayer();
+                    return 0;
+                },
+                set(v) {
+                    seeks.push(v);
+                },
+            });
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveVideoOutputManager();
+            const sb = { buffered: { length: 1, start: () => 0, end: () => 100 }, remove() {} };
+            assert.equal(mgr.dropStaleBuffer(sb), true);
+            assert.equal(getterRuns, 1);
+            assert.deepEqual(seeks, []);
+        }
+
+        // Normal controls: behind removeEnd seeks to liveEdge - 0.3; at/past removeEnd skips seek.
+        {
+            const seeks = [];
+            let currentTime = 0;
+            const videoEl = {
+                get currentTime() {
+                    return currentTime;
+                },
+                set currentTime(v) {
+                    seeks.push(v);
+                    currentTime = v;
+                },
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveVideoOutputManager();
+            const removed = [];
+            const sb = {
+                buffered: { length: 1, start: () => 0, end: () => 100 },
+                remove(s, e) {
+                    removed.push([s, e]);
+                },
+            };
+            assert.equal(mgr.dropStaleBuffer(sb), true);
+            assert.deepEqual(removed, [[0, 90]]);
+            assert.deepEqual(seeks, [99.7]);
+
+            assert.equal(mgr.dropStaleBuffer(sb), true);
+            assert.deepEqual(seeks, [99.7]);
+        }
+    }
+
+    // 2. attachVideoListeners() 'play' listener: hostile liveEdge, video.currentTime, and re-entrant reset/WebRTC switch.
+    {
+        for (const target of ["liveEdge", "currentTime"]) {
+            let valueOfCalls = 0;
+            let mgr;
+            let videoEl;
+            const badCases = makeBadValues(
+                () => {
+                    valueOfCalls++;
+                    if (mgr) mgr.resetPlayer();
+                    if (videoEl) videoEl.srcObject = { id: "webrtc-stream" };
+                },
+                target === "liveEdge" ? 50 : 0
+            );
+
+            for (const c of badCases) {
+                valueOfCalls = 0;
+                const listeners = {};
+                const seeks = [];
+                let currentTimeReads = 0;
+                videoEl = {
+                    srcObject: null,
+                    src: "",
+                    addEventListener(type, fn) {
+                        listeners[type] = fn;
+                    },
+                    removeAttribute() {},
+                    load() {},
+                    pause() {},
+                };
+                Object.defineProperty(videoEl, "currentTime", {
+                    configurable: true,
+                    get() {
+                        currentTimeReads++;
+                        return target === "currentTime" ? c.value : 0;
+                    },
+                    set(v) {
+                        seeks.push(v);
+                    },
+                });
+                const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                    document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                mgr = new LiveVideoOutputManager();
+                mgr.sourceBuffer = {
+                    buffered: {
+                        length: 1,
+                        start: () => 0,
+                        end: () => (target === "liveEdge" ? c.value : 50),
+                    },
+                };
+                mgr.attachVideoListeners(videoEl);
+                assert.equal(typeof listeners.play, "function");
+                listeners.play();
+                assert.equal(valueOfCalls, 0, `play/${target}/${c.label}: valueOf never called`);
+                assert.deepEqual(seeks, [], `play/${target}/${c.label}: playhead not sought`);
+                if (target === "liveEdge") {
+                    assert.equal(currentTimeReads, 0, `play/liveEdge/${c.label}: currentTime unread`);
+                } else {
+                    assert.equal(currentTimeReads, 1, `play/currentTime/${c.label}: read currentTime once`);
+                }
+            }
+        }
+
+        // Re-entrant video.currentTime getter switching to WebRTC srcObject or calling resetPlayer() skips seek.
+        for (const mode of ["reset", "webrtc"]) {
+            const listeners = {};
+            const seeks = [];
+            let mgr;
+            let getterRuns = 0;
+            const videoEl = {
+                srcObject: null,
+                src: "",
+                addEventListener(type, fn) {
+                    listeners[type] = fn;
+                },
+                removeAttribute() {},
+                load() {},
+                pause() {},
+            };
+            Object.defineProperty(videoEl, "currentTime", {
+                configurable: true,
+                get() {
+                    getterRuns++;
+                    if (mode === "reset") {
+                        mgr.resetPlayer();
+                    } else {
+                        videoEl.srcObject = { id: "webrtc-stream" };
+                    }
+                    return 0;
+                },
+                set(v) {
+                    seeks.push(v);
+                },
+            });
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveVideoOutputManager();
+            mgr.sourceBuffer = { buffered: { length: 1, start: () => 0, end: () => 50 } };
+            mgr.attachVideoListeners(videoEl);
+            listeners.play();
+            assert.equal(getterRuns, 1, `play/reentrant/${mode}: getter ran`);
+            assert.deepEqual(seeks, [], `play/reentrant/${mode}: playhead not sought`);
+        }
+
+        // Normal controls: lag > VIDEO_MAX_LAG_S seeks; lag <= VIDEO_MAX_LAG_S skips seek.
+        {
+            const listeners = {};
+            const seeks = [];
+            let currentTime = 10;
+            const videoEl = {
+                srcObject: null,
+                src: "",
+                addEventListener(type, fn) {
+                    listeners[type] = fn;
+                },
+                get currentTime() {
+                    return currentTime;
+                },
+                set currentTime(v) {
+                    seeks.push(v);
+                    currentTime = v;
+                },
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveVideoOutputManager();
+            mgr.sourceBuffer = { buffered: { length: 1, start: () => 0, end: () => 50 } };
+            mgr.attachVideoListeners(videoEl);
+            listeners.play();
+            assert.deepEqual(seeks, [49.7]);
+
+            listeners.play();
+            assert.deepEqual(seeks, [49.7]);
+        }
+    }
+
+    // 3. trimBuffer(), trimBufferIfLarge(), and _removeBufferRange(): hostile keepSeconds, bufferStart, and removeEnd.
+    {
+        let valueOfCalls = 0;
+        let mgr;
+        const badKeepCases = makeBadValues(() => {
+            valueOfCalls++;
+            if (mgr) mgr.resetPlayer();
+        }, 1);
+
+        for (const c of badKeepCases) {
+            valueOfCalls = 0;
+            let domLookups = 0;
+            let startCalls = 0;
+            let removeGetterReads = 0;
+            let removeCalls = 0;
+            const videoEl = { currentTime: 30, srcObject: null, src: "", removeAttribute() {}, load() {}, pause() {} };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                document: {
+                    getElementById: (id) => {
+                        domLookups++;
+                        return id === "video_player" ? videoEl : null;
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveVideoOutputManager();
+            Object.defineProperty(mgr, "_removeBufferRange", {
+                configurable: true,
+                get() {
+                    removeGetterReads++;
+                    return () => true;
+                },
+            });
+            const sb = {
+                buffered: {
+                    length: 1,
+                    start: () => {
+                        startCalls++;
+                        return 0;
+                    },
+                    end: () => 30,
+                },
+                remove() {
+                    removeCalls++;
+                },
+            };
+            assert.equal(mgr.trimBuffer(c.value, null, sb), false, `trimBuffer/keepSeconds/${c.label}: returns false`);
+            assert.equal(valueOfCalls, 0, `trimBuffer/keepSeconds/${c.label}: valueOf never called`);
+            assert.equal(domLookups, 0, `trimBuffer/keepSeconds/${c.label}: skipped DOM lookup`);
+            assert.equal(startCalls, 0, `trimBuffer/keepSeconds/${c.label}: skipped buffered.start`);
+            assert.equal(removeGetterReads, 0, `trimBuffer/keepSeconds/${c.label}: skipped _removeBufferRange getter`);
+            assert.equal(removeCalls, 0, `trimBuffer/keepSeconds/${c.label}: skipped sb.remove`);
+        }
+
+        // Hostile bufferStart in trimBuffer() and trimBufferIfLarge().
+        for (const method of ["trimBuffer", "trimBufferIfLarge"]) {
+            let startValueOfCalls = 0;
+            const badStartCases = makeBadValues(() => {
+                startValueOfCalls++;
+            }, 0);
+            for (const c of badStartCases) {
+                startValueOfCalls = 0;
+                let currentTimeReads = 0;
+                let removeGetterReads = 0;
+                const videoEl = {
+                    get currentTime() {
+                        currentTimeReads++;
+                        return 50;
+                    },
+                };
+                const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                    document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const inst = new LiveVideoOutputManager();
+                Object.defineProperty(inst, "_removeBufferRange", {
+                    configurable: true,
+                    get() {
+                        removeGetterReads++;
+                        return () => true;
+                    },
+                });
+                const sb = { buffered: { length: 1, start: () => c.value, end: () => 50 }, remove() {} };
+                const res = method === "trimBuffer" ? inst.trimBuffer(1, null, sb) : inst.trimBufferIfLarge(sb);
+                assert.equal(res, false, `${method}/bufferStart/${c.label}: returns false`);
+                assert.equal(startValueOfCalls, 0, `${method}/bufferStart/${c.label}: valueOf never called`);
+                assert.equal(currentTimeReads, 0, `${method}/bufferStart/${c.label}: skipped currentTime read`);
+                assert.equal(removeGetterReads, 0, `${method}/bufferStart/${c.label}: skipped _removeBufferRange`);
+            }
+        }
+
+        // Direct _removeBufferRange() rejects hostile bufferStart and removeEnd without invoking valueOf() or sb.remove.
+        for (const arg of ["bufferStart", "removeEnd"]) {
+            let rangeValueOfCalls = 0;
+            const badRangeCases = makeBadValues(
+                () => {
+                    rangeValueOfCalls++;
+                },
+                arg === "bufferStart" ? 0 : 20
+            );
+            for (const c of badRangeCases) {
+                rangeValueOfCalls = 0;
+                let removeGetterReads = 0;
+                const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const inst = new LiveVideoOutputManager();
+                const sb = {};
+                Object.defineProperty(sb, "remove", {
+                    configurable: true,
+                    get() {
+                        removeGetterReads++;
+                        return () => {};
+                    },
+                });
+                const res =
+                    arg === "bufferStart"
+                        ? inst._removeBufferRange(sb, c.value, 20)
+                        : inst._removeBufferRange(sb, 0, c.value);
+                assert.equal(res, false, `_removeBufferRange/${arg}/${c.label}: returns false`);
+                assert.equal(rangeValueOfCalls, 0, `_removeBufferRange/${arg}/${c.label}: valueOf never called`);
+                assert.equal(removeGetterReads, 0, `_removeBufferRange/${arg}/${c.label}: sb.remove unread`);
+            }
+        }
+
+        // Overflow and non-positive range in trimBuffer() skip _removeBufferRange; normal controls still trim accurately.
+        {
+            let currentTime = Number.MAX_VALUE;
+            let removeGetterReads = 0;
+            const removed = [];
+            const videoEl = {
+                get currentTime() {
+                    return currentTime;
+                },
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const inst = new LiveVideoOutputManager();
+            const origRemoveBufferRange = inst._removeBufferRange;
+            Object.defineProperty(inst, "_removeBufferRange", {
+                configurable: true,
+                get() {
+                    removeGetterReads++;
+                    return origRemoveBufferRange;
+                },
+            });
+            const sb = {
+                buffered: { length: 1, start: () => 0, end: () => 50 },
+                remove(s, e) {
+                    removed.push([s, e]);
+                },
+            };
+            // Overflow: MAX_VALUE - (-MAX_VALUE) === +Infinity -> skipped.
+            assert.equal(inst.trimBuffer(-Number.MAX_VALUE, null, sb), false);
+            // Non-positive range: 5 - 10 === -5 <= 0 -> skipped.
+            currentTime = 5;
+            assert.equal(inst.trimBuffer(10, null, sb), false);
+            assert.equal(removeGetterReads, 0);
+            assert.deepEqual(removed, []);
+
+            // Normal controls.
+            currentTime = 30;
+            assert.equal(inst.trimBuffer(1, null, sb), true);
+            assert.equal(inst.trimBuffer(0, null, sb), true);
+            assert.equal(inst.trimBuffer(-5, null, sb), true);
+            currentTime = 50;
+            assert.equal(inst.trimBufferIfLarge(sb), true);
+            assert.deepEqual(removed, [
+                [0, 29],
+                [0, 30],
+                [0, 35],
+                [0, 40],
+            ]);
+        }
+    }
+});
