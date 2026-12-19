@@ -86577,3 +86577,356 @@ test("G3RtcWebRtcManager.initiateSession() breaks micTracks readiness loop on cl
         assert.equal(replacedTracks[0].track, t2);
     }
 });
+
+test("LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() snapshot lifecycle counters at entry before options.sendFrames and this.stream (930-F4)", async () => {
+    const makeStream = () => {
+        let stopped = 0;
+        const track = {
+            kind: "video",
+            readyState: "live",
+            stop() {
+                stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        return {
+            stream: { getVideoTracks: () => [track], getTracks: () => [track] },
+            getStopped: () => stopped,
+        };
+    };
+
+    // 1. startWebcam() & startCapture(): options.sendFrames getter triggering stop, _attach, or generation bump
+    //    returns false without calling getUserMedia()/getDisplayMedia().
+    for (const { ManagerName, startMethod, stopMethod, mediaApi } of [
+        { ManagerName: "LiveVideoManager", startMethod: "startWebcam", stopMethod: "stopWebcam", mediaApi: "getUserMedia" },
+        { ManagerName: "LiveScreenManager", startMethod: "startCapture", stopMethod: "stopCapture", mediaApi: "getDisplayMedia" },
+    ]) {
+        for (const action of ["stop", "attach", "bump-generation"]) {
+            let promptCalls = 0;
+            let sendFramesReads = 0;
+            let streamReads = 0;
+            const live = makeStream();
+            const exports = loadScript("live-media-manager.js", [ManagerName], {
+                navigator: {
+                    mediaDevices: {
+                        [mediaApi]: async () => {
+                            promptCalls++;
+                            return makeStream().stream;
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new exports[ManagerName](null, null);
+            let backingStream = null;
+            Object.defineProperty(mgr, "stream", {
+                configurable: true,
+                get() {
+                    streamReads++;
+                    return backingStream;
+                },
+                set(v) {
+                    backingStream = v;
+                },
+            });
+            const started = await mgr[startMethod]({
+                get sendFrames() {
+                    sendFramesReads++;
+                    if (action === "stop") {
+                        mgr[stopMethod]();
+                    } else if (action === "attach") {
+                        mgr._attach(live.stream, false);
+                    } else {
+                        mgr.generation++;
+                    }
+                    streamReads = 0;
+                    return false;
+                },
+            });
+            assert.equal(sendFramesReads, 1, `1/${ManagerName}/${action}: entry mock ran`);
+            assert.equal(started, false, `1/${ManagerName}/${action}: returns false`);
+            assert.equal(promptCalls, 0, `1/${ManagerName}/${action}: skips ${mediaApi}()`);
+            if (ManagerName === "LiveVideoManager") {
+                assert.equal(streamReads, 0, `1/${ManagerName}/${action}: skips this.stream read after supersession`);
+            }
+            if (action === "attach") {
+                assert.equal(backingStream, live.stream, `1/${ManagerName}/${action}: preserves attached stream`);
+                assert.equal(live.getStopped(), 0, `1/${ManagerName}/${action}: attached stream stays live`);
+                mgr[stopMethod]();
+            }
+        }
+    }
+
+    // 2. startWebcam(): this.stream getter triggering stopWebcam(), _attach(), or generation bump
+    //    (returning null, truthy, or throwing) returns false and never calls getUserMedia().
+    for (const mode of ["stop-null", "stop-truthy", "stop-throw", "attach-null", "bump-gen-null"]) {
+        let promptCalls = 0;
+        let streamReads = 0;
+        const live = makeStream();
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        promptCalls++;
+                        return makeStream().stream;
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoManager(null, null);
+        let backingStream = null;
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                streamReads++;
+                if (streamReads === 1) {
+                    if (mode.startsWith("stop-")) {
+                        mgr.stopWebcam();
+                        if (mode === "stop-throw") throw new Error("stream getter boom");
+                        if (mode === "stop-truthy") return live.stream;
+                    } else if (mode === "attach-null") {
+                        mgr._attach(live.stream, false);
+                        return null;
+                    } else {
+                        mgr.generation++;
+                    }
+                }
+                return backingStream;
+            },
+            set(v) {
+                backingStream = v;
+            },
+        });
+        const started = await mgr.startWebcam({ sendFrames: false });
+        assert.ok(streamReads >= 1, `2/${mode}: entry mock ran`);
+        assert.equal(started, false, `2/${mode}: returns false`);
+        assert.equal(promptCalls, 0, `2/${mode}: skips getUserMedia()`);
+        if (mode === "attach-null") {
+            assert.equal(backingStream, live.stream, `2/${mode}: preserves attached stream`);
+            assert.equal(live.getStopped(), 0, `2/${mode}: attached stream stays live`);
+            mgr.stopWebcam();
+        }
+    }
+
+    // 3-control: throwing this.stream without superseding still rejects; normal already-started stream returns true.
+    {
+        let promptCalls = 0;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        promptCalls++;
+                        return makeStream().stream;
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr1 = new LiveVideoManager(null, null);
+        Object.defineProperty(mgr1, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("owned stream getter boom");
+            },
+        });
+        await assert.rejects(() => mgr1.startWebcam({ sendFrames: false }), /owned stream getter boom/);
+        assert.equal(promptCalls, 0, "3-control: throwing stream getter does not call getUserMedia");
+
+        const mgr2 = new LiveVideoManager(null, null);
+        const existing = makeStream();
+        mgr2._attach(existing.stream, false);
+        assert.equal(await mgr2.startWebcam({ sendFrames: false }), true, "3-control: already-started returns true");
+        assert.equal(promptCalls, 0, "3-control: already-started skips getUserMedia");
+        mgr2.stopWebcam();
+    }
+});
+
+test("LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() guard direct generation bumps across prompt, _detach, and runFrameSourceAttach()", async () => {
+    const makeStream = () => {
+        let stopped = 0;
+        const track = {
+            kind: "video",
+            readyState: "live",
+            stop() {
+                stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        return {
+            stream: { getVideoTracks: () => [track], getTracks: () => [track] },
+            getStopped: () => stopped,
+        };
+    };
+
+    // 1. Direct this.generation++ inside navigator, mediaDevices, or getUserMedia/getDisplayMedia getter
+    //    (returning or throwing) returns false without invoking getUserMedia()/getDisplayMedia().
+    for (const { ManagerName, startMethod, mediaApi } of [
+        { ManagerName: "LiveVideoManager", startMethod: "startWebcam", mediaApi: "getUserMedia" },
+        { ManagerName: "LiveScreenManager", startMethod: "startCapture", mediaApi: "getDisplayMedia" },
+    ]) {
+        for (const step of ["navigator", "mediaDevices", "method", "method-throw"]) {
+            let promptCalls = 0;
+            let stepReads = 0;
+            let mediaDevicesReads = 0;
+            let methodReads = 0;
+            let mgr;
+            const mediaDevicesObj = {};
+            Object.defineProperty(mediaDevicesObj, mediaApi, {
+                configurable: true,
+                get() {
+                    methodReads++;
+                    if (step === "method" || step === "method-throw") {
+                        stepReads++;
+                        mgr.generation++;
+                        if (step === "method-throw") throw new Error("prompt method getter boom");
+                    }
+                    return () => {
+                        promptCalls++;
+                        return Promise.resolve(makeStream().stream);
+                    };
+                },
+            });
+            const navObj = {};
+            Object.defineProperty(navObj, "mediaDevices", {
+                configurable: true,
+                get() {
+                    mediaDevicesReads++;
+                    if (step === "mediaDevices") {
+                        stepReads++;
+                        mgr.generation++;
+                    }
+                    return mediaDevicesObj;
+                },
+            });
+            const exports = loadScript("live-media-manager.js", [ManagerName, "globalThis"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            Object.defineProperty(exports.globalThis, "navigator", {
+                configurable: true,
+                get() {
+                    if (step === "navigator") {
+                        stepReads++;
+                        mgr.generation++;
+                    }
+                    return navObj;
+                },
+            });
+            mgr = new exports[ManagerName](null, null);
+            const ok = await mgr[startMethod]({ sendFrames: false });
+            assert.equal(stepReads, 1, `1/${ManagerName}/${step}: entry getter ran`);
+            assert.equal(ok, false, `1/${ManagerName}/${step}: returns false`);
+            assert.equal(promptCalls, 0, `1/${ManagerName}/${step}: skips ${mediaApi}()`);
+            if (step === "navigator") {
+                assert.equal(mediaDevicesReads, 0, `1/${ManagerName}/${step}: stops before reading mediaDevices`);
+            }
+            if (step === "navigator" || step === "mediaDevices") {
+                assert.equal(methodReads, 0, `1/${ManagerName}/${step}: stops before reading ${mediaApi}`);
+            }
+        }
+    }
+
+    // 2. LiveScreenManager.startCapture(): direct this.generation++ inside _detach getter (returning or throwing)
+    //    or custom _detach body (returning or throwing) stops picked stream, preserves existing share, and returns false.
+    for (const mode of ["getter-return", "getter-throw", "body-return", "body-throw"]) {
+        let detachCalls = 0;
+        let getterReads = 0;
+        const active = makeStream();
+        const picked = makeStream();
+        const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            navigator: {
+                mediaDevices: {
+                    getDisplayMedia: () => Promise.resolve(picked.stream),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveScreenManager(null, null);
+        mgr._attach(active.stream, false);
+        Object.defineProperty(mgr, "_detach", {
+            configurable: true,
+            get() {
+                getterReads++;
+                if (mode === "getter-return" || mode === "getter-throw") {
+                    this.generation++;
+                    if (mode === "getter-throw") throw new Error("detach getter boom");
+                }
+                return () => {
+                    detachCalls++;
+                    if (mode === "body-return" || mode === "body-throw") {
+                        this.generation++;
+                        if (mode === "body-throw") throw new Error("detach body boom");
+                    }
+                };
+            },
+        });
+        const ok = await mgr.startCapture({ sendFrames: false });
+        assert.equal(getterReads, 1, `2/${mode}: _detach getter ran`);
+        assert.equal(ok, false, `2/${mode}: returns false`);
+        assert.equal(picked.getStopped(), 1, `2/${mode}: newly picked stream stopped`);
+        assert.equal(active.getStopped(), 0, `2/${mode}: existing share preserved (no fallback detach)`);
+        assert.equal(mgr.stream, active.stream, `2/${mode}: active stream still attached`);
+        assert.equal(
+            detachCalls,
+            mode.startsWith("getter-") ? 0 : 1,
+            `2/${mode}: _detach body invocation count`
+        );
+        delete mgr._detach;
+        mgr.stopCapture();
+    }
+
+    // 3. startWebcam() and startCapture(): direct this.generation++ inside _attach getter (returning or throwing)
+    //    stops stream, skips prototype _attach(), and returns false; control: custom _attach delegating to
+    //    prototype._attach and throwing without superseding still detaches and rejects.
+    for (const { ManagerName, startMethod, stopMethod, mediaApi } of [
+        { ManagerName: "LiveVideoManager", startMethod: "startWebcam", stopMethod: "stopWebcam", mediaApi: "getUserMedia" },
+        { ManagerName: "LiveScreenManager", startMethod: "startCapture", stopMethod: "stopCapture", mediaApi: "getDisplayMedia" },
+    ]) {
+        for (const mode of ["getter-return", "getter-throw", "control-delegate-throw"]) {
+            const granted = makeStream();
+            let attachGetterReads = 0;
+            const preview = { srcObject: null };
+            const exports = loadScript("live-media-manager.js", [ManagerName, "LiveFrameSource"], {
+                navigator: {
+                    mediaDevices: {
+                        [mediaApi]: () => Promise.resolve(granted.stream),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new exports[ManagerName](preview, null);
+            const protoAttach = exports.LiveFrameSource.prototype._attach;
+            if (mode === "control-delegate-throw") {
+                mgr._attach = function (s, sendFrames) {
+                    protoAttach.call(this, s, sendFrames);
+                    throw new Error("post-delegate attach boom");
+                };
+                await assert.rejects(() => mgr[startMethod]({ sendFrames: false }), /post-delegate attach boom/);
+                assert.equal(mgr.stream, null, `3/${ManagerName}/${mode}: partial attach detached`);
+                assert.equal(preview.srcObject, null, `3/${ManagerName}/${mode}: preview cleared`);
+                assert.equal(granted.getStopped(), 1, `3/${ManagerName}/${mode}: granted stream stopped`);
+            } else {
+                Object.defineProperty(mgr, "_attach", {
+                    configurable: true,
+                    get() {
+                        attachGetterReads++;
+                        this.generation++;
+                        if (mode === "getter-throw") throw new Error("attach getter boom");
+                        return protoAttach;
+                    },
+                });
+                const ok = await mgr[startMethod]({ sendFrames: false });
+                assert.equal(attachGetterReads, 1, `3/${ManagerName}/${mode}: _attach getter ran`);
+                assert.equal(ok, false, `3/${ManagerName}/${mode}: returns false`);
+                assert.equal(mgr.stream, null, `3/${ManagerName}/${mode}: stream not attached`);
+                assert.equal(preview.srcObject, null, `3/${ManagerName}/${mode}: preview untouched`);
+                assert.equal(granted.getStopped(), 1, `3/${ManagerName}/${mode}: granted stream stopped`);
+            }
+            mgr[stopMethod]();
+        }
+    }
+});

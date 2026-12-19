@@ -434,6 +434,29 @@ function isOwnDataFieldChanged(target, fieldName, expectedValue, hadOwnData, onE
 }
 
 /**
+ * Snapshots an own data property `target[fieldName]` without invoking any
+ * getter and returns a predicate reporting whether that own data property later
+ * changed, was deleted, or was redefined as a setter-only accessor. Returns a
+ * predicate that always yields `false` when `target[fieldName]` is not an own
+ * data property at snapshot time.
+ * @param {unknown} target
+ * @param {string} fieldName
+ * @returns {() => boolean}
+ */
+function createOwnDataChangeChecker(target, fieldName) {
+    /** @type {PropertyDescriptor | null} */
+    let initialDesc = null;
+    try {
+        initialDesc = Object.getOwnPropertyDescriptor(target, fieldName) || null;
+    } catch {
+        // Ignore descriptor lookup errors.
+    }
+    const hadOwnData = Boolean(initialDesc && "value" in initialDesc);
+    const initialValue = hadOwnData && initialDesc ? initialDesc.value : undefined;
+    return () => hadOwnData && isOwnDataFieldChanged(target, fieldName, initialValue, true);
+}
+
+/**
  * Wraps a return value into a clean Promise without letting a hostile `.then`
  * getter on a native Promise leave its rejection unhandled or throw on later
  * `.then()`/`.catch()` chaining. When `isOwned` is provided, skips invoking
@@ -7467,42 +7490,75 @@ class LiveVideoManager extends LiveFrameSource {
      *     video track had already ended.
      */
     async startWebcam(options = {}) {
+        const entryStopCount = frameSourceStopCounts.get(this) || 0;
+        const entryAttachCount = frameSourceAttachCounts.get(this) || 0;
+        const entryStartCount = frameSourceStartCounts.get(this) || 0;
+        const isInitialDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        const isEntrySuperseded = () =>
+            (frameSourceStopCounts.get(this) || 0) !== entryStopCount ||
+            (frameSourceStartCounts.get(this) || 0) !== entryStartCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== entryAttachCount ||
+            isInitialDataGenerationChanged();
         const sendFrames = readBooleanOption(options, "sendFrames", true);
-        if (this.stream) {
+        if (isEntrySuperseded()) {
+            return false;
+        }
+        let existingStream;
+        try {
+            existingStream = this.stream;
+        } catch (error) {
+            if (isEntrySuperseded()) {
+                return false;
+            }
+            throw error;
+        }
+        if (isEntrySuperseded()) {
+            return false;
+        }
+        if (existingStream) {
             return true; // Already started
         }
-        const stopCount = frameSourceStopCounts.get(this) || 0;
-        const attachCount = frameSourceAttachCounts.get(this) || 0;
-        const startCount = (frameSourceStartCounts.get(this) || 0) + 1;
+        const stopCount = entryStopCount;
+        const attachCount = entryAttachCount;
+        const startCount = entryStartCount + 1;
         frameSourceStartCounts.set(this, startCount);
         const isSupersededByLifecycle = () =>
             (frameSourceStopCounts.get(this) || 0) !== stopCount ||
             (frameSourceStartCounts.get(this) || 0) !== startCount ||
             (frameSourceAttachCounts.get(this) || 0) !== attachCount;
-        const generation = claimMediaGeneration(this, "generation", () => !isSupersededByLifecycle());
+        let generation;
+        try {
+            generation = claimMediaGeneration(this, "generation", () => !isSupersededByLifecycle());
+        } catch (error) {
+            if (isSupersededByLifecycle()) {
+                return false;
+            }
+            throw error;
+        }
         if (isSupersededByLifecycle()) {
             return false;
         }
         const generationHadOwnData = hasOwnDataProperty(this, "generation");
         const isDataGenerationChanged = () =>
             isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
+        const isOwned = () => !isSupersededByLifecycle() && !isDataGenerationChanged();
         let stream;
         let streamPromise;
         try {
             const deviceId = this.deviceId;
-            if (isSupersededByLifecycle() || generation !== this.generation || isSupersededByLifecycle()) {
+            if (!isOwned() || generation !== this.generation || !isOwned()) {
                 return false;
             }
             const nav = navigator;
-            if (isSupersededByLifecycle()) {
+            if (!isOwned()) {
                 return false;
             }
             const mediaDevices = nav.mediaDevices;
-            if (isSupersededByLifecycle()) {
+            if (!isOwned()) {
                 return false;
             }
             const getUserMedia = mediaDevices.getUserMedia;
-            if (isSupersededByLifecycle()) {
+            if (!isOwned()) {
                 return false;
             }
             streamPromise = getUserMedia.call(mediaDevices, {
@@ -7510,36 +7566,32 @@ class LiveVideoManager extends LiveFrameSource {
             });
             stream = /** @type {MediaStream} */ (
                 (
-                    await awaitOwnedMediaValue(
-                        streamPromise,
-                        () => !isSupersededByLifecycle() && !isDataGenerationChanged(),
-                        {
-                            fallbackNativePromise: true,
-                            onSupersededValue: (lateStream) => {
-                                stopStreamTracks(
-                                    /** @type {MediaStream | null | undefined} */ (lateStream),
-                                    "video",
-                                    () => false
-                                );
-                            },
-                        }
-                    )
+                    await awaitOwnedMediaValue(streamPromise, isOwned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (lateStream) => {
+                            stopStreamTracks(
+                                /** @type {MediaStream | null | undefined} */ (lateStream),
+                                "video",
+                                () => false
+                            );
+                        },
+                    })
                 ).value
             );
         } catch (error) {
             suppressNativePromiseRejection(streamPromise);
             // Abandoned (e.g. by a device change); the caller would stop the newer camera.
-            if (isSupersededByLifecycle()) return false;
+            if (!isOwned()) return false;
             let superseded = false;
             try {
                 superseded = generation !== this.generation;
             } catch {
                 // Treat unreadable generation as still current so the error surfaces.
             }
-            if (superseded || isSupersededByLifecycle()) return false;
+            if (superseded || !isOwned()) return false;
             throw error;
         }
-        if (isSupersededByLifecycle()) {
+        if (!isOwned()) {
             stopStreamTracks(stream, "video", () => false);
             return false;
         }
@@ -7547,11 +7599,11 @@ class LiveVideoManager extends LiveFrameSource {
         try {
             currentGeneration = this.generation;
         } catch (error) {
-            stopStreamTracks(stream, "video", () => !isSupersededByLifecycle());
-            if (isSupersededByLifecycle()) return false;
+            stopStreamTracks(stream, "video", isOwned);
+            if (!isOwned()) return false;
             throw error;
         }
-        if (isSupersededByLifecycle() || generation !== currentGeneration) {
+        if (!isOwned() || generation !== currentGeneration) {
             // stopWebcam() was called while waiting for the camera.
             stopStreamTracks(stream, "video", () => false);
             return false;
@@ -7563,7 +7615,8 @@ class LiveVideoManager extends LiveFrameSource {
             "video",
             () =>
                 (frameSourceStopCounts.get(this) || 0) === stopCount &&
-                (frameSourceStartCounts.get(this) || 0) === startCount
+                (frameSourceStartCounts.get(this) || 0) === startCount &&
+                !isDataGenerationChanged()
         );
     }
 
@@ -7597,69 +7650,86 @@ class LiveScreenManager extends LiveFrameSource {
      *     track had already ended; the pick, or the picker's failure, is dropped.
      */
     async startCapture(options = {}) {
+        const entryStopCount = frameSourceStopCounts.get(this) || 0;
+        const entryAttachCount = frameSourceAttachCounts.get(this) || 0;
+        const entryStartCount = frameSourceStartCounts.get(this) || 0;
+        const isInitialDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        const isEntrySuperseded = () =>
+            (frameSourceStopCounts.get(this) || 0) !== entryStopCount ||
+            (frameSourceStartCounts.get(this) || 0) !== entryStartCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== entryAttachCount ||
+            isInitialDataGenerationChanged();
         const sendFrames = readBooleanOption(options, "sendFrames", true);
-        const stopCount = frameSourceStopCounts.get(this) || 0;
-        const attachCount = frameSourceAttachCounts.get(this) || 0;
-        const startCount = (frameSourceStartCounts.get(this) || 0) + 1;
+        if (isEntrySuperseded()) {
+            return false;
+        }
+        const stopCount = entryStopCount;
+        const attachCount = entryAttachCount;
+        const startCount = entryStartCount + 1;
         frameSourceStartCounts.set(this, startCount);
         const isSupersededByLifecycle = () =>
             (frameSourceStopCounts.get(this) || 0) !== stopCount ||
             (frameSourceStartCounts.get(this) || 0) !== startCount ||
             (frameSourceAttachCounts.get(this) || 0) !== attachCount;
-        const generation = claimMediaGeneration(this, "generation", () => !isSupersededByLifecycle());
+        let generation;
+        try {
+            generation = claimMediaGeneration(this, "generation", () => !isSupersededByLifecycle());
+        } catch (error) {
+            if (isSupersededByLifecycle()) {
+                return false;
+            }
+            throw error;
+        }
         if (isSupersededByLifecycle()) {
             return false;
         }
         const generationHadOwnData = hasOwnDataProperty(this, "generation");
         const isDataGenerationChanged = () =>
             isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
+        const isOwned = () => !isSupersededByLifecycle() && !isDataGenerationChanged();
         let stream;
         let streamPromise;
         try {
             const nav = navigator;
-            if (isSupersededByLifecycle()) {
+            if (!isOwned()) {
                 return false;
             }
             const mediaDevices = nav.mediaDevices;
-            if (isSupersededByLifecycle()) {
+            if (!isOwned()) {
                 return false;
             }
             const getDisplayMedia = mediaDevices.getDisplayMedia;
-            if (isSupersededByLifecycle()) {
+            if (!isOwned()) {
                 return false;
             }
             streamPromise = getDisplayMedia.call(mediaDevices);
             stream = /** @type {MediaStream} */ (
                 (
-                    await awaitOwnedMediaValue(
-                        streamPromise,
-                        () => !isSupersededByLifecycle() && !isDataGenerationChanged(),
-                        {
-                            fallbackNativePromise: true,
-                            onSupersededValue: (lateStream) => {
-                                stopStreamTracks(
-                                    /** @type {MediaStream | null | undefined} */ (lateStream),
-                                    "screen",
-                                    () => false
-                                );
-                            },
-                        }
-                    )
+                    await awaitOwnedMediaValue(streamPromise, isOwned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (lateStream) => {
+                            stopStreamTracks(
+                                /** @type {MediaStream | null | undefined} */ (lateStream),
+                                "screen",
+                                () => false
+                            );
+                        },
+                    })
                 ).value
             );
         } catch (error) {
             suppressNativePromiseRejection(streamPromise);
-            if (isSupersededByLifecycle()) return false;
+            if (!isOwned()) return false;
             let superseded = false;
             try {
                 superseded = generation !== this.generation;
             } catch {
                 // Treat unreadable generation as still current so the error surfaces.
             }
-            if (superseded || isSupersededByLifecycle()) return false;
+            if (superseded || !isOwned()) return false;
             throw error;
         }
-        if (isSupersededByLifecycle()) {
+        if (!isOwned()) {
             stopStreamTracks(stream, "screen", () => false);
             return false;
         }
@@ -7667,11 +7737,11 @@ class LiveScreenManager extends LiveFrameSource {
         try {
             currentGeneration = this.generation;
         } catch (error) {
-            stopStreamTracks(stream, "screen", () => !isSupersededByLifecycle());
-            if (isSupersededByLifecycle()) return false;
+            stopStreamTracks(stream, "screen", isOwned);
+            if (!isOwned()) return false;
             throw error;
         }
-        if (isSupersededByLifecycle() || generation !== currentGeneration) {
+        if (!isOwned() || generation !== currentGeneration) {
             // The session ended (or the camera took over) during the picker.
             stopStreamTracks(stream, "screen", () => false);
             return false;
@@ -7688,7 +7758,7 @@ class LiveScreenManager extends LiveFrameSource {
         let calledDetach = null;
         try {
             const detach = /** @type {any} */ (this)._detach;
-            if (isSupersededByLifecycle()) {
+            if (!isOwned()) {
                 stopStreamTracks(stream, "screen", () => false);
                 return false;
             }
@@ -7697,7 +7767,7 @@ class LiveScreenManager extends LiveFrameSource {
             }
             calledDetach = detach;
             detach.call(this);
-            if (!isSupersededByLifecycle() && (frameSourceDetachCounts.get(this) || 0) === beforeDetachCount) {
+            if (isOwned() && (frameSourceDetachCounts.get(this) || 0) === beforeDetachCount) {
                 frameSourceDetachCounts.set(this, beforeDetachCount + 1);
                 frameSourceSyntheticDetachCounts.set(
                     this,
@@ -7705,7 +7775,7 @@ class LiveScreenManager extends LiveFrameSource {
                 );
             }
         } catch (error) {
-            let superseded = isSupersededByLifecycle();
+            let superseded = !isOwned();
             if (!superseded) {
                 try {
                     superseded = generation !== this.generation;
@@ -7713,7 +7783,7 @@ class LiveScreenManager extends LiveFrameSource {
                     // Treat unreadable generation as still current so fallback cleanup and error run.
                 }
                 if (!superseded) {
-                    superseded = isSupersededByLifecycle();
+                    superseded = !isOwned();
                 }
             }
             let ranFallbackDetach = false;
@@ -7730,18 +7800,18 @@ class LiveScreenManager extends LiveFrameSource {
                     // Best effort; still stop the newly picked stream below.
                 }
             }
-            stopStreamTracks(stream, "screen", () => !superseded && !isSupersededByLifecycle());
-            if (superseded || isSupersededByLifecycle()) return false;
+            stopStreamTracks(stream, "screen", () => !superseded && isOwned());
+            if (superseded || !isOwned()) return false;
             if (ranFallbackDetach) {
                 try {
-                    if (generation !== this.generation || isSupersededByLifecycle()) return false;
+                    if (generation !== this.generation || !isOwned()) return false;
                 } catch {
                     // Treat unreadable generation as still current so the error surfaces.
                 }
             }
             throw error;
         }
-        if (isSupersededByLifecycle()) {
+        if (!isOwned()) {
             stopStreamTracks(stream, "screen", () => false);
             return false;
         }
@@ -7749,11 +7819,11 @@ class LiveScreenManager extends LiveFrameSource {
         try {
             generationAfterDetach = this.generation;
         } catch (error) {
-            stopStreamTracks(stream, "screen", () => !isSupersededByLifecycle());
-            if (isSupersededByLifecycle()) return false;
+            stopStreamTracks(stream, "screen", isOwned);
+            if (!isOwned()) return false;
             throw error;
         }
-        if (isSupersededByLifecycle() || generation !== generationAfterDetach) {
+        if (!isOwned() || generation !== generationAfterDetach) {
             stopStreamTracks(stream, "screen", () => false);
             return false;
         }
@@ -7764,7 +7834,8 @@ class LiveScreenManager extends LiveFrameSource {
             "screen",
             () =>
                 (frameSourceStopCounts.get(this) || 0) === stopCount &&
-                (frameSourceStartCounts.get(this) || 0) === startCount
+                (frameSourceStartCounts.get(this) || 0) === startCount &&
+                !isDataGenerationChanged()
         );
     }
 
