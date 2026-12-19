@@ -72069,3 +72069,312 @@ test("useSampleAvatar() formats hostile response.status safely without coercion 
     }
     assert.equal(statusCoercionCalls, 0, "zero toString/toPrimitive coercions on response.status");
 });
+
+test("stopRecording() and cancelTake() clean up spec-inactive MediaRecorder without locking UI or leaking streams (912-F9a)", async () => {
+    // 1a. Direct stopRecording() on spec-inactive MediaRecorder (stop() returns without throwing or firing onstop).
+    {
+        const errors = [];
+        let stopCalls = 0;
+        let cleanupCalls = 0;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        });
+        const dialogs = recordDialogs(context);
+        context.AppState.isRecording = true;
+        context.AppState.cleanupRecording = () => {
+            cleanupCalls++;
+        };
+        context.AppState.mediaRecorder = {
+            state: "inactive",
+            stop() {
+                stopCalls++;
+            },
+        };
+        assert.doesNotThrow(() => context.stopRecording());
+        assert.equal(stopCalls, 1, "1a: recorder.stop() called once");
+        assert.equal(cleanupCalls, 1, "1a: cleanupRecording ran");
+        assert.equal(context.AppState.isRecording, false, "1a: isRecording cleared");
+        assert.equal(context.AppState.mediaRecorder, null, "1a: mediaRecorder cleared");
+        assert.equal(element("recordButton").disabled, false, "1a: #recordButton unlocked");
+        assert.equal(element("processingSpinner").hidden, true, "1a: #processingSpinner hidden");
+        assert.deepEqual(errors, [], "1a: no spurious error log");
+        assert.deepEqual(dialogs, [], "1a: no spurious error dialog");
+    }
+
+    // 1b. Full handleRecordClick() take whose recorder transitioned to "inactive" without firing onstop.
+    {
+        const errors = [];
+        const activeTimers = new Map();
+        let nextTimer = 1;
+        let trackStops = 0;
+        let stopCalls = 0;
+        let activeRec = null;
+        class InactiveAfterStartRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                activeRec = this;
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                stopCalls++;
+                this.state = "inactive";
+            }
+        }
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+            MediaRecorder: InactiveAfterStartRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop() { trackStops++; } }],
+                    }),
+                },
+            },
+            setTimeout: (fn) => {
+                const id = nextTimer++;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimers.delete(id);
+            },
+        });
+        const dialogs = recordDialogs(context);
+        context.openModal();
+        element("newVoiceName").value = "InactiveTake";
+        await context.handleRecordClick();
+        assert.ok(activeRec, "1b: recorder created");
+        // Simulate browser/host transitioning recorder to inactive without firing onstop.
+        activeRec.state = "inactive";
+        context.stopRecording();
+        assert.equal(stopCalls, 1, "1b: recorder.stop() called once");
+        assert.equal(trackStops, 1, "1b: mic stream track stopped");
+        assert.equal(activeTimers.size, 0, "1b: limitTimer cleared");
+        assert.equal(context.AppState.isRecording, false, "1b: isRecording cleared");
+        assert.equal(context.AppState.mediaRecorder, null, "1b: mediaRecorder cleared");
+        assert.equal(context.AppState.cleanupRecording, null, "1b: cleanupRecording cleared");
+        assert.equal(context.AppState.cancelRecording, null, "1b: cancelRecording cleared");
+        assert.equal(element("recordButton").disabled, false, "1b: #recordButton unlocked");
+        assert.equal(element("processingSpinner").hidden, true, "1b: #processingSpinner hidden");
+        assert.deepEqual(errors, [], "1b: no error logs");
+        assert.deepEqual(dialogs, [], "1b: no error dialogs");
+    }
+
+    // 1c. stopRecording() when recorder.state getter supersedes the take preserves replacement take.
+    {
+        const errors = [];
+        let oldStopReads = 0;
+        let oldStopCalls = 0;
+        let oldCleanupCalls = 0;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        });
+        const replacementRecorder = { state: "recording", stop() {} };
+        const oldRecorder = {
+            get state() {
+                context.abandonActiveRecording();
+                context.AppState.mediaRecorder = replacementRecorder;
+                context.AppState.isRecording = true;
+                return "inactive";
+            },
+            get stop() {
+                oldStopReads++;
+                return () => {
+                    oldStopCalls++;
+                };
+            },
+        };
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = oldRecorder;
+        context.AppState.cancelRecording = () => {};
+        context.AppState.cleanupRecording = () => {
+            oldCleanupCalls++;
+        };
+        context.stopRecording();
+        assert.equal(oldStopReads, 0, "1c: superseded old recorder.stop getter skipped");
+        assert.equal(oldStopCalls, 0, "1c: superseded old recorder.stop() skipped");
+        assert.equal(oldCleanupCalls >= 1, true, "1c: old cleanup ran");
+        assert.equal(context.AppState.mediaRecorder, replacementRecorder, "1c: replacement recorder preserved");
+        assert.equal(context.AppState.isRecording, true, "1c: replacement isRecording preserved");
+        assert.deepEqual(errors, [], "1c: no errors");
+    }
+
+    // 1d. stopRecording() when inactive recorder.stop() installs a replacement take cleans up old stream only.
+    {
+        let oldCleanupCalls = 0;
+        const { context } = loadApp();
+        const replacementRecorder = { state: "recording", stop() {} };
+        const oldRecorder = {
+            state: "inactive",
+            stop() {
+                context.AppState.mediaRecorder = replacementRecorder;
+                context.AppState.isRecording = true;
+            },
+        };
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = oldRecorder;
+        context.AppState.cleanupRecording = () => {
+            oldCleanupCalls++;
+        };
+        context.stopRecording();
+        assert.equal(oldCleanupCalls, 1, "1d: old inactive take cleaned up");
+        assert.equal(context.AppState.mediaRecorder, replacementRecorder, "1d: replacement recorder preserved");
+        assert.equal(context.AppState.isRecording, true, "1d: replacement isRecording preserved");
+    }
+
+    // 1e. stopRecording() when mock inactive recorder synchronously fires onstop preserves Processing... UI.
+    {
+        let stopCalls = 0;
+        let onstopRan = false;
+        const devices = fakeRecordingDevices({ deferStop: true });
+        class SyncOnStopInactiveRecorder extends devices.globals.MediaRecorder {
+            stop() {
+                stopCalls++;
+                this.state = "inactive";
+                onstopRan = true;
+                this.onstop();
+            }
+        }
+        const { context, element } = loadApp({
+            ...devices.globals,
+            MediaRecorder: SyncOnStopInactiveRecorder,
+            Blob: class {
+                arrayBuffer() {
+                    return new Promise(() => {});
+                }
+            },
+        });
+        context.openModal();
+        element("newVoiceName").value = "SyncInactive";
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await click;
+        // Make state inactive, then invoke stopRecording() where onstop fires synchronously and bumps UI gen.
+        devices.recorders[0].state = "inactive";
+        context.AppState.isRecording = true;
+        // Simulate a sync onstop that calls showRecordingProcessing() (e.g. via micEnded path).
+        const origOnStop = devices.recorders[0].onstop;
+        devices.recorders[0].onstop = () => {
+            context.AppState.isRecording = true;
+            return origOnStop();
+        };
+        context.stopRecording();
+        assert.equal(stopCalls, 1, "1e: stop() ran");
+        assert.equal(onstopRan, true, "1e: sync onstop ran");
+        assert.equal(element("recordButton").disabled, true, "1e: sync onstop Processing... UI preserved");
+        assert.equal(element("processingSpinner").hidden, false, "1e: processing spinner preserved");
+    }
+
+    // 1f. cancelTake() via closeModal() on spec-inactive MediaRecorder cleans up stream, limitTimer, chunks, and AppState,
+    //     and handles throwing or superseding state getters cleanly.
+    for (const mode of ["inactive", "throwingState", "supersedingState"]) {
+        const errors = [];
+        const activeTimers = new Map();
+        let nextTimer = 1;
+        let trackStops = 0;
+        let stopReads = 0;
+        let stopCalls = 0;
+        let activeRec = null;
+        let appRef = null;
+        class CancelStateRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this._state = "inactive";
+                activeRec = this;
+            }
+            get state() {
+                if (this._probeState) {
+                    if (mode === "throwingState") throw new Error("state getter boom");
+                    if (mode === "supersedingState") {
+                        appRef.context.abandonActiveRecording();
+                        return "inactive";
+                    }
+                }
+                return this._state;
+            }
+            set state(v) {
+                this._state = v;
+            }
+            start() {
+                this._state = "recording";
+            }
+            get stop() {
+                stopReads++;
+                return () => {
+                    stopCalls++;
+                    this._state = "inactive";
+                    if (mode === "throwingState" && this.onstop) {
+                        this.onstop();
+                    }
+                };
+            }
+        }
+        appRef = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+            MediaRecorder: CancelStateRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop() { trackStops++; } }],
+                    }),
+                },
+            },
+            setTimeout: (fn) => {
+                const id = nextTimer++;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimers.delete(id);
+            },
+        });
+        const { context, element } = appRef;
+        context.openModal();
+        element("newVoiceName").value = `Cancel-${mode}`;
+        await context.handleRecordClick();
+        assert.ok(activeRec, `1f/${mode}: recorder created`);
+        activeRec.ondataavailable({ data: { size: 128 } });
+        if (mode === "inactive") {
+            activeRec._state = "inactive";
+        } else {
+            activeRec._probeState = true;
+        }
+        context.closeModal();
+        assert.equal(trackStops, 1, `1f/${mode}: mic track stopped`);
+        assert.equal(activeTimers.size, 0, `1f/${mode}: limitTimer cleared`);
+        assert.equal(context.AppState.mediaRecorder, null, `1f/${mode}: mediaRecorder cleared`);
+        assert.equal(context.AppState.cleanupRecording, null, `1f/${mode}: cleanupRecording cleared`);
+        assert.equal(context.AppState.cancelRecording, null, `1f/${mode}: cancelRecording cleared`);
+        assert.equal(context.AppState.isRecording, false, `1f/${mode}: isRecording cleared`);
+        if (mode === "inactive") {
+            assert.equal(stopCalls, 1, "1f/inactive: stop() invoked once");
+        } else if (mode === "throwingState") {
+            assert.equal(stopCalls, 1, "1f/throwingState: throwing state getter still invokes stop()");
+        } else {
+            assert.equal(stopReads, 0, "1f/supersedingState: superseded state getter skips stop getter");
+            assert.equal(stopCalls, 0, "1f/supersedingState: superseded state getter skips stop()");
+        }
+        assert.deepEqual(errors, [], `1f/${mode}: no spurious error logs`);
+    }
+
+    // 1g. Control: normal active MediaRecorder (state: "recording") still enters Processing... on stopRecording().
+    {
+        const devices = fakeRecordingDevices({ deferStop: true });
+        const { context, element } = loadApp({ ...devices.globals, Blob });
+        context.openModal();
+        element("newVoiceName").value = "ActiveControl";
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await click;
+        assert.equal(devices.recorders[0].state, "recording", "1g: active recorder starts recording");
+        context.stopRecording();
+        assert.equal(devices.recorders[0].state, "inactive", "1g: stop() transitioned recorder to inactive");
+        assert.equal(element("recordButton").disabled, true, "1g: active stop enters Processing...");
+        assert.equal(element("processingSpinner").hidden, false, "1g: processing spinner visible");
+    }
+});

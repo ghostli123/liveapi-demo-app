@@ -10772,6 +10772,13 @@ async function handleRecordClick() {
                     stoppingRecorders.add(activeRecorderObj);
                 }
                 try {
+                    const stateRead = tryReadProp(activeRecorder, "state");
+                    if (!hasCancelScalarOwnership()) {
+                        if (!cleanedUp && cleanupTake) cleanupTake(() => false);
+                        chunks.length = 0;
+                        return;
+                    }
+                    const wasInactive = stateRead.ok && stateRead.value === "inactive";
                     const stop = activeRecorder.stop;
                     if (!hasCancelScalarOwnership()) {
                         if (!cleanedUp && cleanupTake) cleanupTake(() => false);
@@ -10782,6 +10789,12 @@ async function handleRecordClick() {
                         throw new TypeError("MediaRecorder.stop is not a function");
                     }
                     stop.call(activeRecorder);
+                    if (wasInactive && !cleanedUp) {
+                        if (cleanupTake) {
+                            cleanupTake(hasCancelScalarOwnership() ? isCancelOwned : () => false);
+                        }
+                        chunks.length = 0;
+                    }
                 } catch (error) {
                     if (isCancelOwned()) {
                         errorScriptQuietly("Could not stop voice recording during cancel:", error);
@@ -11344,10 +11357,17 @@ function stopRecording() {
     };
 
     let stopped = false;
+    let inactiveStopped = false;
     let clearedIsRecording = false;
     let uiGenBeforeStop = recordButtonUiGeneration;
     if (!hasStopError && recorder) {
         try {
+            const stateRead = tryReadProp(recorder, "state");
+            if (!isSameTake()) {
+                cleanupSupersededBeforeStop();
+                return;
+            }
+            const wasInactive = stateRead.ok && stateRead.value === "inactive";
             const stop = recorder.stop;
             if (!isSameTake()) {
                 cleanupSupersededBeforeStop();
@@ -11380,7 +11400,14 @@ function stopRecording() {
                         stoppingRecorders.delete(recorderObj);
                     }
                 }
-                stopped = true;
+                if (wasInactive) {
+                    // Per MediaRecorder spec, stop() on an inactive recorder returns
+                    // without throwing or firing onstop; fall through to cleanup and
+                    // UI reset instead of locking #recordButton on "Processing...".
+                    inactiveStopped = true;
+                } else {
+                    stopped = true;
+                }
             } else {
                 stopError = new Error("recorder is unavailable.");
                 hasStopError = true;
@@ -11408,9 +11435,13 @@ function stopRecording() {
         showRecordingProcessing(true);
         return;
     }
+    if (inactiveStopped && recordButtonUiGeneration !== uiGenBeforeStop) {
+        return;
+    }
+    const needsFallbackCleanup = hasStopError || inactiveStopped;
 
     if (isRecorderReplacedOrSuperseded(isSameTake)) {
-        if (recorder && hasStopError) {
+        if (recorder && needsFallbackCleanup) {
             const staleCleanup =
                 cleanupReadBeforeStop && cleanupReadBeforeStop.ok
                     ? /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeStop.value)
@@ -11436,12 +11467,12 @@ function stopRecording() {
             !cancelRead.ok ||
             cancelRead.value != null);
     if (!isSameTake()) return;
-    const shouldReport = hasStopError || hadActiveTake;
+    const shouldReport = hasStopError || (!inactiveStopped && hadActiveTake);
     const error = hasStopError ? stopError : new Error("recorder is unavailable.");
     if (shouldReport) {
         errorScriptQuietly("Could not stop the reference voice recording:", error);
         if (isRecorderReplacedOrSuperseded(isSameTake)) {
-            if (recorder && hasStopError) {
+            if (recorder && needsFallbackCleanup) {
                 cleanupActiveRecording(recorder, cleanup, {
                     isSameTake: () => false,
                     cancelAlreadyCleared: true,
@@ -11473,7 +11504,7 @@ function stopRecording() {
         return isSameTakeCountersAfterBump();
     };
     if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump)) {
-        if (recorder && hasStopError) {
+        if (recorder && needsFallbackCleanup) {
             cleanupActiveRecording(recorder, cleanup, {
                 isSameTake: () => false,
                 cancelAlreadyCleared: true,
@@ -11483,7 +11514,7 @@ function stopRecording() {
     }
     if (!clearedIsRecording || readAppStateWithFallback("isRecording", false)) {
         if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump)) {
-            if (recorder && hasStopError) {
+            if (recorder && needsFallbackCleanup) {
                 cleanupActiveRecording(recorder, cleanup, {
                     isSameTake: () => false,
                     cancelAlreadyCleared: true,
@@ -11499,7 +11530,7 @@ function stopRecording() {
         );
     }
     if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump)) {
-        if (recorder && hasStopError) {
+        if (recorder && needsFallbackCleanup) {
             cleanupActiveRecording(recorder, cleanup, {
                 isSameTake: () => false,
                 cancelAlreadyCleared: true,
@@ -11507,7 +11538,7 @@ function stopRecording() {
         }
         return;
     }
-    if (hasStopError || hadActiveTake) {
+    if (needsFallbackCleanup || hadActiveTake) {
         cleanupActiveRecording(recorder, cleanup, {
             isSameTake: isSameTakeAfterBump,
             cleanupUnreadable: !cleanupRead.ok,

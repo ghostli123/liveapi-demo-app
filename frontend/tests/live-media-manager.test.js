@@ -76908,8 +76908,8 @@ test("LiveAudioOutputManager.playAudioChunk() retries unmodified chained.catch o
                 assert.equal(reportCalls, 0, `${realm}/superseded 1-shot: no reportFailure`);
                 assert.deepEqual(errors, [], `${realm}/superseded 1-shot: no error logged`);
 
-                // 3b. When chained === ready (via self-species on ready.then) and catch-attach read #1 supersedes,
-                //     shouldRetry skips read #2 completely (no redundant retry or ready suppression).
+                // 3b. When chained === ready (via self-species on ready.then), playAudioChunk() skips attaching
+                //     logChunkError directly to ready, so ready.constructor is read only once (for ready.then).
                 errors.length = 0;
                 let readyReads = 0;
                 let reportCalls3b = 0;
@@ -76945,9 +76945,9 @@ test("LiveAudioOutputManager.playAudioChunk() retries unmodified chained.catch o
                 out3b._initializeAudioContext = () => ({ ready: ready3b, audioContext: { state: "running" } });
                 out3b.playAudioChunk(AUDIO_CHUNK);
                 await settle();
-                assert.equal(readyReads, 2, `${realm}/superseded 1-shot (chained===ready): skipped retry read`);
-                assert.equal(reportCalls3b, 0, `${realm}/superseded 1-shot (chained===ready): no reportFailure`);
-                assert.deepEqual(errors, [], `${realm}/superseded 1-shot (chained===ready): no error logged`);
+                assert.equal(readyReads, 1, `${realm}/self-species (chained===ready): skipped redundant catch attach`);
+                assert.equal(reportCalls3b, 0, `${realm}/self-species (chained===ready): no reportFailure`);
+                assert.deepEqual(errors, [], `${realm}/self-species (chained===ready): no error logged`);
 
                 // 3c. Custom ready.then on a native Promise ready returning chained whose read #1 supersedes:
                 //     returns cleanly without re-suppressing ready a second time in outer catch.
@@ -85183,6 +85183,226 @@ test("LiveAudioInputManager.recordChunk() validates finite numeric samples and p
                 "2c: normal Int16Array samples appended cleanly"
             );
             manager.disconnectMicrophone();
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveAudioOutputManager.reportFailure() normalizes hostile reasons before latching crashReported and playAudioChunk() skips self-species chained === ready (912-F9b, 912-F9c)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1a. reportFailure() handles Symbol, null-proto, throwing toString, blank, null, undefined without throwing
+        //     and invokes onPlayerError once with the clean default message.
+        const defaultPrefix = "The audio player couldn't start, so the model's speech isn't playing.";
+        const hostileReasons = [
+            { label: "symbol", value: Symbol("bad"), expectedPrefix: defaultPrefix },
+            { label: "nullProto", value: Object.create(null), expectedPrefix: defaultPrefix },
+            {
+                label: "throwingToString",
+                value: {
+                    toString() {
+                        throw new Error("toString boom");
+                    },
+                },
+                expectedPrefix: defaultPrefix,
+            },
+            { label: "emptyString", value: "", expectedPrefix: defaultPrefix },
+            { label: "blankString", value: "   ", expectedPrefix: defaultPrefix },
+            { label: "null", value: null, expectedPrefix: defaultPrefix },
+            { label: "undefined", value: undefined, expectedPrefix: defaultPrefix },
+            { label: "errorObject", value: new Error("worklet crashed"), expectedPrefix: "worklet crashed" },
+            { label: "customString", value: "  Custom reason.  ", expectedPrefix: "Custom reason." },
+            { label: "number", value: 42, expectedPrefix: "42" },
+        ];
+        for (const entry of hostileReasons) {
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"]);
+            const player = new ctx.LiveAudioOutputManager();
+            const messages = [];
+            player.onPlayerError = (msg) => messages.push(msg);
+            assert.doesNotThrow(
+                () => player.reportFailure(entry.value),
+                `1a/${entry.label}: reportFailure does not throw`
+            );
+            assert.equal(player.crashReported, true, `1a/${entry.label}: crashReported latched true`);
+            assert.equal(messages.length, 1, `1a/${entry.label}: onPlayerError called once`);
+            assert.equal(
+                messages[0],
+                `${entry.expectedPrefix} It restarts on its own; if the model stays silent, disconnect and connect again.`,
+                `1a/${entry.label}: formatted message matches`
+            );
+            // Second call is a no-op and does not re-read reason coercions.
+            let secondRead = 0;
+            player.reportFailure({
+                get message() {
+                    secondRead++;
+                    return "should-not-read";
+                },
+            });
+            assert.equal(secondRead, 0, `1a/${entry.label}: already-latched reportFailure skips reason coercion`);
+            assert.equal(messages.length, 1, `1a/${entry.label}: second reportFailure is a no-op`);
+        }
+
+        // 1b. Hostile reason getter/toString superseding via close(), resume(), or nested reportFailure()
+        //     aborts BEFORE latching crashReported = true on the superseded call.
+        for (const action of ["close", "resume", "nestedReport"]) {
+            for (const hook of ["messageGetter", "toString"]) {
+                const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"]);
+                const player = new ctx.LiveAudioOutputManager();
+                const messages = [];
+                let triggered = false;
+                let outerCrashWrites = 0;
+                let inInner = false;
+                let storedCrashReported = false;
+                Object.defineProperty(player, "crashReported", {
+                    configurable: true,
+                    get: () => storedCrashReported,
+                    set(v) {
+                        if (!inInner) outerCrashWrites++;
+                        storedCrashReported = v;
+                    },
+                });
+                player.onPlayerError = (msg) => messages.push(msg);
+                const trigger = () => {
+                    triggered = true;
+                    inInner = true;
+                    try {
+                        if (action === "close") player.close();
+                        else if (action === "resume") player.resume();
+                        else player.reportFailure("Inner reason.");
+                    } finally {
+                        inInner = false;
+                    }
+                };
+                const hostile =
+                    hook === "messageGetter"
+                        ? {
+                              get message() {
+                                  trigger();
+                                  return "Outer reason.";
+                              },
+                          }
+                        : {
+                              toString() {
+                                  trigger();
+                                  return "Outer reason.";
+                              },
+                          };
+                assert.doesNotThrow(() => player.reportFailure(hostile), `1b/${action}/${hook}: does not throw`);
+                assert.equal(triggered, true, `1b/${action}/${hook}: hostile reason hook ran`);
+                if (action === "nestedReport") {
+                    assert.equal(outerCrashWrites, 0, `1b/${action}/${hook}: outer reportFailure never wrote crashReported`);
+                    assert.equal(player.crashReported, true, `1b/${action}/${hook}: inner reportFailure latched true`);
+                    assert.equal(messages.length, 1, `1b/${action}/${hook}: only inner onPlayerError fired`);
+                    assert.match(messages[0], /^Inner reason\./, `1b/${action}/${hook}: inner message preserved`);
+                } else {
+                    assert.equal(
+                        outerCrashWrites,
+                        0,
+                        `1b/${action}/${hook}: superseded reportFailure never wrote crashReported`
+                    );
+                    assert.equal(
+                        player.crashReported,
+                        false,
+                        `1b/${action}/${hook}: superseded reportFailure did not latch crashReported`
+                    );
+                    assert.deepEqual(messages, [], `1b/${action}/${hook}: superseded onPlayerError suppressed`);
+                }
+            }
+        }
+
+        // 2a. playAudioChunk() when ready's [Symbol.species] returns ready itself (chained === ready) on a
+        //     rejected native Promise across both VM and host realms skips attaching logChunkError to ready.
+        for (const realm of ["vm", "host"]) {
+            const errors = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                atob,
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")), debug() {} },
+            });
+            const PromiseCtor = realm === "vm" ? ctx.Promise : Promise;
+            let selfPromise;
+            let speciesCalls = 0;
+            class SelfSpeciesPromise extends PromiseCtor {
+                static get [Symbol.species]() {
+                    return function (exec) {
+                        speciesCalls++;
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        return selfPromise;
+                    };
+                }
+            }
+            selfPromise = SelfSpeciesPromise.reject(new Error(`init-failed-${realm}`));
+            let reportCalls = 0;
+            const player = new ctx.LiveAudioOutputManager();
+            player.reportFailure = () => {
+                reportCalls++;
+            };
+            player._initializeAudioContext = () => ({ ready: selfPromise, audioContext: { state: "running" } });
+            player.playAudioChunk("AAAA");
+            await settle();
+            await settle();
+            assert.equal(speciesCalls, 1, `2a/${realm}: ready.then invoked self-species once`);
+            assert.equal(reportCalls, 1, `2a/${realm}: reportFailure called once for init rejection`);
+            assert.deepEqual(errors, [], `2a/${realm}: no spurious 'Error playing audio chunk:' log`);
+        }
+
+        // 2b. playAudioChunk() when custom ready.then returns ready itself skips reading ready.catch.
+        {
+            const errors = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                atob,
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")), debug() {} },
+            });
+            let catchReads = 0;
+            let thenCalls = 0;
+            const selfThenable = {
+                then() {
+                    thenCalls++;
+                    return selfThenable;
+                },
+                get catch() {
+                    catchReads++;
+                    return () => {};
+                },
+            };
+            const player = new ctx.LiveAudioOutputManager();
+            player._initializeAudioContext = () => ({ ready: selfThenable, audioContext: { state: "running" } });
+            player.playAudioChunk("AAAA");
+            await settle();
+            assert.equal(thenCalls, 1, "2b: custom ready.then called once");
+            assert.equal(catchReads, 0, "2b: ready.catch not read when chained === ready");
+            assert.deepEqual(errors, [], "2b: no errors logged");
+        }
+
+        // 2c. Control: distinct chained !== ready still logs "Error playing audio chunk:" when postMessage throws.
+        {
+            const errors = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                atob,
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")), debug() {} },
+            });
+            const player = new ctx.LiveAudioOutputManager();
+            const ready = ctx.Promise.resolve({
+                port: {
+                    postMessage() {
+                        throw new Error("chunk-post-boom");
+                    },
+                },
+            });
+            player._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+            player.playAudioChunk("AAAA");
+            await settle();
+            await settle();
+            assert.equal(errors.length, 1, "2c: distinct chained logs chunk error once");
+            assert.match(errors[0], /Error playing audio chunk:.*chunk-post-boom/, "2c: chunk error logged");
         }
 
         await settle();

@@ -2225,7 +2225,7 @@ class LiveAudioOutputManager {
                 }
                 return;
             }
-            if (chained && (typeof chained === "object" || typeof chained === "function")) {
+            if (chained && chained !== ready && (typeof chained === "object" || typeof chained === "function")) {
                 const catchFn = /** @type {{ catch?: unknown }} */ (chained).catch;
                 if (isFailureSuperseded()) {
                     if (chained !== ready) {
@@ -3803,6 +3803,7 @@ class LiveAudioOutputManager {
      * speech is being dropped while its transcript goes on.
      */
     reportFailure(reason = "The audio player couldn't start, so the model's speech isn't playing.") {
+        const defaultReason = "The audio player couldn't start, so the model's speech isn't playing.";
         const reportCount = (audioOutputReportCounts.get(this) || 0) + 1;
         audioOutputReportCounts.set(this, reportCount);
         const closeCount = audioOutputCloseCounts.get(this) || 0;
@@ -3814,6 +3815,14 @@ class LiveAudioOutputManager {
             (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
             (audioOutputInitCounts.get(this) || 0) !== initCount;
         if (readTeardownField(() => this.crashReported)) return;
+        if (isSuperseded()) return;
+        let normalizedReason = defaultReason;
+        if (typeof reason === "string") {
+            normalizedReason = reason.trim() || defaultReason;
+        } else if (reason !== null && reason !== undefined && typeof reason !== "symbol") {
+            const formatted = formatMediaError(reason);
+            normalizedReason = formatted === "unknown error" ? defaultReason : formatted;
+        }
         if (isSuperseded()) return;
         writeTeardownField(() => {
             this.crashReported = true;
@@ -3834,7 +3843,7 @@ class LiveAudioOutputManager {
             this,
             "onPlayerError",
             () => !isSuperseded(),
-            `${reason} It restarts on its own; if the model stays silent, disconnect and connect again.`
+            `${normalizedReason} It restarts on its own; if the model stays silent, disconnect and connect again.`
         );
     }
 
