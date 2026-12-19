@@ -46075,3 +46075,630 @@ test("GEMINI_TEARDOWN_COUNTER_MAPS tracks _closeWebRtcManager for non-delegating
         assert.match(errors[0], /fallback-before-close-boom/);
     }
 });
+
+test("postWithRetry() and sendPostRequest() isolate pre-fetch vs in-flight aborts across shared signals, async wrappers, and polling-only signals (924-F2, 924-F4)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+    const makeHarness = (realm, { wrapSetTimeout = null } = {}) => {
+        const posts = [];
+        const pending = new Set();
+        const errors = [];
+        const warns = [];
+        let fetchImpl = null;
+        let connectFetchCalls = 0;
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error", "TypeError", "Promise"], {
+            console: {
+                log() {},
+                warn(...args) {
+                    warns.push(args.join(" "));
+                },
+                error(...args) {
+                    errors.push(args.join(" "));
+                },
+            },
+            AbortController,
+            DOMException,
+            setTimeout: (fn, ms) => {
+                if (wrapSetTimeout) return wrapSetTimeout(fn, ms);
+                if (ms < 10000) queueMicrotask(fn);
+                return 1;
+            },
+            clearTimeout() {},
+            fetch: (url, init) => {
+                const body = init?.body ? JSON.parse(init.body) : null;
+                posts.push({ url, body });
+                if (body?.command === "connect") connectFetchCalls++;
+                if (fetchImpl) return fetchImpl(url, init, body);
+                if (body?.command === "disconnect") {
+                    pending.delete(body.session_id);
+                } else if (body?.command === "connect") {
+                    pending.add(body.session_id);
+                }
+                return Promise.resolve({
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ ok: true }),
+                });
+            },
+        });
+
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const origSend = ctx.GeminiLiveAPI.prototype.sendPostRequest;
+        return {
+            ctx,
+            api,
+            origSend,
+            posts,
+            pending,
+            errors,
+            warns,
+            getConnectFetchCalls: () => connectFetchCalls,
+            setFetchImpl: (fn) => {
+                fetchImpl = fn;
+            },
+            ErrorCtor: realm === "host" ? Error : ctx.Error,
+        };
+    };
+
+    const installWrapper = (api, origSend, style, onCatch) => {
+        if (style === "direct") {
+            return;
+        }
+        api.sendPostRequest = async function (url, data, opts) {
+            if (style === "delayed-clone") {
+                await Promise.resolve();
+            }
+            const callOpts =
+                style === "sync-clone" || style === "delayed-clone"
+                    ? { signal: opts?.signal, timeoutMs: opts?.timeoutMs }
+                    : opts;
+            try {
+                return await origSend.call(this, url, data, callOpts);
+            } catch (err) {
+                if (onCatch) {
+                    await onCatch(this, err, opts);
+                }
+                throw err;
+            }
+        };
+    };
+
+    try {
+        for (const realm of ["host", "vm"]) {
+            // 1. 924-F2a (No backend session leak): concurrent pre-fetch abort on shared signal
+            //    never masks an in-flight request's abortedInFlight: true across all wrapper styles
+            //    and both primitive and shared-object abort reasons.
+            for (const style of ["direct", "args-pass", "sync-clone", "delayed-clone", "reuse-opts"]) {
+                for (const reasonKind of ["primitive", "shared-object"]) {
+                    const tag = `f2a/${realm}/${style}/${reasonKind}`;
+                    const h = makeHarness(realm);
+                    const et = new EventTarget();
+                    et.aborted = false;
+                    et.reason =
+                        reasonKind === "primitive" ? `prim-shared-${tag}` : new h.ErrorCtor(`obj-shared-${tag}`);
+                    let preFetchToJsonRan = 0;
+                    let wrapperCatchRan = 0;
+
+                    if (style !== "direct") {
+                        const effectiveStyle = style === "reuse-opts" ? "args-pass" : style;
+                        installWrapper(h.api, h.origSend, effectiveStyle, async (self, _err, passedOpts) => {
+                            wrapperCatchRan++;
+                            if (wrapperCatchRan === 1) {
+                                const secondOpts =
+                                    style === "reuse-opts" ? passedOpts : { signal: et, timeoutMs: 15000 };
+                                await h.origSend
+                                    .call(
+                                        self,
+                                        "/api/other",
+                                        {
+                                            toJSON() {
+                                                preFetchToJsonRan++;
+                                                et.dispatchEvent(new Event("abort"));
+                                                return { ping: 1 };
+                                            },
+                                        },
+                                        secondOpts
+                                    )
+                                    .catch(() => {});
+                            }
+                        });
+                    }
+
+                    let inFlightReject = null;
+                    h.setFetchImpl((_url, init, body) => {
+                        if (body?.command === "disconnect") {
+                            h.pending.delete(body.session_id);
+                            return Promise.resolve({
+                                ok: true,
+                                status: 200,
+                                statusText: "OK",
+                                headers: { get: () => "application/json" },
+                                json: async () => ({ removed: true }),
+                            });
+                        }
+                        if (body?.command === "connect") {
+                            h.pending.add(body.session_id);
+                            return new Promise((_res, rej) => {
+                                inFlightReject = () => rej(init.signal.reason);
+                                init.signal.addEventListener("abort", () => {
+                                    if (style === "direct") {
+                                        // Direct call (sendState !== null): race a concurrent pre-fetch abort
+                                        // on the same signal before Request A's rejection settles.
+                                        h.origSend
+                                            .call(
+                                                h.api,
+                                                "/api/other",
+                                                {
+                                                    toJSON() {
+                                                        preFetchToJsonRan++;
+                                                        et.dispatchEvent(new Event("abort"));
+                                                        return { ping: 1 };
+                                                    },
+                                                },
+                                                { signal: et, timeoutMs: 15000 }
+                                            )
+                                            .catch(() => {});
+                                    }
+                                    inFlightReject();
+                                });
+                            });
+                        }
+                        return Promise.resolve({
+                            ok: true,
+                            status: 200,
+                            statusText: "OK",
+                            headers: { get: () => "application/json" },
+                            json: async () => ({ ok: true }),
+                        });
+                    });
+
+                    const sid = `s-${tag}`;
+                    const reqA = h.api.initBackendService(sid, () => true, et);
+                    await settle();
+                    assert.equal(h.getConnectFetchCalls(), 1, `${tag}: Request A reached fetch()`);
+                    assert.equal(h.pending.has(sid), true, `${tag}: backend session created`);
+
+                    et.dispatchEvent(new Event("abort"));
+                    await assert.rejects(
+                        () => reqA,
+                        (err) =>
+                            err instanceof h.ctx.Error &&
+                            err.cancelled === true &&
+                            err.cause &&
+                            err.cause.cancelled === true &&
+                            err.cause.abortedInFlight === true &&
+                            err.cause.timeouts === 0,
+                        `${tag}: in-flight abort stays abortedInFlight: true`
+                    );
+                    await settle();
+                    assert.equal(preFetchToJsonRan, 1, `${tag}: concurrent pre-fetch abort ran`);
+                    assert.equal(
+                        h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === sid).length,
+                        1,
+                        `${tag}: disconnect POST sent for leaked session`
+                    );
+                    assert.equal(h.pending.has(sid), false, `${tag}: backend session cleaned up`);
+                }
+            }
+
+            // 2. 924-F2b (No spurious disconnect): pre-existing in-flight Request A sharing an
+            //    AbortController never flips concurrent pre-fetch Request B to abortedInFlight: true
+            //    across all wrapper styles and both primitive and shared-object abort reasons.
+            for (const style of ["direct", "args-pass", "sync-clone", "delayed-clone"]) {
+                for (const reasonKind of ["primitive", "shared-object"]) {
+                    const tag = `f2b/${realm}/${style}/${reasonKind}`;
+                    const h = makeHarness(realm);
+                    installWrapper(h.api, h.origSend, style);
+                    const ac = new AbortController();
+                    const abortReason =
+                        reasonKind === "primitive" ? `prim-b-${tag}` : new h.ErrorCtor(`obj-b-${tag}`);
+                    let reqAFetchCalls = 0;
+                    let reqBFetchCalls = 0;
+                    let toJsonRan = 0;
+                    h.setFetchImpl((url, init) => {
+                        if (url === "/api/reqA") {
+                            reqAFetchCalls++;
+                            return new Promise((_res, rej) => {
+                                init.signal.addEventListener("abort", () => rej(init.signal.reason));
+                            });
+                        }
+                        reqBFetchCalls++;
+                        return Promise.resolve({
+                            ok: true,
+                            status: 200,
+                            statusText: "OK",
+                            headers: { get: () => "application/json" },
+                            json: async () => ({ ok: true }),
+                        });
+                    });
+
+                    const reqA = h.origSend.call(h.api, "/api/reqA", { a: 1 }, { signal: ac.signal, timeoutMs: 15000 });
+                    await settle();
+                    assert.equal(reqAFetchCalls, 1, `${tag}: Request A in-flight`);
+
+                    const reqB = h.api.postWithRetry(
+                        "/api/reqB",
+                        {
+                            toJSON() {
+                                toJsonRan++;
+                                ac.abort(abortReason);
+                                return { b: 1 };
+                            },
+                        },
+                        { attempts: 3, signal: ac.signal }
+                    );
+                    await assert.rejects(() => reqA, (err) => Object.is(err, abortReason));
+                    await assert.rejects(
+                        () => reqB,
+                        (err) =>
+                            err instanceof h.ctx.Error &&
+                            err.cancelled === true &&
+                            err.abortedInFlight === false &&
+                            err.timeouts === 0,
+                        `${tag}: pre-fetch Request B stays abortedInFlight: false`
+                    );
+                    assert.equal(toJsonRan, 1, `${tag}: toJSON() ran once`);
+                    assert.equal(reqBFetchCalls, 0, `${tag}: Request B fetch() never ran`);
+                }
+            }
+
+            // 3. 924-F2c (Nested concurrent in-flight origSend launched inside outer pre-fetch toJSON):
+            //    - delayed-args-pass proves sendPostRequestStatesByOptions isolates outer state after await;
+            //    - sync-clone proves activePostSendCalls + its null barrier captures outer without capturing
+            //      the nested in-flight origSend that starts inside toJSON() and aborts in-flight!
+            for (const style of ["delayed-args-pass", "sync-clone"]) {
+                const tag = `f2c-nested/${realm}/${style}`;
+                const h = makeHarness(realm);
+                h.api.sendPostRequest = async function (url, data, opts) {
+                    if (style === "delayed-args-pass") {
+                        await Promise.resolve();
+                        return await h.origSend.call(this, url, data, opts);
+                    }
+                    return await h.origSend.call(this, url, data, {
+                        signal: opts?.signal,
+                        timeoutMs: opts?.timeoutMs,
+                    });
+                };
+                const ac = new AbortController();
+                let nestedFetchCalls = 0;
+                let outerFetchCalls = 0;
+                let nestedPromise = null;
+                h.setFetchImpl((url, init) => {
+                    if (url === "/api/nested") {
+                        nestedFetchCalls++;
+                        return new Promise((_res, rej) => {
+                            init.signal.addEventListener("abort", () => rej(init.signal.reason));
+                        });
+                    }
+                    outerFetchCalls++;
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        statusText: "OK",
+                        headers: { get: () => "application/json" },
+                        json: async () => ({ ok: true }),
+                    });
+                });
+
+                const outer = h.api.postWithRetry(
+                    "/api/outer",
+                    {
+                        toJSON() {
+                            // Launch a nested in-flight origSend on the same signal (reaching fetch()),
+                            // then abort the shared controller while outer is still pre-fetch.
+                            nestedPromise = h.origSend.call(
+                                h.api,
+                                "/api/nested",
+                                { x: 1 },
+                                { signal: ac.signal, timeoutMs: 15000 }
+                            );
+                            ac.abort(`nested-abort-${tag}`);
+                            return { outer: 1 };
+                        },
+                    },
+                    { attempts: 1, signal: ac.signal }
+                );
+                await assert.rejects(
+                    () => outer,
+                    (err) => err instanceof h.ctx.Error && err.cancelled === true && err.abortedInFlight === false,
+                    `${tag}: outer pre-fetch stays abortedInFlight: false despite nested in-flight abort`
+                );
+                assert.ok(nestedPromise, `${tag}: nested origSend started`);
+                await assert.rejects(() => nestedPromise, (err) => err === `nested-abort-${tag}`);
+                assert.equal(nestedFetchCalls, 1, `${tag}: nested reached fetch()`);
+                assert.equal(outerFetchCalls, 0, `${tag}: outer fetch() never ran`);
+            }
+
+            // 4. 924-F4 (Polling-only signal pre-fetch throws): pre-fetch throws in this.fetchJson getter
+            //    or setTimeout on a polling-only signal (no addEventListener) set preFetchAborted so
+            //    postWithRetry() keeps abortedInFlight: false and sends 0 spurious disconnect POSTs.
+            for (const style of ["direct", "args-pass", "sync-clone", "delayed-clone"]) {
+                for (const site of ["fetchJson-error", "fetchJson-reason", "fetchJson-primitive", "setTimeout-throw"]) {
+                    const tag = `f4/${realm}/${style}/${site}`;
+                    const pollingSignal = {
+                        aborted: false,
+                        reason: new Error(`poll-abort-${tag}`),
+                    };
+                    let setTimeoutThrew = false;
+                    const h = makeHarness(realm, {
+                        wrapSetTimeout: (fn, ms) => {
+                            if (site === "setTimeout-throw" && !setTimeoutThrew && ms >= 10000) {
+                                setTimeoutThrew = true;
+                                pollingSignal.aborted = true;
+                                throw new Error(`poll-timer-boom-${tag}`);
+                            }
+                            if (ms < 10000) queueMicrotask(fn);
+                            return 9;
+                        },
+                    });
+                    installWrapper(h.api, h.origSend, style);
+                    let getterCalls = 0;
+                    if (site.startsWith("fetchJson-")) {
+                        const origFetchJson = h.ctx.GeminiLiveAPI.prototype.fetchJson;
+                        Object.defineProperty(h.api, "fetchJson", {
+                            configurable: true,
+                            get() {
+                                getterCalls++;
+                                if (getterCalls === 1) {
+                                    pollingSignal.aborted = true;
+                                    if (site === "fetchJson-reason") throw pollingSignal.reason;
+                                    if (site === "fetchJson-primitive") throw `prim-getter-${tag}`;
+                                    throw new h.ErrorCtor(`pre-fetch-getter-${tag}`);
+                                }
+                                return origFetchJson;
+                            },
+                        });
+                    }
+
+                    const sid = `s-${tag}`;
+                    await assert.rejects(
+                        () => h.api.initBackendService(sid, () => true, pollingSignal),
+                        (err) =>
+                            err instanceof h.ctx.Error &&
+                            err.cancelled === true &&
+                            err.cause &&
+                            err.cause.cancelled === true &&
+                            err.cause.abortedInFlight === false &&
+                            err.cause.timeouts === 0,
+                        `${tag}: polling-only pre-fetch throw stays abortedInFlight: false`
+                    );
+                    await settle();
+                    assert.equal(h.getConnectFetchCalls(), 0, `${tag}: connect fetch() never ran`);
+                    if (site.startsWith("fetchJson-")) {
+                        assert.equal(getterCalls, 1, `${tag}: no second fetchJson read from spurious disconnect`);
+                    }
+                    assert.equal(
+                        h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === sid).length,
+                        0,
+                        `${tag}: 0 spurious disconnect POSTs`
+                    );
+                }
+            }
+
+            // 5. Negative controls:
+            // 5a. Polling-only signal: uncancelled pre-fetch throw on Call 1 stays uncancelled and does NOT
+            //     poison a subsequent in-flight abort rejecting with the same shared error object on Call 2.
+            for (const style of ["direct", "delayed-clone"]) {
+                const tag = `neg-poll-reuse/${realm}/${style}`;
+                const h = makeHarness(realm);
+                installWrapper(h.api, h.origSend, style);
+                const pollingSignal = { aborted: false, reason: new h.ErrorCtor("poll-reason") };
+                const sharedErr = new h.ErrorCtor(`shared-poll-err-${tag}`);
+                const origFetchJson = h.ctx.GeminiLiveAPI.prototype.fetchJson;
+                let getterCalls = 0;
+                Object.defineProperty(h.api, "fetchJson", {
+                    configurable: true,
+                    get() {
+                        getterCalls++;
+                        if (getterCalls === 1) {
+                            throw sharedErr; // Pre-fetch throw while signal.aborted === false!
+                        }
+                        return origFetchJson;
+                    },
+                });
+                h.setFetchImpl((_url, _init, body) => {
+                    if (body?.command === "disconnect") {
+                        h.pending.delete(body.session_id);
+                        return Promise.resolve({
+                            ok: true,
+                            status: 200,
+                            statusText: "OK",
+                            headers: { get: () => "application/json" },
+                            json: async () => ({ removed: true }),
+                        });
+                    }
+                    if (body?.command === "connect") {
+                        h.pending.add(body.session_id);
+                        pollingSignal.aborted = true;
+                        return Promise.reject(sharedErr);
+                    }
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        statusText: "OK",
+                        headers: { get: () => "application/json" },
+                        json: async () => ({ ok: true }),
+                    });
+                });
+
+                // Call 1: pre-fetch throw while pollingSignal.aborted === false -> NOT cancelled!
+                await assert.rejects(
+                    () => h.api.postWithRetry("/api/control", { command: "connect" }, { attempts: 1, signal: pollingSignal }),
+                    (err) => err === sharedErr && err.cancelled === undefined,
+                    `${tag}: Call 1 non-aborted pre-fetch throw remains uncancelled`
+                );
+
+                // Call 2: in-flight rejection with the exact same sharedErr after pollingSignal.aborted = true -> abortedInFlight: true!
+                const sid2 = `s-call2-${tag}`;
+                await assert.rejects(
+                    () => h.api.initBackendService(sid2, () => true, pollingSignal),
+                    (err) =>
+                        err instanceof h.ctx.Error &&
+                        err.cancelled === true &&
+                        err.cause &&
+                        err.cause.abortedInFlight === true,
+                    `${tag}: Call 2 in-flight abort is NOT poisoned by Call 1 pre-fetch throw`
+                );
+                await settle();
+                assert.equal(
+                    h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === sid2).length,
+                    1,
+                    `${tag}: Call 2 abandoned backend session`
+                );
+                assert.equal(h.pending.has(sid2), false);
+            }
+
+            // 5b. Wrapper that throws AFTER origSend() succeeded (fetch() ran) while signal aborts keeps abortedInFlight: true.
+            {
+                const tag = `neg-post-success-throw/${realm}`;
+                const h = makeHarness(realm);
+                const ac = new AbortController();
+                h.api.sendPostRequest = async function (...args) {
+                    await h.origSend.apply(this, args);
+                    ac.abort("post-success-abort");
+                    throw new h.ErrorCtor("wrapper-post-success-boom");
+                };
+                const sid = `s-${tag}`;
+                await assert.rejects(
+                    () => h.api.initBackendService(sid, () => true, ac.signal),
+                    (err) =>
+                        err instanceof h.ctx.Error &&
+                        err.cancelled === true &&
+                        err.cause &&
+                        err.cause.abortedInFlight === true,
+                    `${tag}: throw after successful origSend keeps abortedInFlight: true`
+                );
+                await settle();
+                assert.equal(
+                    h.posts.filter((p) => p.body?.command === "disconnect" && p.body?.session_id === sid).length,
+                    1,
+                    `${tag}: backend session abandoned after post-success wrapper throw`
+                );
+                assert.equal(h.pending.has(sid), false);
+            }
+
+            // 5c. Earlier-started pre-fetch abort on shared signal does not mask a later non-delegating
+            //     sendPostRequest override's in-flight abort (lastPreFetchStartSeq > signalStartSeqBefore).
+            {
+                const tag = `neg-stale-prefetch-seq/${realm}`;
+                const h = makeHarness(realm);
+                const et = new EventTarget();
+                et.aborted = false;
+                et.reason = `early-prefetch-${tag}`;
+                // Request A starts before Request B (startSeq=1); its pre-fetch catch runs on the next
+                // microtask after Request B has already snapshotted signalStartSeqBefore=1.
+                const reqA = h.origSend.call(
+                    h.api,
+                    "/api/reqA",
+                    {
+                        toJSON() {
+                            et.dispatchEvent(new Event("abort"));
+                            return { a: 1 };
+                        },
+                    },
+                    { signal: et, timeoutMs: 15000 }
+                );
+                h.api.sendPostRequest = async () => {
+                    await Promise.resolve();
+                    await Promise.resolve();
+                    et.aborted = true;
+                    throw `b-in-flight-${tag}`;
+                };
+                const reqB = h.api.postWithRetry("/api/reqB", { b: 1 }, { attempts: 1, signal: et });
+                await assert.rejects(() => reqA, (err) => err === `early-prefetch-${tag}`);
+                await assert.rejects(
+                    () => reqB,
+                    (err) => err instanceof h.ctx.Error && err.cancelled === true && err.abortedInFlight === true,
+                    `${tag}: earlier-started Request A's late pre-fetch catch does not mask Request B's in-flight abort`
+                );
+            }
+
+            // 5d. Earlier pre-fetch abortEntry in callerAbortedPostErrors does not leak into a later call
+            //     when a resettable signal flips aborted=true without firing an abort event (startSeq guard).
+            {
+                const tag = `neg-stale-abort-entry-seq/${realm}`;
+                const h = makeHarness(realm);
+                const sharedErr = new h.ErrorCtor(`stale-entry-err-${tag}`);
+                const et = new EventTarget();
+                et.aborted = false;
+                et.reason = sharedErr;
+
+                // Call 1: pre-fetch abort stores { preFetchAborted: true, abortCount: 1, startSeq: 1 } on (sharedErr, et).
+                await assert.rejects(
+                    () =>
+                        h.api.postWithRetry(
+                            "/api/control",
+                            {
+                                toJSON() {
+                                    et.aborted = true;
+                                    et.dispatchEvent(new Event("abort"));
+                                    return { command: "connect" };
+                                },
+                            },
+                            { attempts: 1, signal: et }
+                        ),
+                    (err) => err instanceof h.ctx.Error && err.cancelled === true && err.abortedInFlight === false,
+                    `${tag}: Call 1 pre-fetch abort`
+                );
+
+                // Reset signal and run Call 2 through a non-delegating override that flips aborted=true
+                // without firing "abort" and rejects with the same sharedErr.
+                et.aborted = false;
+                h.api.sendPostRequest = async () => {
+                    et.aborted = true;
+                    throw sharedErr;
+                };
+                await assert.rejects(
+                    () => h.api.postWithRetry("/api/control", { command: "connect" }, { attempts: 1, signal: et }),
+                    (err) => err instanceof h.ctx.Error && err.cancelled === true && err.abortedInFlight === true,
+                    `${tag}: Call 2 ignores stale Call 1 preFetchAborted entry in callerAbortedPostErrors`
+                );
+
+                // Also verify a stale Call 1 isAbortReason: true entry on a shared TypeError does not
+                // leak into Call 2 when et.reason has changed and Call 2 rejects with that TypeError.
+                const h2 = makeHarness(realm);
+                const sharedTe = new h2.ctx.TypeError(`stale-te-${tag}`);
+                const et2 = new EventTarget();
+                et2.aborted = false;
+                et2.reason = sharedTe;
+                h2.setFetchImpl((_url, init) => {
+                    return new Promise((_res, rej) => {
+                        init.signal.addEventListener("abort", () => rej(init.signal.reason));
+                        queueMicrotask(() => {
+                            et2.aborted = true;
+                            et2.dispatchEvent(new Event("abort"));
+                        });
+                    });
+                });
+                await assert.rejects(
+                    () => h2.api.postWithRetry("/api/control", { command: "connect" }, { attempts: 1, signal: et2 }),
+                    (err) => err instanceof h2.ctx.Error && err.cancelled === true && err.abortedInFlight === true,
+                    `${tag}: Call 1 in-flight TypeError abort records isAbortReason: true`
+                );
+                et2.aborted = false;
+                et2.reason = new h2.ErrorCtor("different-reason");
+                h2.api.sendPostRequest = async () => {
+                    et2.aborted = true;
+                    throw sharedTe;
+                };
+                await assert.rejects(
+                    () => h2.api.postWithRetry("/api/control", { command: "connect" }, { attempts: 1, signal: et2 }),
+                    (err) => err instanceof h2.ctx.Error && err.cancelled === true && err.abortedInFlight === false,
+                    `${tag}: Call 2 ignores stale Call 1 isAbortReason entry on shared TypeError`
+                );
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

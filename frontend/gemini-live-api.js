@@ -650,23 +650,25 @@ function markPreFetchAbortedSignal(signal) {
  * Tracks object errors thrown by `sendPostRequest()` after the caller's signal
  * aborted (including non-sticky EventTarget `"abort"` dispatches where
  * `signal.aborted` stays `false`), keyed by `(error, signal)` with per-abort
- * metadata (`isAbortReason`, `preFetchAborted`, `abortCount`) so
+ * metadata (`isAbortReason`, `preFetchAborted`, `abortCount`, `startSeq`) so
  * `postWithRetry()` and `setupFuncDeclarationToService()` preserve both
  * cancellation and `abortedInFlight` classification even across `async`
  * `sendPostRequest` wrapper overrides without leaking across unrelated signals
  * or later non-aborted calls.
- * @type {WeakMap<object, WeakMap<object, { isAbortReason: boolean, preFetchAborted: boolean, abortCount: number }>>}
+ * @type {WeakMap<object, WeakMap<object, { isAbortReason: boolean, preFetchAborted: boolean, abortCount: number, startSeq: number }>>}
  */
 const callerAbortedPostErrors = new WeakMap();
 
 /**
- * Tracks per-signal abort count and latest pre-fetch abort state observed by
- * `sendPostRequest()`, so `postWithRetry()` and
+ * Tracks per-signal request start sequence, abort count, and per-outcome
+ * (in-flight vs pre-fetch) abort counters and latest start sequences observed
+ * by `sendPostRequest()`, so `postWithRetry()` and
  * `setupFuncDeclarationToService()` recognize non-sticky EventTarget aborts
  * (including primitive abort reasons and pre-fetch aborts) even across `async`
  * `sendPostRequest` wrapper overrides (`sendState === null`) without attaching
- * an extra `addEventListener("abort", ...)` listener.
- * @type {WeakMap<object, { count: number, preFetchAborted: boolean }>}
+ * an extra `addEventListener("abort", ...)` listener or letting concurrent
+ * requests on one shared signal overwrite each other's pre-fetch state.
+ * @type {WeakMap<object, { count: number, startSeq: number, inFlightAbortCount: number, lastInFlightStartSeq: number, preFetchAbortCount: number, lastPreFetchStartSeq: number }>}
  */
 const signalAbortTrackers = new WeakMap();
 
@@ -675,19 +677,54 @@ const signalAbortTrackers = new WeakMap();
  * `GeminiLiveAPI.prototype.sendPostRequest()`, covering primitive rejection
  * values (e.g. string or `null` abort reasons) that cannot be stored in a
  * `WeakMap`, pre-fetch aborts, and dynamic `signal.reason` getters.
- * @type {WeakMap<object, { callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean }>}
+ * @type {WeakMap<object, { callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean, inFlightAborted: boolean, settledWithError: boolean }>}
  */
 const sendPostRequestStates = new WeakMap();
 
 /**
+ * Tracks per-attempt `sendPostRequest()` state lists keyed by the fresh
+ * `options` object created by `postWithRetry()`, so `async` `sendPostRequest`
+ * wrapper overrides forwarding `options` preserve exact per-request abort and
+ * pre-fetch classification across concurrent requests on a shared signal.
+ * Only `options` objects explicitly registered by `postWithRetry()` are tracked
+ * and each entry is deleted in `finally`.
+ * @type {WeakMap<object, Array<{ callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean, inFlightAborted: boolean, settledWithError: boolean }>>}
+ */
+const sendPostRequestStatesByOptions = new WeakMap();
+
+/**
  * @param {unknown} signal
- * @returns {{ count: number, preFetchAborted: boolean } | null}
+ * @returns {{ count: number, startSeq: number, inFlightAbortCount: number, lastInFlightStartSeq: number, preFetchAbortCount: number, lastPreFetchStartSeq: number } | null}
  */
 function getSignalAbortTracker(signal) {
     if (!signal || (typeof signal !== "object" && typeof signal !== "function")) {
         return null;
     }
     return signalAbortTrackers.get(/** @type {object} */ (signal)) || null;
+}
+
+/**
+ * @param {unknown} signal
+ * @returns {{ count: number, startSeq: number, inFlightAbortCount: number, lastInFlightStartSeq: number, preFetchAbortCount: number, lastPreFetchStartSeq: number } | null}
+ */
+function getOrCreateSignalAbortTracker(signal) {
+    if (!signal || (typeof signal !== "object" && typeof signal !== "function")) {
+        return null;
+    }
+    const sigObj = /** @type {object} */ (signal);
+    let tracker = signalAbortTrackers.get(sigObj);
+    if (!tracker) {
+        tracker = {
+            count: 0,
+            startSeq: 0,
+            inFlightAbortCount: 0,
+            lastInFlightStartSeq: 0,
+            preFetchAbortCount: 0,
+            lastPreFetchStartSeq: 0,
+        };
+        signalAbortTrackers.set(sigObj, tracker);
+    }
+    return tracker;
 }
 
 /**
@@ -702,29 +739,48 @@ function getSignalAbortCount(signal) {
  * @param {unknown} signal
  * @returns {number}
  */
-function recordSignalAbortStart(signal) {
-    if (!signal || (typeof signal !== "object" && typeof signal !== "function")) {
+function recordSignalRequestStart(signal) {
+    const tracker = getOrCreateSignalAbortTracker(signal);
+    if (!tracker) {
         return 0;
     }
-    const sigObj = /** @type {object} */ (signal);
-    let tracker = signalAbortTrackers.get(sigObj);
+    tracker.startSeq += 1;
+    return tracker.startSeq;
+}
+
+/**
+ * @param {unknown} signal
+ * @returns {number}
+ */
+function recordSignalAbortStart(signal) {
+    const tracker = getOrCreateSignalAbortTracker(signal);
     if (!tracker) {
-        tracker = { count: 0, preFetchAborted: false };
-        signalAbortTrackers.set(sigObj, tracker);
+        return 0;
     }
     tracker.count += 1;
-    tracker.preFetchAborted = false;
     return tracker.count;
 }
 
 /**
  * @param {unknown} signal
  * @param {boolean} preFetchAborted
+ * @param {number} startSeq
  */
-function recordSignalAbortPreFetch(signal, preFetchAborted) {
-    const tracker = getSignalAbortTracker(signal);
-    if (tracker) {
-        tracker.preFetchAborted = Boolean(preFetchAborted);
+function recordSignalAbortOutcome(signal, preFetchAborted, startSeq) {
+    const tracker = getOrCreateSignalAbortTracker(signal);
+    if (!tracker) {
+        return;
+    }
+    if (preFetchAborted) {
+        tracker.preFetchAbortCount += 1;
+        if (startSeq > tracker.lastPreFetchStartSeq) {
+            tracker.lastPreFetchStartSeq = startSeq;
+        }
+    } else {
+        tracker.inFlightAbortCount += 1;
+        if (startSeq > tracker.lastInFlightStartSeq) {
+            tracker.lastInFlightStartSeq = startSeq;
+        }
     }
 }
 
@@ -732,7 +788,7 @@ function recordSignalAbortPreFetch(signal, preFetchAborted) {
  * Records an object error thrown because `sendPostRequest()`'s caller signal aborted.
  * @param {unknown} error
  * @param {unknown} signal
- * @param {{ isAbortReason?: boolean, preFetchAborted?: boolean, abortCount?: number }} [meta]
+ * @param {{ isAbortReason?: boolean, preFetchAborted?: boolean, abortCount?: number, startSeq?: number }} [meta]
  * @returns {unknown}
  */
 function markCallerAbortedPostError(error, signal, meta = {}) {
@@ -751,6 +807,7 @@ function markCallerAbortedPostError(error, signal, meta = {}) {
             isAbortReason: Boolean(meta.isAbortReason),
             preFetchAborted: Boolean(meta.preFetchAborted),
             abortCount: meta.abortCount || 0,
+            startSeq: meta.startSeq || 0,
         });
     }
     return error;
@@ -759,7 +816,7 @@ function markCallerAbortedPostError(error, signal, meta = {}) {
 /**
  * @param {unknown} error
  * @param {unknown} signal
- * @returns {{ isAbortReason: boolean, preFetchAborted: boolean, abortCount: number } | null}
+ * @returns {{ isAbortReason: boolean, preFetchAborted: boolean, abortCount: number, startSeq: number } | null}
  */
 function getCallerAbortedPostErrorEntry(error, signal) {
     if (
@@ -776,7 +833,7 @@ function getCallerAbortedPostErrorEntry(error, signal) {
 
 /**
  * @param {unknown} promise
- * @returns {{ callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean } | null}
+ * @returns {{ callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean, inFlightAborted: boolean, settledWithError: boolean } | null}
  */
 function getSendPostRequestState(promise) {
     if (!promise || (typeof promise !== "object" && typeof promise !== "function")) {
@@ -2046,6 +2103,15 @@ const activeBandwidthArms = [];
  * @type {Array<{ api: unknown, sessionId: unknown, abandoned: boolean }>}
  */
 const activeSessionAbandonRecords = [];
+
+/**
+ * Tracks synchronous `postWithRetry()` -> `sendPostRequest()` invocations so
+ * `async` wrappers that clone `options` synchronously still link their
+ * `sendPostRequest()` state to the originating retry attempt without
+ * capturing nested re-entrant `sendPostRequest()` calls.
+ * @type {Array<{ api: unknown, signal: unknown, states: Array<{ callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean, inFlightAborted: boolean, settledWithError: boolean }> } | null>}
+ */
+const activePostSendCalls = [];
 
 /**
  * @template T
@@ -8252,32 +8318,63 @@ class GeminiLiveAPI {
      *     or a reply that isn't a JSON object.
      */
     sendPostRequest(url, data, options = {}) {
-        /** @type {{ callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean }} */
+        /** @type {{ callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean, inFlightAborted: boolean, settledWithError: boolean }} */
         const state = {
             callerAborted: false,
             hasAbortReason: false,
             abortReason: undefined,
             preFetchAborted: false,
+            inFlightAborted: false,
+            settledWithError: false,
         };
-        const promise = (async () => {
-            const signal = readErrorProp(options, "signal");
-            const timeoutMs = readErrorProp(options, "timeoutMs") ?? 0;
-            const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
-            if (!hasTimeout && (signal === undefined || signal === null)) {
-                const fetchJson = this.fetchJson;
-                if (typeof fetchJson !== "function") {
-                    throw new TypeError("fetchJson is not a function");
-                }
-                const fetchPromise = fetchJson.call(this, url, data, undefined);
-                return /** @type {Object} */ (
-                    (
-                        await awaitOwnedApiValue(fetchPromise, () => true, {
-                            fallbackNativePromise: true,
-                        })
-                    ).value
-                );
+        const optionStates =
+            options && (typeof options === "object" || typeof options === "function")
+                ? sendPostRequestStatesByOptions.get(/** @type {object} */ (options)) || null
+                : null;
+        if (optionStates) {
+            optionStates.push(state);
+        }
+        const topPostSendCall = activePostSendCalls.length
+            ? activePostSendCalls[activePostSendCalls.length - 1]
+            : null;
+        let attachedToPostSendCall = false;
+        /** @param {unknown} sig */
+        const attachToPostSendCall = (sig) => {
+            if (
+                !attachedToPostSendCall &&
+                topPostSendCall &&
+                topPostSendCall.api === this &&
+                Object.is(topPostSendCall.signal, sig)
+            ) {
+                attachedToPostSendCall = true;
+                topPostSendCall.states.push(state);
             }
-            const effectiveTimeoutMs = hasTimeout ? Math.min(timeoutMs, MAX_TIMEOUT_MS) : 0;
+        };
+        activePostSendCalls.push(null);
+        /** @type {Promise<Object>} */
+        let promise;
+        try {
+            promise = (async () => {
+                const signal = readErrorProp(options, "signal");
+                attachToPostSendCall(signal);
+                const timeoutMs = readErrorProp(options, "timeoutMs") ?? 0;
+                const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
+                if (!hasTimeout && (signal === undefined || signal === null)) {
+                    const fetchJson = this.fetchJson;
+                    if (typeof fetchJson !== "function") {
+                        throw new TypeError("fetchJson is not a function");
+                    }
+                    const fetchPromise = fetchJson.call(this, url, data, undefined);
+                    return /** @type {Object} */ (
+                        (
+                            await awaitOwnedApiValue(fetchPromise, () => true, {
+                                fallbackNativePromise: true,
+                            })
+                        ).value
+                    );
+                }
+                const effectiveTimeoutMs = hasTimeout ? Math.min(timeoutMs, MAX_TIMEOUT_MS) : 0;
+                const callStartSeq = recordSignalRequestStart(signal);
             // AbortSignal.any() and AbortSignal.timeout() would do this, but
             // any() needs Safari 17.4 and Firefox 124. Bridging through a local
             // AbortController also shields fetch() from non-AbortSignal or hostile
@@ -8438,13 +8535,19 @@ class GeminiLiveAPI {
                 if (timedOut) {
                     throw makeTimeoutError();
                 }
+                state.settledWithError = true;
+                const preFetchAborted = !fetchJsonStarted || preFetchAbortedSignals.has(controller.signal);
+                if (preFetchAborted) {
+                    state.preFetchAborted = true;
+                }
+                const signalAbortedNow = callerAborted || isSignalAborted(signal);
+                if (!preFetchAborted && signalAbortedNow) {
+                    state.inFlightAborted = true;
+                }
+                if (preFetchAborted || signalAbortedNow) {
+                    recordSignalAbortOutcome(signal, preFetchAborted, callStartSeq);
+                }
                 if (callerAborted) {
-                    const preFetchAborted =
-                        !fetchJsonStarted || preFetchAbortedSignals.has(controller.signal);
-                    if (preFetchAborted) {
-                        state.preFetchAborted = true;
-                    }
-                    recordSignalAbortPreFetch(signal, preFetchAborted);
                     const isErrorAbortReason =
                         (state.hasAbortReason && Object.is(error, state.abortReason)) ||
                         (hasAbortError && Object.is(error, abortError));
@@ -8452,6 +8555,7 @@ class GeminiLiveAPI {
                         isAbortReason: isErrorAbortReason,
                         preFetchAborted,
                         abortCount: abortCountForCall,
+                        startSeq: callStartSeq,
                     });
                 }
                 throw error;
@@ -8460,7 +8564,10 @@ class GeminiLiveAPI {
                 clearTimer();
                 removeAbortListener();
             }
-        })();
+            })();
+        } finally {
+            activePostSendCalls.pop();
+        }
         sendPostRequestStates.set(promise, state);
         return promise;
     }
@@ -8737,15 +8844,55 @@ class GeminiLiveAPI {
             let supersededDuringSend = false;
             /** @type {ReturnType<typeof getSendPostRequestState>} */
             let sendState = null;
-            const signalAbortBefore = getSignalAbortCount(signal);
+            const trackerBefore = getSignalAbortTracker(signal);
+            const signalAbortBefore = trackerBefore?.count || 0;
+            const signalStartSeqBefore = trackerBefore?.startSeq || 0;
+            const signalInFlightAbortBefore = trackerBefore?.inFlightAbortCount || 0;
+            const signalPreFetchAbortBefore = trackerBefore?.preFetchAbortCount || 0;
             const hasSignalAbortedInSend = () => getSignalAbortCount(signal) !== signalAbortBefore;
+            const hasInFlightAbortSince = () => {
+                const tracker = getSignalAbortTracker(signal);
+                return Boolean(
+                    tracker &&
+                        tracker.inFlightAbortCount !== signalInFlightAbortBefore &&
+                        tracker.lastInFlightStartSeq > signalStartSeqBefore
+                );
+            };
+            const hasPreFetchAbortSince = () => {
+                const tracker = getSignalAbortTracker(signal);
+                return Boolean(
+                    tracker &&
+                        tracker.preFetchAbortCount !== signalPreFetchAbortBefore &&
+                        tracker.lastPreFetchStartSeq > signalStartSeqBefore
+                );
+            };
+            const sendOptions = {
+                signal,
+                timeoutMs: CONTROL_TIMEOUT_MS,
+            };
+            /** @type {Array<{ callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean, inFlightAborted: boolean, settledWithError: boolean }>} */
+            const optionStates = [];
+            const sendCallRecord = {
+                api: this,
+                signal,
+                /** @type {Array<{ callerAborted: boolean, hasAbortReason: boolean, abortReason: unknown, preFetchAborted: boolean, inFlightAborted: boolean, settledWithError: boolean }>} */
+                states: [],
+            };
+            const getOwnStates = () =>
+                sendState ? [sendState] : optionStates.length ? optionStates : sendCallRecord.states;
+            const hasOwnCallerAbort = () => getOwnStates().some((s) => s.callerAborted);
             /** @type {unknown} */
             let response;
             try {
-                const sendPromise = sendPostRequest.call(this, url, data, {
-                    signal,
-                    timeoutMs: CONTROL_TIMEOUT_MS,
-                });
+                sendPostRequestStatesByOptions.set(sendOptions, optionStates);
+                activePostSendCalls.push(sendCallRecord);
+                /** @type {unknown} */
+                let sendPromise;
+                try {
+                    sendPromise = sendPostRequest.call(this, url, data, sendOptions);
+                } finally {
+                    removeActiveRecord(activePostSendCalls, sendCallRecord);
+                }
                 sendState = getSendPostRequestState(sendPromise);
                 response = (
                     await awaitOwnedApiValue(
@@ -8753,7 +8900,7 @@ class GeminiLiveAPI {
                         () => {
                             if (
                                 isSignalAborted(signal) ||
-                                Boolean(sendState?.callerAborted) ||
+                                hasOwnCallerAbort() ||
                                 hasSignalAbortedInSend()
                             ) {
                                 abortedDuringSend = true;
@@ -8765,7 +8912,7 @@ class GeminiLiveAPI {
                             }
                             if (
                                 isSignalAborted(signal) ||
-                                Boolean(sendState?.callerAborted) ||
+                                hasOwnCallerAbort() ||
                                 hasSignalAbortedInSend()
                             ) {
                                 abortedDuringSend = true;
@@ -8801,15 +8948,16 @@ class GeminiLiveAPI {
                     // Proxy with throwing getPrototypeOf trap.
                 }
                 if (isTimeout) timeouts++;
+                const ownStates = getOwnStates();
                 const abortEntry = getCallerAbortedPostErrorEntry(error, signal);
                 const activeAbortEntry =
-                    abortEntry && (abortEntry.abortCount > signalAbortBefore || isSignalAborted(signal))
+                    abortEntry &&
+                    (abortEntry.abortCount > signalAbortBefore ||
+                        (isSignalAborted(signal) && abortEntry.startSeq > signalStartSeqBefore))
                         ? abortEntry
                         : null;
                 const callerAbortedInSend =
-                    Boolean(sendState?.callerAborted) ||
-                    Boolean(activeAbortEntry) ||
-                    hasSignalAbortedInSend();
+                    hasOwnCallerAbort() || Boolean(activeAbortEntry) || hasSignalAbortedInSend();
                 const makeAbortedError = () => {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
@@ -8821,13 +8969,16 @@ class GeminiLiveAPI {
                     const abortReason = readErrorProp(signal, "reason");
                     const isAbortReason =
                         (abortReason !== undefined && Object.is(error, abortReason)) ||
-                        Boolean(sendState?.hasAbortReason && Object.is(error, sendState.abortReason)) ||
+                        ownStates.some((s) => s.hasAbortReason && Object.is(error, s.abortReason)) ||
                         Boolean(activeAbortEntry?.isAbortReason);
-                    const signalPreFetchAborted =
-                        hasSignalAbortedInSend() && Boolean(getSignalAbortTracker(signal)?.preFetchAborted);
-                    const isPreFetchAbort =
-                        Boolean(sendState?.preFetchAborted) ||
-                        (activeAbortEntry ? activeAbortEntry.preFetchAborted : signalPreFetchAborted);
+                    const isPreFetchAbort = ownStates.length
+                        ? ownStates.every(
+                              (s) => s.settledWithError && s.preFetchAborted && !s.inFlightAborted
+                          )
+                        : !hasInFlightAbortSince() &&
+                          (activeAbortEntry && activeAbortEntry.startSeq > signalStartSeqBefore
+                              ? activeAbortEntry.preFetchAborted
+                              : hasPreFetchAbortSince());
                     const abortedInFlight =
                         !isTimeout &&
                         !status &&
@@ -8961,10 +9112,12 @@ class GeminiLiveAPI {
                     });
                 }
                 continue;
+            } finally {
+                sendPostRequestStatesByOptions.delete(sendOptions);
             }
             if (
                 abortedDuringSend ||
-                Boolean(sendState?.callerAborted) ||
+                hasOwnCallerAbort() ||
                 hasSignalAbortedInSend() ||
                 isSignalAborted(signal)
             ) {
