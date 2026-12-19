@@ -2334,12 +2334,27 @@ function getSyntheticApiCounterMap(counterMap) {
  * lookup or call.
  * @param {GeminiLiveAPI} instance
  * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "_teardownSessionQuietly" | "disconnect" | "abandonSession" | "_reportError" | "_reportIdleTimeout"} methodName
- * @param {(() => boolean) | null} shouldRun
+ * @param {(() => boolean) | { shouldRun?: (() => boolean) | null, onSuperseded?: (() => void) | null } | null} shouldRunOrOptions
  * @param {unknown[]} args
  * @returns {boolean} Whether the helper or its prototype fallback ran without throwing and did not return false.
  */
-function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
-    if (shouldRun && !shouldRun()) return false;
+function runGeminiTeardownMethodIf(instance, methodName, shouldRunOrOptions, ...args) {
+    const shouldRun =
+        typeof shouldRunOrOptions === "function"
+            ? shouldRunOrOptions
+            : shouldRunOrOptions && typeof shouldRunOrOptions.shouldRun === "function"
+              ? shouldRunOrOptions.shouldRun
+              : null;
+    const onSuperseded =
+        shouldRunOrOptions &&
+        typeof shouldRunOrOptions === "object" &&
+        typeof shouldRunOrOptions.onSuperseded === "function"
+            ? shouldRunOrOptions.onSuperseded
+            : null;
+    if (shouldRun && !shouldRun()) {
+        if (onSuperseded) onSuperseded();
+        return false;
+    }
     const fallback = /** @type {any} */ (GeminiLiveAPI.prototype)[methodName];
     const counterMap = GEMINI_TEARDOWN_COUNTER_MAPS[methodName];
     const syntheticCounterMap = getSyntheticApiCounterMap(counterMap);
@@ -2372,7 +2387,10 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
     let called = null;
     try {
         const method = /** @type {any} */ (instance)[methodName];
-        if (delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
+        if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+            if (onSuperseded) onSuperseded();
+            return false;
+        }
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
@@ -2382,6 +2400,7 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
             return ok;
         }
         if (shouldRun && !shouldRun()) {
+            if (onSuperseded) onSuperseded();
             return false;
         }
         if (counterMap && getApiCounter(counterMap, instance) === beforeCount) {
@@ -2404,8 +2423,10 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
         }
         return ok;
     } catch {
-        if (shouldRun && !shouldRun()) return false;
-        if (delegatedToPrototype()) {
+        if ((shouldRun && !shouldRun()) || delegatedToPrototype()) {
+            if (onSuperseded && (called === null || !delegatedToPrototype())) {
+                onSuperseded();
+            }
             return false;
         }
         if (called !== fallback) {
@@ -4144,18 +4165,23 @@ class GeminiLiveAPI {
             const wsCloseBeforeOpen = getApiCounter(wsCloseCounts, this);
             const handledBeforeOpen = getApiCounter(handledSessionErrorCounts, this);
             const supersededBeforeOpen = getApiCounter(supersededErrorCounts, this);
+            const isOpenCounterSuperseded = (allowOwnSetupWs = false) =>
+                getApiCounter(sessionStartCounts, this) !== startGen ||
+                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBeforeOpen ||
+                getApiCounter(cancelPrepareCounts, this) !== cancelBeforeOpen ||
+                getApiCounter(prepareAttemptCounts, this) !== prepareBeforeOpen ||
+                getApiCounter(wsCloseCounts, this) !== wsCloseBeforeOpen ||
+                (allowOwnSetupWs
+                    ? getApiCounter(setupWsAttemptCounts, this) > setupWsBeforeOpen + 1
+                    : getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeOpen);
             const isOpenSuperseded = (allowOwnSetupWs = false) => {
+                if (isOpenCounterSuperseded(allowOwnSetupWs)) {
+                    return true;
+                }
                 const currentAttemptVal = readErrorProp(this, "connectAttempt");
                 return (
-                    getApiCounter(sessionStartCounts, this) !== startGen ||
-                    getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
-                    getApiCounter(sessionTeardownCounts, this) !== teardownBeforeOpen ||
-                    getApiCounter(cancelPrepareCounts, this) !== cancelBeforeOpen ||
-                    getApiCounter(prepareAttemptCounts, this) !== prepareBeforeOpen ||
-                    getApiCounter(wsCloseCounts, this) !== wsCloseBeforeOpen ||
-                    (allowOwnSetupWs
-                        ? getApiCounter(setupWsAttemptCounts, this) > setupWsBeforeOpen + 1
-                        : getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeOpen) ||
+                    isOpenCounterSuperseded(allowOwnSetupWs) ||
                     (currentAttemptVal !== undefined && currentAttemptVal !== attempt)
                 );
             };
@@ -4222,6 +4248,7 @@ class GeminiLiveAPI {
                 const setupWsBeforeLog = getApiCounter(setupWsAttemptCounts, this);
                 errorApiQuietly("connect(): Connection sequence failed.", error);
                 if (
+                    getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeLog ||
                     isOpenSuperseded(invokingOpen) ||
                     getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeLog
                 ) {
@@ -4233,6 +4260,7 @@ class GeminiLiveAPI {
                 if (!sessionAbandonRecord.abandoned) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     if (
+                        getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeLog ||
                         isOpenSuperseded(invokingOpen) ||
                         getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeLog
                     ) {
@@ -4258,21 +4286,26 @@ class GeminiLiveAPI {
             const idleClearBeforeIdle = getApiCounter(idleTimerClearCounts, this);
             const handledBeforeIdle = getApiCounter(handledSessionErrorCounts, this);
             const supersededBeforeIdle = getApiCounter(supersededErrorCounts, this);
+            const isIdleCounterSuperseded = (allowOwnIdleStart = false) =>
+                getApiCounter(sessionStartCounts, this) !== startGen ||
+                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBeforeIdle ||
+                getApiCounter(cancelPrepareCounts, this) !== cancelBeforeIdle ||
+                getApiCounter(prepareAttemptCounts, this) !== prepareBeforeIdle ||
+                getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeIdle ||
+                getApiCounter(wsCloseCounts, this) !== wsCloseBeforeIdle ||
+                (allowOwnIdleStart
+                    ? getApiCounter(idleTimerStartCounts, this) > idleStartBeforeIdle + 1
+                    : getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeIdle) ||
+                (!allowOwnIdleStart &&
+                    getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeIdle);
             const isIdleSuperseded = (allowOwnIdleStart = false) => {
+                if (isIdleCounterSuperseded(allowOwnIdleStart)) {
+                    return true;
+                }
                 const currentAttemptVal = readErrorProp(this, "connectAttempt");
                 return (
-                    getApiCounter(sessionStartCounts, this) !== startGen ||
-                    getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
-                    getApiCounter(sessionTeardownCounts, this) !== teardownBeforeIdle ||
-                    getApiCounter(cancelPrepareCounts, this) !== cancelBeforeIdle ||
-                    getApiCounter(prepareAttemptCounts, this) !== prepareBeforeIdle ||
-                    getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeIdle ||
-                    getApiCounter(wsCloseCounts, this) !== wsCloseBeforeIdle ||
-                    (allowOwnIdleStart
-                        ? getApiCounter(idleTimerStartCounts, this) > idleStartBeforeIdle + 1
-                        : getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeIdle) ||
-                    (!allowOwnIdleStart &&
-                        getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeIdle) ||
+                    isIdleCounterSuperseded(allowOwnIdleStart) ||
                     (currentAttemptVal !== undefined && currentAttemptVal !== attempt)
                 );
             };
@@ -4309,6 +4342,8 @@ class GeminiLiveAPI {
                 const idleClearBeforeLog = getApiCounter(idleTimerClearCounts, this);
                 errorApiQuietly("connect(): Connection sequence failed.", error);
                 if (
+                    getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeLog ||
+                    getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeLog ||
                     isIdleSuperseded(invokingIdle) ||
                     getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeLog ||
                     getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeLog
@@ -4318,6 +4353,8 @@ class GeminiLiveAPI {
                 if (!sessionAbandonRecord.abandoned) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     if (
+                        getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeLog ||
+                        getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeLog ||
                         isIdleSuperseded(invokingIdle) ||
                         getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeLog ||
                         getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeLog
@@ -5089,18 +5126,23 @@ class GeminiLiveAPI {
             const wsCloseBeforeOpen = getApiCounter(wsCloseCounts, this);
             const supersededThrowsBeforeOpen = getApiCounter(supersededErrorCounts, this);
             const handledBeforeOpen = getApiCounter(handledSessionErrorCounts, this);
+            const isOpenCounterSuperseded = (allowOwnSetupWs = false) =>
+                getApiCounter(sessionStartCounts, this) !== startGen ||
+                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBeforeOpen ||
+                getApiCounter(cancelPrepareCounts, this) !== cancelBeforeOpen ||
+                getApiCounter(prepareAttemptCounts, this) !== prepareBeforeOpen ||
+                getApiCounter(wsCloseCounts, this) !== wsCloseBeforeOpen ||
+                (allowOwnSetupWs
+                    ? getApiCounter(setupWsAttemptCounts, this) > setupWsBeforeOpen + 1
+                    : getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeOpen);
             const isOpenSuperseded = (allowOwnSetupWs = false) => {
+                if (isOpenCounterSuperseded(allowOwnSetupWs)) {
+                    return true;
+                }
                 const currentAttemptVal = readErrorProp(this, "connectAttempt");
                 return (
-                    getApiCounter(sessionStartCounts, this) !== startGen ||
-                    getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
-                    getApiCounter(sessionTeardownCounts, this) !== teardownBeforeOpen ||
-                    getApiCounter(cancelPrepareCounts, this) !== cancelBeforeOpen ||
-                    getApiCounter(prepareAttemptCounts, this) !== prepareBeforeOpen ||
-                    getApiCounter(wsCloseCounts, this) !== wsCloseBeforeOpen ||
-                    (allowOwnSetupWs
-                        ? getApiCounter(setupWsAttemptCounts, this) > setupWsBeforeOpen + 1
-                        : getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeOpen) ||
+                    isOpenCounterSuperseded(allowOwnSetupWs) ||
                     (currentAttemptVal !== undefined && currentAttemptVal !== attempt)
                 );
             };
@@ -5154,6 +5196,7 @@ class GeminiLiveAPI {
                     const setupWsBeforeAbandon = getApiCounter(setupWsAttemptCounts, this);
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     if (
+                        getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeAbandon ||
                         isOpenSuperseded(invokingOpen) ||
                         getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeAbandon
                     ) {
@@ -5183,21 +5226,26 @@ class GeminiLiveAPI {
             const idleClearBeforeIdle = getApiCounter(idleTimerClearCounts, this);
             const supersededThrowsBeforeIdle = getApiCounter(supersededErrorCounts, this);
             const handledBeforeIdle = getApiCounter(handledSessionErrorCounts, this);
+            const isIdleCounterSuperseded = (allowOwnIdleStart = false) =>
+                getApiCounter(sessionStartCounts, this) !== startGen ||
+                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBeforeIdle ||
+                getApiCounter(cancelPrepareCounts, this) !== cancelBeforeIdle ||
+                getApiCounter(prepareAttemptCounts, this) !== prepareBeforeIdle ||
+                getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeIdle ||
+                getApiCounter(wsCloseCounts, this) !== wsCloseBeforeIdle ||
+                (allowOwnIdleStart
+                    ? getApiCounter(idleTimerStartCounts, this) > idleStartBeforeIdle + 1
+                    : getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeIdle) ||
+                (!allowOwnIdleStart &&
+                    getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeIdle);
             const isIdleSuperseded = (allowOwnIdleStart = false) => {
+                if (isIdleCounterSuperseded(allowOwnIdleStart)) {
+                    return true;
+                }
                 const currentAttemptVal = readErrorProp(this, "connectAttempt");
                 return (
-                    getApiCounter(sessionStartCounts, this) !== startGen ||
-                    getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
-                    getApiCounter(sessionTeardownCounts, this) !== teardownBeforeIdle ||
-                    getApiCounter(cancelPrepareCounts, this) !== cancelBeforeIdle ||
-                    getApiCounter(prepareAttemptCounts, this) !== prepareBeforeIdle ||
-                    getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeIdle ||
-                    getApiCounter(wsCloseCounts, this) !== wsCloseBeforeIdle ||
-                    (allowOwnIdleStart
-                        ? getApiCounter(idleTimerStartCounts, this) > idleStartBeforeIdle + 1
-                        : getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeIdle) ||
-                    (!allowOwnIdleStart &&
-                        getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeIdle) ||
+                    isIdleCounterSuperseded(allowOwnIdleStart) ||
                     (currentAttemptVal !== undefined && currentAttemptVal !== attempt)
                 );
             };
@@ -5229,6 +5277,8 @@ class GeminiLiveAPI {
                     const idleClearBeforeAbandon = getApiCounter(idleTimerClearCounts, this);
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     if (
+                        getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeAbandon ||
+                        getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeAbandon ||
                         isIdleSuperseded(invokingIdle) ||
                         getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeAbandon ||
                         getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeAbandon
@@ -5798,24 +5848,34 @@ class GeminiLiveAPI {
         const sessionStartBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const clearBeforeOptions = getApiCounter(idleTimerClearCounts, this);
-        const canRunClearIdleTimer = () =>
+        const canContinueAfterClear = () =>
             getApiCounter(sessionTeardownCounts, this) === teardownBefore &&
             getApiCounter(disconnectCounts, this) === disconnectBefore &&
             getApiCounter(idleTimerStartCounts, this) === startGen &&
             getApiCounter(sessionStartCounts, this) === sessionStartBefore &&
             getApiCounter(setupWsAttemptCounts, this) === setupWsBefore;
+        const canRunClearIdleTimer = () =>
+            canContinueAfterClear() &&
+            getApiCounter(idleTimerClearCounts, this) === clearBeforeOptions;
         const keepActivity = Boolean(readErrorProp(options, "keepActivity"));
-        if (
-            !canRunClearIdleTimer() ||
-            getApiCounter(idleTimerClearCounts, this) !== clearBeforeOptions
-        ) {
-            return;
-        }
-        runGeminiTeardownMethodIf(this, "clearIdleTimer", canRunClearIdleTimer);
         if (!canRunClearIdleTimer()) {
             return;
         }
+        let entryClearSuperseded = false;
+        runGeminiTeardownMethodIf(this, "clearIdleTimer", {
+            shouldRun: canRunClearIdleTimer,
+            onSuperseded: () => {
+                entryClearSuperseded = true;
+            },
+        });
         const clearCountBefore = getApiCounter(idleTimerClearCounts, this);
+        if (
+            entryClearSuperseded ||
+            !canContinueAfterClear() ||
+            clearCountBefore > clearBeforeOptions + 1
+        ) {
+            return;
+        }
         const isSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||

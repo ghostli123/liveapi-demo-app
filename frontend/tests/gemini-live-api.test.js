@@ -46702,3 +46702,887 @@ test("postWithRetry() and sendPostRequest() isolate pre-fetch vs in-flight abort
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("startIdleTimer() guards post-entry-teardown supersession in clearIdleTimer() while preserving valid controls (924-F1)", () => {
+    const makeIsolatedApi = ({ onClearTimeout = null } = {}) => {
+        const scheduled = [];
+        const cleared = [];
+        let nextId = 100;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            performance: { now: () => 1000 },
+            setTimeout: (fn, ms) => {
+                const id = nextId++;
+                scheduled.push({ id, fn, ms });
+                return id;
+            },
+            clearTimeout: (id) => {
+                cleared.push(id);
+                if (onClearTimeout) onClearTimeout(id);
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+        api.idleTimeoutMs = 1000;
+        return { ctx, api, scheduled, cleared };
+    };
+
+    // 1. Re-entrant clearIdleTimer() inside clearTimeout() during entry teardown (clearCountBefore > clearBeforeOptions + 1).
+    {
+        let reentrantCalls = 0;
+        let apiRef = null;
+        const { api, scheduled, cleared } = makeIsolatedApi({
+            onClearTimeout: () => {
+                if (reentrantCalls === 0) {
+                    reentrantCalls++;
+                    apiRef.clearIdleTimer();
+                }
+            },
+        });
+        apiRef = api;
+        api.idleTimer = 55;
+        api.startIdleTimer();
+        assert.deepEqual(cleared, [55], "entry clearIdleTimer cleared old timer");
+        assert.equal(reentrantCalls, 1, "external re-entrant clearIdleTimer ran");
+        assert.equal(scheduled.length, 0, "startIdleTimer must not arm a timer after re-entrant clearIdleTimer");
+        assert.equal(api.idleTimer, null);
+    }
+
+    // 2. Re-entrant clearIdleTimer() inside this.idleTimer getter or setter during entry clearIdleTimer().
+    for (const mode of ["getter", "setter"]) {
+        const { api, scheduled, cleared } = makeIsolatedApi();
+        let stored = 66;
+        let triggered = false;
+        Object.defineProperty(api, "idleTimer", {
+            configurable: true,
+            get() {
+                if (mode === "getter" && !triggered) {
+                    triggered = true;
+                    api.clearIdleTimer();
+                }
+                return stored;
+            },
+            set(value) {
+                stored = value;
+                if (mode === "setter" && !triggered) {
+                    triggered = true;
+                    api.clearIdleTimer();
+                }
+            },
+        });
+        api.startIdleTimer();
+        assert.equal(triggered, true, `${mode}: re-entrant clearIdleTimer fired`);
+        assert.ok(cleared.includes(66), `${mode}: old timer cleared`);
+        assert.equal(scheduled.length, 0, `${mode}: no new idleTimer armed`);
+        assert.equal(stored, null);
+    }
+
+    // 3. Re-entrant prototype.clearIdleTimer() inside this.clearIdleTimer getter (returning or throwing).
+    for (const mode of ["return-proto", "throw"]) {
+        const { ctx, api, scheduled, cleared } = makeIsolatedApi();
+        api.idleTimer = 77;
+        let getterCalls = 0;
+        Object.defineProperty(api, "clearIdleTimer", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                if (getterCalls === 1) {
+                    ctx.GeminiLiveAPI.prototype.clearIdleTimer.call(this);
+                }
+                if (mode === "throw") {
+                    throw new Error("getter-boom");
+                }
+                return ctx.GeminiLiveAPI.prototype.clearIdleTimer;
+            },
+        });
+        assert.doesNotThrow(() => api.startIdleTimer(), `getter/${mode}`);
+        assert.equal(getterCalls, 1, `getter/${mode}: clearIdleTimer getter ran once`);
+        assert.deepEqual(cleared, [77], `getter/${mode}: old timer cleared once`);
+        assert.equal(scheduled.length, 0, `getter/${mode}: startIdleTimer aborted without arming`);
+        assert.equal(api.idleTimer, null);
+    }
+
+    // 4. Delegating override that calls prototype.clearIdleTimer twice (returning or throwing).
+    for (const mode of ["return", "throw"]) {
+        const { ctx, api, scheduled, cleared } = makeIsolatedApi();
+        api.idleTimer = 78;
+        let overrideCalls = 0;
+        api.clearIdleTimer = function () {
+            overrideCalls++;
+            ctx.GeminiLiveAPI.prototype.clearIdleTimer.call(this);
+            ctx.GeminiLiveAPI.prototype.clearIdleTimer.call(this);
+            if (mode === "throw") {
+                throw new Error("double-delegate-boom");
+            }
+        };
+        assert.doesNotThrow(() => api.startIdleTimer(), `double-delegate/${mode}`);
+        assert.equal(overrideCalls, 1);
+        assert.deepEqual(cleared, [78]);
+        assert.equal(scheduled.length, 0, `double-delegate/${mode}: extra clear supersedes startIdleTimer`);
+        assert.equal(api.idleTimer, null);
+    }
+
+    // 5. Throwing non-delegating override whose fallback clearTimeout() triggers a re-entrant clearIdleTimer().
+    {
+        let reentrantCalls = 0;
+        let apiRef = null;
+        let ctxRef = null;
+        const { ctx, api, scheduled, cleared } = makeIsolatedApi({
+            onClearTimeout: () => {
+                if (reentrantCalls === 0) {
+                    reentrantCalls++;
+                    ctxRef.GeminiLiveAPI.prototype.clearIdleTimer.call(apiRef);
+                }
+            },
+        });
+        apiRef = api;
+        ctxRef = ctx;
+        api.idleTimer = 79;
+        let overrideCalls = 0;
+        api.clearIdleTimer = () => {
+            overrideCalls++;
+            throw new Error("override-boom");
+        };
+        assert.doesNotThrow(() => api.startIdleTimer());
+        assert.equal(overrideCalls, 1);
+        assert.equal(reentrantCalls, 1);
+        assert.deepEqual(cleared, [79]);
+        assert.equal(scheduled.length, 0, "re-entrant clear during fallback supersedes startIdleTimer");
+        assert.equal(api.idleTimer, null);
+    }
+
+    // 6. Delegating override that delegates once, disconnects, and throws -> aborted by canContinueAfterClear().
+    {
+        const { ctx, api, scheduled, cleared } = makeIsolatedApi();
+        api.idleTimer = 80;
+        let overrideCalls = 0;
+        api.clearIdleTimer = function () {
+            overrideCalls++;
+            ctx.GeminiLiveAPI.prototype.clearIdleTimer.call(this);
+            if (overrideCalls === 1) {
+                this.disconnect();
+                throw new Error("disconnect-after-delegate");
+            }
+        };
+        assert.doesNotThrow(() => api.startIdleTimer());
+        assert.ok(overrideCalls >= 1);
+        assert.ok(cleared.includes(80));
+        assert.equal(scheduled.length, 0, "disconnect during delegating throwing override supersedes startIdleTimer");
+        assert.equal(api.idleTimer, null);
+    }
+
+    // 6b. Delegating override that delegates once and bumps setupWsAttemptCounts (without extra clearIdleTimer) ->
+    //     aborted specifically by !canContinueAfterClear() even though clearCountBefore === clearBeforeOptions + 1.
+    {
+        class MinimalWs extends FakeWebSocket {
+            constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+            }
+            close() {
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const scheduled = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: MinimalWs,
+            performance: { now: () => 1000 },
+            setTimeout: (fn, ms) => {
+                scheduled.push({ fn, ms });
+                return scheduled.length;
+            },
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+        api.idleTimeoutMs = 1000;
+        let lastActivityReads = 0;
+        Object.defineProperty(api, "lastActivityAt", {
+            configurable: true,
+            get() {
+                lastActivityReads++;
+                return 1000;
+            },
+            set() {},
+        });
+        let overrideCalls = 0;
+        api.clearIdleTimer = function () {
+            overrideCalls++;
+            ctx.GeminiLiveAPI.prototype.clearIdleTimer.call(this);
+            this.setupWebSocketToService("s-bump-setupws");
+        };
+        api.startIdleTimer({ keepActivity: true });
+        assert.equal(overrideCalls, 1);
+        assert.equal(
+            lastActivityReads,
+            0,
+            "canContinueAfterClear() aborts before reading this.lastActivityAt when setupWsAttemptCounts bumps"
+        );
+        assert.equal(
+            scheduled.filter((t) => t.ms === 1000).length,
+            0,
+            "setupWsAttemptCounts bump inside single-delegating clearIdleTimer aborts startIdleTimer"
+        );
+        assert.equal(api.idleTimer, null);
+    }
+
+    // 7. Nested startIdleTimer() inside clearTimeout() supersedes outer startIdleTimer() (only inner arms).
+    {
+        let nestedCalls = 0;
+        let apiRef = null;
+        const { api, scheduled, cleared } = makeIsolatedApi({
+            onClearTimeout: () => {
+                if (nestedCalls === 0) {
+                    nestedCalls++;
+                    apiRef.startIdleTimer();
+                }
+            },
+        });
+        apiRef = api;
+        api.idleTimer = 81;
+        api.startIdleTimer();
+        assert.equal(nestedCalls, 1);
+        assert.deepEqual(cleared, [81]);
+        assert.equal(scheduled.length, 1, "only inner startIdleTimer armed a timer");
+        assert.equal(api.idleTimer, scheduled[0].id);
+    }
+
+    // 8. Re-entrant clearIdleTimer() inside options.keepActivity getter aborts before entry teardown runs.
+    {
+        const { ctx, api, scheduled, cleared } = makeIsolatedApi();
+        api.idleTimer = 82;
+        let optReads = 0;
+        let clearGetterReads = 0;
+        Object.defineProperty(api, "clearIdleTimer", {
+            configurable: true,
+            get() {
+                clearGetterReads++;
+                return ctx.GeminiLiveAPI.prototype.clearIdleTimer;
+            },
+        });
+        api.startIdleTimer({
+            get keepActivity() {
+                optReads++;
+                ctx.GeminiLiveAPI.prototype.clearIdleTimer.call(api);
+                return true;
+            },
+        });
+        assert.equal(optReads, 1);
+        assert.equal(clearGetterReads, 0, "entry clearIdleTimer lookup skipped after options read cleared timer");
+        assert.deepEqual(cleared, [82]);
+        assert.equal(scheduled.length, 0, "clearIdleTimer during options read aborts startIdleTimer");
+        assert.equal(api.idleTimer, null);
+    }
+
+    // 8c. runGeminiTeardownMethodIf() notifies onSuperseded on entry false, post-call non-delegating
+    //     shouldRun() flip (returning or throwing), without notifying on valid non-delegating controls.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "runGeminiTeardownMethodIf"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+
+        // Entry shouldRun() === false notifies onSuperseded without touching property getter.
+        let getterReads = 0;
+        let supersededCalls = 0;
+        Object.defineProperty(api, "clearIdleTimer", {
+            configurable: true,
+            get() {
+                getterReads++;
+                return ctx.GeminiLiveAPI.prototype.clearIdleTimer;
+            },
+        });
+        assert.equal(
+            ctx.runGeminiTeardownMethodIf(api, "clearIdleTimer", {
+                shouldRun: () => false,
+                onSuperseded: () => {
+                    supersededCalls++;
+                },
+            }),
+            false
+        );
+        assert.equal(getterReads, 0);
+        assert.equal(supersededCalls, 1);
+
+        // Post-call non-delegating override flipping shouldRun() to false (return & throw) notifies onSuperseded.
+        for (const mode of ["return", "throw"]) {
+            let allowed = true;
+            let count = 0;
+            Object.defineProperty(api, "clearIdleTimer", {
+                configurable: true,
+                writable: true,
+                value: () => {
+                    allowed = false;
+                    if (mode === "throw") throw new Error("non-delegating-superseded");
+                },
+            });
+            assert.equal(
+                ctx.runGeminiTeardownMethodIf(api, "clearIdleTimer", {
+                    shouldRun: () => allowed,
+                    onSuperseded: () => {
+                        count++;
+                    },
+                }),
+                false,
+                `direct-onSuperseded/${mode}: returns false`
+            );
+            assert.equal(count, 1, `direct-onSuperseded/${mode}: onSuperseded notified once`);
+        }
+    }
+
+    // 8b. Non-delegating clearIdleTimer override (returning or throwing) during which a nested
+    //     runGeminiTeardownMethodIf("clearIdleTimer") fires synthetically (e.g. via a 1001 onclose
+    //     throwing onReconnectNeeded without calling disconnect/teardown) triggers onSuperseded()
+    //     even though idleTimerClearCounts only incremented by 1 and canContinueAfterClear() stays true.
+    for (const mode of ["return", "throw"]) {
+        let lastWs = null;
+        class CapturingWs extends FakeWebSocket {
+            constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                lastWs = this;
+            }
+            close() {
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const scheduled = [];
+        let nextId = 300;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: CapturingWs,
+            performance: { now: () => 1000 },
+            setTimeout: (fn, ms) => {
+                const id = nextId++;
+                scheduled.push({ id, fn, ms });
+                return id;
+            },
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+        api.transportMode = "websocket";
+        api.enableSessionResumption = true;
+        api.latestResumptionHandle = "h-synth-clear";
+        api.sendInitialSetupMessages = () => {};
+        api.setupWebSocketToService("s-synth-clear");
+        lastWs.onopen();
+        api.isSetupComplete = true;
+        api.onReconnectNeeded = () => {
+            throw new Error("reconnect-boom-triggers-synthetic-clearIdleTimer");
+        };
+        // Suppress _reportError so only clearIdleTimer runs synthetically during 1001 error handling.
+        api._reportError = () => {};
+        api.idleTimeoutMs = 1000;
+        scheduled.length = 0;
+
+        let overrideCalls = 0;
+        api.clearIdleTimer = () => {
+            overrideCalls++;
+            if (overrideCalls === 1) {
+                // Triggers runGeminiTeardownMethodIf(this, "clearIdleTimer", ...) in onclose 1001 catch,
+                // which invokes this non-delegating override a 2nd time and bumps idleTimerClearCounts synthetically by 1.
+                lastWs.onclose({ code: 1001, reason: "restart" });
+                if (mode === "throw") {
+                    throw new Error("post-synthetic-clear-boom");
+                }
+            }
+        };
+
+        assert.doesNotThrow(() => api.startIdleTimer(), `synthetic-nested-clear/${mode}`);
+        assert.equal(overrideCalls, 2, `synthetic-nested-clear/${mode}: outer and inner non-delegating clear ran`);
+        assert.equal(
+            scheduled.length,
+            0,
+            `synthetic-nested-clear/${mode}: post-call/catch onSuperseded aborted startIdleTimer`
+        );
+        assert.equal(api.idleTimer, null, `synthetic-nested-clear/${mode}: idleTimer stayed null`);
+    }
+
+    // 9. Controls: valid clearIdleTimer modes still proceed and arm idleTimer.
+    for (const controlMode of [
+        "prototype",
+        "single-delegating",
+        "non-delegating",
+        "non-delegating-false",
+        "throwing-override",
+        "throwing-getter",
+        "post-delegation-throw",
+    ]) {
+        const { ctx, api, scheduled, cleared } = makeIsolatedApi();
+        api.idleTimer = 90;
+        let customCalls = 0;
+        if (controlMode === "single-delegating") {
+            api.clearIdleTimer = function () {
+                customCalls++;
+                ctx.GeminiLiveAPI.prototype.clearIdleTimer.call(this);
+            };
+        } else if (controlMode === "non-delegating") {
+            api.clearIdleTimer = () => {
+                customCalls++;
+            };
+        } else if (controlMode === "non-delegating-false") {
+            api.clearIdleTimer = () => {
+                customCalls++;
+                return false;
+            };
+        } else if (controlMode === "throwing-override") {
+            api.clearIdleTimer = () => {
+                customCalls++;
+                throw new Error("control-override-boom");
+            };
+        } else if (controlMode === "throwing-getter") {
+            Object.defineProperty(api, "clearIdleTimer", {
+                configurable: true,
+                get() {
+                    customCalls++;
+                    throw new Error("control-getter-boom");
+                },
+            });
+        } else if (controlMode === "post-delegation-throw") {
+            api.clearIdleTimer = function () {
+                customCalls++;
+                ctx.GeminiLiveAPI.prototype.clearIdleTimer.call(this);
+                throw new Error("post-delegate-boom");
+            };
+        }
+
+        assert.doesNotThrow(() => api.startIdleTimer(), `control/${controlMode}`);
+        if (controlMode !== "prototype") {
+            assert.equal(customCalls, 1, `control/${controlMode}: custom hook ran once`);
+        }
+        if (controlMode !== "non-delegating" && controlMode !== "non-delegating-false") {
+            assert.deepEqual(cleared, [90], `control/${controlMode}: old timer cleared once`);
+        }
+        assert.equal(scheduled.length, 1, `control/${controlMode}: armed new idleTimer`);
+        assert.equal(api.idleTimer, scheduled[0].id, `control/${controlMode}: stored new idleTimer id`);
+    }
+});
+
+test("connect() and resume() short-circuit WeakMap lifecycle checks before reading this.connectAttempt in isOpenSuperseded() and isIdleSuperseded() (924-F5)", async () => {
+    const makeHarness = ({ onConsoleLog = null, onConsoleError = null } = {}) => {
+        const posts = [];
+        const errors = [];
+        const sockets = [];
+        class TrackingWebSocket extends FakeWebSocket {
+            constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.closed = false;
+                sockets.push(this);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = FakeWebSocket.CLOSED;
+                if (typeof this.onclose === "function") {
+                    this.onclose({ code: 1000, reason: "" });
+                }
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: TrackingWebSocket,
+            AbortController,
+            AbortSignal,
+            performance: { now: () => 1000 },
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            document: { getElementById: () => ({ textContent: "" }) },
+            console: {
+                log: (...args) => {
+                    if (onConsoleLog) onConsoleLog(...args);
+                },
+                warn: () => {},
+                error: (...args) => {
+                    if (onConsoleError) onConsoleError(...args);
+                },
+            },
+            fetch: async (url, init) => {
+                const body = JSON.parse(init.body);
+                posts.push({ url, body });
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "test-proj", idle_timeout_s: 60 }),
+                };
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+        api.transportMode = "websocket";
+        api.onErrorMessage = (msg) => errors.push(msg);
+        return { ctx, api, posts, errors, sockets };
+    };
+
+    const installTrackedConnectAttempt = (api, onRead = null) => {
+        let attemptVal = api.connectAttempt;
+        let track = false;
+        let trackedReads = 0;
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get() {
+                if (track) trackedReads++;
+                const saved = attemptVal;
+                if (onRead) onRead(saved);
+                return saved;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        return {
+            startTracking: () => {
+                track = true;
+            },
+            getTrackedReads: () => trackedReads,
+            setRaw: (v) => {
+                attemptVal = v;
+            },
+        };
+    };
+
+    for (const mode of ["connect", "resume"]) {
+        const runMode = (api) => (mode === "connect" ? api.connect() : api.resume(`h-${mode}`));
+
+        // 1. isOpenSuperseded(true): disconnect() inside openPreparedWebSocket() must NOT read connectAttempt.
+        {
+            const { api, errors } = makeHarness();
+            const tracker = installTrackedConnectAttempt(api);
+            let openCalls = 0;
+            let idleCalls = 0;
+            api.openPreparedWebSocket = function () {
+                openCalls++;
+                this.disconnect();
+                tracker.startTracking();
+            };
+            api._startIdleTimerForSession = () => {
+                idleCalls++;
+            };
+            await runMode(api);
+            assert.equal(openCalls, 1, `${mode}/open-post: openPreparedWebSocket ran`);
+            assert.equal(idleCalls, 0, `${mode}/open-post: idle timer skipped`);
+            assert.equal(tracker.getTrackedReads(), 0, `${mode}/open-post: connectAttempt getter not read after disconnect`);
+            assert.deepEqual(errors, [], `${mode}/open-post: no error reported`);
+        }
+
+        // 2. isOpenSuperseded(false): disconnect() inside openPreparedWebSocket getter must NOT read connectAttempt.
+        {
+            const { api, posts, errors } = makeHarness();
+            const tracker = installTrackedConnectAttempt(api);
+            let getterCalls = 0;
+            let openCalls = 0;
+            Object.defineProperty(api, "openPreparedWebSocket", {
+                configurable: true,
+                get() {
+                    getterCalls++;
+                    this.disconnect();
+                    tracker.startTracking();
+                    return () => {
+                        openCalls++;
+                    };
+                },
+            });
+            await runMode(api);
+            assert.equal(getterCalls, 1, `${mode}/open-getter: getter ran`);
+            assert.equal(openCalls, 0, `${mode}/open-getter: openPreparedWebSocket not invoked`);
+            assert.equal(tracker.getTrackedReads(), 0, `${mode}/open-getter: connectAttempt getter not read after disconnect`);
+            assert.equal(
+                posts.filter((p) => p.body.command === "disconnect").length,
+                1,
+                `${mode}/open-getter: prepared session abandoned`
+            );
+            assert.deepEqual(errors, []);
+        }
+
+        // 3. isOpenSuperseded(invokingOpen) in catch: disconnect() + throw inside openPreparedWebSocket() must NOT read connectAttempt.
+        {
+            const { api, posts, errors } = makeHarness();
+            const tracker = installTrackedConnectAttempt(api);
+            let openCalls = 0;
+            api.openPreparedWebSocket = function () {
+                openCalls++;
+                this.disconnect();
+                tracker.startTracking();
+                throw new Error("open-boom-after-disconnect");
+            };
+            await runMode(api);
+            assert.equal(openCalls, 1, `${mode}/open-catch: openPreparedWebSocket ran`);
+            assert.equal(tracker.getTrackedReads(), 0, `${mode}/open-catch: connectAttempt getter not read after disconnect`);
+            assert.equal(posts.filter((p) => p.body.command === "disconnect").length, 1);
+            assert.deepEqual(errors, [], `${mode}/open-catch: superseded throw not reported`);
+        }
+
+        // 4. isIdleSuperseded(false): disconnect() inside _startIdleTimerForSession getter must NOT read connectAttempt.
+        {
+            const { api, errors } = makeHarness();
+            const tracker = installTrackedConnectAttempt(api);
+            let openCalls = 0;
+            let getterCalls = 0;
+            let idleCalls = 0;
+            api.openPreparedWebSocket = () => {
+                openCalls++;
+            };
+            Object.defineProperty(api, "_startIdleTimerForSession", {
+                configurable: true,
+                get() {
+                    getterCalls++;
+                    this.disconnect();
+                    tracker.startTracking();
+                    return () => {
+                        idleCalls++;
+                    };
+                },
+            });
+            await runMode(api);
+            assert.equal(openCalls, 1, `${mode}/idle-getter: open ran`);
+            assert.equal(getterCalls, 1, `${mode}/idle-getter: getter ran`);
+            assert.equal(idleCalls, 0, `${mode}/idle-getter: idle starter not invoked`);
+            assert.equal(tracker.getTrackedReads(), 0, `${mode}/idle-getter: connectAttempt getter not read after disconnect`);
+            assert.deepEqual(errors, []);
+        }
+
+        // 5. isIdleSuperseded(invokingIdle) in catch: disconnect() + throw inside _startIdleTimerForSession() must NOT read connectAttempt.
+        {
+            const { api, errors } = makeHarness();
+            const tracker = installTrackedConnectAttempt(api);
+            let openCalls = 0;
+            let idleCalls = 0;
+            api.openPreparedWebSocket = () => {
+                openCalls++;
+            };
+            api._startIdleTimerForSession = function () {
+                idleCalls++;
+                this.disconnect();
+                tracker.startTracking();
+                throw new Error("idle-boom-after-disconnect");
+            };
+            await runMode(api);
+            assert.equal(openCalls, 1, `${mode}/idle-catch: open ran`);
+            assert.equal(idleCalls, 1, `${mode}/idle-catch: idle starter ran`);
+            assert.equal(tracker.getTrackedReads(), 0, `${mode}/idle-catch: connectAttempt getter not read after disconnect`);
+            assert.deepEqual(errors, [], `${mode}/idle-catch: superseded throw not reported`);
+        }
+
+        // 6. Post-getter re-check: connectAttempt getter disconnects while returning matching attempt -> STILL detected as superseded!
+        for (const phase of ["open", "idle"]) {
+            const { api, errors } = makeHarness();
+            let armDisconnectingGetter = false;
+            let getterDisconnected = false;
+            let openCalls = 0;
+            let idleCalls = 0;
+            installTrackedConnectAttempt(api, () => {
+                if (armDisconnectingGetter && !getterDisconnected) {
+                    getterDisconnected = true;
+                    api.disconnect();
+                }
+            });
+            if (phase === "open") {
+                Object.defineProperty(api, "openPreparedWebSocket", {
+                    configurable: true,
+                    get() {
+                        armDisconnectingGetter = true;
+                        return () => {
+                            openCalls++;
+                        };
+                    },
+                });
+            } else {
+                api.openPreparedWebSocket = () => {
+                    openCalls++;
+                };
+                Object.defineProperty(api, "_startIdleTimerForSession", {
+                    configurable: true,
+                    get() {
+                        armDisconnectingGetter = true;
+                        return () => {
+                            idleCalls++;
+                        };
+                    },
+                });
+            }
+            await runMode(api);
+            assert.equal(getterDisconnected, true, `${mode}/post-getter/${phase}: getter ran and disconnected`);
+            if (phase === "open") {
+                assert.equal(openCalls, 0, `${mode}/post-getter/open: post-read WeakMap re-check stopped open`);
+            } else {
+                assert.equal(openCalls, 1, `${mode}/post-getter/idle: open ran`);
+                assert.equal(idleCalls, 0, `${mode}/post-getter/idle: post-read WeakMap re-check stopped idle timer`);
+            }
+            assert.deepEqual(errors, []);
+        }
+
+        // 7. Control: direct non-WeakMap this.connectAttempt mutation is still detected when WeakMap counters are unchanged.
+        {
+            const { api, errors } = makeHarness();
+            const tracker = installTrackedConnectAttempt(api);
+            let openCalls = 0;
+            let idleCalls = 0;
+            api.openPreparedWebSocket = () => {
+                openCalls++;
+                tracker.setRaw(999999);
+            };
+            api._startIdleTimerForSession = () => {
+                idleCalls++;
+            };
+            await runMode(api);
+            assert.equal(openCalls, 1, `${mode}/control-attempt: open ran`);
+            assert.equal(idleCalls, 0, `${mode}/control-attempt: direct connectAttempt change still stops idle timer`);
+            assert.deepEqual(errors, []);
+        }
+    }
+
+    // 8. connect() pre-open logApiQuietly() disconnect short-circuits isOpenSuperseded(false) before reading connectAttempt.
+    {
+        let apiRef = null;
+        let trackerRef = null;
+        let logDisconnected = false;
+        const { api, errors } = makeHarness({
+            onConsoleLog: (msg) => {
+                if (typeof msg === "string" && msg.includes("Preparation successful")) {
+                    logDisconnected = true;
+                    apiRef.disconnect();
+                    trackerRef.startTracking();
+                }
+            },
+        });
+        apiRef = api;
+        const tracker = installTrackedConnectAttempt(api);
+        trackerRef = tracker;
+        let openGetterCalls = 0;
+        Object.defineProperty(api, "openPreparedWebSocket", {
+            configurable: true,
+            get() {
+                openGetterCalls++;
+                return () => {};
+            },
+        });
+        await api.connect();
+        assert.equal(logDisconnected, true, "connect/pre-open-log: disconnected during log");
+        assert.equal(openGetterCalls, 0, "connect/pre-open-log: openPreparedWebSocket getter skipped");
+        assert.equal(tracker.getTrackedReads(), 0, "connect/pre-open-log: connectAttempt getter not read");
+        assert.deepEqual(errors, []);
+    }
+
+    // 9. Catch-path counter short-circuit before isOpenSuperseded() / isIdleSuperseded() / isResumePrepareSuperseded():
+    //    when console.error() or abandonSession() bumps setupWsAttemptCounts/idleTimerStartCounts/prepareAttemptCounts,
+    //    this.connectAttempt getter is NOT read afterwards.
+    {
+        // 9a. connect() open catch: console.error() calls setupWebSocketToService() (bumps setupWsAttemptCounts without disconnect).
+        let apiRef = null;
+        let trackerRef = null;
+        let errorHookRan = false;
+        const { api, errors } = makeHarness({
+            onConsoleError: () => {
+                if (!errorHookRan) {
+                    errorHookRan = true;
+                    apiRef.setupWebSocketToService("replacement-ws");
+                    trackerRef.startTracking();
+                }
+            },
+        });
+        apiRef = api;
+        const tracker = installTrackedConnectAttempt(api);
+        trackerRef = tracker;
+        api.openPreparedWebSocket = () => {
+            throw new Error("open-override-boom");
+        };
+        await api.connect();
+        assert.equal(errorHookRan, true, "connect/open-catch-log: error hook bumped setupWsAttemptCounts");
+        assert.equal(tracker.getTrackedReads(), 0, "connect/open-catch-log: short-circuited before reading connectAttempt");
+        assert.deepEqual(errors, []);
+    }
+    {
+        // 9b. resume() open catch: abandonSession() bumps setupWsAttemptCounts -> short-circuits before connectAttempt.
+        const { api, errors } = makeHarness();
+        const tracker = installTrackedConnectAttempt(api);
+        let abandonHookRan = false;
+        api.openPreparedWebSocket = () => {
+            throw new Error("resume-open-boom");
+        };
+        api.abandonSession = function () {
+            abandonHookRan = true;
+            this.setupWebSocketToService("replacement-ws-resume");
+            tracker.startTracking();
+        };
+        await api.resume("h-open-abandon");
+        assert.equal(abandonHookRan, true, "resume/open-catch-abandon: abandon bumped setupWsAttemptCounts");
+        assert.equal(tracker.getTrackedReads(), 0, "resume/open-catch-abandon: short-circuited before reading connectAttempt");
+        assert.deepEqual(errors, []);
+    }
+    {
+        // 9c. resume() idle catch: abandonSession() bumps idleTimerStartCounts -> short-circuits before connectAttempt.
+        const { api, errors } = makeHarness();
+        const tracker = installTrackedConnectAttempt(api);
+        let abandonHookRan = false;
+        api.openPreparedWebSocket = () => {};
+        api._startIdleTimerForSession = () => {
+            throw new Error("resume-idle-boom");
+        };
+        api.abandonSession = function () {
+            abandonHookRan = true;
+            this.startIdleTimer();
+            tracker.startTracking();
+        };
+        await api.resume("h-idle-abandon");
+        assert.equal(abandonHookRan, true, "resume/idle-catch-abandon: abandon bumped idleTimerStartCounts");
+        assert.equal(tracker.getTrackedReads(), 0, "resume/idle-catch-abandon: short-circuited before reading connectAttempt");
+        assert.deepEqual(errors, []);
+    }
+    {
+        // 9d. resume() prepare catch: abandonSession() bumps prepareAttemptCounts -> short-circuits before connectAttempt.
+        const { ctx, api, errors } = makeHarness();
+        const tracker = installTrackedConnectAttempt(api);
+        let prepareCalls = 0;
+        let abandonHookRan = false;
+        api.prepare = async function (sessionId, attempt) {
+            prepareCalls++;
+            if (prepareCalls === 1) {
+                await ctx.GeminiLiveAPI.prototype.prepare.call(this, sessionId, attempt);
+                throw new Error("resume-prepare-post-proto-boom");
+            }
+            return ctx.GeminiLiveAPI.prototype.prepare.call(this, sessionId, attempt);
+        };
+        api.abandonSession = function () {
+            abandonHookRan = true;
+            void this.prepare("replacement-prepare", this.connectAttempt);
+            tracker.startTracking();
+        };
+        await api.resume("h-prepare-abandon");
+        assert.equal(abandonHookRan, true, "resume/prepare-catch-abandon: abandon bumped prepareAttemptCounts");
+        assert.equal(tracker.getTrackedReads(), 0, "resume/prepare-catch-abandon: short-circuited before reading connectAttempt");
+        assert.deepEqual(errors, []);
+    }
+    {
+        // 9e. connect() idle catch: console.error() calls clearIdleTimer() -> short-circuits before reading connectAttempt.
+        let apiRef = null;
+        let trackerRef = null;
+        let errorHookRan = false;
+        const { api, errors } = makeHarness({
+            onConsoleError: () => {
+                if (!errorHookRan) {
+                    errorHookRan = true;
+                    apiRef.clearIdleTimer();
+                    trackerRef.startTracking();
+                }
+            },
+        });
+        apiRef = api;
+        const tracker = installTrackedConnectAttempt(api);
+        trackerRef = tracker;
+        api.openPreparedWebSocket = () => {};
+        api._startIdleTimerForSession = () => {
+            throw new Error("connect-idle-override-boom");
+        };
+        await api.connect();
+        assert.equal(errorHookRan, true, "connect/idle-catch-log: error hook bumped idleTimerClearCounts");
+        assert.equal(tracker.getTrackedReads(), 0, "connect/idle-catch-log: short-circuited before reading connectAttempt");
+        assert.deepEqual(errors, []);
+    }
+});
