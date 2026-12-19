@@ -68,6 +68,23 @@ const buttonWithIconGenerationByElement = new WeakMap();
 let showModalGeneration = 0;
 
 /**
+ * Formats a diagnostic label or element ID without invoking user-defined
+ * `toString()` / `valueOf()` or throwing on `Symbol` or `Object.create(null)`.
+ * @param {unknown} value
+ * @param {string} [fallback]
+ * @returns {string}
+ */
+function formatScriptLabel(value, fallback = "unknown") {
+    if (typeof value === "string") return value;
+    if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+        return String(value);
+    }
+    if (value === null) return "null";
+    if (value === undefined) return "undefined";
+    return fallback;
+}
+
+/**
  * Updates `#id.hidden` unless superseded by a re-entrant update on the same ID
  * or element, or by an optional caller ownership predicate.
  * @param {typeof AppUI} ui
@@ -101,7 +118,7 @@ function setOwnedHidden(ui, id, hidden, isCallerOwned) {
             el.hidden = hidden;
         } catch (error) {
             if (!isStillOwned()) return;
-            errorScriptQuietly(`Failed to update hidden state for #${id}:`, error);
+            errorScriptQuietly(`Failed to update hidden state for #${formatScriptLabel(id)}:`, error);
         }
     } finally {
         if (activeHiddenUpdateById.get(id) === gen) {
@@ -144,7 +161,7 @@ function setOwnedDisabled(ui, id, disabled, isCallerOwned) {
             el.disabled = disabled;
         } catch (error) {
             if (!isStillOwned()) return;
-            errorScriptQuietly(`Failed to update disabled state for #${id}:`, error);
+            errorScriptQuietly(`Failed to update disabled state for #${formatScriptLabel(id)}:`, error);
         }
     } finally {
         if (activeDisabledUpdateById.get(id) === gen) {
@@ -189,7 +206,7 @@ function setOwnedSelectDisabled(ui, id, disabled, isCallerOwned) {
             el.disabled = isDisabled;
         } catch (error) {
             if (!isStillOwned()) return;
-            errorScriptQuietly(`Failed to update disabled state for #${id}:`, error);
+            errorScriptQuietly(`Failed to update disabled state for #${formatScriptLabel(id)}:`, error);
         }
         if (!isStillOwned()) return;
         try {
@@ -200,7 +217,7 @@ function setOwnedSelectDisabled(ui, id, disabled, isCallerOwned) {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            errorScriptQuietly(`Failed to update aria-disabled for #${id}:`, error);
+            errorScriptQuietly(`Failed to update aria-disabled for #${formatScriptLabel(id)}:`, error);
         }
     } finally {
         if (activeSelectDisabledById.get(id) === gen) {
@@ -243,7 +260,7 @@ function setOwnedText(ui, id, text, isCallerOwned) {
             el.textContent = text; // Secure against XSS
         } catch (error) {
             if (!isStillOwned()) return;
-            errorScriptQuietly(`Failed to update text for #${id}:`, error);
+            errorScriptQuietly(`Failed to update text for #${formatScriptLabel(id)}:`, error);
         }
     } finally {
         if (activeTextUpdateById.get(id) === gen) {
@@ -328,7 +345,7 @@ function setOwnedButtonWithIcon(ui, id, iconName, text, isCallerOwned) {
                     }
                 } catch (error) {
                     if (!isStillOwned()) return;
-                    errorScriptQuietly(`Failed to render icon for #${id}:`, error);
+                    errorScriptQuietly(`Failed to render icon for #${formatScriptLabel(id)}:`, error);
                 }
             }
             if (!isStillOwned()) return;
@@ -337,7 +354,7 @@ function setOwnedButtonWithIcon(ui, id, iconName, text, isCallerOwned) {
             appendChild.call(button, textNode);
         } catch (error) {
             if (!isStillOwned()) return;
-            errorScriptQuietly(`Failed to update button #${id}:`, error);
+            errorScriptQuietly(`Failed to update button #${formatScriptLabel(id)}:`, error);
         }
     } finally {
         if (activeButtonWithIconById.get(id) === gen) {
@@ -437,9 +454,18 @@ const AppUI = {
         const dialogMessage = this.getElement("dialogMessage");
         if (!isStillOwned()) return;
         if (dialogMessage) {
+            let text = "";
+            if (message != null) {
+                try {
+                    text = typeof message === "string" ? message : String(message);
+                } catch (error) {
+                    if (!isStillOwned()) return;
+                    errorScriptQuietly("Failed to format modal dialog message:", error);
+                    if (!isStillOwned()) return;
+                }
+            }
+            if (!isStillOwned()) return;
             try {
-                const text = message == null ? "" : String(message);
-                if (!isStillOwned()) return;
                 dialogMessage.textContent = text; // Secure against XSS
             } catch (error) {
                 if (!isStillOwned()) return;
@@ -2952,7 +2978,8 @@ async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemp
         setAppState("customAvatar", { image: base64, mimeType });
         const isAvatarOwned = () => !isAttemptSuperseded("avatarAttempt", attempt, attemptCount);
         if (!isAvatarOwned()) return;
-        setOwnedText(AppUI, "avatarName", `Avatar: ${name}`, isAvatarOwned);
+        const avatarLabel = typeof name === "string" && name.trim() ? name : "custom";
+        setOwnedText(AppUI, "avatarName", `Avatar: ${avatarLabel}`, isAvatarOwned);
         if (!isAvatarOwned()) return;
         setOwnedHidden(AppUI, "avatarStockLink", false, isAvatarOwned);
     } catch (error) {
@@ -4777,7 +4804,7 @@ function writeLatencyState(key, value, label, isStillOwned) {
         return true;
     } catch (error) {
         if (!isWriteOwned()) return false;
-        errorScriptQuietly(`Cleanup step failed (${label}):`, error);
+        errorScriptQuietly(`Cleanup step failed (${formatScriptLabel(label)}):`, error);
         if (!isWriteOwned()) return false;
         const entry = /** @type {{ active: boolean, value: unknown }} */ (LatencyStateFallback[key]);
         entry.active = true;
@@ -6073,8 +6100,8 @@ function addMessageToChat(text, kind = "system", dom) {
     try {
         line = createElement.call(doc, "p");
         if (!line || !isSameSession()) return null;
-        const lineClass = `chat-line chat-${kind}`;
-        if (!isSameSession()) return null;
+        const safeKind = typeof kind === "string" && kind.trim() ? kind : "system";
+        const lineClass = `chat-line chat-${safeKind}`;
         line.className = lineClass;
         if (!isSameSession()) return null;
         line.textContent = text; // Secure against XSS
@@ -6144,12 +6171,10 @@ function newSystemMessage(message) {
                                 dataset.count = String(nextCount);
                                 if (!isStillOwned()) return last;
                                 if (chatAppendGeneration === chatAppendAtStart) {
-                                    const collapsedText = `${message} (×${nextCount})`;
-                                    if (!isStillOwned()) return last;
-                                    if (chatAppendGeneration === chatAppendAtStart) {
-                                        last.textContent = collapsedText;
-                                        return last;
-                                    }
+                                    const safeMessage = formatScriptLabel(message, "");
+                                    const collapsedText = `${safeMessage} (×${nextCount})`;
+                                    last.textContent = collapsedText;
+                                    return last;
                                 }
                             }
                         }
@@ -6859,7 +6884,7 @@ function runCleanupStep(label, step, isStillOwned) {
         step();
     } catch (error) {
         if (!isScriptLogOwned(isStillOwned)) return;
-        errorScriptQuietly(`Cleanup step failed (${label}):`, error);
+        errorScriptQuietly(`Cleanup step failed (${formatScriptLabel(label)}):`, error);
     }
 }
 
@@ -6903,7 +6928,7 @@ function writeAppStateWithFallback(key, value, label, isStillOwned) {
         return true;
     } catch (error) {
         if (!isWriteOwned()) return false;
-        errorScriptQuietly(`Cleanup step failed (${label}):`, error);
+        errorScriptQuietly(`Cleanup step failed (${formatScriptLabel(label)}):`, error);
         if (!isWriteOwned()) return false;
         const entry = /** @type {{ active: boolean, value: unknown }} */ (AppStateFallback[key]);
         entry.active = true;
@@ -6954,7 +6979,7 @@ function clearOwnedAppStateField(key, expectedValue, canClearOnReadError) {
     }
     if (shouldClear) {
         runCleanupStep(
-            `clear ${key}`,
+            `clear ${formatScriptLabel(key)}`,
             () => {
                 AppState[key] = null;
             },
@@ -7019,7 +7044,7 @@ function nextAttempt(key) {
  * @param {string} [label]
  * @returns {{ count: number, attempt: number | undefined }}
  */
-function bumpAttempt(key, label = `bump ${key}`) {
+function bumpAttempt(key, label = `bump ${formatScriptLabel(key)}`) {
     const count = ++AppStateAttemptCounts[key];
     /** @type {number | undefined} */
     let attempt;
@@ -7113,7 +7138,7 @@ function isAttemptSuperseded(key, attempt, attemptCount) {
     } catch (error) {
         const superseded = attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount;
         if (!superseded) {
-            errorScriptQuietly(`Failed to read AppState.${key}:`, error);
+            errorScriptQuietly(`Failed to read AppState.${formatScriptLabel(key)}:`, error);
         }
         return superseded || (attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount);
     }
@@ -9226,8 +9251,9 @@ function releaseSavedVideoLinks() {
                 }
                 const currentText = link.textContent;
                 if (!isStillOwned()) return false;
+                const baseText = typeof currentText === "string" ? currentText : "";
                 domMutated = true;
-                link.textContent = `${currentText ?? ""} (expired)`;
+                link.textContent = `${baseText} (expired)`;
             } catch {
                 // Ignore DOM errors on detached or stubbed link elements.
             }

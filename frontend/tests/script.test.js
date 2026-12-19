@@ -68317,8 +68317,8 @@ test("setAvatarImage() guards entry, superseded sync throws, and microtask-super
             assert.equal(sizeReads, 1, "live blob.size getter ran");
         }
 
-        // 3. Throwing AppState.customAvatar setter and throwing name.toString() that supersede
-        //    avatarAttempt resolve undefined; live throws still reject.
+        // 3. Throwing AppState.customAvatar setter that supersedes avatarAttempt resolves
+        //    undefined; live throws still reject.
         {
             class InstantPngReader {
                 readAsDataURL() {
@@ -68362,46 +68362,30 @@ test("setAvatarImage() guards entry, superseded sync throws, and microtask-super
                     queueMicrotask(() => this.onload?.());
                 }
             }
-            const { context, element } = loadApp({ FileReader: InstantPngReader });
-            element("avatarName").textContent = "Avatar: Piper (stock)";
-            element("avatarStockLink").hidden = true;
-            let toStringCalls = 0;
-            const hostileName = {
-                toString() {
-                    toStringCalls++;
-                    context.useStockAvatar();
-                    throw new Error("superseded-name-boom");
+            const { context } = loadApp({ FileReader: InstantPngReader });
+            let liveSetCalls = 0;
+            Object.defineProperty(context.AppState, "customAvatar", {
+                configurable: true,
+                get() {
+                    return { image: "", mimeType: "image/png" };
                 },
-            };
-            const { attempt, count } = context.nextAttempt("avatarAttempt");
-            assert.equal(
-                await context.setAvatarImage({ type: "image/png", size: 4 }, hostileName, attempt, count),
-                undefined
-            );
-            assert.equal(toStringCalls, 1, "entry check: name.toString ran");
-            assert.equal(context.AppState.customAvatar.image, "");
-            assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
-            assert.equal(element("avatarStockLink").hidden, true);
-
-            let liveToStringCalls = 0;
-            const liveHostileName = {
-                toString() {
-                    liveToStringCalls++;
-                    throw new Error("live-name-boom");
+                set() {
+                    liveSetCalls++;
+                    throw new Error("live-customAvatar-set-boom");
                 },
-            };
+            });
             const live = context.nextAttempt("avatarAttempt");
             await assert.rejects(
                 () =>
                     context.setAvatarImage(
                         { type: "image/png", size: 4 },
-                        liveHostileName,
+                        "live.png",
                         live.attempt,
                         live.count
                     ),
-                /live-name-boom/
+                /live-customAvatar-set-boom/
             );
-            assert.equal(liveToStringCalls, 1, "entry check: live name.toString ran");
+            assert.equal(liveSetCalls, 1, "entry check: live customAvatar setter ran");
         }
 
         // 4. Async blobToBase64() rejections (onerror, onabort, throwing reader.result) followed by
@@ -73342,5 +73326,375 @@ test("turnBtnClick(), endAudioStream(), onNewAudioRecordingChunk, and endUserTur
         assert.equal(recordChunkCalls, 1, "4: recordChunk() ran");
         assert.deepEqual(sent, [], "4: sendVoiceActivityMessage(false) skipped after resumption");
         assert.deepEqual(errors, [], "4: no error logs");
+    }
+});
+
+test("script.js guards raw template interpolations and hostile message formatting (936-F4, 936-F5, Known Backlog #2)", async () => {
+    const makeHostileCoercer = (counter) => ({
+        toString() {
+            counter.calls++;
+            return "hostile";
+        },
+        valueOf() {
+            counter.calls++;
+            return "hostile";
+        },
+    });
+
+    // 1. addMessageToChat(): Symbol, Object.create(null), blank string, and hostile object kind
+    //    do not throw or invoke toString() and fall back to chat-system; valid kinds are preserved.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const chat = element("text-chat");
+        const children = [];
+        chat.appendChild = (el) => {
+            children.push(el);
+            return el;
+        };
+        const hostileCounter = { calls: 0 };
+        const cases = [
+            [Symbol("bad-kind"), "chat-line chat-system"],
+            [Object.create(null), "chat-line chat-system"],
+            [makeHostileCoercer(hostileCounter), "chat-line chat-system"],
+            ["   ", "chat-line chat-system"],
+            ["user", "chat-line chat-user"],
+        ];
+        for (const [kind, expectedClass] of cases) {
+            const line = context.addMessageToChat("hello", kind);
+            assert.ok(line, "1: line returned");
+            assert.equal(line.className, expectedClass);
+            assert.equal(line.textContent, "hello");
+        }
+        assert.equal(children.length, cases.length, "1: all lines appended");
+        assert.equal(hostileCounter.calls, 0, "1: hostile kind toString/valueOf never invoked");
+        assert.deepEqual(errors, [], "1: no error logs");
+    }
+
+    // 2. newSystemMessage(): collapsing repeated Symbol, Object.create(null), and hostile object
+    //    messages succeeds without throwing, logging, invoking toString(), or duplicating lines.
+    {
+        for (const variant of ["symbol", "nullProto", "hostile", "string"]) {
+            const errors = [];
+            const { context, element, document } = loadApp({
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            });
+            const chat = element("text-chat");
+            const children = [];
+            const origCreate = document.createElement.bind(document);
+            document.createElement = (tag) => {
+                const el = origCreate(tag);
+                el.dataset = {};
+                el.classList = {
+                    contains(cls) {
+                        return String(el.className || "").split(/\s+/).includes(cls);
+                    },
+                };
+                return el;
+            };
+            Object.defineProperty(chat, "lastElementChild", {
+                configurable: true,
+                get: () => children[children.length - 1] || null,
+            });
+            chat.appendChild = (el) => {
+                children.push(el);
+                return el;
+            };
+
+            const hostileCounter = { calls: 0 };
+            const msg =
+                variant === "symbol"
+                    ? Symbol("repeat")
+                    : variant === "nullProto"
+                      ? Object.create(null)
+                      : variant === "hostile"
+                        ? makeHostileCoercer(hostileCounter)
+                        : "Interrupted.";
+            const first = context.newSystemMessage(msg);
+            assert.ok(first, `2(${variant}): first line created`);
+            const second = context.newSystemMessage(msg);
+            assert.equal(second, first, `2(${variant}): collapsed into existing line`);
+            assert.equal(children.length, 1, `2(${variant}): no duplicate line appended`);
+            assert.equal(first.dataset.count, "2", `2(${variant}): dataset.count incremented`);
+            assert.equal(
+                first.textContent,
+                variant === "string" ? "Interrupted. (×2)" : " (×2)",
+                `2(${variant}): collapsed text formatted safely`
+            );
+            assert.equal(hostileCounter.calls, 0, `2(${variant}): hostile toString never invoked`);
+            assert.deepEqual(errors, [], `2(${variant}): no error logs`);
+        }
+    }
+
+    // 3. releaseSavedVideoLinks(): Symbol, Object.create(null), and hostile object textContent
+    //    fall back to "" -> " (expired)" without throwing or invoking toString().
+    {
+        const { context } = loadApp();
+        const hostileCounter = { calls: 0 };
+        const makeLink = (rawText) => {
+            let reads = 0;
+            let written = null;
+            return {
+                get reads() {
+                    return reads;
+                },
+                get written() {
+                    return written;
+                },
+                href: "blob:saved-link",
+                removeAttribute() {},
+                get textContent() {
+                    reads++;
+                    return rawText;
+                },
+                set textContent(v) {
+                    written = v;
+                },
+            };
+        };
+        const links = [
+            makeLink(Symbol("bad-text")),
+            makeLink(Object.create(null)),
+            makeLink(makeHostileCoercer(hostileCounter)),
+            makeLink("part 1"),
+        ];
+        context.ChatState.savedVideoLinks = links;
+        context.releaseSavedVideoLinks();
+        assert.equal(links[0].reads, 1, "3: Symbol textContent read once");
+        assert.equal(links[0].written, " (expired)", "3: Symbol falls back to ''");
+        assert.equal(links[1].reads, 1, "3: null-proto textContent read once");
+        assert.equal(links[1].written, " (expired)", "3: null-proto falls back to ''");
+        assert.equal(links[2].reads, 1, "3: hostile textContent read once");
+        assert.equal(links[2].written, " (expired)", "3: hostile object falls back to ''");
+        assert.equal(links[3].written, "part 1 (expired)", "3: string textContent preserved");
+        assert.equal(hostileCounter.calls, 0, "3: hostile textContent toString never invoked");
+    }
+
+    // 4. setAvatarImage() (936-F4): Symbol, Object.create(null), blank, and hostile object names
+    //    do not throw or invoke toString() after committing AppState.customAvatar.
+    {
+        class InstantPngReader {
+            readAsDataURL() {
+                this.result = "data:image/png;base64,QUJDRA==";
+                queueMicrotask(() => this.onload?.());
+            }
+        }
+        const { context, element } = loadApp({ FileReader: InstantPngReader });
+        const hostileCounter = { calls: 0 };
+        const cases = [
+            [Symbol("bad-avatar"), "Avatar: custom"],
+            [Object.create(null), "Avatar: custom"],
+            [makeHostileCoercer(hostileCounter), "Avatar: custom"],
+            ["   ", "Avatar: custom"],
+            ["portrait.png", "Avatar: portrait.png"],
+        ];
+        for (const [name, expectedLabel] of cases) {
+            element("avatarName").textContent = "Avatar: Piper (stock)";
+            element("avatarStockLink").hidden = true;
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            await context.setAvatarImage({ type: "image/png", size: 4 }, name, attempt, count);
+            assert.equal(context.AppState.customAvatar.image, "QUJDRA==", "4: customAvatar committed");
+            assert.equal(element("avatarName").textContent, expectedLabel, "4: #avatarName updated safely");
+            assert.equal(element("avatarStockLink").hidden, false, "4: #avatarStockLink unhidden");
+        }
+        assert.equal(hostileCounter.calls, 0, "4: hostile name toString never invoked");
+    }
+
+    // 5. AppUI.set* catch blocks (936-F5): Symbol, Object.create(null), and hostile object IDs
+    //    never throw TypeError out of catch or invoke id.toString().
+    {
+        const errors = [];
+        const { context, document } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const hostileCounter = { calls: 0 };
+        const badIds = [Symbol("bad-id"), Object.create(null), makeHostileCoercer(hostileCounter)];
+        for (const badId of badIds) {
+            let hiddenThrows = 0;
+            let disabledThrows = 0;
+            let attrThrows = 0;
+            let textThrows = 0;
+            let iconThrows = 0;
+            let appendThrows = 0;
+            const throwingEl = {
+                set hidden(_) {
+                    hiddenThrows++;
+                    throw new Error("hidden boom");
+                },
+                set disabled(_) {
+                    disabledThrows++;
+                    throw new Error("disabled boom");
+                },
+                setAttribute() {
+                    attrThrows++;
+                    throw new Error("attr boom");
+                },
+                set textContent(_) {
+                    textThrows++;
+                    throw new Error("text boom");
+                },
+                replaceChildren() {},
+                appendChild(node) {
+                    if (node && node.className === "material-icons") {
+                        iconThrows++;
+                        throw new Error("icon boom");
+                    }
+                    appendThrows++;
+                    throw new Error("append boom");
+                },
+            };
+            const origGetById = document.getElementById;
+            document.getElementById = (id) => (id === badId ? throwingEl : origGetById(id));
+
+            assert.doesNotThrow(() => context.AppUI.setHidden(badId, true), "5: setHidden no throw-in-catch");
+            assert.doesNotThrow(() => context.AppUI.setDisabled(badId, true), "5: setDisabled no throw-in-catch");
+            assert.doesNotThrow(
+                () => context.AppUI.setSelectDisabled(badId, true),
+                "5: setSelectDisabled no throw-in-catch"
+            );
+            assert.doesNotThrow(() => context.AppUI.setText(badId, "hi"), "5: setText no throw-in-catch");
+            assert.doesNotThrow(
+                () => context.AppUI.setButtonWithIcon(badId, "mic", "Record"),
+                "5: setButtonWithIcon no throw-in-catch"
+            );
+            assert.equal(hiddenThrows, 1, "5: hidden setter threw");
+            assert.equal(disabledThrows, 2, "5: disabled setter threw in setDisabled + setSelectDisabled");
+            assert.equal(attrThrows, 1, "5: setAttribute threw");
+            assert.equal(textThrows, 1, "5: textContent setter threw");
+            assert.equal(iconThrows, 1, "5: icon append threw");
+            assert.equal(appendThrows, 1, "5: label append threw");
+            document.getElementById = origGetById;
+        }
+        assert.equal(hostileCounter.calls, 0, "5: hostile id toString never invoked");
+        assert.ok(errors.length >= 21, "5: catch errors were logged");
+        assert.ok(
+            errors.every((msg) => msg.includes("#unknown:")),
+            "5: non-string ids formatted safely as #unknown"
+        );
+    }
+
+    // 6. runCleanupStep(), writeLatencyState(), writeAppStateWithFallback(), clearOwnedAppStateField(),
+    //    bumpAttempt(), and isAttemptSuperseded() catch blocks guard Symbol, null-proto, and hostile labels/keys.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const hostileCounter = { calls: 0 };
+        const badLabels = [Symbol("bad-label"), Object.create(null), makeHostileCoercer(hostileCounter)];
+        Object.defineProperty(context.LatencyState, "source", {
+            configurable: true,
+            get: () => null,
+            set() {
+                throw new Error("latency write boom");
+            },
+        });
+        Object.defineProperty(context.AppState, "videoOwner", {
+            configurable: true,
+            get: () => null,
+            set() {
+                throw new Error("appstate write boom");
+            },
+        });
+        for (const badLabel of badLabels) {
+            let stepCalls = 0;
+            assert.doesNotThrow(
+                () =>
+                    context.runCleanupStep(badLabel, () => {
+                        stepCalls++;
+                        throw new Error("cleanup boom");
+                    }),
+                "6: runCleanupStep catch safe"
+            );
+            assert.equal(stepCalls, 1, "6: cleanup step ran");
+            assert.doesNotThrow(
+                () => assert.equal(context.writeLatencyState("source", "speech", badLabel), false),
+                "6: writeLatencyState catch safe"
+            );
+            assert.doesNotThrow(
+                () => assert.equal(context.writeAppStateWithFallback("videoOwner", null, badLabel), false),
+                "6: writeAppStateWithFallback catch safe"
+            );
+        }
+        const symKey = Symbol("bad-attempt-key");
+        Object.defineProperty(context.AppState, symKey, {
+            configurable: true,
+            get() {
+                throw new Error("sym key get boom");
+            },
+            set() {
+                throw new Error("sym key set boom");
+            },
+        });
+        const errorsBeforeKeyChecks = errors.length;
+        assert.equal(errorsBeforeKeyChecks, 9, "6: 9 errors logged across badLabels");
+        assert.doesNotThrow(() => context.isAttemptSuperseded(symKey, 0), "6: isAttemptSuperseded catch safe");
+        assert.equal(errors.length, 10, "6: isAttemptSuperseded logged safe key");
+        assert.doesNotThrow(() => context.clearOwnedAppStateField(symKey, null), "6: clearOwnedAppStateField safe");
+        assert.equal(errors.length, 11, "6: clearOwnedAppStateField logged safe key");
+        assert.doesNotThrow(() => context.bumpAttempt(symKey), "6: bumpAttempt default label safe");
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("micAttempt get boom");
+            },
+            set() {
+                throw new Error("micAttempt set boom");
+            },
+        });
+        assert.doesNotThrow(() => context.bumpAttempt("micAttempt", Symbol("bad-bump-label")), "6: bumpAttempt custom Symbol label safe");
+        assert.equal(errors.length, 12, "6: bumpAttempt logged safe label");
+        assert.equal(hostileCounter.calls, 0, "6: hostile label toString never invoked");
+        assert.ok(
+            errors.every((msg) => msg.includes("unknown")),
+            "6: non-string labels and keys formatted safely as unknown"
+        );
+    }
+
+    // 7. AppUI.showModal() (936-F5): Object.create(null) and throwing toString() clear previous
+    //    stale modal text to "" before calling dialog.show(), and respect re-entrant supersession.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const dialog = element("dialog");
+        const dialogMessage = element("dialogMessage");
+        let showCalls = 0;
+        dialog.show = () => {
+            showCalls++;
+        };
+
+        context.AppUI.showModal("Previous stale error");
+        assert.equal(dialogMessage.textContent, "Previous stale error", "7a: initial modal text set");
+        assert.equal(showCalls, 1);
+
+        context.AppUI.showModal(Object.create(null));
+        assert.equal(dialogMessage.textContent, "", "7b: Object.create(null) clears stale modal text");
+        assert.equal(showCalls, 2);
+
+        context.AppUI.showModal("Second stale error");
+        assert.equal(dialogMessage.textContent, "Second stale error");
+        context.AppUI.showModal({
+            toString() {
+                throw new Error("msg toString boom");
+            },
+        });
+        assert.equal(dialogMessage.textContent, "", "7c: throwing toString() clears stale modal text");
+        assert.equal(showCalls, 4);
+
+        // Re-entrant showModal("newer") inside throwing message.toString() must win without stale logs or overwrite.
+        const errorsBeforeReenter = errors.length;
+        context.AppUI.showModal({
+            toString() {
+                context.AppUI.showModal("Fresh winner");
+                throw new Error("stale toString boom");
+            },
+        });
+        assert.equal(dialogMessage.textContent, "Fresh winner", "7d: re-entrant winner preserved");
+        assert.equal(showCalls, 5, "7d: dialog.show() called once for winner");
+        assert.equal(errors.length, errorsBeforeReenter, "7d: stale format error suppressed");
     }
 });
