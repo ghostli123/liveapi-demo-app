@@ -6623,10 +6623,21 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
  * @param {FrameSourceDetachOutcome | null} [outcome]
  * @param {(() => boolean) | null} [shouldRun]
  * @param {(() => boolean) | null} [postCallShouldRun]
+ * @param {{ onSuperseded?: (() => void) | null } | null} [options]
  * @returns {boolean}
  */
-function runFrameSourceDetach(source, outcome = null, shouldRun = null, postCallShouldRun = shouldRun) {
-    if (shouldRun && !shouldRun()) return false;
+function runFrameSourceDetach(
+    source,
+    outcome = null,
+    shouldRun = null,
+    postCallShouldRun = shouldRun,
+    options = null
+) {
+    const onSuperseded = options && typeof options.onSuperseded === "function" ? options.onSuperseded : null;
+    if (shouldRun && !shouldRun()) {
+        if (onSuperseded) onSuperseded();
+        return false;
+    }
     const fallback = LiveFrameSource.prototype._detach;
     const beforeDetachCount = frameSourceDetachCounts.get(source) || 0;
     const beforeSyntheticDetachCount = frameSourceSyntheticDetachCounts.get(source) || 0;
@@ -6642,7 +6653,10 @@ function runFrameSourceDetach(source, outcome = null, shouldRun = null, postCall
     try {
         try {
             const method = /** @type {any} */ (source)._detach;
-            if (delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
+            if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+                if (onSuperseded) onSuperseded();
+                return false;
+            }
             if (typeof method !== "function") {
                 throw new TypeError("_detach is not a function");
             }
@@ -6652,6 +6666,7 @@ function runFrameSourceDetach(source, outcome = null, shouldRun = null, postCall
                 return true;
             }
             if (postCallShouldRun && !postCallShouldRun()) {
+                if (onSuperseded) onSuperseded();
                 return false;
             }
             if ((frameSourceDetachCounts.get(source) || 0) === beforeDetachCount) {
@@ -6663,7 +6678,12 @@ function runFrameSourceDetach(source, outcome = null, shouldRun = null, postCall
             }
             return true;
         } catch {
-            if (delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
+            if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+                if (onSuperseded && (called === null || !delegatedToPrototype())) {
+                    onSuperseded();
+                }
+                return false;
+            }
             if (called !== fallback && typeof fallback === "function") {
                 try {
                     fallback.call(source);
@@ -6724,67 +6744,71 @@ class LiveFrameSource {
         const initialAttachCount = frameSourceAttachCounts.get(this) || 0;
         const initialDetachCount = frameSourceDetachCounts.get(this) || 0;
         const initialStopCount = frameSourceStopCounts.get(this) || 0;
+        const initialStartCount = frameSourceStartCounts.get(this) || 0;
+        const isSupersededBeforeAttach = () =>
+            (frameSourceAttachCounts.get(this) || 0) !== initialAttachCount ||
+            (frameSourceDetachCounts.get(this) || 0) !== initialDetachCount ||
+            (frameSourceStopCounts.get(this) || 0) !== initialStopCount ||
+            (frameSourceStartCounts.get(this) || 0) !== initialStartCount;
         let videoTracks;
         let endedTrack;
         try {
             videoTracks = readStreamTracks(stream, "getVideoTracks");
-            endedTrack = videoTracks.find((track) => readTrackReadyState(track) === "ended");
+            if (!isSupersededBeforeAttach()) {
+                for (const track of videoTracks) {
+                    if (readTrackReadyState(track) === "ended") {
+                        endedTrack = track;
+                        break;
+                    }
+                    if (isSupersededBeforeAttach()) {
+                        break;
+                    }
+                }
+            }
         } catch (error) {
-            stopStreamTracks(
-                stream,
-                "video",
-                () =>
-                    (frameSourceAttachCounts.get(this) || 0) === initialAttachCount &&
-                    (frameSourceDetachCounts.get(this) || 0) === initialDetachCount &&
-                    (frameSourceStopCounts.get(this) || 0) === initialStopCount
-            );
-            if (
-                (frameSourceAttachCounts.get(this) || 0) !== initialAttachCount ||
-                (frameSourceDetachCounts.get(this) || 0) !== initialDetachCount ||
-                (frameSourceStopCounts.get(this) || 0) !== initialStopCount
-            ) {
+            stopStreamTracks(stream, "video", () => !isSupersededBeforeAttach());
+            if (isSupersededBeforeAttach()) {
                 return false;
             }
             throw error;
         }
+        if (isSupersededBeforeAttach()) {
+            stopStreamTracks(stream, "video", () => false);
+            return false;
+        }
         if (endedTrack) {
             const isSupersededBeforeEnded = () =>
                 (frameSourceAttachCounts.get(this) || 0) !== initialAttachCount ||
-                (frameSourceStopCounts.get(this) || 0) !== initialStopCount;
-            if (
-                !isSupersededBeforeEnded() &&
-                (frameSourceDetachCounts.get(this) || 0) === initialDetachCount
-            ) {
-                runFrameSourceDetach(
-                    this,
-                    null,
-                    () =>
-                        !isSupersededBeforeEnded() &&
-                        (frameSourceDetachCounts.get(this) || 0) === initialDetachCount
-                );
-            }
-            const detachCountAfterEnded = frameSourceDetachCounts.get(this) || 0;
-            stopStreamTracks(
-                stream,
-                "video",
-                () =>
-                    !isSupersededBeforeEnded() &&
-                    (frameSourceDetachCounts.get(this) || 0) === detachCountAfterEnded
-            );
-            invokeMediaCallbackIf(
+                (frameSourceStopCounts.get(this) || 0) !== initialStopCount ||
+                (frameSourceStartCounts.get(this) || 0) !== initialStartCount;
+            let endedDetachSuperseded = false;
+            runFrameSourceDetach(
                 this,
-                "onEnded",
+                null,
                 () =>
                     !isSupersededBeforeEnded() &&
-                    (frameSourceDetachCounts.get(this) || 0) === detachCountAfterEnded,
-                endedTrack
+                    (frameSourceDetachCounts.get(this) || 0) === initialDetachCount,
+                undefined,
+                {
+                    onSuperseded: () => {
+                        endedDetachSuperseded = true;
+                    },
+                }
             );
+            const detachCountAfterEnded = frameSourceDetachCounts.get(this) || 0;
+            const isEndedOwned = () =>
+                !endedDetachSuperseded &&
+                !isSupersededBeforeEnded() &&
+                detachCountAfterEnded <= initialDetachCount + 1 &&
+                (frameSourceDetachCounts.get(this) || 0) === detachCountAfterEnded;
+            stopStreamTracks(stream, "video", isEndedOwned);
+            invokeMediaCallbackIf(this, "onEnded", isEndedOwned, endedTrack);
             return false;
         }
-        const attachCount = (frameSourceAttachCounts.get(this) || 0) + 1;
+        const attachCount = initialAttachCount + 1;
         frameSourceAttachCounts.set(this, attachCount);
-        const detachCount = frameSourceDetachCounts.get(this) || 0;
-        const stopCount = frameSourceStopCounts.get(this) || 0;
+        const detachCount = initialDetachCount;
+        const stopCount = initialStopCount;
         const isSupersededOrDetached = () =>
             (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
             (frameSourceAttachCounts.get(this) || 0) !== attachCount ||

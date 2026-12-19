@@ -82105,3 +82105,489 @@ test("MicLevelMeter.start() and LiveAudioInputManager.connectMicrophone() abort 
         }
     }
 });
+
+test("LiveFrameSource._attach() aborts on re-entrant supersession across track reads and endedTrack teardown", async () => {
+    const makeVideoTrack = (readyState = "live", onReadyState = null, onStop = null) => {
+        const track = {
+            kind: "video",
+            stopped: 0,
+            readyStateReads: 0,
+            addEventListener() {},
+            stop() {
+                this.stopped++;
+                if (onStop) onStop(this);
+            },
+        };
+        Object.defineProperty(track, "readyState", {
+            configurable: true,
+            get() {
+                track.readyStateReads++;
+                if (onReadyState) return onReadyState(track);
+                return readyState;
+            },
+        });
+        return track;
+    };
+    const makeStream = (tracks, onGetVideoTracks = null) => ({
+        getTracks: () => tracks,
+        getVideoTracks() {
+            if (onGetVideoTracks) return onGetVideoTracks(tracks);
+            return tracks;
+        },
+    });
+
+    const loadFrame = (extraGlobals = {}) => {
+        const intervals = [];
+        const errors = [];
+        const ctx = loadScript(
+            "live-media-manager.js",
+            ["LiveFrameSource", "LiveVideoManager", "LiveScreenManager", "runFrameSourceDetach"],
+            {
+                setInterval(fn, ms) {
+                    const id = intervals.length + 1;
+                    intervals.push({ id, fn, ms, cleared: false });
+                    return id;
+                },
+                clearInterval(id) {
+                    const entry = intervals.find((e) => e.id === id);
+                    if (entry) entry.cleared = true;
+                },
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args);
+                    },
+                },
+                ...extraGlobals,
+            }
+        );
+        return { ...ctx, intervals, errors };
+    };
+
+    // 1. Live track: re-entrant _detach(), stopWebcam(), stopCapture(), replacement _attach(), or
+    //    startWebcam()/startCapture() during getVideoTracks() or track.readyState aborts _attach(),
+    //    stops the superseded stream, installs nothing, and returns false.
+    const supersessionModes = ["detach", "stopWebcam", "stopCapture", "replaceAttach", "startWebcam", "startCapture"];
+    for (const point of ["getVideoTracks", "readyState", "readyStateThrow"]) {
+        for (const mode of supersessionModes) {
+            let resolvePendingStart;
+            const pendingStartPromise = new Promise((resolve) => {
+                resolvePendingStart = resolve;
+            });
+            const { LiveVideoManager, LiveScreenManager, intervals } = loadFrame({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => pendingStartPromise,
+                        getDisplayMedia: () => pendingStartPromise,
+                    },
+                },
+            });
+            const preview = { srcObject: null };
+            const isScreen = mode === "stopCapture" || mode === "startCapture";
+            const mgr = isScreen ? new LiveScreenManager(preview, null) : new LiveVideoManager(preview, null);
+            const replacementTrack = makeVideoTrack("live");
+            const replacementStream = makeStream([replacementTrack]);
+            let pendingStartTask = null;
+            const triggerSupersession = () => {
+                if (mode === "detach") {
+                    mgr._detach();
+                } else if (mode === "stopWebcam") {
+                    mgr.stopWebcam();
+                } else if (mode === "stopCapture") {
+                    mgr.stopCapture();
+                } else if (mode === "replaceAttach") {
+                    assert.equal(mgr._attach(replacementStream, false), true, `${point}/${mode}: replacement attaches`);
+                } else if (mode === "startWebcam") {
+                    pendingStartTask = mgr.startWebcam({ sendFrames: false });
+                } else if (mode === "startCapture") {
+                    pendingStartTask = mgr.startCapture({ sendFrames: false });
+                }
+            };
+
+            const track1 = makeVideoTrack(
+                "live",
+                point === "readyState"
+                    ? () => {
+                          triggerSupersession();
+                          return "live";
+                      }
+                    : point === "readyStateThrow"
+                      ? () => {
+                            triggerSupersession();
+                            throw new Error("readyState boom");
+                        }
+                      : null
+            );
+            const track2 = makeVideoTrack("live");
+            const stream = makeStream(
+                [track1, track2],
+                point === "getVideoTracks"
+                    ? (tracks) => {
+                          triggerSupersession();
+                          return tracks;
+                      }
+                    : null
+            );
+
+            assert.equal(mgr._attach(stream, true), false, `${point}/${mode}: returns false`);
+            assert.equal(track1.stopped, 1, `${point}/${mode}: track1 stopped`);
+            assert.equal(track2.stopped, 1, `${point}/${mode}: track2 stopped`);
+            assert.equal(track2.readyStateReads, 0, `${point}/${mode}: skips later track readyState reads`);
+            if (point === "getVideoTracks") {
+                assert.equal(track1.readyStateReads, 0, `${point}/${mode}: skips track1 readyState read`);
+            }
+            assert.equal(
+                intervals.filter((e) => !e.cleared).length,
+                0,
+                `${point}/${mode}: no active interval left behind`
+            );
+            if (mode === "replaceAttach") {
+                assert.equal(mgr.stream, replacementStream, `${point}/${mode}: keeps replacement stream`);
+                assert.equal(preview.srcObject, replacementStream, `${point}/${mode}: keeps replacement preview`);
+                assert.equal(replacementTrack.stopped, 0, `${point}/${mode}: replacement track still live`);
+            } else {
+                assert.equal(mgr.stream, null, `${point}/${mode}: mgr.stream stays null`);
+                assert.equal(preview.srcObject, null, `${point}/${mode}: preview.srcObject stays null`);
+            }
+            if (pendingStartTask) {
+                const newerTrack = makeVideoTrack("live");
+                const newerStream = makeStream([newerTrack]);
+                resolvePendingStart(newerStream);
+                assert.equal(await pendingStartTask, true, `${point}/${mode}: newer start completes cleanly`);
+                assert.equal(mgr.stream, newerStream, `${point}/${mode}: newer start owns stream`);
+                assert.equal(newerTrack.stopped, 0, `${point}/${mode}: newer track stays live`);
+                if (isScreen) mgr.stopCapture();
+                else mgr.stopWebcam();
+            }
+        }
+    }
+
+    // 2. Ended track: re-entrant supersession during getVideoTracks() or endedTrack.readyState
+    //    stops the stream, skips redundant _detach(), suppresses onEnded(), and returns false.
+    for (const point of ["getVideoTracks", "readyState"]) {
+        for (const mode of supersessionModes) {
+            let resolvePendingStart;
+            const pendingStartPromise = new Promise((resolve) => {
+                resolvePendingStart = resolve;
+            });
+            const { LiveFrameSource, LiveVideoManager, LiveScreenManager } = loadFrame({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => pendingStartPromise,
+                        getDisplayMedia: () => pendingStartPromise,
+                    },
+                },
+            });
+            const preview = { srcObject: null };
+            const isScreen = mode === "stopCapture" || mode === "startCapture";
+            const mgr = isScreen ? new LiveScreenManager(preview, null) : new LiveVideoManager(preview, null);
+            const origProtoDetach = LiveFrameSource.prototype._detach;
+            let detachCalls = 0;
+            mgr._detach = function () {
+                detachCalls++;
+                return origProtoDetach.call(this);
+            };
+            const endedCalls = [];
+            mgr.onEnded = (t) => endedCalls.push(t);
+            const replacementTrack = makeVideoTrack("live");
+            const replacementStream = makeStream([replacementTrack]);
+            let pendingStartTask = null;
+            const triggerSupersession = () => {
+                if (mode === "detach") {
+                    mgr._detach();
+                } else if (mode === "stopWebcam") {
+                    mgr.stopWebcam();
+                } else if (mode === "stopCapture") {
+                    mgr.stopCapture();
+                } else if (mode === "replaceAttach") {
+                    assert.equal(mgr._attach(replacementStream, false), true, `ended/${point}/${mode}: replacement`);
+                } else if (mode === "startWebcam") {
+                    pendingStartTask = mgr.startWebcam({ sendFrames: false });
+                } else if (mode === "startCapture") {
+                    pendingStartTask = mgr.startCapture({ sendFrames: false });
+                }
+            };
+
+            const endedTrack = makeVideoTrack(
+                "ended",
+                point === "readyState"
+                    ? () => {
+                          triggerSupersession();
+                          return "ended";
+                      }
+                    : null
+            );
+            const liveSibling = makeVideoTrack("live");
+            const stream = makeStream(
+                [endedTrack, liveSibling],
+                point === "getVideoTracks"
+                    ? (tracks) => {
+                          triggerSupersession();
+                          return tracks;
+                      }
+                    : null
+            );
+
+            assert.equal(mgr._attach(stream, true), false, `ended/${point}/${mode}: returns false`);
+            assert.equal(endedCalls.length, 0, `ended/${point}/${mode}: onEnded suppressed`);
+            assert.equal(endedTrack.stopped, 1, `ended/${point}/${mode}: endedTrack stopped`);
+            assert.equal(liveSibling.stopped, 1, `ended/${point}/${mode}: sibling stopped`);
+            const expectedDetaches = mode === "detach" || mode === "stopWebcam" || mode === "stopCapture" ? 1 : 0;
+            assert.equal(detachCalls, expectedDetaches, `ended/${point}/${mode}: no extra _detach() call`);
+            if (mode === "replaceAttach") {
+                assert.equal(mgr.stream, replacementStream, `ended/${point}/${mode}: keeps replacement stream`);
+                assert.equal(replacementTrack.stopped, 0, `ended/${point}/${mode}: keeps replacement live`);
+            }
+            if (pendingStartTask) {
+                const newerStream = makeStream([makeVideoTrack("live")]);
+                resolvePendingStart(newerStream);
+                assert.equal(await pendingStartTask, true, `ended/${point}/${mode}: newer start succeeds`);
+                if (isScreen) mgr.stopCapture();
+                else mgr.stopWebcam();
+            }
+        }
+    }
+
+    // 3. Throwing getVideoTracks() that also triggers startWebcam()/startCapture() returns false
+    //    without throwing and stops stream tracks.
+    for (const isScreen of [false, true]) {
+        const { LiveVideoManager, LiveScreenManager } = loadFrame({
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => new Promise(() => {}),
+                    getDisplayMedia: () => new Promise(() => {}),
+                },
+            },
+        });
+        const mgr = isScreen ? new LiveScreenManager(null, null) : new LiveVideoManager(null, null);
+        const track = makeVideoTrack("live");
+        const stream = makeStream([track], () => {
+            if (isScreen) mgr.startCapture({ sendFrames: false });
+            else mgr.startWebcam({ sendFrames: false });
+            throw new Error("superseded getVideoTracks boom");
+        });
+        assert.equal(mgr._attach(stream, false), false, `throw/start(screen=${isScreen}): returns false`);
+        assert.equal(track.stopped, 1, `throw/start(screen=${isScreen}): stopped track`);
+        if (isScreen) mgr.stopCapture();
+        else mgr.stopWebcam();
+    }
+
+    // 3b. Stop-count-only supersession (when _detach is unavailable so stopWebcam() bumps only stopCount)
+    //     still aborts _attach() before reading later tracks or touching this.stream.
+    {
+        const { LiveFrameSource, LiveVideoManager, intervals } = loadFrame();
+        const preview = { srcObject: null };
+        const mgr = new LiveVideoManager(preview, null);
+        LiveFrameSource.prototype._detach = null;
+        mgr._detach = null;
+        let streamWrites = 0;
+        let streamBacking = null;
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get: () => streamBacking,
+            set(v) {
+                streamWrites++;
+                streamBacking = v;
+            },
+        });
+        const track1 = makeVideoTrack("live", () => {
+            mgr.stopWebcam();
+            return "live";
+        });
+        const track2 = makeVideoTrack("live");
+        const stream = makeStream([track1, track2]);
+        assert.equal(mgr._attach(stream, true), false, "stop-only supersession returns false");
+        assert.equal(track2.readyStateReads, 0, "stop-only supersession skips later track readyState");
+        assert.equal(streamWrites, 0, "stop-only supersession never writes this.stream");
+        assert.equal(mgr.stream, null, "stop-only supersession keeps stream null");
+        assert.equal(preview.srcObject, null, "stop-only supersession keeps preview null");
+        assert.equal(track1.stopped, 1, "stop-only supersession stops track1");
+        assert.equal(track2.stopped, 1, "stop-only supersession stops track2");
+        assert.equal(
+            intervals.filter((e) => !e.cleared).length,
+            0,
+            "stop-only supersession arms no interval"
+        );
+    }
+
+    // 4. Ended track teardown: re-entrant supersession during runFrameSourceDetach() or
+    //    stopStreamTracks() suppresses onEnded() and preserves any replacement stream.
+    for (const mode of [
+        "detachGetterDetaches",
+        "detachGetterThrowsAfterDetach",
+        "detachGetterReplaces",
+        "protoDetachReentersDetach",
+        "nonDelegatingStartsWebcam",
+        "nonDelegatingNestedSyntheticDetach",
+        "nonDelegatingNestedSyntheticDetachThrows",
+        "endedTrackStopDetaches",
+        "endedTrackStopReplaces",
+    ]) {
+        const { LiveFrameSource, LiveVideoManager, runFrameSourceDetach } = loadFrame({
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => new Promise(() => {}),
+                },
+            },
+        });
+        const preview = { srcObject: null };
+        const mgr = new LiveVideoManager(preview, null);
+        const origProtoDetach = LiveFrameSource.prototype._detach;
+        const endedCalls = [];
+        mgr.onEnded = (t) => endedCalls.push(t);
+        const replacementTrack = makeVideoTrack("live");
+        const replacementStream = makeStream([replacementTrack]);
+
+        if (mode === "protoDetachReentersDetach") {
+            let priorStopped = false;
+            const priorTrack = makeVideoTrack("live", null, () => {
+                if (!priorStopped) {
+                    priorStopped = true;
+                    mgr._detach();
+                }
+            });
+            assert.equal(mgr._attach(makeStream([priorTrack]), false), true);
+        } else if (mode === "detachGetterDetaches" || mode === "detachGetterThrowsAfterDetach") {
+            let triggered = false;
+            Object.defineProperty(mgr, "_detach", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        origProtoDetach.call(mgr);
+                        if (mode === "detachGetterThrowsAfterDetach") {
+                            throw new Error("getter boom after detach");
+                        }
+                    }
+                    return origProtoDetach;
+                },
+            });
+        } else if (mode === "detachGetterReplaces") {
+            let triggered = false;
+            Object.defineProperty(mgr, "_detach", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        mgr._attach(replacementStream, false);
+                    }
+                    return origProtoDetach;
+                },
+            });
+        } else if (mode === "nonDelegatingStartsWebcam") {
+            mgr._detach = () => {
+                mgr.startWebcam({ sendFrames: false });
+            };
+        } else if (
+            mode === "nonDelegatingNestedSyntheticDetach" ||
+            mode === "nonDelegatingNestedSyntheticDetachThrows"
+        ) {
+            let nested = false;
+            mgr._detach = function () {
+                if (!nested) {
+                    nested = true;
+                    // Triggers a synthetic-only frameSourceDetachCounts bump (+1) without delegating to prototype._detach.
+                    runFrameSourceDetach(this, null, null);
+                    if (mode === "nonDelegatingNestedSyntheticDetachThrows") {
+                        throw new Error("boom after synthetic-only nested detach");
+                    }
+                }
+            };
+        }
+
+        const endedTrack = makeVideoTrack(
+            "ended",
+            null,
+            mode === "endedTrackStopDetaches"
+                ? () => mgr._detach()
+                : mode === "endedTrackStopReplaces"
+                  ? () => {
+                        mgr._attach(replacementStream, false);
+                    }
+                  : null
+        );
+        const stream = makeStream([endedTrack]);
+        assert.equal(mgr._attach(stream, false), false, `endedTeardown/${mode}: returns false`);
+        assert.equal(endedCalls.length, 0, `endedTeardown/${mode}: onEnded suppressed`);
+        assert.equal(endedTrack.stopped, 1, `endedTeardown/${mode}: endedTrack stopped`);
+        if (mode === "detachGetterReplaces" || mode === "endedTrackStopReplaces") {
+            assert.equal(mgr.stream, replacementStream, `endedTeardown/${mode}: keeps replacement stream`);
+            assert.equal(replacementTrack.stopped, 0, `endedTeardown/${mode}: replacement track live`);
+        }
+        if (mode === "nonDelegatingStartsWebcam") {
+            mgr.stopWebcam();
+        }
+    }
+
+    // 5. Controls: normal attach after prior detach, startWebcam/startCapture supersession during
+    //    _attach track reads, and normal/override endedTrack detaches still work as expected.
+    for (const control of ["normal", "non-delegating", "throwing-fallback", "delegating-then-throw"]) {
+        const { LiveFrameSource, LiveVideoManager } = loadFrame();
+        const mgr = new LiveVideoManager({ srcObject: null }, null);
+        const origProtoDetach = LiveFrameSource.prototype._detach;
+        // Normal prior detach must not prevent a subsequent live attach.
+        mgr._detach();
+        const liveTrack = makeVideoTrack("live");
+        const liveStream = makeStream([liveTrack]);
+        assert.equal(mgr._attach(liveStream, true), true, `control/${control}: live attach succeeds`);
+        assert.equal(mgr.stream, liveStream, `control/${control}: live stream stored`);
+
+        let protoCalls = 0;
+        if (control === "non-delegating") {
+            mgr._detach = () => {};
+        } else if (control === "throwing-fallback") {
+            mgr._detach = () => {
+                throw new Error("override boom");
+            };
+        } else if (control === "delegating-then-throw") {
+            mgr._detach = function () {
+                protoCalls++;
+                origProtoDetach.call(this);
+                throw new Error("post-delegate boom");
+            };
+        }
+        const endedCalls = [];
+        mgr.onEnded = (t) => endedCalls.push(t);
+        const endedTrack = makeVideoTrack("ended");
+        assert.equal(mgr._attach(makeStream([endedTrack]), true), false, `control/${control}: ended returns false`);
+        assert.equal(endedTrack.stopped, 1, `control/${control}: endedTrack stopped`);
+        assert.deepEqual(endedCalls, [endedTrack], `control/${control}: onEnded fires once`);
+        if (control === "delegating-then-throw") {
+            assert.equal(protoCalls, 1, "control/delegating-then-throw: prototype ran once");
+        }
+    }
+
+    // startWebcam() / startCapture() end-to-end when readyState triggers stopWebcam()/stopCapture().
+    for (const isScreen of [false, true]) {
+        let mgr;
+        const track = makeVideoTrack("live", () => {
+            if (isScreen) mgr.stopCapture();
+            else mgr.stopWebcam();
+            return "live";
+        });
+        const stream = makeStream([track]);
+        const { LiveVideoManager, LiveScreenManager, intervals } = loadFrame({
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                    getDisplayMedia: async () => stream,
+                },
+            },
+        });
+        const preview = { srcObject: null };
+        mgr = isScreen ? new LiveScreenManager(preview, null) : new LiveVideoManager(preview, null);
+        const started = isScreen
+            ? await mgr.startCapture({ sendFrames: true })
+            : await mgr.startWebcam({ sendFrames: true });
+        assert.equal(started, false, `e2e(screen=${isScreen}): returns false when stopped in readyState`);
+        assert.equal(mgr.stream, null, `e2e(screen=${isScreen}): stream null`);
+        assert.equal(preview.srcObject, null, `e2e(screen=${isScreen}): preview null`);
+        assert.equal(track.stopped, 1, `e2e(screen=${isScreen}): track stopped`);
+        assert.equal(
+            intervals.filter((e) => !e.cleared).length,
+            0,
+            `e2e(screen=${isScreen}): no interval leaked`
+        );
+    }
+});
