@@ -89018,3 +89018,812 @@ test("LiveAudioInputManager.connectMicrophone() and updateAudioInterval() guard 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager._initializeAudioContext() and onprocessorerror guard audioOutputBackOffCounts supersession while preserving self-backoff", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const makeRejected = (msg) => {
+        const p = Promise.reject(new Error(msg));
+        p.catch(() => {});
+        return p;
+    };
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((r) => setImmediate(r));
+        }
+    };
+    try {
+        // 1a. loaded.then(): re-entrant backOff() inside this.startedAt setter aborts init,
+        // cleans up workletNode/audioContext/ready, closes AudioContext, and preserves external backoff state.
+        {
+            let triggerRan = 0;
+            let backOffCalls = 0;
+            let disconnected = 0;
+            let createdCtx = null;
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: () => Promise.resolve() };
+                    createdCtx = this;
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            class FakeWorkletNode {
+                constructor() {
+                    this.port = { postMessage() {} };
+                }
+                connect() {}
+                disconnect() {
+                    disconnected++;
+                }
+            }
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                window: { AudioContext: FakeAudioContext, atob },
+                AudioWorkletNode: FakeWorkletNode,
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            const origBackOff = LiveAudioOutputManager.prototype.backOff;
+            mgr.backOff = function (failed) {
+                backOffCalls++;
+                return origBackOff.call(this, failed);
+            };
+            const externalFailed = makeRejected("external-backoff-1a");
+            let storedStartedAt = 0;
+            Object.defineProperty(mgr, "startedAt", {
+                configurable: true,
+                get: () => storedStartedAt,
+                set(v) {
+                    storedStartedAt = v;
+                    if (triggerRan === 0) {
+                        triggerRan++;
+                        mgr.backOff(externalFailed);
+                    }
+                },
+            });
+            const { ready } = mgr._initializeAudioContext();
+            await assert.rejects(() => ready, /superseded/);
+            await settle();
+            assert.equal(triggerRan, 1, "1a: startedAt setter ran");
+            assert.equal(backOffCalls, 1, "1a: backOff ran once");
+            assert.strictEqual(mgr.failed, externalFailed, "1a: external failed preserved");
+            assert.equal(mgr.retryDelayMs, 1000, "1a: retryDelayMs preserved");
+            assert.equal(mgr.retryAt, 2000, "1a: retryAt preserved");
+            assert.equal(mgr.workletNode, null, "1a: workletNode cleared");
+            assert.equal(mgr.audioContext, null, "1a: audioContext cleared");
+            assert.equal(mgr.ready, null, "1a: ready cleared");
+            assert.equal(disconnected, 1, "1a: workletNode disconnected");
+            assert.equal(createdCtx.state, "closed", "1a: AudioContext closed");
+        }
+
+        // 1b. ready.catch(): re-entrant backOff() inside console.error skips duplicate backOff(ready),
+        // clears stale audioContext/ready, and preserves external backoff state.
+        {
+            let triggerRan = 0;
+            let backOffCalls = 0;
+            let mgrRef = null;
+            let createdCtx = null;
+            const externalFailed = makeRejected("external-backoff-1b");
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: () => Promise.reject(new Error("503 worklet")) };
+                    createdCtx = this;
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                window: { AudioContext: FakeAudioContext, atob },
+                performance: { now: () => 2000 },
+                console: {
+                    log() {},
+                    warn() {},
+                    error() {
+                        if (triggerRan === 0 && mgrRef) {
+                            triggerRan++;
+                            mgrRef.backOff(externalFailed);
+                        }
+                    },
+                },
+            });
+            const mgr = new LiveAudioOutputManager();
+            mgrRef = mgr;
+            const origBackOff = LiveAudioOutputManager.prototype.backOff;
+            mgr.backOff = function (failed) {
+                backOffCalls++;
+                return origBackOff.call(this, failed);
+            };
+            const { ready } = mgr._initializeAudioContext();
+            ready.catch(() => {});
+            await settle();
+            assert.equal(triggerRan, 1, "1b: console.error triggered backOff");
+            assert.equal(backOffCalls, 1, "1b: ready.catch did not invoke backOff a second time");
+            assert.equal(mgr.retryDelayMs, 1000, "1b: retryDelayMs not doubled");
+            assert.strictEqual(mgr.failed, externalFailed, "1b: external failed preserved");
+            assert.equal(mgr.audioContext, null, "1b: stale audioContext cleared");
+            assert.equal(mgr.ready, null, "1b: stale ready cleared");
+            assert.equal(createdCtx.state, "closed", "1b: AudioContext closed");
+        }
+
+        // 1c. ready.catch(): re-entrant backOff() inside this.backOff getter skips stale backOff(ready) and fallback.
+        {
+            let getterRan = 0;
+            let staleBackOffCalls = 0;
+            const externalFailed = makeRejected("external-backoff-1c");
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: () => Promise.reject(new Error("503 worklet")) };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                window: { AudioContext: FakeAudioContext, atob },
+                performance: { now: () => 2500 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            const origBackOff = LiveAudioOutputManager.prototype.backOff;
+            Object.defineProperty(mgr, "backOff", {
+                configurable: true,
+                get() {
+                    getterRan++;
+                    if (getterRan === 1) {
+                        origBackOff.call(mgr, externalFailed);
+                    }
+                    return () => {
+                        staleBackOffCalls++;
+                    };
+                },
+            });
+            const { ready } = mgr._initializeAudioContext();
+            ready.catch(() => {});
+            await settle();
+            assert.equal(getterRan, 1, "1c: backOff getter ran once");
+            assert.equal(staleBackOffCalls, 0, "1c: stale returned backOff not invoked");
+            assert.equal(mgr.retryDelayMs, 1000, "1c: prototype fallback did not double retryDelayMs");
+            assert.strictEqual(mgr.failed, externalFailed, "1c: external failed preserved");
+        }
+
+        // 1d. Sync setup: re-entrant backOff() inside new AudioContext() aborts before addModule() and closes context.
+        {
+            let ctorRan = 0;
+            let addModuleCalls = 0;
+            let mgrRef = null;
+            let createdCtx = null;
+            const externalFailed = makeRejected("external-backoff-1d");
+            class FakeAudioContext {
+                constructor() {
+                    ctorRan++;
+                    this.state = "running";
+                    this.destination = {};
+                    createdCtx = this;
+                    mgrRef.backOff(externalFailed);
+                    this.audioWorklet = {
+                        addModule: () => {
+                            addModuleCalls++;
+                            return Promise.resolve();
+                        },
+                    };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                window: { AudioContext: FakeAudioContext, atob },
+                performance: { now: () => 3000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            mgrRef = mgr;
+            const { ready, audioContext } = mgr._initializeAudioContext();
+            await assert.rejects(() => ready, /superseded/);
+            assert.equal(ctorRan, 1, "1d: AudioContext constructor ran");
+            assert.equal(addModuleCalls, 0, "1d: addModule skipped after backOff");
+            assert.equal(audioContext, null, "1d: null audioContext returned");
+            assert.equal(createdCtx.state, "closed", "1d: created context closed");
+            assert.strictEqual(mgr.failed, externalFailed, "1d: external failed preserved");
+        }
+
+        // 1e. workletNode.onprocessorerror: re-entrant backOff() inside this.workletNode getter,
+        // this.processorFailed getter, and throwing processorFailed override skips handler & prototype fallback.
+        for (const phase of ["workletNodeGetter", "processorFailedGetter", "processorFailedThrow"]) {
+            let triggerRan = 0;
+            let handlerCalls = 0;
+            let playerErrors = 0;
+            let createdNode = null;
+            const externalFailed = makeRejected(`external-backoff-1e-${phase}`);
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: () => Promise.resolve() };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            class FakeWorkletNode {
+                constructor() {
+                    this.port = { postMessage() {} };
+                    createdNode = this;
+                }
+                connect() {}
+                disconnect() {}
+            }
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                window: { AudioContext: FakeAudioContext, atob },
+                AudioWorkletNode: FakeWorkletNode,
+                performance: { now: () => 4000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            mgr.onPlayerError = () => {
+                playerErrors++;
+            };
+            await mgr.initializeAudioContext();
+            if (phase === "workletNodeGetter") {
+                Object.defineProperty(mgr, "workletNode", {
+                    configurable: true,
+                    get() {
+                        if (triggerRan === 0) {
+                            triggerRan++;
+                            mgr.backOff(externalFailed);
+                        }
+                        return createdNode;
+                    },
+                    set() {},
+                });
+                mgr.processorFailed = () => {
+                    handlerCalls++;
+                };
+            } else if (phase === "processorFailedGetter") {
+                Object.defineProperty(mgr, "processorFailed", {
+                    configurable: true,
+                    get() {
+                        triggerRan++;
+                        mgr.backOff(externalFailed);
+                        return () => {
+                            handlerCalls++;
+                        };
+                    },
+                });
+            } else {
+                mgr.processorFailed = () => {
+                    triggerRan++;
+                    mgr.backOff(externalFailed);
+                    throw new Error("override-boom");
+                };
+            }
+            createdNode.onprocessorerror(new Event("processorerror"));
+            assert.equal(triggerRan, 1, `1e/${phase}: trigger ran`);
+            assert.equal(handlerCalls, 0, `1e/${phase}: stale processorFailed handler skipped`);
+            assert.equal(playerErrors, 0, `1e/${phase}: prototype processorFailed fallback skipped`);
+            assert.equal(mgr.crashDelayMs, 0, `1e/${phase}: crashDelayMs untouched`);
+            assert.strictEqual(mgr.failed, externalFailed, `1e/${phase}: external failed preserved`);
+        }
+
+        // 1f. Positive controls: normal sync addModule throw and normal async addModule rejection
+        // still run self-backoff once, keep owned AudioContext.close() error logging, and reportFailure() via playAudioChunk().
+        for (const mode of ["sync", "async"]) {
+            const errors = [];
+            const playerErrors = [];
+            let backOffCalls = 0;
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = {
+                        addModule: () => {
+                            if (mode === "sync") {
+                                throw new Error("sync-addModule-boom");
+                            }
+                            return Promise.reject(new Error("async-addModule-boom"));
+                        },
+                    };
+                }
+                close() {
+                    this.state = "closed";
+                    throw new Error("close-boom");
+                }
+            }
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                window: { AudioContext: FakeAudioContext, atob },
+                performance: { now: () => 5000 },
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            });
+            const mgr = new LiveAudioOutputManager();
+            mgr.onPlayerError = (msg) => playerErrors.push(msg);
+            const origBackOff = LiveAudioOutputManager.prototype.backOff;
+            mgr.backOff = function (failed) {
+                backOffCalls++;
+                return origBackOff.call(this, failed);
+            };
+            mgr.playAudioChunk(Buffer.from([0, 0, 1, 0]).toString("base64"));
+            await settle();
+            assert.equal(backOffCalls, 1, `1f/${mode}: self-backoff ran once`);
+            assert.equal(mgr.retryDelayMs, 1000, `1f/${mode}: retryDelayMs set to 1000`);
+            assert.equal(playerErrors.length, 1, `1f/${mode}: playAudioChunk still reported failure once`);
+            assert.equal(mgr.crashReported, true, `1f/${mode}: crashReported latched`);
+            assert.ok(
+                errors.some((args) => args[0] === "Error closing audio output context:"),
+                `1f/${mode}: owned close error log preserved after self-backoff`
+            );
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandled rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveAudioOutputManager playAudioChunk(), clear(), _resumeAudioContext(), resumeContext(), and reportFailure() guard audioOutputBackOffCounts supersession", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const makeRejected = (msg) => {
+        const p = Promise.reject(new Error(msg));
+        p.catch(() => {});
+        return p;
+    };
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((r) => setImmediate(r));
+        }
+    };
+    const sampleChunk = Buffer.from([0, 0, 1, 0]).toString("base64");
+    try {
+        // 2a. playAudioChunk(): re-entrant backOff() inside _initializeAudioContext getter, workletNode.port getter,
+        // onReadyRejected generation getter, and catch console.error.
+        {
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                window: { atob },
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            // (i) _initializeAudioContext getter
+            {
+                const mgr = new LiveAudioOutputManager();
+                let getterRan = 0;
+                let initCalls = 0;
+                Object.defineProperty(mgr, "_initializeAudioContext", {
+                    configurable: true,
+                    get() {
+                        getterRan++;
+                        mgr.backOff(makeRejected("2a-i"));
+                        return () => {
+                            initCalls++;
+                            return { ready: Promise.resolve({ port: { postMessage() {} } }), audioContext: { state: "running" } };
+                        };
+                    },
+                });
+                mgr.playAudioChunk(sampleChunk);
+                await settle();
+                assert.equal(getterRan, 1, "2a(i): getter ran");
+                assert.equal(initCalls, 0, "2a(i): _initializeAudioContext skipped after backOff");
+            }
+            // (ii) workletNode.port getter
+            {
+                const mgr = new LiveAudioOutputManager();
+                let portGetterRan = 0;
+                const posted = [];
+                const fakeNode = {
+                    get port() {
+                        portGetterRan++;
+                        mgr.backOff(makeRejected("2a-ii"));
+                        return { postMessage: (d) => posted.push(d) };
+                    },
+                };
+                mgr._initializeAudioContext = () => ({
+                    ready: Promise.resolve(fakeNode),
+                    audioContext: { state: "running" },
+                });
+                mgr.playAudioChunk(sampleChunk);
+                await settle();
+                assert.equal(portGetterRan, 1, "2a(ii): port getter ran");
+                assert.equal(posted.length, 0, "2a(ii): PCM not posted after backOff");
+            }
+            // (iii) onReadyRejected generation getter
+            {
+                const mgr = new LiveAudioOutputManager();
+                let genReads = 0;
+                let reports = 0;
+                mgr.onPlayerError = () => {
+                    reports++;
+                };
+                Object.defineProperty(mgr, "generation", {
+                    configurable: true,
+                    get() {
+                        genReads++;
+                        if (genReads === 2) {
+                            mgr.backOff(makeRejected("2a-iii"));
+                        }
+                        return 0;
+                    },
+                    set() {},
+                });
+                mgr._initializeAudioContext = () => ({
+                    ready: makeRejected("init-failed"),
+                    audioContext: null,
+                });
+                mgr.playAudioChunk(sampleChunk);
+                await settle();
+                assert.equal(genReads, 2, "2a(iii): onReadyRejected read generation");
+                assert.equal(reports, 0, "2a(iii): reportFailure skipped after backOff");
+                assert.equal(mgr.crashReported, false, "2a(iii): crashReported remained false");
+            }
+            // (iv) catch console.error calls backOff -> reportFailure skipped
+            {
+                let errLogRan = 0;
+                let reports = 0;
+                let mgrRef = null;
+                const vmCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                    window: { atob },
+                    performance: { now: () => 1000 },
+                    console: {
+                        log() {},
+                        warn() {},
+                        error() {
+                            errLogRan++;
+                            if (mgrRef) mgrRef.backOff(makeRejected("2a-iv"));
+                        },
+                    },
+                });
+                const mgr = new vmCtx.LiveAudioOutputManager();
+                mgrRef = mgr;
+                mgr.onPlayerError = () => {
+                    reports++;
+                };
+                mgr._initializeAudioContext = () => ({ ready: null, audioContext: null });
+                mgr.playAudioChunk(sampleChunk);
+                await settle();
+                assert.equal(errLogRan, 1, "2a(iv): catch logged error and triggered backOff");
+                assert.equal(reports, 0, "2a(iv): reportFailure skipped after backOff in console.error");
+            }
+        }
+
+        // 2b. clear(): re-entrant backOff() and resume() inside workletNode.port getter and this.ready getter.
+        {
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                performance: { now: () => 2000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            for (const trigger of ["backOff", "resume"]) {
+                const mgr = new LiveAudioOutputManager();
+                let portGetterRan = 0;
+                const posted = [];
+                const fakeNode = {
+                    get port() {
+                        portGetterRan++;
+                        if (trigger === "backOff") {
+                            mgr.backOff(makeRejected("2b-backoff"));
+                        } else {
+                            mgr.resumeContext = () => {};
+                            mgr.resume();
+                        }
+                        return { postMessage: (m) => posted.push(m) };
+                    },
+                };
+                mgr.audioContext = { state: "running" };
+                mgr.workletNode = fakeNode;
+                mgr.ready = Promise.resolve(fakeNode);
+                mgr.clear();
+                await settle();
+                assert.equal(portGetterRan, 1, `2b/${trigger}: port getter ran`);
+                assert.deepEqual(posted, [], `2b/${trigger}: clear skipped posting after ${trigger}`);
+            }
+            // Pre-attach this.ready getter calling backOff() skips custom .then & suppresses native rejection.
+            {
+                const mgr = new LiveAudioOutputManager();
+                let readyReads = 0;
+                let thenReads = 0;
+                const rejected = Promise.reject(new Error("2b-preattach-rej"));
+                Object.defineProperty(rejected, "then", {
+                    configurable: true,
+                    get() {
+                        thenReads++;
+                        return Promise.prototype.then;
+                    },
+                });
+                Object.defineProperty(mgr, "ready", {
+                    configurable: true,
+                    get() {
+                        readyReads++;
+                        mgr.backOff(makeRejected("2b-ready-getter"));
+                        return rejected;
+                    },
+                });
+                mgr.clear();
+                await settle();
+                assert.equal(readyReads, 1, "2b/readyGetter: ready read once");
+                assert.equal(thenReads, 0, "2b/readyGetter: ready.then skipped after backOff");
+            }
+        }
+
+        // 2c. _resumeAudioContext(): re-entrant backOff() inside state getter, resume getter, and resume() call.
+        {
+            const warnings = [];
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                performance: { now: () => 3000 },
+                console: { log() {}, warn: (...a) => warnings.push(a), error() {} },
+            });
+            // (i) audioContext.state getter
+            {
+                const mgr = new LiveAudioOutputManager();
+                let stateReads = 0;
+                let resumeCalls = 0;
+                const ctx = {
+                    get state() {
+                        stateReads++;
+                        mgr.backOff(makeRejected("2c-state"));
+                        return "suspended";
+                    },
+                    resume() {
+                        resumeCalls++;
+                        return Promise.reject(new Error("should-not-run"));
+                    },
+                };
+                mgr.audioContext = ctx;
+                mgr._resumeAudioContext(ctx);
+                await settle();
+                assert.equal(stateReads, 1, "2c(i): state getter ran");
+                assert.equal(resumeCalls, 0, "2c(i): audioContext.resume skipped");
+            }
+            // (ii) audioContext.resume getter
+            {
+                const mgr = new LiveAudioOutputManager();
+                let getterRan = 0;
+                let resumeCalls = 0;
+                const ctx = {
+                    state: "suspended",
+                    get resume() {
+                        getterRan++;
+                        mgr.backOff(makeRejected("2c-resume-getter"));
+                        return () => {
+                            resumeCalls++;
+                            return Promise.resolve();
+                        };
+                    },
+                };
+                mgr.audioContext = ctx;
+                mgr._resumeAudioContext(ctx);
+                await settle();
+                assert.equal(getterRan, 1, "2c(ii): resume getter ran");
+                assert.equal(resumeCalls, 0, "2c(ii): audioContext.resume skipped");
+            }
+            // (iii) inside audioContext.resume() returning rejected native Promise -> suppressed, no warning
+            {
+                const mgr = new LiveAudioOutputManager();
+                let resumeCalls = 0;
+                const ctx = {
+                    state: "suspended",
+                    resume() {
+                        resumeCalls++;
+                        mgr.backOff(makeRejected("2c-resume-body"));
+                        return Promise.reject(new Error("late-resume-reject"));
+                    },
+                };
+                mgr.audioContext = ctx;
+                mgr._resumeAudioContext(ctx);
+                await settle();
+                assert.equal(resumeCalls, 1, "2c(iii): resume ran");
+            }
+            assert.equal(warnings.length, 0, "2c: zero stale warnings after backOff");
+        }
+
+        // 2d. resumeContext(): re-entrant backOff() inside _initializeAudioContext getter (normal & throw),
+        // custom _initializeAudioContext override, init.ready getter, init.audioContext getter, plus self-backoff control.
+        {
+            const errors = [];
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                performance: { now: () => 4000 },
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+            });
+            // (i) _initializeAudioContext getter
+            {
+                const mgr = new LiveAudioOutputManager();
+                let getterRan = 0;
+                let initCalls = 0;
+                Object.defineProperty(mgr, "_initializeAudioContext", {
+                    configurable: true,
+                    get() {
+                        getterRan++;
+                        mgr.backOff(makeRejected("2d-i"));
+                        return () => {
+                            initCalls++;
+                            return { ready: null, audioContext: null };
+                        };
+                    },
+                });
+                mgr.resumeContext();
+                assert.equal(getterRan, 1, "2d(i): getter ran");
+                assert.equal(initCalls, 0, "2d(i): _initializeAudioContext skipped");
+            }
+            // (ii) _initializeAudioContext getter calls backOff() then throws -> no error log
+            {
+                const mgr = new LiveAudioOutputManager();
+                let getterRan = 0;
+                Object.defineProperty(mgr, "_initializeAudioContext", {
+                    configurable: true,
+                    get() {
+                        getterRan++;
+                        mgr.backOff(makeRejected("2d-ii"));
+                        throw new Error("getter-boom");
+                    },
+                });
+                mgr.resumeContext();
+                assert.equal(getterRan, 1, "2d(ii): throwing getter ran");
+            }
+            // (iii) custom _initializeAudioContext override calls external backOff() then throws -> no error log
+            {
+                const mgr = new LiveAudioOutputManager();
+                let initCalls = 0;
+                mgr._initializeAudioContext = () => {
+                    initCalls++;
+                    mgr.backOff(makeRejected("2d-iii"));
+                    throw new Error("override-boom");
+                };
+                mgr.resumeContext();
+                assert.equal(initCalls, 1, "2d(iii): throwing override ran");
+            }
+            // (iv) init.ready getter calls backOff() -> suppresses native rejection and skips _resumeAudioContext
+            {
+                const mgr = new LiveAudioOutputManager();
+                let readyGetterRan = 0;
+                let acGetterRan = 0;
+                let resumeCalls = 0;
+                mgr._resumeAudioContext = () => {
+                    resumeCalls++;
+                };
+                mgr._initializeAudioContext = () => ({
+                    get ready() {
+                        readyGetterRan++;
+                        mgr.backOff(makeRejected("2d-iv"));
+                        return Promise.reject(new Error("2d-iv-ready-rej"));
+                    },
+                    get audioContext() {
+                        acGetterRan++;
+                        return { state: "suspended" };
+                    },
+                });
+                mgr.resumeContext();
+                await settle();
+                assert.equal(readyGetterRan, 1, "2d(iv): init.ready getter ran");
+                assert.equal(acGetterRan, 0, "2d(iv): init.audioContext skipped after backOff");
+                assert.equal(resumeCalls, 0, "2d(iv): _resumeAudioContext skipped");
+            }
+            // (v) init.audioContext getter calls backOff() -> skips _resumeAudioContext
+            {
+                const mgr = new LiveAudioOutputManager();
+                let acGetterRan = 0;
+                let resumeCalls = 0;
+                mgr._resumeAudioContext = () => {
+                    resumeCalls++;
+                };
+                mgr._initializeAudioContext = () => ({
+                    ready: Promise.resolve(),
+                    get audioContext() {
+                        acGetterRan++;
+                        mgr.backOff(makeRejected("2d-v"));
+                        return { state: "suspended" };
+                    },
+                });
+                mgr.resumeContext();
+                assert.equal(acGetterRan, 1, "2d(v): init.audioContext getter ran");
+                assert.equal(resumeCalls, 0, "2d(v): _resumeAudioContext skipped");
+            }
+            assert.equal(errors.length, 0, "2d: zero stale error logs after external backOff");
+
+            // (vi) Positive control: real sync AudioContext failure inside resumeContext() suppresses its failed rejection.
+            {
+                const ctxErrors = [];
+                const vmCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                    window: {
+                        AudioContext: class {
+                            constructor() {
+                                throw new Error("no-audio-device");
+                            }
+                        },
+                    },
+                    performance: { now: () => 4500 },
+                    console: { log() {}, warn() {}, error: (...a) => ctxErrors.push(a) },
+                });
+                const mgr = new vmCtx.LiveAudioOutputManager();
+                mgr.resumeContext();
+                await settle();
+                assert.equal(mgr.retryDelayMs, 1000, "2d(vi): self-backoff ran");
+                assert.equal(ctxErrors.length, 1, "2d(vi): AudioContext creation error logged once");
+            }
+        }
+
+        // 2e. reportFailure(): re-entrant backOff() inside reason.message, this.crashReported, and this.onPlayerError getters.
+        {
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                performance: { now: () => 5000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            // (i) reason.message getter
+            {
+                const mgr = new LiveAudioOutputManager();
+                const reported = [];
+                mgr.onPlayerError = (m) => reported.push(m);
+                let getterRan = 0;
+                mgr.reportFailure({
+                    get message() {
+                        getterRan++;
+                        mgr.backOff(makeRejected("2e-i"));
+                        return "audio fault";
+                    },
+                });
+                assert.equal(getterRan, 1, "2e(i): reason.message getter ran");
+                assert.equal(mgr.crashReported, false, "2e(i): crashReported not latched");
+                assert.deepEqual(reported, [], "2e(i): onPlayerError skipped");
+            }
+            // (ii) this.crashReported getter
+            {
+                const mgr = new LiveAudioOutputManager();
+                const reported = [];
+                mgr.onPlayerError = (m) => reported.push(m);
+                let getterRan = 0;
+                let stored = false;
+                Object.defineProperty(mgr, "crashReported", {
+                    configurable: true,
+                    get() {
+                        getterRan++;
+                        if (getterRan === 1) {
+                            mgr.backOff(makeRejected("2e-ii"));
+                        }
+                        return stored;
+                    },
+                    set(v) {
+                        stored = v;
+                    },
+                });
+                mgr.reportFailure("fault");
+                assert.equal(getterRan, 1, "2e(ii): crashReported getter ran");
+                assert.equal(stored, false, "2e(ii): crashReported not latched");
+                assert.deepEqual(reported, [], "2e(ii): onPlayerError skipped");
+            }
+            // (iii) this.onPlayerError getter
+            {
+                const mgr = new LiveAudioOutputManager();
+                let getterRan = 0;
+                let cbCalls = 0;
+                Object.defineProperty(mgr, "onPlayerError", {
+                    configurable: true,
+                    get() {
+                        getterRan++;
+                        mgr.backOff(makeRejected("2e-iii"));
+                        return () => {
+                            cbCalls++;
+                        };
+                    },
+                });
+                mgr.reportFailure("fault");
+                assert.equal(getterRan, 1, "2e(iii): onPlayerError getter ran");
+                assert.equal(cbCalls, 0, "2e(iii): onPlayerError callback skipped");
+            }
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandled rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
