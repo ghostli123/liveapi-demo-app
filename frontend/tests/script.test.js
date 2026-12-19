@@ -73698,3 +73698,441 @@ test("script.js guards raw template interpolations and hostile message formattin
         assert.equal(errors.length, errorsBeforeReenter, "7d: stale format error suppressed");
     }
 });
+
+test("abandonActiveRecording() cleans up superseded live recordings after post-read/post-clear supersession while preserving replacements", async () => {
+    // 1. handleRecordClick() active take: supersession inside AppState.cancelRecording setter,
+    //    AppState.mediaRecorder getter, or AppState.cleanupRecording getter still cancels the old
+    //    take (stopping mic track and clearing limitTimer), preserves replacement AppState fields,
+    //    and suppresses stale cancel errors when activeRecorder.stop() throws.
+    for (const site of ["cancelSetter", "mediaRecorderGetter", "cleanupRecordingGetter"]) {
+        for (const variant of ["bumpOnly", "directReplacement", "throwingStop"]) {
+            const errors = [];
+            const activeTimers = new Map();
+            let nextTimerId = 1;
+            let stopCalls = 0;
+            let trackStops = 0;
+            let newCleanupCalls = 0;
+            let newCancelCalls = 0;
+            let newStopCalls = 0;
+            let activeRec = null;
+            class AbandonMediaRecorder {
+                constructor(stream) {
+                    this.stream = stream;
+                    this.mimeType = "audio/webm";
+                    this.state = "inactive";
+                    this.onstop = null;
+                    activeRec = this;
+                }
+                start() {
+                    this.state = "recording";
+                }
+                stop() {
+                    stopCalls++;
+                    if (variant === "throwingStop") {
+                        throw new Error("superseded stop boom");
+                    }
+                    this.state = "inactive";
+                    queueMicrotask(() => {
+                        if (this.onstop) this.onstop();
+                    });
+                }
+            }
+            const { context, element } = loadApp({
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+                MediaRecorder: AbandonMediaRecorder,
+                setTimeout: (fn) => {
+                    const id = nextTimerId++;
+                    activeTimers.set(id, fn);
+                    return id;
+                },
+                clearTimeout: (id) => {
+                    activeTimers.delete(id);
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({
+                            getTracks: () => [
+                                {
+                                    kind: "audio",
+                                    readyState: "live",
+                                    stop() {
+                                        trackStops++;
+                                        this.readyState = "ended";
+                                    },
+                                },
+                            ],
+                        }),
+                    },
+                },
+            });
+            context.openModal();
+            element("newVoiceName").value = `Take-${site}-${variant}`;
+            await context.handleRecordClick();
+            assert.ok(activeRec, `1/${site}/${variant}: recorder started`);
+            assert.equal(activeTimers.size, 1, `1/${site}/${variant}: limitTimer armed`);
+
+            const replacementRec = {
+                stop() {
+                    newStopCalls++;
+                },
+            };
+            const replacementCancel = () => {
+                newCancelCalls++;
+            };
+            const replacementCleanup = () => {
+                newCleanupCalls++;
+            };
+
+            let cancelSlot = context.AppState.cancelRecording;
+            let recSlot = context.AppState.mediaRecorder;
+            let cleanupSlot = context.AppState.cleanupRecording;
+            let triggerCalls = 0;
+
+            const triggerSupersession = () => {
+                triggerCalls++;
+                context.AppState.recordingAttempt += 1;
+                if (variant === "directReplacement") {
+                    context.AppState.isRecording = true;
+                    recSlot = replacementRec;
+                    cancelSlot = replacementCancel;
+                    cleanupSlot = replacementCleanup;
+                    if (site !== "mediaRecorderGetter") context.AppState.mediaRecorder = replacementRec;
+                    if (site !== "cancelSetter") context.AppState.cancelRecording = replacementCancel;
+                    if (site !== "cleanupRecordingGetter") context.AppState.cleanupRecording = replacementCleanup;
+                }
+            };
+
+            if (site === "cancelSetter") {
+                Object.defineProperty(context.AppState, "cancelRecording", {
+                    configurable: true,
+                    get() {
+                        return cancelSlot;
+                    },
+                    set(v) {
+                        cancelSlot = v;
+                        if (triggerCalls === 0 && v === null) {
+                            triggerSupersession();
+                        }
+                    },
+                });
+            } else if (site === "mediaRecorderGetter") {
+                Object.defineProperty(context.AppState, "mediaRecorder", {
+                    configurable: true,
+                    get() {
+                        if (triggerCalls === 0) {
+                            triggerSupersession();
+                        }
+                        return recSlot;
+                    },
+                    set(v) {
+                        recSlot = v;
+                    },
+                });
+            } else {
+                Object.defineProperty(context.AppState, "cleanupRecording", {
+                    configurable: true,
+                    get() {
+                        if (triggerCalls === 0) {
+                            triggerSupersession();
+                        }
+                        return cleanupSlot;
+                    },
+                    set(v) {
+                        cleanupSlot = v;
+                    },
+                });
+            }
+
+            errors.length = 0;
+            assert.doesNotThrow(() => context.abandonActiveRecording(), `1/${site}/${variant}: no throw`);
+            await flush();
+
+            assert.equal(triggerCalls, 1, `1/${site}/${variant}: supersession trigger ran once`);
+            assert.equal(stopCalls, 1, `1/${site}/${variant}: old activeRecorder.stop() ran`);
+            assert.equal(trackStops, 1, `1/${site}/${variant}: old mic track stopped`);
+            assert.equal(activeTimers.size, 0, `1/${site}/${variant}: old limitTimer cleared`);
+            assert.equal(newStopCalls, 0, `1/${site}/${variant}: replacement recorder untouched`);
+            assert.equal(newCancelCalls, 0, `1/${site}/${variant}: replacement cancel untouched`);
+            assert.equal(newCleanupCalls, 0, `1/${site}/${variant}: replacement cleanup untouched`);
+            assert.deepEqual(errors, [], `1/${site}/${variant}: no stale error logs`);
+            if (variant === "directReplacement") {
+                assert.equal(context.AppState.isRecording, true, `1/${site}/${variant}: replacement isRecording kept`);
+                assert.equal(context.AppState.mediaRecorder, replacementRec, `1/${site}/${variant}: replacement rec kept`);
+                assert.equal(
+                    context.AppState.cancelRecording,
+                    replacementCancel,
+                    `1/${site}/${variant}: replacement cancel kept`
+                );
+                assert.equal(
+                    context.AppState.cleanupRecording,
+                    replacementCleanup,
+                    `1/${site}/${variant}: replacement cleanup kept`
+                );
+            }
+        }
+    }
+
+    // 2. Custom throwing cancel() after supersession in cancelRecording setter, mediaRecorder getter,
+    //    or cleanupRecording getter: never reads/touches replacement slots, still stops captured
+    //    oldRecorder stream when cleanupRecording getter superseded, and suppresses stale error logs.
+    for (const site of ["cancelSetter", "mediaRecorderGetter", "cleanupRecordingGetter"]) {
+        const errors = [];
+        let oldTrackStops = 0;
+        let newTrackStops = 0;
+        let newCleanupCalls = 0;
+        let oldCancelCalls = 0;
+        let triggerCalls = 0;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const oldRec = {
+            stream: {
+                getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { oldTrackStops++; } }],
+            },
+            stop() {},
+        };
+        const newRec = {
+            stream: {
+                getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { newTrackStops++; } }],
+            },
+            stop() {},
+        };
+        const newCleanup = () => {
+            newCleanupCalls++;
+        };
+        const newCancel = () => {};
+        const oldCancel = () => {
+            oldCancelCalls++;
+            throw new Error("custom cancel boom");
+        };
+
+        let cancelSlot = oldCancel;
+        let recSlot = oldRec;
+        let cleanupSlot = null;
+        let recGetterCalls = 0;
+        let cleanupGetterCalls = 0;
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = oldRec;
+        context.AppState.cleanupRecording = null;
+        context.AppState.cancelRecording = oldCancel;
+
+        const installReplacement = () => {
+            triggerCalls++;
+            context.AppState.recordingAttempt += 1;
+            context.AppState.isRecording = true;
+            recSlot = newRec;
+            cancelSlot = newCancel;
+            cleanupSlot = newCleanup;
+            if (site !== "cancelSetter") context.AppState.cancelRecording = newCancel;
+        };
+
+        Object.defineProperty(context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                recGetterCalls++;
+                if (site === "mediaRecorderGetter" && triggerCalls === 0) installReplacement();
+                return recSlot;
+            },
+            set(v) {
+                recSlot = v;
+            },
+        });
+        Object.defineProperty(context.AppState, "cleanupRecording", {
+            configurable: true,
+            get() {
+                cleanupGetterCalls++;
+                if (site === "cleanupRecordingGetter" && triggerCalls === 0) installReplacement();
+                return cleanupSlot;
+            },
+            set(v) {
+                cleanupSlot = v;
+            },
+        });
+        if (site === "cancelSetter") {
+            Object.defineProperty(context.AppState, "cancelRecording", {
+                configurable: true,
+                get: () => cancelSlot,
+                set(v) {
+                    cancelSlot = v;
+                    if (triggerCalls === 0 && v === null) installReplacement();
+                },
+            });
+        }
+
+        assert.doesNotThrow(() => context.abandonActiveRecording(), `2/${site}: no throw`);
+        assert.equal(triggerCalls, 1, `2/${site}: trigger ran`);
+        assert.equal(oldCancelCalls, 1, `2/${site}: captured old cancel() ran once`);
+        assert.equal(
+            recGetterCalls,
+            site === "cancelSetter" ? 0 : 1,
+            `2/${site}: mediaRecorder not read after cancelSetter supersession`
+        );
+        assert.equal(
+            cleanupGetterCalls,
+            site === "cleanupRecordingGetter" ? 1 : 0,
+            `2/${site}: cleanupRecording not read after earlier supersession`
+        );
+        assert.equal(newTrackStops, 0, `2/${site}: replacement stream untouched`);
+        assert.equal(newCleanupCalls, 0, `2/${site}: replacement cleanup untouched`);
+        assert.equal(
+            oldTrackStops,
+            site === "cleanupRecordingGetter" ? 1 : 0,
+            `2/${site}: old stream fallback stopped iff oldRecorder was captured before supersession`
+        );
+        assert.equal(context.AppState.mediaRecorder, newRec, `2/${site}: replacement mediaRecorder kept`);
+        assert.equal(context.AppState.cancelRecording, newCancel, `2/${site}: replacement cancelRecording kept`);
+        assert.equal(context.AppState.cleanupRecording, newCleanup, `2/${site}: replacement cleanupRecording kept`);
+        assert.deepEqual(errors, [], `2/${site}: stale catch error suppressed`);
+    }
+
+    // 3. Nested abandonActiveRecording() re-entrancy inside cancelRecording setter (before and after
+    //    clearing slot) and inside cancel() on frozen AppState never double-invokes or recurses.
+    for (const mode of ["reenterBeforeClear", "reenterAfterClear", "frozenReenter"]) {
+        const { context } = loadApp();
+        let cancelCalls = 0;
+        let reentered = false;
+        const customCancel = () => {
+            cancelCalls++;
+            if (mode === "frozenReenter" && !reentered) {
+                reentered = true;
+                context.abandonActiveRecording();
+            }
+        };
+        if (mode === "frozenReenter") {
+            context.AppState.cancelRecording = customCancel;
+            context.AppState.isRecording = true;
+            Object.freeze(context.AppState);
+        } else {
+            let slot = customCancel;
+            Object.defineProperty(context.AppState, "cancelRecording", {
+                configurable: true,
+                get: () => slot,
+                set(v) {
+                    if (mode === "reenterBeforeClear" && !reentered) {
+                        reentered = true;
+                        context.abandonActiveRecording();
+                    }
+                    slot = v;
+                    if (mode === "reenterAfterClear" && !reentered) {
+                        reentered = true;
+                        context.abandonActiveRecording();
+                    }
+                },
+            });
+        }
+
+        assert.doesNotThrow(() => context.abandonActiveRecording(), `3/${mode}: no throw or stack overflow`);
+        assert.equal(cancelCalls, 1, `3/${mode}: custom cancel invoked exactly once`);
+    }
+
+    // 4. Non-cancel branch: AppState.cleanupRecording getter superseding isSameTake() still stops
+    //    the already-captured oldRecorder's stream tracks without calling oldRecorder.stop(),
+    //    without calling a replacement cleanupRecording, and without touching replacement AppState.
+    for (const hasReplacement of [false, true]) {
+        const errors = [];
+        let oldTrackStops = 0;
+        let oldStopCalls = 0;
+        let newTrackStops = 0;
+        let newCleanupCalls = 0;
+        let getterCalls = 0;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const oldRec = {
+            state: "recording",
+            stream: {
+                getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { oldTrackStops++; } }],
+            },
+            stop() {
+                oldStopCalls++;
+            },
+        };
+        const newRec = {
+            state: "recording",
+            stream: {
+                getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { newTrackStops++; } }],
+            },
+            stop() {},
+        };
+        const newCleanup = () => {
+            newCleanupCalls++;
+        };
+        const newCancel = () => {};
+        context.AppState.isRecording = true;
+        context.AppState.cancelRecording = null;
+        context.AppState.mediaRecorder = oldRec;
+        let cleanupSlot = null;
+        Object.defineProperty(context.AppState, "cleanupRecording", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                if (getterCalls === 1) {
+                    context.AppState.recordingAttempt += 1;
+                    if (hasReplacement) {
+                        context.AppState.isRecording = true;
+                        context.AppState.mediaRecorder = newRec;
+                        context.AppState.cancelRecording = newCancel;
+                        cleanupSlot = newCleanup;
+                    }
+                }
+                return cleanupSlot;
+            },
+            set(v) {
+                cleanupSlot = v;
+            },
+        });
+
+        assert.doesNotThrow(() => context.abandonActiveRecording(), `4/${hasReplacement}: no throw`);
+        assert.equal(getterCalls, 1, `4/${hasReplacement}: cleanupRecording getter ran once`);
+        assert.equal(oldTrackStops, 1, `4/${hasReplacement}: old recorder stream track stopped`);
+        assert.equal(oldStopCalls, 0, `4/${hasReplacement}: stale recorder.stop() skipped`);
+        assert.equal(newTrackStops, 0, `4/${hasReplacement}: replacement stream untouched`);
+        assert.equal(newCleanupCalls, 0, `4/${hasReplacement}: replacement cleanup untouched`);
+        assert.deepEqual(errors, [], `4/${hasReplacement}: no stale error logs`);
+        if (hasReplacement) {
+            assert.equal(context.AppState.mediaRecorder, newRec, "4/true: replacement mediaRecorder kept");
+            assert.equal(context.AppState.cancelRecording, newCancel, "4/true: replacement cancelRecording kept");
+            assert.equal(context.AppState.cleanupRecording, newCleanup, "4/true: replacement cleanupRecording kept");
+        }
+    }
+
+    // 5. Non-cancel branch: AppState.cancelRecording = null setter superseding isSameTake() returns
+    //    early without reading or touching replacement mediaRecorder/cleanupRecording.
+    {
+        const { context } = loadApp();
+        let recGetterCalls = 0;
+        let setterCalls = 0;
+        const newRec = { stop() {} };
+        const newCancel = () => {};
+        const newCleanup = () => {};
+        let cancelSlot = null;
+        context.AppState.isRecording = true;
+        context.AppState.cleanupRecording = newCleanup;
+        Object.defineProperty(context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                recGetterCalls++;
+                return newRec;
+            },
+            set() {},
+        });
+        Object.defineProperty(context.AppState, "cancelRecording", {
+            configurable: true,
+            get: () => cancelSlot,
+            set(v) {
+                setterCalls++;
+                cancelSlot = v;
+                if (setterCalls === 1) {
+                    context.AppState.recordingAttempt += 1;
+                    cancelSlot = newCancel;
+                }
+            },
+        });
+
+        assert.doesNotThrow(() => context.abandonActiveRecording(), "5: no throw");
+        assert.equal(setterCalls, 1, "5: cancelRecording setter ran once");
+        assert.equal(recGetterCalls, 0, "5: replacement mediaRecorder not read after supersession");
+        assert.equal(context.AppState.cancelRecording, newCancel, "5: replacement cancelRecording preserved");
+        assert.equal(context.AppState.cleanupRecording, newCleanup, "5: replacement cleanupRecording preserved");
+    }
+});

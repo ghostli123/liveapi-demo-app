@@ -9986,6 +9986,18 @@ const stoppingRecorders = new WeakSet();
 // without cleaning up the take.
 /** @type {WeakMap<object, number>} */
 const recorderOnstopCounts = new WeakMap();
+// Maps each handleRecordClick() cancel hook to its underlying cancelTake(isCallerOwned)
+// function, so abandonActiveRecording() can propagate caller ownership without
+// passing unexpected arguments to custom AppState.cancelRecording overrides.
+/** @type {WeakMap<() => void, (isCallerOwned?: () => boolean) => void>} */
+const recordingCancelTakeFns = new WeakMap();
+// Tracks the latest recordingAbandonCount that invoked each cancel callback and
+// callbacks currently on the call stack, preventing duplicate calls or infinite
+// recursion when AppState.cancelRecording setters/frozen AppState re-enter.
+/** @type {WeakMap<() => void, number>} */
+const cancelLastInvokedAbandonCounts = new WeakMap();
+/** @type {WeakSet<() => void>} */
+const runningCancelCallbacks = new WeakSet();
 
 /**
  * Runs the active take's cleanup hook (stopping its stream, clearing its limit
@@ -10137,33 +10149,77 @@ function abandonActiveRecording() {
         },
         isSameTake
     );
-    if (!isSameTake()) return;
     if (typeof cancel === "function") {
-        const recorderReadBeforeCancel = tryReadProp(AppState, "mediaRecorder");
-        if (!isSameTake()) return;
-        const cleanupReadBeforeCancel = tryReadProp(AppState, "cleanupRecording");
-        if (!isSameTake()) return;
-        try {
-            cancel();
-        } catch (error) {
+        /** @type {{ ok: boolean, value: unknown }} */
+        let recorderReadBeforeCancel = { ok: true, value: undefined };
+        /** @type {{ ok: boolean, value: unknown }} */
+        let cleanupReadBeforeCancel = { ok: true, value: undefined };
+        let hasRecorderRead = false;
+        let hasCleanupRead = false;
+        if (isSameTake()) {
+            const readRecorder = tryReadProp(AppState, "mediaRecorder");
             if (isSameTake()) {
-                errorScriptQuietly("Failed to cancel voice recording:", error);
+                recorderReadBeforeCancel = readRecorder;
+                hasRecorderRead = true;
+                const readCleanup = tryReadProp(AppState, "cleanupRecording");
+                if (isSameTake()) {
+                    cleanupReadBeforeCancel = readCleanup;
+                    hasCleanupRead = true;
+                }
             }
-            const recorder = /** @type {MediaRecorder | null | undefined} */ (recorderReadBeforeCancel.value);
-            const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeCancel.value);
-            cleanupActiveRecording(recorder, cleanup, {
-                isSameTake: isSameTake() ? isSameTake : () => false,
-                cleanupUnreadable: !cleanupReadBeforeCancel.ok,
-                recorderWasEmpty: recorderReadBeforeCancel.ok && recorder == null,
-                cancelAlreadyCleared: true,
-            });
+        }
+        const alreadyInvokedByNestedAbandon =
+            recordingAbandonCount !== abandonCountAtStart &&
+            (cancelLastInvokedAbandonCounts.get(cancel) || 0) > abandonCountAtStart;
+        if (!alreadyInvokedByNestedAbandon && !runningCancelCallbacks.has(cancel)) {
+            cancelLastInvokedAbandonCounts.set(cancel, recordingAbandonCount);
+            runningCancelCallbacks.add(cancel);
+            try {
+                const cancelTakeFn = recordingCancelTakeFns.get(cancel);
+                if (cancelTakeFn) {
+                    cancelTakeFn(isSameTake);
+                } else {
+                    cancel();
+                }
+            } catch (error) {
+                if (isSameTake()) {
+                    errorScriptQuietly("Failed to cancel voice recording:", error);
+                }
+                const sameTakeAfterLog = isSameTake();
+                const recorder = /** @type {MediaRecorder | null | undefined} */ (recorderReadBeforeCancel.value);
+                const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeCancel.value);
+                if (
+                    sameTakeAfterLog ||
+                    (hasRecorderRead && recorder != null) ||
+                    (hasCleanupRead && typeof cleanup === "function")
+                ) {
+                    cleanupActiveRecording(recorder, cleanup, {
+                        isSameTake: sameTakeAfterLog ? isSameTake : () => false,
+                        cleanupUnreadable: hasCleanupRead && !cleanupReadBeforeCancel.ok,
+                        recorderWasEmpty: hasRecorderRead && recorderReadBeforeCancel.ok && recorder == null,
+                        cancelAlreadyCleared: true,
+                    });
+                }
+            } finally {
+                runningCancelCallbacks.delete(cancel);
+            }
         }
     } else {
+        if (!isSameTake()) return;
         const recorderRead = tryReadProp(AppState, "mediaRecorder");
         if (!isSameTake()) return;
         const recorder = /** @type {MediaRecorder | null | undefined} */ (recorderRead.value);
         const cleanupRead = tryReadProp(AppState, "cleanupRecording");
-        if (!isSameTake()) return;
+        if (!isSameTake()) {
+            if (recorder != null) {
+                cleanupActiveRecording(recorder, null, {
+                    isSameTake: () => false,
+                    cleanupAlreadyCleared: true,
+                    cancelAlreadyCleared: true,
+                });
+            }
+            return;
+        }
         const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupRead.value);
         const cleanupAlreadyCleared = !cleanupRead.ok || cleanup != null;
         if (cleanupAlreadyCleared) {
@@ -10849,9 +10905,11 @@ async function handleRecordClick() {
                     }
                 }
             };
+            const activeCancelTake = cancelTake;
             cancel = () => {
-                if (cancelTake) cancelTake();
+                if (activeCancelTake) activeCancelTake();
             };
+            recordingCancelTakeFns.set(cancel, activeCancelTake);
             cancelRecordingAttempted = true;
             setAppState("cancelRecording", cancel);
             if (isTakeSuperseded() || cleanedUp) {
