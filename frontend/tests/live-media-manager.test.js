@@ -83384,3 +83384,463 @@ test("LiveAudioInputManager endedBeforeAttach/endedDuringLoad and LiveFrameSourc
         }
     }
 });
+
+test("G3RtcWebRtcManager.attachVideoStream() guards re-entrant supersession across readStreamTracks() and full close()", async () => {
+    const loadRtc = () =>
+        loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+    const makeTrack = (id) => ({ id, kind: "video", readyState: "live", stop() {} });
+
+    // 1. Re-entrant detachVideoStream(), close(), close() with non-delegating detachVideoStream,
+    //    replacement attachVideoStream(stream2), or direct videoGeneration++ during readStreamTracks()
+    //    (both returning [track1] / [] and throwing / returning malformed values) aborts quietly.
+    const actions = [
+        "detach",
+        "close",
+        "close-non-delegating-detach",
+        "reattach",
+        "reattach-empty-outer",
+        "direct-gen-bump",
+    ];
+    const outcomes = ["return", "throw", "return-null"];
+    for (const action of actions) {
+        for (const outcome of outcomes) {
+            if (action === "reattach-empty-outer" && outcome !== "return") continue;
+            const { G3RtcWebRtcManager } = loadRtc();
+            const mgr = new G3RtcWebRtcManager();
+            const replaced = [];
+            mgr.videoSender = {
+                track: null,
+                async replaceTrack(t) {
+                    this.track = t;
+                    replaced.push(t ? t.id : null);
+                },
+            };
+            const track1 = makeTrack("t1");
+            const track2 = makeTrack("t2");
+            const stream2 = { getVideoTracks: () => [track2] };
+            let nestedPromise = null;
+            let genAfterTrigger = null;
+            const trigger = () => {
+                if (action === "detach") {
+                    mgr.detachVideoStream();
+                } else if (action === "close") {
+                    mgr.close();
+                } else if (action === "close-non-delegating-detach") {
+                    mgr.detachVideoStream = () => {};
+                    mgr.close();
+                } else if (action === "reattach" || action === "reattach-empty-outer") {
+                    nestedPromise = mgr.attachVideoStream(stream2);
+                } else if (action === "direct-gen-bump") {
+                    mgr.videoGeneration++;
+                }
+                genAfterTrigger = mgr.videoGeneration;
+            };
+            const stream1 = {
+                getVideoTracks() {
+                    trigger();
+                    if (outcome === "throw") {
+                        throw new Error(`boom-${action}`);
+                    }
+                    if (outcome === "return-null") {
+                        return null;
+                    }
+                    return action === "reattach-empty-outer" ? [] : [track1];
+                },
+            };
+
+            await assert.doesNotReject(
+                () => mgr.attachVideoStream(stream1),
+                `readStreamTracks/${action}/${outcome}: aborts quietly`
+            );
+            if (nestedPromise) await nestedPromise;
+            assert.equal(
+                mgr.videoGeneration,
+                genAfterTrigger,
+                `readStreamTracks/${action}/${outcome}: does not bump videoGeneration after supersession`
+            );
+            if (action === "reattach" || action === "reattach-empty-outer") {
+                assert.equal(mgr.videoTrack, track2, `readStreamTracks/${action}/${outcome}: keeps replacement track2`);
+                assert.equal(
+                    mgr.videoSender.track,
+                    track2,
+                    `readStreamTracks/${action}/${outcome}: keeps replacement sender track2`
+                );
+                assert.deepEqual(
+                    replaced,
+                    ["t2"],
+                    `readStreamTracks/${action}/${outcome}: never replaces with stale track1/null`
+                );
+            } else {
+                assert.equal(mgr.videoTrack, null, `readStreamTracks/${action}/${outcome}: videoTrack stays null`);
+                assert.equal(
+                    replaced.includes("t1"),
+                    false,
+                    `readStreamTracks/${action}/${outcome}: never attaches stale track1`
+                );
+            }
+        }
+    }
+
+    // 2. Supersession triggered from every readStreamTracks() hook:
+    //    getVideoTracks getter, array length getter, array index getter, Symbol.iterator getter, iterator.next().
+    for (const hook of ["prop-getter", "array-length", "array-index", "iterator-getter", "iterator-next"]) {
+        for (const shouldThrow of [false, true]) {
+            const { G3RtcWebRtcManager } = loadRtc();
+            const mgr = new G3RtcWebRtcManager();
+            const replaced = [];
+            mgr.videoSender = {
+                track: null,
+                async replaceTrack(t) {
+                    this.track = t;
+                    replaced.push(t ? t.id : null);
+                },
+            };
+            const track1 = makeTrack("hook-t1");
+            const track2 = makeTrack("hook-t2");
+            let nestedPromise = null;
+            const supersede = () => {
+                nestedPromise = mgr.attachVideoStream({ getVideoTracks: () => [track2] });
+                if (shouldThrow) throw new Error(`hook-boom-${hook}`);
+            };
+            let stream;
+            if (hook === "prop-getter") {
+                stream = {};
+                Object.defineProperty(stream, "getVideoTracks", {
+                    get() {
+                        supersede();
+                        return () => [track1];
+                    },
+                });
+            } else if (hook === "array-length") {
+                const tracks = [track1];
+                stream = {
+                    getVideoTracks() {
+                        return new Proxy(tracks, {
+                            get(target, prop, receiver) {
+                                if (prop === "length") {
+                                    supersede();
+                                    return 1;
+                                }
+                                return Reflect.get(target, prop, receiver);
+                            },
+                        });
+                    },
+                };
+            } else if (hook === "array-index") {
+                const tracks = [];
+                tracks.length = 1;
+                Object.defineProperty(tracks, 0, {
+                    get() {
+                        supersede();
+                        return track1;
+                    },
+                });
+                stream = { getVideoTracks: () => tracks };
+            } else if (hook === "iterator-getter") {
+                stream = {
+                    getVideoTracks() {
+                        const iterable = {};
+                        Object.defineProperty(iterable, Symbol.iterator, {
+                            get() {
+                                supersede();
+                                return () => ({
+                                    done: false,
+                                    next() {
+                                        if (this.done) return { done: true, value: undefined };
+                                        this.done = true;
+                                        return { done: false, value: track1 };
+                                    },
+                                });
+                            },
+                        });
+                        return iterable;
+                    },
+                };
+            } else {
+                stream = {
+                    getVideoTracks: () => ({
+                        [Symbol.iterator]: () => ({
+                            done: false,
+                            next() {
+                                if (this.done) return { done: true, value: undefined };
+                                this.done = true;
+                                supersede();
+                                return { done: false, value: track1 };
+                            },
+                        }),
+                    }),
+                };
+            }
+
+            await assert.doesNotReject(
+                () => mgr.attachVideoStream(stream),
+                `hook/${hook}/throw=${shouldThrow}: aborts quietly`
+            );
+            if (nestedPromise) await nestedPromise;
+            assert.equal(mgr.videoTrack, track2, `hook/${hook}/throw=${shouldThrow}: replacement track2 preserved`);
+            assert.deepEqual(replaced, ["hook-t2"], `hook/${hook}/throw=${shouldThrow}: stale track1 never replaced`);
+        }
+    }
+
+    // 3. Full close() with non-delegating detachVideoStream override after readStreamTracks()
+    //    (in videoSender getter or during replaceTrack()) clears videoTrack without attaching stale track.
+    for (const phase of ["videoSender-getter", "during-replace"]) {
+        const { G3RtcWebRtcManager } = loadRtc();
+        const mgr = new G3RtcWebRtcManager();
+        const track1 = makeTrack("fc-t1");
+        const replaced = [];
+        const sender = {
+            track: null,
+            async replaceTrack(t) {
+                this.track = t;
+                replaced.push(t ? t.id : null);
+                if (phase === "during-replace") {
+                    mgr.detachVideoStream = () => {};
+                    mgr.close();
+                }
+            },
+        };
+        if (phase === "videoSender-getter") {
+            let fired = false;
+            Object.defineProperty(mgr, "videoSender", {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        mgr.detachVideoStream = () => {};
+                        mgr.close();
+                    }
+                    return sender;
+                },
+                set() {},
+            });
+        } else {
+            mgr.videoSender = sender;
+        }
+        await assert.doesNotReject(
+            () => mgr.attachVideoStream({ getVideoTracks: () => [track1] }),
+            `fullClose/${phase}: resolves quietly`
+        );
+        assert.equal(mgr.videoTrack, null, `fullClose/${phase}: videoTrack cleared after full close()`);
+        if (phase === "videoSender-getter") {
+            assert.deepEqual(replaced, [], "fullClose/videoSender-getter: replaceTrack never called");
+        } else {
+            assert.deepEqual(replaced, ["fc-t1"], "fullClose/during-replace: closed sender not cleared again");
+        }
+    }
+
+    // 4. Controls:
+    //    (a) close({ keepLocalMedia: true }) during getVideoTracks() preserves videoTrack for resumed initiateSession()
+    //        and still propagates throws;
+    //    (b) nested malformed attachVideoStream() inside outer getVideoTracks() does not supersede outer attach;
+    //    (c) unsuperseded malformed stream still rejects without bumping videoGeneration or invalidating in-flight attach;
+    //    (d) pre-existing NaN videoGeneration does not falsely self-supersede.
+    {
+        // (a1) keepLocalMedia return
+        const { G3RtcWebRtcManager } = loadRtc();
+        const mgr = new G3RtcWebRtcManager();
+        const replaced = [];
+        mgr.videoSender = {
+            replaceTrack: async (t) => {
+                replaced.push(t ? t.id : null);
+            },
+        };
+        const track = makeTrack("keep-t1");
+        await mgr.attachVideoStream({
+            getVideoTracks() {
+                mgr.close({ keepLocalMedia: true });
+                return [track];
+            },
+        });
+        assert.equal(mgr.videoTrack, track, "control/keepLocalMedia: videoTrack preserved for resumed session");
+        assert.deepEqual(replaced, [], "control/keepLocalMedia: closed videoSender skipped");
+
+        // (a2) keepLocalMedia + throw still rejects
+        const mgrThrow = new G3RtcWebRtcManager();
+        await assert.rejects(
+            () =>
+                mgrThrow.attachVideoStream({
+                    getVideoTracks() {
+                        mgrThrow.close({ keepLocalMedia: true });
+                        throw new Error("keep-boom");
+                    },
+                }),
+            /keep-boom/,
+            "control/keepLocalMedia-throw: unsuperseded error still rejects"
+        );
+
+        // (b) nested malformed attachVideoStream() does not supersede valid outer attach
+        const mgrNestedBad = new G3RtcWebRtcManager();
+        const replacedNestedBad = [];
+        mgrNestedBad.videoSender = {
+            replaceTrack: async (t) => {
+                replacedNestedBad.push(t ? t.id : null);
+            },
+        };
+        const outerTrack = makeTrack("outer-ok");
+        let innerErr = null;
+        let innerPromise = null;
+        await mgrNestedBad.attachVideoStream({
+            getVideoTracks() {
+                innerPromise = mgrNestedBad.attachVideoStream({ getVideoTracks: () => null }).catch((e) => {
+                    innerErr = e;
+                });
+                return [outerTrack];
+            },
+        });
+        await innerPromise;
+        assert.equal(innerErr?.name, "TypeError", "control/nested-bad: malformed inner attach rejected");
+        assert.equal(mgrNestedBad.videoTrack, outerTrack, "control/nested-bad: outer attach succeeded");
+        assert.deepEqual(replacedNestedBad, ["outer-ok"], "control/nested-bad: outer track sent");
+
+        // (c) unsuperseded malformed stream rejects without bumping videoGeneration or breaking in-flight attach
+        const mgrInFlight = new G3RtcWebRtcManager();
+        const firstTrack = makeTrack("inflight-t1");
+        let resolveReplace;
+        const replacedInFlight = [];
+        mgrInFlight.videoSender = {
+            replaceTrack: (t) => {
+                replacedInFlight.push(t ? t.id : null);
+                return new Promise((r) => {
+                    resolveReplace = r;
+                });
+            },
+        };
+        const inFlight = mgrInFlight.attachVideoStream({ getVideoTracks: () => [firstTrack] });
+        const genBeforeBad = mgrInFlight.videoGeneration;
+        await assert.rejects(
+            () =>
+                mgrInFlight.attachVideoStream({
+                    getVideoTracks() {
+                        throw new Error("unsuperseded-boom");
+                    },
+                }),
+            /unsuperseded-boom/
+        );
+        assert.equal(mgrInFlight.videoGeneration, genBeforeBad, "control/unsuperseded: generation unchanged");
+        assert.equal(mgrInFlight.videoTrack, firstTrack, "control/unsuperseded: in-flight track unchanged");
+        resolveReplace();
+        await inFlight;
+        assert.equal(mgrInFlight.videoTrack, firstTrack, "control/unsuperseded: in-flight attach completed cleanly");
+        assert.deepEqual(replacedInFlight, ["inflight-t1"]);
+
+        // (d) pre-existing NaN videoGeneration does not falsely self-supersede
+        const mgrNaN = new G3RtcWebRtcManager();
+        mgrNaN.videoGeneration = Number.NaN;
+        const nanTrack = makeTrack("nan-ok");
+        const replacedNaN = [];
+        mgrNaN.videoSender = {
+            replaceTrack: async (t) => {
+                replacedNaN.push(t ? t.id : null);
+            },
+        };
+        await mgrNaN.attachVideoStream({ getVideoTracks: () => [nanTrack] });
+        assert.equal(mgrNaN.videoTrack, nanTrack, "control/NaN-gen: attaches without false self-supersession");
+        assert.deepEqual(replacedNaN, ["nan-ok"]);
+    }
+
+    // 5. Accessor-backed videoGeneration (no own data property) + early-superseded full close()
+    //    (where stopStatsPolling calls close({ keepLocalMedia: true }) so g3RtcFullCloseCounts
+    //    bumps without g3RtcVideoDetachCounts): WeakMap counters alone enforce supersession
+    //    both across readStreamTracks() (on return and on throw) and post-read isDetached() checks.
+    for (const mode of [
+        "accessor-detach",
+        "accessor-reattach",
+        "early-superseded-full-close-read",
+        "early-superseded-full-close-sender",
+    ]) {
+        for (const shouldThrow of [false, true]) {
+            if (mode === "early-superseded-full-close-sender" && shouldThrow) continue;
+            const { G3RtcWebRtcManager } = loadRtc();
+            const mgr = new G3RtcWebRtcManager();
+            let backingGen = 0;
+            let genReadsAfterTrigger = 0;
+            let triggered = false;
+            Object.defineProperty(mgr, "videoGeneration", {
+                configurable: true,
+                get() {
+                    if (triggered) genReadsAfterTrigger++;
+                    return backingGen;
+                },
+                set(v) {
+                    backingGen = v;
+                },
+            });
+            const replaced = [];
+            const sender = {
+                track: null,
+                async replaceTrack(t) {
+                    this.track = t;
+                    replaced.push(t ? t.id : null);
+                },
+            };
+            const t1 = makeTrack("acc-t1");
+            const t2 = makeTrack("acc-t2");
+            let nestedPromise = null;
+            const triggerEarlySupersededFullClose = () => {
+                mgr.stopStatsPolling = () => {
+                    mgr.close({ keepLocalMedia: true });
+                };
+                mgr.close();
+            };
+            if (mode === "early-superseded-full-close-sender") {
+                let fired = false;
+                Object.defineProperty(mgr, "videoSender", {
+                    configurable: true,
+                    get() {
+                        if (!fired) {
+                            fired = true;
+                            triggerEarlySupersededFullClose();
+                        }
+                        return sender;
+                    },
+                    set() {},
+                });
+                await mgr.attachVideoStream({ getVideoTracks: () => [t1] });
+                assert.equal(
+                    mgr.videoTrack,
+                    null,
+                    `${mode}: clears videoTrack when full close supersedes before detachVideoStream`
+                );
+                assert.deepEqual(replaced, [], `${mode}: skips replaceTrack`);
+            } else {
+                mgr.videoSender = sender;
+                const outerPromise = mgr.attachVideoStream({
+                    getVideoTracks() {
+                        if (mode === "accessor-detach") {
+                            mgr.detachVideoStream();
+                        } else if (mode === "accessor-reattach") {
+                            nestedPromise = mgr.attachVideoStream({ getVideoTracks: () => [t2] });
+                        } else {
+                            triggerEarlySupersededFullClose();
+                        }
+                        triggered = true;
+                        if (shouldThrow) throw new Error(`acc-boom-${mode}`);
+                        return [t1];
+                    },
+                });
+                triggered = false;
+                await assert.doesNotReject(() => outerPromise, `${mode}/throw=${shouldThrow}: aborts quietly`);
+                if (nestedPromise) await nestedPromise;
+                assert.equal(
+                    genReadsAfterTrigger,
+                    0,
+                    `${mode}/throw=${shouldThrow}: aborts before claimMediaGeneration()`
+                );
+                if (mode === "accessor-reattach") {
+                    assert.equal(mgr.videoTrack, t2, `${mode}/throw=${shouldThrow}: replacement track2 preserved`);
+                    assert.deepEqual(replaced, ["acc-t2"], `${mode}/throw=${shouldThrow}: stale track1 never attached`);
+                } else {
+                    assert.equal(mgr.videoTrack, null, `${mode}/throw=${shouldThrow}: videoTrack stays null`);
+                    assert.equal(
+                        replaced.includes("acc-t1"),
+                        false,
+                        `${mode}/throw=${shouldThrow}: stale track1 never attached`
+                    );
+                }
+            }
+        }
+    }
+});

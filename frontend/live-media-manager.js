@@ -12358,12 +12358,50 @@ class G3RtcWebRtcManager {
 
     async attachVideoStream(stream) {
         if (!stream) return;
-        const videoTracks = readStreamTracks(stream, "getVideoTracks");
+        const initialDetachCount = g3RtcVideoDetachCounts.get(this) || 0;
+        const initialAttachCount = g3RtcVideoAttachCounts.get(this) || 0;
+        const initialFullCloseCount = g3RtcFullCloseCounts.get(this) || 0;
+        /** @type {PropertyDescriptor | null} */
+        let initialVideoGenerationDesc = null;
+        try {
+            initialVideoGenerationDesc = Object.getOwnPropertyDescriptor(this, "videoGeneration") || null;
+        } catch {
+            // Ignore descriptor lookup errors.
+        }
+        const hadOwnInitialVideoGeneration = Boolean(
+            initialVideoGenerationDesc && "value" in initialVideoGenerationDesc
+        );
+        const initialVideoGeneration =
+            initialVideoGenerationDesc && "value" in initialVideoGenerationDesc
+                ? initialVideoGenerationDesc.value
+                : undefined;
+        const isInitialDataVideoGenerationChanged = () =>
+            hadOwnInitialVideoGeneration && isOwnDataFieldChanged(this, "videoGeneration", initialVideoGeneration, true);
+        const isSupersededBeforeAttach = () =>
+            (g3RtcVideoDetachCounts.get(this) || 0) !== initialDetachCount ||
+            (g3RtcVideoAttachCounts.get(this) || 0) !== initialAttachCount ||
+            (g3RtcFullCloseCounts.get(this) || 0) !== initialFullCloseCount ||
+            isInitialDataVideoGenerationChanged();
+        let videoTracks;
+        try {
+            videoTracks = readStreamTracks(stream, "getVideoTracks");
+        } catch (error) {
+            if (isSupersededBeforeAttach()) {
+                return;
+            }
+            throw error;
+        }
+        if (isSupersededBeforeAttach()) {
+            return;
+        }
         const track = videoTracks[0] || null;
-        const detachCount = g3RtcVideoDetachCounts.get(this) || 0;
-        const attachCount = (g3RtcVideoAttachCounts.get(this) || 0) + 1;
+        const detachCount = initialDetachCount;
+        const fullCloseCount = initialFullCloseCount;
+        const attachCount = initialAttachCount + 1;
         g3RtcVideoAttachCounts.set(this, attachCount);
-        const isDetached = () => (g3RtcVideoDetachCounts.get(this) || 0) !== detachCount;
+        const isDetached = () =>
+            (g3RtcVideoDetachCounts.get(this) || 0) !== detachCount ||
+            (g3RtcFullCloseCounts.get(this) || 0) !== fullCloseCount;
         const isNewerAttach = () => (g3RtcVideoAttachCounts.get(this) || 0) !== attachCount;
         const generation = claimMediaGeneration(this, "videoGeneration", () => !isDetached() && !isNewerAttach());
         if (isDetached() || isNewerAttach()) {
