@@ -86930,3 +86930,678 @@ test("LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() guard 
         }
     }
 });
+
+test("LiveAudioInputManager.recordChunk() and newAudioRecording() guard own-data this.generation supersession (930-F5)", () => {
+    const defaultBtoa = (str) => Buffer.from(str, "binary").toString("base64");
+    const mutateGeneration = (mgr, mode) => {
+        if (mode === "increment") {
+            mgr.generation += 1;
+        } else if (mode === "delete") {
+            delete mgr.generation;
+        } else if (mode === "setter-only") {
+            Object.defineProperty(mgr, "generation", { configurable: true, set() {} });
+        }
+    };
+
+    // 1. recordChunk() aborts on direct own-data this.generation mutation across pcmData, length,
+    //    sample slot, Proxy `in`, ArrayBuffer catch, btoa, and newAudioRecording getter.
+    for (const mode of ["increment", "delete", "setter-only"]) {
+        // 1a. this.pcmData getter
+        {
+            const chunks = [];
+            const writes = [];
+            let getterReads = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                btoa: defaultBtoa,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            mgr.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+            Object.defineProperty(mgr, "pcmData", {
+                configurable: true,
+                get() {
+                    getterReads++;
+                    mutateGeneration(mgr, mode);
+                    return [1234];
+                },
+                set(v) {
+                    writes.push(v);
+                },
+            });
+            mgr.recordChunk();
+            assert.equal(getterReads, 1, `1a/${mode}: pcmData getter ran`);
+            assert.deepEqual(writes, [], `1a/${mode}: pcmData not cleared after supersession`);
+            assert.deepEqual(chunks, [], `1a/${mode}: no chunk delivered`);
+        }
+
+        // 1b. pcmData.length getter
+        {
+            const chunks = [];
+            const writes = [];
+            let lengthReads = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                btoa: defaultBtoa,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            mgr.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+            const arr = new Proxy([1234], {
+                get(target, prop, receiver) {
+                    if (prop === "length") {
+                        lengthReads++;
+                        mutateGeneration(mgr, mode);
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            Object.defineProperty(mgr, "pcmData", {
+                configurable: true,
+                get() {
+                    return arr;
+                },
+                set(v) {
+                    writes.push(v);
+                },
+            });
+            mgr.recordChunk();
+            assert.equal(lengthReads, 1, `1b/${mode}: length getter ran`);
+            assert.deepEqual(writes, [], `1b/${mode}: pcmData not cleared after supersession`);
+            assert.deepEqual(chunks, [], `1b/${mode}: no chunk delivered`);
+        }
+
+        // 1c. this.pcmData setter
+        {
+            const chunks = [];
+            let setterCalls = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                btoa: defaultBtoa,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            mgr.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+            let backing = [1234];
+            Object.defineProperty(mgr, "pcmData", {
+                configurable: true,
+                get() {
+                    return backing;
+                },
+                set(v) {
+                    setterCalls++;
+                    backing = v;
+                    mutateGeneration(mgr, mode);
+                },
+            });
+            mgr.recordChunk();
+            assert.equal(setterCalls, 1, `1c/${mode}: pcmData setter ran`);
+            assert.deepEqual(chunks, [], `1c/${mode}: no chunk delivered`);
+        }
+
+        // 1d. sample slot getter (930-F5) and Proxy `has` trap
+        for (const trap of ["get", "has"]) {
+            const chunks = [];
+            let trapCalls = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                btoa: defaultBtoa,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            mgr.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+            if (trap === "get") {
+                const hostileSamples = [];
+                Object.defineProperty(hostileSamples, 0, {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        trapCalls++;
+                        mutateGeneration(mgr, mode);
+                        return 1234;
+                    },
+                });
+                hostileSamples.length = 1;
+                mgr.pcmData = hostileSamples;
+            } else {
+                mgr.pcmData = new Proxy([1234], {
+                    has(target, prop) {
+                        if (prop === "0") {
+                            trapCalls++;
+                            mutateGeneration(mgr, mode);
+                        }
+                        return Reflect.has(target, prop);
+                    },
+                });
+            }
+            mgr.recordChunk();
+            assert.equal(trapCalls, 1, `1d/${mode}/${trap}: trap ran`);
+            assert.deepEqual(chunks, [], `1d/${mode}/${trap}: no chunk delivered`);
+        }
+
+        // 1e. ArrayBuffer constructor throw after superseding suppresses stale error log and pcmData.length = 0
+        {
+            const errors = [];
+            let ctorCalls = 0;
+            let lenWrites = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                btoa: defaultBtoa,
+                ArrayBuffer: function FakeArrayBuffer() {
+                    ctorCalls++;
+                    mutateGeneration(mgr, mode);
+                    throw new RangeError("alloc failed");
+                },
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            });
+            const mgr = new LiveAudioInputManager();
+            const samples = new Proxy([1234], {
+                set(target, prop, value, receiver) {
+                    if (prop === "length") lenWrites++;
+                    return Reflect.set(target, prop, value, receiver);
+                },
+            });
+            Object.defineProperty(mgr, "pcmData", {
+                configurable: true,
+                get() {
+                    return samples;
+                },
+                set() {
+                    throw new Error("readonly pcmData");
+                },
+            });
+            mgr.recordChunk();
+            assert.equal(ctorCalls, 1, `1e/${mode}: ArrayBuffer constructor ran`);
+            assert.equal(lenWrites, 0, `1e/${mode}: pcmData.length not written when superseded`);
+            assert.deepEqual(errors, [], `1e/${mode}: stale allocation error not logged`);
+        }
+
+        // 1f. btoa() and this.newAudioRecording getter
+        for (const site of ["btoa", "newAudioRecording-getter"]) {
+            const chunks = [];
+            let siteCalls = 0;
+            let newAudioCalls = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                btoa: (str) => {
+                    if (site === "btoa") {
+                        siteCalls++;
+                        mutateGeneration(mgr, mode);
+                    }
+                    return defaultBtoa(str);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            mgr.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+            mgr.pcmData = [1234];
+            if (site === "newAudioRecording-getter") {
+                Object.defineProperty(mgr, "newAudioRecording", {
+                    configurable: true,
+                    get() {
+                        siteCalls++;
+                        mutateGeneration(mgr, mode);
+                        return (b64) => {
+                            newAudioCalls++;
+                            chunks.push(b64);
+                        };
+                    },
+                });
+            }
+            mgr.recordChunk();
+            assert.equal(siteCalls, 1, `1f/${mode}/${site}: hook ran`);
+            assert.equal(newAudioCalls, 0, `1f/${mode}/${site}: newAudioRecording skipped`);
+            assert.deepEqual(chunks, [], `1f/${mode}/${site}: no chunk delivered`);
+        }
+
+        // 2. Direct newAudioRecording(): onNewAudioRecordingChunk getter mutating this.generation aborts delivery.
+        {
+            const chunks = [];
+            let getterCalls = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                btoa: defaultBtoa,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "onNewAudioRecordingChunk", {
+                configurable: true,
+                get() {
+                    getterCalls++;
+                    mutateGeneration(mgr, mode);
+                    return (b64) => chunks.push(b64);
+                },
+            });
+            mgr.newAudioRecording("QUJD");
+            assert.equal(getterCalls, 1, `2/${mode}: onNewAudioRecordingChunk getter ran`);
+            assert.deepEqual(chunks, [], `2/${mode}: chunk skipped`);
+        }
+    }
+
+    // 3. Controls: NaN generation does not falsely self-supersede (but changing away from NaN does),
+    //    and a throwing non-data generation accessor is never invoked.
+    {
+        const chunks = [];
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            btoa: defaultBtoa,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveAudioInputManager();
+        mgr.generation = Number.NaN;
+        mgr.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+        mgr.pcmData = [1000];
+        mgr.recordChunk();
+        assert.equal(chunks.length, 1, "3a: NaN generation still delivers chunk when unchanged");
+        mgr.newAudioRecording("WFlZ");
+        assert.equal(chunks.length, 2, "3a: NaN generation still delivers direct newAudioRecording");
+
+        // Changing away from NaN inside pcmData[0] DOES supersede.
+        const samples = [];
+        Object.defineProperty(samples, 0, {
+            configurable: true,
+            enumerable: true,
+            get() {
+                mgr.generation = 1;
+                return 1000;
+            },
+        });
+        samples.length = 1;
+        mgr.pcmData = samples;
+        mgr.recordChunk();
+        assert.equal(chunks.length, 2, "3b: NaN -> 1 supersedes recordChunk()");
+
+        // Throwing accessor on generation is never invoked by createOwnDataChangeChecker.
+        const mgrAcc = new LiveAudioInputManager();
+        const accChunks = [];
+        let genGetterCalls = 0;
+        Object.defineProperty(mgrAcc, "generation", {
+            configurable: true,
+            get() {
+                genGetterCalls++;
+                throw new Error("generation getter boom");
+            },
+        });
+        mgrAcc.onNewAudioRecordingChunk = (b64) => accChunks.push(b64);
+        mgrAcc.pcmData = [1000];
+        mgrAcc.recordChunk();
+        mgrAcc.newAudioRecording("QUJD");
+        assert.equal(genGetterCalls, 0, "3c: throwing generation getter was not invoked");
+        assert.equal(accChunks.length, 2, "3c: both chunks delivered without invoking generation getter");
+    }
+});
+
+test("LiveFrameSource startSendingFrames(), captureFrameB64(), and newFrame() guard frameSourceStopCounts while preserving cancelled screen re-picks", async () => {
+    // Helper: trigger stopWebcam()/stopCapture() whose generation getter invokes a re-entrant
+    // startWebcam()/startCapture() so isStopCurrent() turns false and runFrameSourceDetach() skips _detach(),
+    // bumping frameSourceStopCounts without bumping frameSourceDetachCounts.
+    const installStopWithoutDetach = (mgr, startMethod) => {
+        let backing = 0;
+        let armed = false;
+        Object.defineProperty(mgr, "generation", {
+            configurable: true,
+            get() {
+                if (armed) {
+                    armed = false;
+                    // For LiveVideoManager, clear stream briefly if needed? Keep stream intact by using
+                    // a second stopMethod call or startCapture: a nested stopWebcam()/stopCapture()
+                    // bumps frameSourceStopCounts so outer isStopCurrent() is false, while inner runs
+                    // with a non-delegating? Better: clear stream in a wrapper only if startWebcam, OR
+                    // simply re-enter startMethod with stream temporarily null (restored right after).
+                    const savedStream = mgr.stream;
+                    if (startMethod === "startWebcam") mgr.stream = null;
+                    mgr[startMethod]({ sendFrames: false });
+                    if (startMethod === "startWebcam") mgr.stream = savedStream;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        return () => {
+            armed = true;
+        };
+    };
+
+    // 1. startSendingFrames() aborts across entry/setup/setInterval/setter/tick/newFrame-getter when
+    //    stopWebcam() or stopCapture() runs without bumping frameSourceDetachCounts.
+    for (const { ManagerName, startMethod, stopMethod, mediaApi } of [
+        { ManagerName: "LiveVideoManager", startMethod: "startWebcam", stopMethod: "stopWebcam", mediaApi: "getUserMedia" },
+        { ManagerName: "LiveScreenManager", startMethod: "startCapture", stopMethod: "stopCapture", mediaApi: "getDisplayMedia" },
+    ]) {
+        for (const site of [
+            "stream-getter",
+            "interval-getter",
+            "intervalMs-getter",
+            "intervalMs-setter",
+            "setInterval",
+            "interval-setter",
+            "tick-after-stop",
+            "newFrame-getter",
+        ]) {
+            const scheduled = [];
+            const cleared = [];
+            let nextId = 10;
+            let siteHit = false;
+            let newFrameCalls = 0;
+            let intervalReads = 0;
+            let intervalMsWrites = 0;
+            let mgr;
+            const exports = loadScript("live-media-manager.js", [ManagerName], {
+                setInterval(fn) {
+                    const id = nextId++;
+                    scheduled.push({ id, fn });
+                    if (site === "setInterval") {
+                        siteHit = true;
+                        armStop();
+                        mgr[stopMethod]();
+                    }
+                    return id;
+                },
+                clearInterval(id) {
+                    cleared.push(id);
+                },
+                navigator: {
+                    mediaDevices: {
+                        [mediaApi]: () => new Promise(() => {}),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new exports[ManagerName](null, null);
+            const armStop = installStopWithoutDetach(mgr, startMethod);
+            const fakeStream = { getTracks: () => [], getVideoTracks: () => [] };
+            let streamBacking = fakeStream;
+            let intervalBacking = null;
+            let intervalMsBacking = 1000;
+
+            if (site === "stream-getter") {
+                Object.defineProperty(mgr, "stream", {
+                    configurable: true,
+                    get() {
+                        if (!siteHit) {
+                            siteHit = true;
+                            armStop();
+                            mgr[stopMethod]();
+                        }
+                        return streamBacking;
+                    },
+                    set(v) {
+                        streamBacking = v;
+                    },
+                });
+                Object.defineProperty(mgr, "interval", {
+                    configurable: true,
+                    get() {
+                        intervalReads++;
+                        return intervalBacking;
+                    },
+                    set(v) {
+                        intervalBacking = v;
+                    },
+                });
+            } else {
+                mgr.stream = fakeStream;
+            }
+
+            if (site === "interval-getter") {
+                Object.defineProperty(mgr, "interval", {
+                    configurable: true,
+                    get() {
+                        if (!siteHit) {
+                            siteHit = true;
+                            armStop();
+                            mgr[stopMethod]();
+                        }
+                        return intervalBacking;
+                    },
+                    set(v) {
+                        intervalBacking = v;
+                    },
+                });
+            } else if (site === "interval-setter") {
+                Object.defineProperty(mgr, "interval", {
+                    configurable: true,
+                    get() {
+                        return intervalBacking;
+                    },
+                    set(v) {
+                        intervalBacking = v;
+                        if (!siteHit && v !== null) {
+                            siteHit = true;
+                            armStop();
+                            mgr[stopMethod]();
+                        }
+                    },
+                });
+            }
+
+            if (site === "intervalMs-getter") {
+                Object.defineProperty(mgr, "intervalMs", {
+                    configurable: true,
+                    get() {
+                        if (!siteHit) {
+                            siteHit = true;
+                            armStop();
+                            mgr[stopMethod]();
+                        }
+                        return intervalMsBacking;
+                    },
+                    set(v) {
+                        intervalMsWrites++;
+                        intervalMsBacking = v;
+                    },
+                });
+            } else if (site === "intervalMs-setter") {
+                Object.defineProperty(mgr, "intervalMs", {
+                    configurable: true,
+                    get() {
+                        return intervalMsBacking;
+                    },
+                    set(v) {
+                        intervalMsBacking = v;
+                        if (!siteHit) {
+                            siteHit = true;
+                            armStop();
+                            mgr[stopMethod]();
+                        }
+                    },
+                });
+            }
+
+            if (site === "newFrame-getter") {
+                Object.defineProperty(mgr, "newFrame", {
+                    configurable: true,
+                    get() {
+                        siteHit = true;
+                        armStop();
+                        mgr[stopMethod]();
+                        return () => {
+                            newFrameCalls++;
+                        };
+                    },
+                });
+            } else {
+                mgr.newFrame = () => {
+                    newFrameCalls++;
+                };
+            }
+
+            mgr.startSendingFrames();
+
+            if (site === "tick-after-stop") {
+                assert.equal(scheduled.length, 1, `1/${ManagerName}/${site}: interval armed`);
+                siteHit = true;
+                armStop();
+                mgr[stopMethod]();
+                scheduled[0].fn();
+                assert.equal(newFrameCalls, 0, `1/${ManagerName}/${site}: stopped interval skipped newFrame`);
+            } else if (site === "newFrame-getter") {
+                assert.equal(scheduled.length, 1, `1/${ManagerName}/${site}: interval armed`);
+                scheduled[0].fn();
+                assert.equal(siteHit, true, `1/${ManagerName}/${site}: getter ran`);
+                assert.equal(newFrameCalls, 0, `1/${ManagerName}/${site}: stopped getter skipped newFrame`);
+            } else if (site === "setInterval" || site === "interval-setter") {
+                assert.equal(siteHit, true, `1/${ManagerName}/${site}: hook ran`);
+                assert.equal(scheduled.length, 1, `1/${ManagerName}/${site}: setInterval ran once`);
+                assert.deepEqual(cleared, [10], `1/${ManagerName}/${site}: interval cleared immediately`);
+                assert.equal(mgr.interval, null, `1/${ManagerName}/${site}: this.interval rolled back/unset`);
+                scheduled[0].fn();
+                assert.equal(newFrameCalls, 0, `1/${ManagerName}/${site}: disarmed callback skipped newFrame`);
+            } else {
+                assert.equal(siteHit, true, `1/${ManagerName}/${site}: hook ran`);
+                assert.equal(scheduled.length, 0, `1/${ManagerName}/${site}: setInterval not called`);
+                if (site === "stream-getter") {
+                    assert.equal(intervalReads, 0, `1/${ManagerName}/${site}: skipped interval read`);
+                }
+                if (site === "intervalMs-getter") {
+                    assert.equal(intervalMsWrites, 0, `1/${ManagerName}/${site}: skipped intervalMs write`);
+                }
+            }
+        }
+    }
+
+    // 2. captureFrameB64() and newFrame() honor frameSourceStopCounts (returning "" / suppressing stale
+    //    onNewFrame and stale error logs when stopWebcam()/stopCapture() skips _detach()).
+    {
+        for (const site of ["videoWidth-return", "videoWidth-throw", "captureFrameB64-getter", "onNewFrame-getter", "async-reject"]) {
+            const errors = [];
+            const frames = [];
+            let siteHit = false;
+            const exports = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                navigator: { mediaDevices: { getUserMedia: () => new Promise(() => {}) } },
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            });
+            const video = { videoHeight: 480 };
+            Object.defineProperty(video, "videoWidth", {
+                configurable: true,
+                get() {
+                    if (site === "videoWidth-return" || site === "videoWidth-throw") {
+                        siteHit = true;
+                        armStop();
+                        mgr.stopWebcam();
+                        if (site === "videoWidth-throw") throw new Error("width boom");
+                    }
+                    return 640;
+                },
+            });
+            const canvas = {
+                width: 0,
+                height: 0,
+                getContext: () => ({ drawImage() {} }),
+                toDataURL: () => "data:image/jpeg;base64,RkFLRQ==",
+            };
+            const mgr = new exports.LiveVideoManager(video, canvas);
+            const armStop = installStopWithoutDetach(mgr, "startWebcam");
+            mgr.stream = { getTracks: () => [], getVideoTracks: () => [] };
+            if (site === "captureFrameB64-getter") {
+                Object.defineProperty(mgr, "captureFrameB64", {
+                    configurable: true,
+                    get() {
+                        siteHit = true;
+                        armStop();
+                        mgr.stopWebcam();
+                        return () => "RkFLRQ==";
+                    },
+                });
+            } else if (site === "onNewFrame-getter") {
+                Object.defineProperty(mgr, "onNewFrame", {
+                    configurable: true,
+                    get() {
+                        siteHit = true;
+                        armStop();
+                        mgr.stopWebcam();
+                        return (data) => frames.push(data);
+                    },
+                });
+            } else if (site === "async-reject") {
+                mgr.captureFrameB64 = () => {
+                    siteHit = true;
+                    const p = Promise.reject(new Error("async frame boom"));
+                    armStop();
+                    mgr.stopWebcam();
+                    return p;
+                };
+            } else {
+                mgr.onNewFrame = (data) => frames.push(data);
+            }
+
+            if (site === "videoWidth-return" || site === "videoWidth-throw") {
+                assert.equal(mgr.captureFrameB64(), "", `2/${site}: returns empty string`);
+            } else {
+                mgr.newFrame();
+                await Promise.resolve();
+                await Promise.resolve();
+            }
+            assert.equal(siteHit, true, `2/${site}: hook ran`);
+            assert.deepEqual(frames, [], `2/${site}: no frame delivered`);
+            assert.deepEqual(errors, [], `2/${site}: stale error log suppressed`);
+        }
+    }
+
+    // 3. Control: cancelling a second LiveScreenManager.startCapture() keeps the active screen share
+    //    AND its frame-sending interval delivering JPEG frames even though startCount and generation bumped.
+    {
+        const intervals = new Map();
+        let nextId = 1;
+        const gdmRequests = [];
+        const exports = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            setInterval(fn) {
+                const id = nextId++;
+                intervals.set(id, fn);
+                return id;
+            },
+            clearInterval(id) {
+                intervals.delete(id);
+            },
+            navigator: {
+                mediaDevices: {
+                    getDisplayMedia() {
+                        return new Promise((resolve, reject) => {
+                            gdmRequests.push({ resolve, reject });
+                        });
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const video = { videoWidth: 640, videoHeight: 360, srcObject: null };
+        const canvas = {
+            width: 0,
+            height: 0,
+            getContext: () => ({ drawImage() {} }),
+            toDataURL: () => "data:image/jpeg;base64,U0NSRUVO",
+        };
+        const screen = new exports.LiveScreenManager(video, canvas);
+        const delivered = [];
+        screen.onNewFrame = (b64) => delivered.push(b64);
+
+        const track1 = {
+            readyState: "live",
+            addEventListener() {},
+            stop() {
+                this.readyState = "ended";
+            },
+        };
+        const stream1 = { getTracks: () => [track1], getVideoTracks: () => [track1] };
+        const first = screen.startCapture({ sendFrames: true });
+        gdmRequests[0].resolve(stream1);
+        assert.equal(await first, true);
+        assert.equal(screen.generation, 1);
+
+        intervals.get(screen.interval)();
+        assert.deepEqual(delivered, ["U0NSRUVO"], "3: frame 1 delivered before re-pick");
+
+        // Open a second picker (bumping frameSourceStartCounts and screen.generation) and cancel it.
+        const repick = screen.startCapture({ sendFrames: true });
+        assert.equal(screen.generation, 2);
+        const cancelErr = new Error("Permission denied");
+        cancelErr.name = "NotAllowedError";
+        gdmRequests[1].reject(cancelErr);
+        await assert.rejects(repick, { name: "NotAllowedError" });
+
+        assert.equal(screen.stream, stream1, "3: original screen stream kept");
+        assert.equal(track1.readyState, "live", "3: original track still live");
+        assert.equal(intervals.has(screen.interval), true, "3: frame interval still active");
+
+        intervals.get(screen.interval)();
+        assert.deepEqual(delivered, ["U0NSRUVO", "U0NSRUVO"], "3: frame 2 still delivered after cancelled re-pick");
+
+        screen.stopCapture();
+        assert.equal(intervals.size, 0, "3: stopCapture clears interval");
+        assert.equal(track1.readyState, "ended", "3: stopCapture stops track");
+    }
+});

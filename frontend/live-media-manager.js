@@ -5494,12 +5494,14 @@ class LiveAudioInputManager {
     newAudioRecording(b64AudioData) {
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
         const connectCount = audioInputConnectCounts.get(this) || 0;
+        const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         invokeMediaCallbackIf(
             this,
             "onNewAudioRecordingChunk",
             () =>
                 (audioInputDisconnectCounts.get(this) || 0) === disconnectCount &&
-                (audioInputConnectCounts.get(this) || 0) === connectCount,
+                (audioInputConnectCounts.get(this) || 0) === connectCount &&
+                !isDataGenerationChanged(),
             b64AudioData
         );
     }
@@ -5509,10 +5511,12 @@ class LiveAudioInputManager {
         audioInputRecordChunkCounts.set(this, recordChunkCount);
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
         const connectCount = audioInputConnectCounts.get(this) || 0;
+        const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         const isSuperseded = () =>
             (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount ||
             (audioInputConnectCounts.get(this) || 0) !== connectCount ||
-            (audioInputRecordChunkCounts.get(this) || 0) !== recordChunkCount;
+            (audioInputRecordChunkCounts.get(this) || 0) !== recordChunkCount ||
+            isDataGenerationChanged();
         const pcmData = readTeardownField(() => this.pcmData);
         if (isSuperseded()) return;
         if (!pcmData || !isArrayValue(pcmData)) {
@@ -7157,12 +7161,18 @@ class LiveFrameSource {
      * started for WebRTC when media moves to the WebSocket. No-op if stopped.
      */
     startSendingFrames() {
+        // Track stop/detach/attach/timer-arm counts (not start counts or
+        // prompt generation): LiveScreenManager.startCapture() bumps start
+        // count and generation while the picker is open, and cancelling that
+        // re-pick intentionally keeps the running share and its frame timer.
         const detachCount = frameSourceDetachCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const stopCount = frameSourceStopCounts.get(this) || 0;
         const armBefore = frameSourceTimerArmCounts.get(this) || 0;
         const isEntrySuperseded = () =>
             (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
             (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
+            (frameSourceStopCounts.get(this) || 0) !== stopCount ||
             (frameSourceTimerArmCounts.get(this) || 0) !== armBefore;
         const stream = this.stream;
         if (!stream || isEntrySuperseded()) return;
@@ -7174,6 +7184,7 @@ class LiveFrameSource {
         const isOwned = () =>
             (frameSourceDetachCounts.get(this) || 0) === detachCount &&
             (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+            (frameSourceStopCounts.get(this) || 0) === stopCount &&
             (frameSourceTimerArmCounts.get(this) || 0) === armCount;
         const intervalMs = parseIntervalMs(this.intervalMs, VIDEO_INTERVAL_MS);
         if (!isOwned()) return;
@@ -7335,9 +7346,11 @@ class LiveFrameSource {
     captureFrameB64() {
         const detachCount = frameSourceDetachCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const stopCount = frameSourceStopCounts.get(this) || 0;
         const isSuperseded = () =>
             (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
-            (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
+            (frameSourceStopCounts.get(this) || 0) !== stopCount;
         try {
             const video = this.previewVideoElement;
             if (isSuperseded()) return "";
@@ -7392,9 +7405,11 @@ class LiveFrameSource {
     newFrame() {
         const detachCount = frameSourceDetachCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const stopCount = frameSourceStopCounts.get(this) || 0;
         const isSuperseded = () =>
             (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
-            (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
+            (frameSourceStopCounts.get(this) || 0) !== stopCount;
         let frameData;
         try {
             const captureFrame = this.captureFrameB64;
