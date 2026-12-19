@@ -3148,14 +3148,22 @@ class LiveAudioOutputManager {
         let expectedBackOffCount = audioOutputBackOffCounts.get(this) || 0;
         let aborted = false;
         let supersededByGeneration = false;
+        let isDataGenerationChanged = () => false;
         const isReplaced = () => (audioOutputInitCounts.get(this) || 0) !== initGen;
         const isLifecycleSuperseded = () =>
             (audioOutputCloseCounts.get(this) || 0) !== closeBefore ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeBefore ||
             (audioOutputBackOffCounts.get(this) || 0) !== expectedBackOffCount ||
             isReplaced();
+        const isLifecycleOrGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return isLifecycleSuperseded() || supersededByGeneration;
+        };
         const isSuperseded = () => aborted || isLifecycleSuperseded();
-        const isInitOwnedForLog = () => !isLifecycleSuperseded() && !supersededByGeneration;
+        const isSyncInitSuperseded = () => aborted || isLifecycleOrGenerationSuperseded();
+        const isInitOwnedForLog = () => !isLifecycleOrGenerationSuperseded();
 
         const existingWorkletNode = hasCachedWorkletNode
             ? staleWorkletNode || null
@@ -3248,13 +3256,13 @@ class LiveAudioOutputManager {
             return { ready: rejectedSuperseded(), audioContext: null };
         }
         const hadOwnDataGeneration = hasOwnDataProperty(this, "generation");
-        const isDataGenerationChanged = () =>
+        isDataGenerationChanged = () =>
             isOwnDataFieldChanged(this, "generation", generation, hadOwnDataGeneration);
-        const isInitOwned = () => !isSuperseded() && !isDataGenerationChanged();
+        const isInitOwned = () => !isSyncInitSuperseded();
         let audioContext;
         try {
             const AudioContextCtor = getAudioContextConstructor();
-            if (isSuperseded()) {
+            if (isSyncInitSuperseded()) {
                 aborted = true;
                 return { ready: rejectedSuperseded(), audioContext: null };
             }
@@ -3266,18 +3274,20 @@ class LiveAudioOutputManager {
             // E.g. no audio device, an unsupported sample rate, or a browser
             // without Web Audio. Callers get a rejection rather than a throw,
             // so Connect still opens the session.
-            let wasSuperseded = isSuperseded();
+            let wasSuperseded = isSyncInitSuperseded();
             if (!wasSuperseded) {
                 errorMediaQuietly("Could not create the audio player:", error);
-                wasSuperseded = isSuperseded();
+                wasSuperseded = isSyncInitSuperseded();
             }
             aborted = true;
             const failed = Promise.reject(error);
             failed.catch(() => {});
             if (wasSuperseded) {
                 supersededAudioOutputPromises.add(failed);
-            } else if (runAudioOutputSelfBackOff(this, () => !isLifecycleSuperseded(), failed)) {
+            } else if (runAudioOutputSelfBackOff(this, () => !isLifecycleOrGenerationSuperseded(), failed)) {
                 expectedBackOffCount += 1;
+            } else if (isLifecycleOrGenerationSuperseded()) {
+                supersededAudioOutputPromises.add(failed);
             }
             return { ready: failed, audioContext: null };
         }
@@ -3304,7 +3314,7 @@ class LiveAudioOutputManager {
             markAudioOutputWorkletReleased(this, node);
             releaseAudioWorkletNode(node, isInitOwnedForLog);
         };
-        if (isSuperseded()) {
+        if (isSyncInitSuperseded()) {
             aborted = true;
             closeOnce();
             unregisterAudioOutputInit(this, initRecord);
@@ -3316,7 +3326,7 @@ class LiveAudioOutputManager {
         let moduleResult;
         try {
             const audioWorklet = audioContext.audioWorklet;
-            if (isSuperseded()) {
+            if (isSyncInitSuperseded()) {
                 aborted = true;
                 closeOnce();
                 unregisterAudioOutputInit(this, initRecord);
@@ -3324,7 +3334,7 @@ class LiveAudioOutputManager {
             }
             if (audioWorklet) {
                 const addModule = audioWorklet.addModule;
-                if (isSuperseded()) {
+                if (isSyncInitSuperseded()) {
                     aborted = true;
                     closeOnce();
                     unregisterAudioOutputInit(this, initRecord);
@@ -3334,10 +3344,7 @@ class LiveAudioOutputManager {
                     throw new TypeError("AudioWorklet.addModule is not a function");
                 }
                 moduleResult = addModule.call(audioWorklet, "/frontend/pcm-processor.js");
-                if (isSuperseded() || isDataGenerationChanged()) {
-                    if (isDataGenerationChanged()) {
-                        supersededByGeneration = true;
-                    }
+                if (isSyncInitSuperseded()) {
                     suppressNativePromiseRejection(moduleResult);
                     aborted = true;
                     closeOnce();
@@ -3350,33 +3357,26 @@ class LiveAudioOutputManager {
             }
         } catch (error) {
             suppressNativePromiseRejection(moduleResult);
-            if (isDataGenerationChanged()) {
-                supersededByGeneration = true;
-            }
-            const wasSupersededBeforeLog = isSuperseded() || supersededByGeneration;
+            const wasSupersededBeforeLog = isSyncInitSuperseded();
             if (!wasSupersededBeforeLog) {
                 errorMediaQuietly("Could not load the audio player:", error);
             }
-            if (isDataGenerationChanged()) {
-                supersededByGeneration = true;
-            }
-            const wasSuperseded = wasSupersededBeforeLog || isSuperseded() || supersededByGeneration;
+            const wasSuperseded = wasSupersededBeforeLog || isSyncInitSuperseded();
             aborted = true;
             closeOnce();
             unregisterAudioOutputInit(this, initRecord);
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            if (wasSuperseded || isLifecycleSuperseded()) {
+            if (wasSuperseded || isLifecycleOrGenerationSuperseded()) {
                 supersededAudioOutputPromises.add(failed);
-            } else if (runAudioOutputSelfBackOff(this, () => !isLifecycleSuperseded(), failed)) {
+            } else if (runAudioOutputSelfBackOff(this, () => !isLifecycleOrGenerationSuperseded(), failed)) {
                 expectedBackOffCount += 1;
+            } else if (!isInitOwnedForLog()) {
+                supersededAudioOutputPromises.add(failed);
             }
             return { ready: failed, audioContext: null };
         }
-        if (isSuperseded() || isDataGenerationChanged()) {
-            if (isDataGenerationChanged()) {
-                supersededByGeneration = true;
-            }
+        if (isSyncInitSuperseded()) {
             aborted = true;
             loaded.catch(() => {});
             closeOnce();
@@ -3387,12 +3387,12 @@ class LiveAudioOutputManager {
         let syncRollbackRan = false;
         const ready = loaded.then(() => {
             const abortIfSuperseded = () => {
-                const supersededBeforeGen = isSuperseded();
+                const supersededBeforeGen = isSyncInitSuperseded();
                 const generationMismatch = !supersededBeforeGen && !isSameMediaGeneration(this.generation, generation);
                 if (generationMismatch) {
                     supersededByGeneration = true;
                 }
-                if (supersededBeforeGen || generationMismatch || isSuperseded()) {
+                if (supersededBeforeGen || generationMismatch || isSyncInitSuperseded()) {
                     aborted = true;
                     supersededAudioOutputPromises.add(ready);
                     closeOnce();
@@ -3437,12 +3437,12 @@ class LiveAudioOutputManager {
             initRecord.workletNode = workletNode;
             let workletNodeAttempted = false;
             const checkCurrent = () => {
-                const supersededBeforeGen = isSuperseded();
+                const supersededBeforeGen = isSyncInitSuperseded();
                 const generationMismatch = !supersededBeforeGen && !isSameMediaGeneration(this.generation, generation);
                 if (generationMismatch) {
                     supersededByGeneration = true;
                 }
-                if (supersededBeforeGen || generationMismatch || isSuperseded()) {
+                if (supersededBeforeGen || generationMismatch || isSyncInitSuperseded()) {
                     aborted = true;
                     supersededAudioOutputPromises.add(ready);
                     throw new Error("Audio player initialization superseded");
@@ -3614,12 +3614,12 @@ class LiveAudioOutputManager {
         };
         ready.catch((error) => {
             try {
-                if (isSuperseded()) return;
+                if (isSyncInitSuperseded()) return;
                 let currentGeneration;
                 try {
                     currentGeneration = this.generation;
                 } catch {
-                    if (isSuperseded()) return;
+                    if (isSyncInitSuperseded()) return;
                     let audioContextReadable = false;
                     let audioContextReplaced = false;
                     let clearAudioContext = false;
@@ -3631,7 +3631,7 @@ class LiveAudioOutputManager {
                     } catch {
                         // Unreadable; fall back below unless ready shows a replacement session.
                     }
-                    if (isSuperseded()) return;
+                    if (isSyncInitSuperseded()) return;
                     let readyReadable = false;
                     let readyReplaced = false;
                     let clearReady = false;
@@ -3651,13 +3651,13 @@ class LiveAudioOutputManager {
                             readingAudioOutputReady.delete(this);
                         }
                     }
-                    if (isSuperseded()) return;
+                    if (isSyncInitSuperseded()) return;
                     if (clearAudioContext || (!audioContextReadable && !readyReplaced)) {
                         writeTeardownField(() => {
                             this.audioContext = null;
                         });
                     }
-                    if (isSuperseded()) return;
+                    if (isSyncInitSuperseded()) return;
                     if (clearReady || (!readyReadable && !audioContextReplaced)) {
                         writeTeardownField(() => {
                             this.ready = null;
@@ -3665,9 +3665,12 @@ class LiveAudioOutputManager {
                     }
                     return;
                 }
-                if (isSuperseded() || !isSameMediaGeneration(currentGeneration, generation)) return;
+                if (!isSameMediaGeneration(currentGeneration, generation)) {
+                    supersededByGeneration = true;
+                }
+                if (isSyncInitSuperseded()) return;
                 errorMediaQuietly("Could not load the audio player:", error);
-                if (isSuperseded()) return;
+                if (isSyncInitSuperseded()) return;
                 // Chrome and Firefox remember a failed module fetch per
                 // context and reject a retry without fetching, so the next
                 // attempt needs a new context.
@@ -3676,14 +3679,14 @@ class LiveAudioOutputManager {
                 } catch {
                     // Best effort; continue cleanup below.
                 }
-                if (isSuperseded()) return;
+                if (isSyncInitSuperseded()) return;
                 try {
                     this.ready = null;
                 } catch {
                     // Best effort; continue cleanup below.
                 }
-                if (isSuperseded()) return;
-                if (runAudioOutputSelfBackOff(this, () => !isSuperseded(), ready)) {
+                if (isSyncInitSuperseded()) return;
+                if (runAudioOutputSelfBackOff(this, () => !isSyncInitSuperseded(), ready)) {
                     expectedBackOffCount += 1;
                 }
                 aborted = true;
@@ -3732,14 +3735,14 @@ class LiveAudioOutputManager {
         try {
             audioContextAttempted = true;
             this.audioContext = audioContext;
-            if (isSuperseded()) {
+            if (isSyncInitSuperseded()) {
                 rollbackSyncSetup();
                 return { ready: rejectedSuperseded(), audioContext: null };
             }
             readyAttempted = true;
             audioOutputLastReady.set(this, ready);
             this.ready = ready;
-            if (isSuperseded()) {
+            if (isSyncInitSuperseded()) {
                 rollbackSyncSetup();
                 return { ready: rejectedSuperseded(), audioContext: null };
             }
@@ -6082,16 +6085,20 @@ class MicLevelMeter {
         if (!isClaimCurrent()) {
             return;
         }
+        const generationHadOwnData = hasOwnDataProperty(this, "generation");
+        const isDataGenerationChanged = () =>
+            isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
         let entryStopSuperseded = false;
-        runMicLevelMeterStop(this, isClaimCurrent, {
+        runMicLevelMeterStop(this, () => isClaimCurrent() && !isDataGenerationChanged(), {
             onSuperseded: () => {
                 entryStopSuperseded = true;
             },
         });
         const startStopCount = micLevelMeterStopCounts.get(this) || 0;
-        const isStartCurrent = () =>
+        const isLifecycleCurrent = () =>
             (micLevelMeterStartCounts.get(this) || 0) === startCount &&
             (micLevelMeterStopCounts.get(this) || 0) === startStopCount;
+        const isStartCurrent = () => isLifecycleCurrent() && !isDataGenerationChanged();
         if (
             entryStopSuperseded ||
             startStopCount > stopCountBeforeClaim + 1 ||
@@ -6125,7 +6132,7 @@ class MicLevelMeter {
             this.context = context;
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
-            if (readAudioContextState(context) === "suspended" && isStartCurrent()) {
+            if (isStartCurrent() && readAudioContextState(context) === "suspended" && isStartCurrent()) {
                 let resumeResult;
                 try {
                     const resume = context.resume;
@@ -6138,7 +6145,7 @@ class MicLevelMeter {
                 suppressPromiseRejection(resumeResult, isStartCurrent);
             }
             if ((micLevelMeterStartCounts.get(this) || 0) !== startCount) {
-                if (!closedMicLevelContexts.has(context)) {
+                if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
                     if (isWeakKey(context)) closedMicLevelContexts.add(context);
                     closeAudioContext(context);
                 }
@@ -6146,14 +6153,13 @@ class MicLevelMeter {
             }
             const currentContext = this.context;
             const replacedDuringSetup = (micLevelMeterStartCounts.get(this) || 0) !== startCount;
-            const stoppedDuringSetup = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
-            if (replacedDuringSetup || stoppedDuringSetup || currentContext !== context) {
+            if (replacedDuringSetup || !isStartCurrent() || currentContext !== context) {
                 if (!replacedDuringSetup && currentContext === context) {
                     writeTeardownField(() => {
                         this.context = null;
                     });
                 }
-                if (!closedMicLevelContexts.has(context)) {
+                if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
                     if (isWeakKey(context)) closedMicLevelContexts.add(context);
                     closeAudioContext(context);
                 }
@@ -6170,7 +6176,7 @@ class MicLevelMeter {
                         this.context = null;
                     });
                 }
-                if (!closedMicLevelContexts.has(context)) {
+                if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
                     if (isWeakKey(context)) closedMicLevelContexts.add(context);
                     closeAudioContext(context);
                 }
@@ -6194,12 +6200,12 @@ class MicLevelMeter {
             if (abortIfNotCurrent()) return;
             const samples = new Float32Array(Number.isFinite(fftSize) && fftSize > 0 ? fftSize : 0);
             const runTick = () => {
-                if (!isStartCurrent() || this.context !== context || !isStartCurrent()) return;
+                if (abortIfNotCurrent() || this.context !== context || abortIfNotCurrent()) return;
                 if (readAudioContextState(context) === "closed") {
                     runMicLevelMeterStop(this, isStartCurrent);
                     return;
                 }
-                if (!isStartCurrent()) return;
+                if (abortIfNotCurrent()) return;
                 const getFloatTimeDomainData = analyser.getFloatTimeDomainData;
                 if (abortIfNotCurrent()) return;
                 getFloatTimeDomainData.call(analyser, samples);
@@ -6208,7 +6214,7 @@ class MicLevelMeter {
                     runMicLevelMeterStop(this, isStartCurrent);
                     return;
                 }
-                if (!isStartCurrent()) return;
+                if (abortIfNotCurrent()) return;
                 let sum = 0;
                 let validSamples = 0;
                 for (const sample of samples) {
@@ -6228,16 +6234,18 @@ class MicLevelMeter {
                     }
                 }
                 const emitLevel = this._emitLevel;
-                if (!isStartCurrent()) return;
+                if (abortIfNotCurrent()) return;
                 if (emitLevel === MicLevelMeter.prototype._emitLevel) {
                     emitLevel.call(this, level, isStartCurrent);
                 } else {
                     emitLevel.call(this, level);
                 }
-                if (isStartCurrent() && this.context === context && isStartCurrent()) {
+                if (abortIfNotCurrent()) return;
+                if (this.context === context) {
+                    if (abortIfNotCurrent()) return;
                     if (readAudioContextState(context) === "closed") {
                         runMicLevelMeterStop(this, isStartCurrent);
-                    } else if (isStartCurrent()) {
+                    } else if (!abortIfNotCurrent()) {
                         const armCount = (micLevelMeterFrameArmCounts.get(this) || 0) + 1;
                         micLevelMeterFrameArmCounts.set(this, armCount);
                         let frameFired = false;
@@ -6323,6 +6331,8 @@ class MicLevelMeter {
                                     isFrameArmOwned()
                                 ) {
                                     runMicLevelMeterStop(this, isFrameArmOwned);
+                                } else if (isLifecycleCurrent() && isDataGenerationChanged()) {
+                                    abortIfNotCurrent();
                                 }
                                 return;
                             }
@@ -6354,6 +6364,8 @@ class MicLevelMeter {
                                     isFrameArmOwned()
                                 ) {
                                     runMicLevelMeterStop(this, isFrameArmOwned);
+                                } else if (isLifecycleCurrent() && isDataGenerationChanged()) {
+                                    abortIfNotCurrent();
                                 }
                             }
                         } finally {
@@ -6371,22 +6383,33 @@ class MicLevelMeter {
                 }
             };
             const onFrame = () => {
-                if (!isStartCurrent()) return;
+                if (!isLifecycleCurrent()) return;
+                if (abortIfNotCurrent()) return;
                 let currentContext;
                 try {
                     currentContext = this.context;
                 } catch (error) {
-                    if (!isStartCurrent()) return;
+                    if (!isStartCurrent()) {
+                        if (isLifecycleCurrent()) {
+                            abortIfNotCurrent();
+                        }
+                        return;
+                    }
                     errorMediaQuietly("Error in MicLevelMeter tick:", error);
-                    if (!isFrameContextCurrent()) return;
+                    if (!isFrameContextCurrent()) {
+                        if (isLifecycleCurrent() && isDataGenerationChanged()) {
+                            abortIfNotCurrent();
+                        }
+                        return;
+                    }
                     runMicLevelMeterStop(this, isStartCurrent);
-                    if (!closedMicLevelContexts.has(context)) {
+                    if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
                         if (isWeakKey(context)) closedMicLevelContexts.add(context);
                         closeAudioContext(context);
                     }
                     return;
                 }
-                if (!isStartCurrent() || currentContext !== context) return;
+                if (abortIfNotCurrent() || currentContext !== context) return;
                 writeTeardownField(() => {
                     this.frame = null;
                 });
@@ -6397,11 +6420,15 @@ class MicLevelMeter {
                         errorMediaQuietly("Error in MicLevelMeter tick:", error);
                         if (isFrameContextCurrent()) {
                             runMicLevelMeterStop(this, isStartCurrent);
-                            if (!closedMicLevelContexts.has(context)) {
+                            if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
                                 if (isWeakKey(context)) closedMicLevelContexts.add(context);
                                 closeAudioContext(context);
                             }
+                            return;
                         }
+                    }
+                    if (isLifecycleCurrent() && isDataGenerationChanged()) {
+                        abortIfNotCurrent();
                     }
                 }
             };
@@ -6409,12 +6436,16 @@ class MicLevelMeter {
         } catch (error) {
             let isCurrentGeneration = false;
             let generationReplaced = false;
-            try {
-                const currentGeneration = this.generation;
-                isCurrentGeneration = currentGeneration === generation;
-                generationReplaced = !isCurrentGeneration;
-            } catch {
-                // Treat unreadable generation as non-current; still close local context below.
+            if (isDataGenerationChanged()) {
+                generationReplaced = true;
+            } else {
+                try {
+                    const currentGeneration = this.generation;
+                    isCurrentGeneration = currentGeneration === generation;
+                    generationReplaced = !isCurrentGeneration;
+                } catch {
+                    // Treat unreadable generation as non-current; still close local context below.
+                }
             }
             const stoppedSinceStart = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
             if (isCurrentGeneration && !stoppedSinceStart) {

@@ -89827,3 +89827,848 @@ test("LiveAudioOutputManager playAudioChunk(), clear(), _resumeAudioContext(), r
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager._initializeAudioContext() guards own-data this.generation mutations across sync setup, catch, and rollback checkpoints (942-F2)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const mutateGeneration = (target, mode) => {
+        if (mode === "increment") {
+            target.generation += 1;
+        } else if (mode === "delete") {
+            delete target.generation;
+        } else if (mode === "setterOnly") {
+            Object.defineProperty(target, "generation", {
+                configurable: true,
+                set() {},
+            });
+        }
+    };
+    try {
+        // 1. Sync setup checkpoints: window.AudioContext lookup, AudioContext ctor, audioWorklet getter, addModule getter.
+        for (const mode of ["increment", "delete", "setterOnly"]) {
+            for (const hook of ["ctorLookup", "ctorBody", "audioWorkletGetter", "addModuleGetter"]) {
+                let triggerRan = 0;
+                let ctorCalls = 0;
+                let audioWorkletGetterCalls = 0;
+                let addModuleGetterCalls = 0;
+                let addModuleCalls = 0;
+                let closeCalls = 0;
+                let backOffCalls = 0;
+                const errors = [];
+                let mgrRef = null;
+                class FakeAudioContext {
+                    constructor() {
+                        ctorCalls++;
+                        this.state = "running";
+                        this.destination = {};
+                        if (hook === "ctorBody") {
+                            triggerRan++;
+                            mutateGeneration(mgrRef, mode);
+                        }
+                        const self = this;
+                        Object.defineProperty(this, "audioWorklet", {
+                            configurable: true,
+                            get() {
+                                audioWorkletGetterCalls++;
+                                if (hook === "audioWorkletGetter") {
+                                    triggerRan++;
+                                    mutateGeneration(mgrRef, mode);
+                                }
+                                return {
+                                    get addModule() {
+                                        addModuleGetterCalls++;
+                                        if (hook === "addModuleGetter") {
+                                            triggerRan++;
+                                            mutateGeneration(mgrRef, mode);
+                                        }
+                                        return () => {
+                                            addModuleCalls++;
+                                            return Promise.resolve();
+                                        };
+                                    },
+                                };
+                            },
+                        });
+                        this._self = self;
+                    }
+                    close() {
+                        closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                }
+                const win = { atob };
+                Object.defineProperty(win, "AudioContext", {
+                    configurable: true,
+                    get() {
+                        if (hook === "ctorLookup") {
+                            triggerRan++;
+                            mutateGeneration(mgrRef, mode);
+                        }
+                        return FakeAudioContext;
+                    },
+                });
+                const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                    window: win,
+                    performance: { now: () => 1000 },
+                    console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+                });
+                const mgr = new LiveAudioOutputManager();
+                mgrRef = mgr;
+                const origBackOff = LiveAudioOutputManager.prototype.backOff;
+                mgr.backOff = function (failed) {
+                    backOffCalls++;
+                    return origBackOff.call(this, failed);
+                };
+                const { ready, audioContext } = mgr._initializeAudioContext();
+                assert.equal(audioContext, null, `1/${hook}/${mode}: returned null audioContext`);
+                await assert.rejects(() => ready, /superseded/);
+                assert.equal(triggerRan, 1, `1/${hook}/${mode}: trigger ran once`);
+                assert.equal(mgr.audioContext, null, `1/${hook}/${mode}: this.audioContext remained null`);
+                assert.equal(mgr.ready, null, `1/${hook}/${mode}: this.ready remained null`);
+                assert.equal(addModuleCalls, 0, `1/${hook}/${mode}: addModule skipped`);
+                assert.equal(backOffCalls, 0, `1/${hook}/${mode}: backOff skipped`);
+                assert.deepEqual(errors, [], `1/${hook}/${mode}: zero stale errors logged`);
+                if (hook === "ctorLookup") {
+                    assert.equal(ctorCalls, 0, `1/${hook}/${mode}: AudioContext constructor skipped`);
+                    assert.equal(closeCalls, 0, `1/${hook}/${mode}: no context created to close`);
+                } else {
+                    assert.equal(ctorCalls, 1, `1/${hook}/${mode}: AudioContext constructor ran`);
+                    assert.equal(closeCalls, 1, `1/${hook}/${mode}: created AudioContext closed`);
+                }
+                if (hook === "ctorBody") {
+                    assert.equal(audioWorkletGetterCalls, 0, `1/${hook}/${mode}: audioWorklet getter skipped`);
+                }
+                if (hook === "audioWorkletGetter") {
+                    assert.equal(addModuleGetterCalls, 0, `1/${hook}/${mode}: addModule getter skipped`);
+                }
+            }
+        }
+
+        // 2. AudioContext catch checkpoints: ctor throws after mutating generation, console.error mutates generation,
+        //    and this.backOff getter mutates generation.
+        for (const mode of ["increment", "delete", "setterOnly"]) {
+            for (const hook of ["ctorThrow", "consoleError", "backOffGetter"]) {
+                let triggerRan = 0;
+                let backOffCalls = 0;
+                const errors = [];
+                let mgrRef = null;
+                class ThrowingAudioContext {
+                    constructor() {
+                        if (hook === "ctorThrow") {
+                            triggerRan++;
+                            mutateGeneration(mgrRef, mode);
+                        }
+                        throw new Error("ctor-fail");
+                    }
+                }
+                const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                    window: { AudioContext: ThrowingAudioContext, atob },
+                    performance: { now: () => 2000 },
+                    console: {
+                        log() {},
+                        warn() {},
+                        error(...args) {
+                            errors.push(args);
+                            if (hook === "consoleError" && triggerRan === 0) {
+                                triggerRan++;
+                                mutateGeneration(mgrRef, mode);
+                            }
+                        },
+                    },
+                });
+                const mgr = new LiveAudioOutputManager();
+                mgrRef = mgr;
+                const origBackOff = LiveAudioOutputManager.prototype.backOff;
+                if (hook === "backOffGetter") {
+                    Object.defineProperty(mgr, "backOff", {
+                        configurable: true,
+                        get() {
+                            if (triggerRan === 0) {
+                                triggerRan++;
+                                mutateGeneration(mgr, mode);
+                            }
+                            return function (failed) {
+                                backOffCalls++;
+                                return origBackOff.call(this, failed);
+                            };
+                        },
+                    });
+                } else {
+                    mgr.backOff = function (failed) {
+                        backOffCalls++;
+                        return origBackOff.call(this, failed);
+                    };
+                }
+                const { ready, audioContext } = mgr._initializeAudioContext();
+                await assert.rejects(() => ready, /ctor-fail/);
+                assert.equal(triggerRan, 1, `2/${hook}/${mode}: trigger ran once`);
+                assert.equal(audioContext, null, `2/${hook}/${mode}: returned null audioContext`);
+                assert.equal(backOffCalls, 0, `2/${hook}/${mode}: backOff skipped`);
+                assert.equal(mgr.retryDelayMs, 0, `2/${hook}/${mode}: retryDelayMs stayed 0`);
+                assert.equal(mgr.failed, null, `2/${hook}/${mode}: failed stayed null`);
+                assert.equal(
+                    errors.length,
+                    hook === "ctorThrow" ? 0 : 1,
+                    `2/${hook}/${mode}: expected error log count`
+                );
+            }
+        }
+
+        // 3. this.audioContext and this.ready setter rollback checkpoints.
+        for (const mode of ["increment", "delete", "setterOnly"]) {
+            for (const setterName of ["audioContext", "ready"]) {
+                let triggerRan = 0;
+                let closeCalls = 0;
+                let readySetterCalls = 0;
+                const errors = [];
+                class FakeAudioContext {
+                    constructor() {
+                        this.state = "running";
+                        this.destination = {};
+                        this.audioWorklet = {
+                            addModule: () => new Promise(() => {}),
+                        };
+                    }
+                    close() {
+                        closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                }
+                const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                    window: { AudioContext: FakeAudioContext, atob },
+                    performance: { now: () => 3000 },
+                    console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+                });
+                const mgr = new LiveAudioOutputManager();
+                let storedAc = null;
+                let storedReady = null;
+                Object.defineProperty(mgr, "audioContext", {
+                    configurable: true,
+                    get: () => storedAc,
+                    set(v) {
+                        storedAc = v;
+                        if (setterName === "audioContext" && v && triggerRan === 0) {
+                            triggerRan++;
+                            mutateGeneration(mgr, mode);
+                        }
+                    },
+                });
+                Object.defineProperty(mgr, "ready", {
+                    configurable: true,
+                    get: () => storedReady,
+                    set(v) {
+                        readySetterCalls++;
+                        storedReady = v;
+                        if (setterName === "ready" && v && triggerRan === 0) {
+                            triggerRan++;
+                            mutateGeneration(mgr, mode);
+                        }
+                    },
+                });
+                const { ready, audioContext } = mgr._initializeAudioContext();
+                assert.equal(audioContext, null, `3/${setterName}/${mode}: returned null audioContext`);
+                await assert.rejects(() => ready, /superseded/);
+                assert.equal(triggerRan, 1, `3/${setterName}/${mode}: setter trigger ran`);
+                assert.equal(closeCalls, 1, `3/${setterName}/${mode}: AudioContext closed by rollbackSyncSetup`);
+                assert.equal(storedAc, null, `3/${setterName}/${mode}: this.audioContext rolled back to null`);
+                assert.equal(storedReady, null, `3/${setterName}/${mode}: this.ready rolled back to null`);
+                if (setterName === "audioContext") {
+                    assert.equal(readySetterCalls, 0, `3/${setterName}/${mode}: this.ready setter never called`);
+                }
+                assert.deepEqual(errors, [], `3/${setterName}/${mode}: zero stale errors logged`);
+            }
+        }
+
+        // 4. ready.catch() checkpoints: console.error, this.audioContext=null setter, this.ready=null setter,
+        //    and this.backOff getter mutating own-data generation suppress downstream cleanup/backOff.
+        for (const hook of ["consoleError", "audioContextSetter", "readySetter", "backOffGetter"]) {
+            let triggerRan = 0;
+            let backOffCalls = 0;
+            let closeCalls = 0;
+            let readyClearCalls = 0;
+            let mgrRef = null;
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = {
+                        addModule: () => Promise.reject(new Error("worklet-503")),
+                    };
+                }
+                close() {
+                    closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                window: { AudioContext: FakeAudioContext, atob },
+                performance: { now: () => 4000 },
+                console: {
+                    log() {},
+                    warn() {},
+                    error() {
+                        if (hook === "consoleError" && triggerRan === 0) {
+                            triggerRan++;
+                            mgrRef.generation += 1;
+                        }
+                    },
+                },
+            });
+            const mgr = new LiveAudioOutputManager();
+            mgrRef = mgr;
+            const origBackOff = LiveAudioOutputManager.prototype.backOff;
+            let storedAc = null;
+            let storedReady = null;
+            Object.defineProperty(mgr, "audioContext", {
+                configurable: true,
+                get: () => storedAc,
+                set(v) {
+                    storedAc = v;
+                    if (hook === "audioContextSetter" && v === null && triggerRan === 0) {
+                        triggerRan++;
+                        mgr.generation += 1;
+                    }
+                },
+            });
+            Object.defineProperty(mgr, "ready", {
+                configurable: true,
+                get: () => storedReady,
+                set(v) {
+                    if (v === null) readyClearCalls++;
+                    storedReady = v;
+                    if (hook === "readySetter" && v === null && triggerRan === 0) {
+                        triggerRan++;
+                        mgr.generation += 1;
+                    }
+                },
+            });
+            if (hook === "backOffGetter") {
+                Object.defineProperty(mgr, "backOff", {
+                    configurable: true,
+                    get() {
+                        if (triggerRan === 0) {
+                            triggerRan++;
+                            mgr.generation += 1;
+                        }
+                        return function (failed) {
+                            backOffCalls++;
+                            return origBackOff.call(this, failed);
+                        };
+                    },
+                });
+            } else {
+                mgr.backOff = function (failed) {
+                    backOffCalls++;
+                    return origBackOff.call(this, failed);
+                };
+            }
+            const { ready } = mgr._initializeAudioContext();
+            await assert.rejects(() => ready, /worklet-503/);
+            await settle();
+            await settle();
+            assert.equal(triggerRan, 1, `4/${hook}: trigger ran once`);
+            assert.equal(backOffCalls, 0, `4/${hook}: backOff skipped`);
+            assert.equal(closeCalls, 1, `4/${hook}: AudioContext still closed in finally`);
+            if (hook === "consoleError" || hook === "audioContextSetter") {
+                assert.equal(readyClearCalls, 0, `4/${hook}: skipped clearing this.ready after generation bump`);
+            }
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandled rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("MicLevelMeter.start(), runTick(), onFrame(), and catch guard own-data this.generation mutations", () => {
+    const mutateGeneration = (target, mode) => {
+        if (mode === "increment") {
+            target.generation += 1;
+        } else if (mode === "delete") {
+            delete target.generation;
+        } else if (mode === "setterOnly") {
+            Object.defineProperty(target, "generation", {
+                configurable: true,
+                set() {},
+            });
+        }
+    };
+
+    // 1. Entry stop getter, AudioContext lookup, this.context setter, context.state/resume,
+    //    and analyser/source wiring checkpoints.
+    for (const mode of ["increment", "delete", "setterOnly"]) {
+        for (const hook of [
+            "stopGetter",
+            "ctorLookup",
+            "contextSetter",
+            "contextState",
+            "contextResume",
+            "createAnalyserGetter",
+            "createAnalyserCall",
+            "fftSizeSetter",
+            "createSourceGetter",
+            "sourceConnectGetter",
+            "fftSizeGetter",
+        ]) {
+            let triggerRan = 0;
+            let ctorCalls = 0;
+            let resumeCalls = 0;
+            let createAnalyserGetterCalls = 0;
+            let createAnalyserCalls = 0;
+            let closeCalls = 0;
+            let rafCalls = 0;
+            const levels = [];
+            const errors = [];
+            let meterRef = null;
+            class FakeAudioContext {
+                constructor() {
+                    ctorCalls++;
+                    this._state = hook === "contextState" || hook === "contextResume" ? "suspended" : "running";
+                }
+                get state() {
+                    if (hook === "contextState" && triggerRan === 0) {
+                        triggerRan++;
+                        mutateGeneration(meterRef, mode);
+                    }
+                    return this._state;
+                }
+                resume() {
+                    resumeCalls++;
+                    if (hook === "contextResume" && triggerRan === 0) {
+                        triggerRan++;
+                        mutateGeneration(meterRef, mode);
+                    }
+                    return Promise.resolve();
+                }
+                get createAnalyser() {
+                    createAnalyserGetterCalls++;
+                    if (hook === "createAnalyserGetter" && triggerRan === 0) {
+                        triggerRan++;
+                        mutateGeneration(meterRef, mode);
+                    }
+                    return () => {
+                        createAnalyserCalls++;
+                        if (hook === "createAnalyserCall" && triggerRan === 0) {
+                            triggerRan++;
+                            mutateGeneration(meterRef, mode);
+                        }
+                        let storedFft = 512;
+                        return {
+                            get fftSize() {
+                                if (hook === "fftSizeGetter" && triggerRan === 0) {
+                                    triggerRan++;
+                                    mutateGeneration(meterRef, mode);
+                                }
+                                return storedFft;
+                            },
+                            set fftSize(v) {
+                                storedFft = v;
+                                if (hook === "fftSizeSetter" && triggerRan === 0) {
+                                    triggerRan++;
+                                    mutateGeneration(meterRef, mode);
+                                }
+                            },
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.5);
+                            },
+                        };
+                    };
+                }
+                get createMediaStreamSource() {
+                    if (hook === "createSourceGetter" && triggerRan === 0) {
+                        triggerRan++;
+                        mutateGeneration(meterRef, mode);
+                    }
+                    return () => ({
+                        get connect() {
+                            if (hook === "sourceConnectGetter" && triggerRan === 0) {
+                                triggerRan++;
+                                mutateGeneration(meterRef, mode);
+                            }
+                            return () => {};
+                        },
+                    });
+                }
+                close() {
+                    closeCalls++;
+                    this._state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const win = {};
+            Object.defineProperty(win, "AudioContext", {
+                configurable: true,
+                get() {
+                    if (hook === "ctorLookup" && triggerRan === 0) {
+                        triggerRan++;
+                        mutateGeneration(meterRef, mode);
+                    }
+                    return FakeAudioContext;
+                },
+            });
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                window: win,
+                Float32Array,
+                requestAnimationFrame: () => {
+                    rafCalls++;
+                    return rafCalls;
+                },
+                cancelAnimationFrame: () => {},
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+            });
+            const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+            meterRef = meter;
+            if (hook === "stopGetter") {
+                const protoStop = MicLevelMeter.prototype.stop;
+                Object.defineProperty(meter, "stop", {
+                    configurable: true,
+                    get() {
+                        if (triggerRan === 0) {
+                            triggerRan++;
+                            mutateGeneration(meter, mode);
+                        }
+                        return protoStop;
+                    },
+                });
+            }
+            if (hook === "contextSetter") {
+                let storedCtx = null;
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get: () => storedCtx,
+                    set(v) {
+                        storedCtx = v;
+                        if (v && triggerRan === 0) {
+                            triggerRan++;
+                            mutateGeneration(meter, mode);
+                        }
+                    },
+                });
+            }
+            meter.start({});
+            assert.equal(triggerRan, 1, `1/${hook}/${mode}: trigger ran once`);
+            assert.equal(meter.context, null, `1/${hook}/${mode}: meter.context cleared to null`);
+            assert.equal(rafCalls, 0, `1/${hook}/${mode}: rAF not armed`);
+            assert.deepEqual(errors, [], `1/${hook}/${mode}: zero stale error logs`);
+            if (hook === "stopGetter" || hook === "ctorLookup") {
+                assert.equal(ctorCalls, 0, `1/${hook}/${mode}: AudioContext ctor skipped`);
+                assert.equal(closeCalls, 0, `1/${hook}/${mode}: no context created`);
+                assert.equal(levels.length, hook === "stopGetter" ? 0 : 1, `1/${hook}/${mode}: no tick level`);
+            } else {
+                assert.equal(ctorCalls, 1, `1/${hook}/${mode}: AudioContext ctor ran`);
+                assert.equal(closeCalls, 1, `1/${hook}/${mode}: created AudioContext closed`);
+                assert.equal(levels.length, 1, `1/${hook}/${mode}: only entry stop onLevel(0) emitted`);
+                if (hook === "contextSetter") {
+                    assert.equal(resumeCalls, 0, `1/${hook}/${mode}: context.resume skipped`);
+                    assert.equal(createAnalyserGetterCalls, 0, `1/${hook}/${mode}: createAnalyser getter skipped`);
+                    assert.equal(createAnalyserCalls, 0, `1/${hook}/${mode}: createAnalyser skipped`);
+                } else if (hook === "contextState" || hook === "contextResume") {
+                    assert.equal(createAnalyserGetterCalls, 0, `1/${hook}/${mode}: createAnalyser getter skipped`);
+                    assert.equal(createAnalyserCalls, 0, `1/${hook}/${mode}: createAnalyser skipped`);
+                } else if (hook === "createAnalyserGetter") {
+                    assert.equal(createAnalyserCalls, 0, `1/${hook}/${mode}: createAnalyser skipped`);
+                }
+            }
+        }
+    }
+
+    // 2. runTick() checkpoints (getFloatTimeDomainData, _emitLevel getter, onLevel getter, onLevel callback,
+    //    requestAnimationFrame, this.frame setter) and between-rAF direct generation mutation in onFrame().
+    for (const mode of ["increment", "delete", "setterOnly"]) {
+        for (const hook of [
+            "getTimeDomain",
+            "emitLevelGetter",
+            "onLevelGetter",
+            "onLevelCallback",
+            "rafCall",
+            "frameSetter",
+            "betweenTicks",
+        ]) {
+            let triggerRan = 0;
+            let closeCalls = 0;
+            const rafQueue = [];
+            const cancelledFrames = [];
+            const levels = [];
+            const errors = [];
+            let meterRef = null;
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData(buf) {
+                            buf.fill(0.5);
+                            if (hook === "getTimeDomain" && triggerRan === 0) {
+                                triggerRan++;
+                                mutateGeneration(meterRef, mode);
+                            }
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                AudioContext: FakeAudioContext,
+                Float32Array,
+                requestAnimationFrame: (cb) => {
+                    rafQueue.push(cb);
+                    const id = rafQueue.length;
+                    if (hook === "rafCall" && triggerRan === 0) {
+                        triggerRan++;
+                        mutateGeneration(meterRef, mode);
+                    }
+                    return id;
+                },
+                cancelAnimationFrame: (id) => {
+                    cancelledFrames.push(id);
+                },
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+            });
+            const onLevelFn = (lvl) => {
+                levels.push(lvl);
+                if (hook === "onLevelCallback" && levels.length === 2 && triggerRan === 0) {
+                    triggerRan++;
+                    mutateGeneration(meterRef, mode);
+                }
+            };
+            const meter = new MicLevelMeter(onLevelFn);
+            meterRef = meter;
+            if (hook === "emitLevelGetter") {
+                const protoEmit = MicLevelMeter.prototype._emitLevel;
+                let reads = 0;
+                Object.defineProperty(meter, "_emitLevel", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        // reads === 1 is entry stop(), reads === 2 is runTick().
+                        if (reads === 2 && triggerRan === 0) {
+                            triggerRan++;
+                            mutateGeneration(meter, mode);
+                        }
+                        return protoEmit;
+                    },
+                });
+            }
+            if (hook === "onLevelGetter") {
+                let reads = 0;
+                Object.defineProperty(meter, "onLevel", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        // reads === 1 is entry stop(), reads === 2 is runTick().
+                        if (reads === 2 && triggerRan === 0) {
+                            triggerRan++;
+                            mutateGeneration(meter, mode);
+                        }
+                        return onLevelFn;
+                    },
+                });
+            }
+            if (hook === "frameSetter") {
+                let storedFrame = null;
+                Object.defineProperty(meter, "frame", {
+                    configurable: true,
+                    get: () => storedFrame,
+                    set(v) {
+                        storedFrame = v;
+                        if (v !== null && triggerRan === 0) {
+                            triggerRan++;
+                            mutateGeneration(meter, mode);
+                        }
+                    },
+                });
+            }
+            meter.start({});
+            if (hook === "betweenTicks") {
+                assert.equal(levels.length, 2, `2/${hook}/${mode}: entry stop + initial tick emitted`);
+                assert.equal(rafQueue.length, 1, `2/${hook}/${mode}: initial rAF armed`);
+                triggerRan++;
+                mutateGeneration(meter, mode);
+                rafQueue[0]();
+                assert.equal(levels.length, 2, `2/${hook}/${mode}: stale rAF tick emitted no onLevel`);
+                assert.equal(rafQueue.length, 1, `2/${hook}/${mode}: stale rAF tick armed no new frame`);
+            } else if (hook === "rafCall" || hook === "frameSetter") {
+                assert.equal(cancelledFrames.length, 1, `2/${hook}/${mode}: armed rAF cancelled`);
+                assert.equal(meter.frame, null, `2/${hook}/${mode}: meter.frame rolled back to null`);
+            } else if (hook === "onLevelCallback") {
+                assert.equal(levels.length, 2, `2/${hook}/${mode}: entry stop + callback ran`);
+                assert.equal(rafQueue.length, 0, `2/${hook}/${mode}: rAF not armed after onLevel generation bump`);
+            } else {
+                assert.equal(levels.length, 1, `2/${hook}/${mode}: tick onLevel skipped`);
+                assert.equal(rafQueue.length, 0, `2/${hook}/${mode}: rAF not armed`);
+            }
+            assert.equal(triggerRan, 1, `2/${hook}/${mode}: trigger ran once`);
+            assert.equal(closeCalls, 1, `2/${hook}/${mode}: AudioContext closed`);
+            assert.equal(meter.context, null, `2/${hook}/${mode}: meter.context cleared to null`);
+            assert.deepEqual(errors, [], `2/${hook}/${mode}: zero stale errors logged`);
+        }
+    }
+
+    // 3. Throw paths after own-data generation mutation:
+    //    (a) onFrame() runTick() throw skips error log and stop() while closing context;
+    //    (b) start() setup throw after delete meter.generation with prototype fallback skips stop() while closing context.
+    {
+        let closeCalls = 0;
+        let stopCalls = 0;
+        let failNextTick = false;
+        const rafQueue = [];
+        const errors = [];
+        let meterRef = null;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+            }
+            createAnalyser() {
+                return {
+                    fftSize: 512,
+                    getFloatTimeDomainData(buf) {
+                        if (failNextTick) {
+                            meterRef.generation += 1;
+                            throw new Error("tick-boom");
+                        }
+                        buf.fill(0.5);
+                    },
+                };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: FakeAudioContext,
+            Float32Array,
+            requestAnimationFrame: (cb) => {
+                rafQueue.push(cb);
+                return rafQueue.length;
+            },
+            cancelAnimationFrame: () => {},
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+        });
+        const meter = new MicLevelMeter(() => {});
+        meterRef = meter;
+        const protoStop = MicLevelMeter.prototype.stop;
+        meter.stop = function () {
+            stopCalls++;
+            return protoStop.call(this);
+        };
+        meter.start({});
+        assert.equal(stopCalls, 1, "3a: entry stop ran once");
+        failNextTick = true;
+        rafQueue[0]();
+        assert.equal(stopCalls, 1, "3a: onFrame catch skipped stop() after generation bump");
+        assert.equal(closeCalls, 1, "3a: onFrame catch still closed AudioContext");
+        assert.equal(meter.context, null, "3a: onFrame catch cleared meter.context");
+        assert.deepEqual(errors, [], "3a: onFrame catch suppressed stale error log");
+    }
+    {
+        let closeCalls = 0;
+        let stopCalls = 0;
+        let meterRef = null;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+            }
+            createAnalyser() {
+                delete meterRef.generation;
+                throw new Error("analyser-boom");
+            }
+            close() {
+                closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: FakeAudioContext,
+            Float32Array,
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        // Prototype carries matching value 1 so delete meter.generation is only caught by isDataGenerationChanged().
+        MicLevelMeter.prototype.generation = 1;
+        meterRef = meter;
+        const protoStop = MicLevelMeter.prototype.stop;
+        meter.stop = function () {
+            stopCalls++;
+            return protoStop.call(this);
+        };
+        assert.throws(() => meter.start({}), /analyser-boom/);
+        assert.equal(stopCalls, 1, "3b: start() catch skipped stop() after delete meter.generation");
+        assert.equal(closeCalls, 1, "3b: start() catch still closed AudioContext");
+        assert.equal(meter.context, null, "3b: start() catch cleared meter.context");
+    }
+    {
+        let closeCalls = 0;
+        let contextClearWrites = 0;
+        let makeContextUnreadable = false;
+        let meterRef = null;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+            }
+            createAnalyser() {
+                delete meterRef.generation;
+                makeContextUnreadable = true;
+                throw new Error("analyser-unreadable-boom");
+            }
+            close() {
+                closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: FakeAudioContext,
+            Float32Array,
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        MicLevelMeter.prototype.generation = 1;
+        meterRef = meter;
+        let storedCtx = null;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (makeContextUnreadable) {
+                    throw new Error("unreadable-context");
+                }
+                return storedCtx;
+            },
+            set(v) {
+                if (makeContextUnreadable && v === null) {
+                    contextClearWrites++;
+                }
+                storedCtx = v;
+            },
+        });
+        assert.throws(() => meter.start({}), /analyser-unreadable-boom/);
+        assert.equal(closeCalls, 1, "3c: start() catch closed AudioContext even when context getter threw");
+        assert.equal(
+            contextClearWrites,
+            0,
+            "3c: start() catch treated deleted own-data generation as replaced and preserved unreadable context"
+        );
+    }
+});
