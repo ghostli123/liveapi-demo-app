@@ -83844,3 +83844,601 @@ test("G3RtcWebRtcManager.attachVideoStream() guards re-entrant supersession acro
         }
     }
 });
+
+test("LiveAudioInputManager.connectMicrophone() guards onprocessorerror, port.onmessage, onTrackEnded, and wiring against direct generation bumps", async () => {
+    function makeEnv(opts = {}) {
+        const errors = [];
+        const warns = [];
+        const scheduled = [];
+        const tracks = [];
+        const processors = [];
+        let connectCalls = 0;
+        let portGets = 0;
+        let onerrorSets = 0;
+        let onmessageSets = 0;
+        let connectGets = 0;
+        let trackEndedRegs = 0;
+
+        function makeStream(label) {
+            let endedListener = null;
+            const track = {
+                label,
+                kind: "audio",
+                readyState: "live",
+                stopped: 0,
+                stop() {
+                    this.stopped++;
+                    this.readyState = "ended";
+                },
+                addEventListener(type, fn) {
+                    if (type === "ended") {
+                        trackEndedRegs++;
+                        endedListener = fn;
+                    }
+                },
+                removeEventListener() {},
+                fireEnded() {
+                    if (endedListener) endedListener();
+                },
+            };
+            tracks.push(track);
+            return {
+                label,
+                track,
+                getAudioTracks: () => [track],
+                getTracks: () => [track],
+            };
+        }
+
+        let streamIndex = 0;
+        const streams = [makeStream("s1"), makeStream("s2")];
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                createMediaStreamSource() {
+                    const src = {};
+                    Object.defineProperty(src, "connect", {
+                        configurable: true,
+                        get() {
+                            connectGets++;
+                            if (opts.onConnectGet) opts.onConnectGet(connectGets);
+                            return (dest) => {
+                                connectCalls++;
+                                if (opts.onConnectCall) opts.onConnectCall(connectCalls, dest);
+                            };
+                        },
+                    });
+                    return src;
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.disconnected = 0;
+                    let onerrorVal = null;
+                    let onmessageVal = null;
+                    const port = {
+                        postMessage() {},
+                    };
+                    Object.defineProperty(port, "onmessage", {
+                        configurable: true,
+                        get() {
+                            return onmessageVal;
+                        },
+                        set(v) {
+                            if (v !== null) onmessageSets++;
+                            onmessageVal = v;
+                            if (v !== null && opts.onOnmessageSet) opts.onOnmessageSet(onmessageSets, port);
+                        },
+                    });
+                    Object.defineProperty(this, "port", {
+                        configurable: true,
+                        get() {
+                            portGets++;
+                            if (opts.onPortGet) opts.onPortGet(portGets, port);
+                            return port;
+                        },
+                    });
+                    Object.defineProperty(this, "onprocessorerror", {
+                        configurable: true,
+                        get() {
+                            return onerrorVal;
+                        },
+                        set(v) {
+                            if (v !== null) onerrorSets++;
+                            onerrorVal = v;
+                            if (v !== null && opts.onOnerrorSet) opts.onOnerrorSet(onerrorSets, this);
+                        },
+                    });
+                    processors.push(this);
+                    if (opts.onWorkletConstruct) opts.onWorkletConstruct(processors.length, this);
+                }
+                disconnect() {
+                    this.disconnected++;
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => streams[Math.min(streamIndex++, streams.length - 1)],
+                },
+            },
+            setInterval(fn, ms) {
+                const id = scheduled.length + 1;
+                scheduled.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearInterval(id) {
+                const entry = scheduled.find((item) => item.id === id);
+                if (entry) entry.cleared = true;
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    warns.push(args);
+                },
+                error(...args) {
+                    errors.push(args);
+                    if (opts.onConsoleError) opts.onConsoleError(args);
+                },
+            },
+            btoa: (str) => Buffer.from(str, "binary").toString("base64"),
+        });
+
+        const mgr = new LiveAudioInputManager();
+        return {
+            mgr,
+            errors,
+            warns,
+            scheduled,
+            tracks,
+            streams,
+            processors,
+            getCounts: () => ({ connectCalls, portGets, onerrorSets, onmessageSets, connectGets, trackEndedRegs }),
+        };
+    }
+
+    // 1. Direct this.generation mutations before callbacks suppress onprocessorerror, port.onmessage (+ flush), and onTrackEnded.
+    for (const mode of ["bump", "delete", "to-nan"]) {
+        const env = makeEnv();
+        let failedCalls = 0;
+        let endedCalls = 0;
+        let recordCalls = 0;
+        let procReadsAfterMut = 0;
+        let streamReadsAfterMut = 0;
+        env.mgr.intervalMs = 100;
+        env.mgr.onMicrophoneFailed = () => failedCalls++;
+        env.mgr.onMicrophoneEnded = () => endedCalls++;
+        env.mgr.recordChunk = () => recordCalls++;
+        await env.mgr.connectMicrophone();
+        const proc = env.processors[0];
+        const origProc = env.mgr.processor;
+        const origStream = env.mgr.stream;
+        Object.defineProperty(env.mgr, "processor", {
+            configurable: true,
+            get() {
+                procReadsAfterMut++;
+                return origProc;
+            },
+            set() {},
+        });
+        Object.defineProperty(env.mgr, "stream", {
+            configurable: true,
+            get() {
+                streamReadsAfterMut++;
+                return origStream;
+            },
+            set() {},
+        });
+
+        if (mode === "bump") {
+            env.mgr.generation++;
+        } else if (mode === "delete") {
+            delete env.mgr.generation;
+        } else {
+            env.mgr.generation = Number.NaN;
+        }
+
+        // Send enough samples to exceed the 2-interval flush threshold if not guarded.
+        proc.port.onmessage({ data: new Int16Array(3200).fill(1) });
+        proc.onprocessorerror(new Error(`proc-${mode}`));
+        env.streams[0].track.fireEnded();
+
+        assert.equal(env.mgr.pcmData.length, 0, `${mode}: port.onmessage did not append samples`);
+        assert.equal(recordCalls, 0, `${mode}: port.onmessage did not flush recordChunk`);
+        assert.equal(failedCalls, 0, `${mode}: onprocessorerror did not fire onMicrophoneFailed`);
+        assert.equal(env.errors.length, 0, `${mode}: onprocessorerror did not log`);
+        assert.equal(endedCalls, 0, `${mode}: onTrackEnded did not fire onMicrophoneEnded`);
+        assert.equal(procReadsAfterMut, 0, `${mode}: generation mismatch short-circuited before reading processor`);
+        assert.equal(streamReadsAfterMut, 0, `${mode}: generation mismatch short-circuited before reading stream`);
+    }
+
+    // 2. Accessor-backed this.generation modes: changed, throws, disconnects, disconnects-final, replaces, redefines-data.
+    for (const mode of ["changed", "throws", "disconnects", "disconnects-final", "replaces", "redefines-data"]) {
+        const env = makeEnv();
+        let failedCalls = 0;
+        let endedCalls = 0;
+        let recordCalls = 0;
+        env.mgr.onMicrophoneFailed = () => failedCalls++;
+        env.mgr.onMicrophoneEnded = () => endedCalls++;
+        env.mgr.recordChunk = () => recordCalls++;
+        await env.mgr.connectMicrophone();
+        const proc = env.processors[0];
+        const origGen = env.mgr.generation;
+        let replaced = false;
+        let replacePromise = null;
+        let genReadCount = 0;
+        let disconnectedInFinalRead = false;
+
+        Object.defineProperty(env.mgr, "generation", {
+            configurable: true,
+            get() {
+                genReadCount++;
+                if (mode === "changed") return origGen + 1;
+                if (mode === "throws") throw new Error("gen-getter-boom");
+                if (mode === "disconnects") {
+                    env.mgr.disconnectMicrophone();
+                    return origGen;
+                }
+                if (mode === "disconnects-final") {
+                    // On onprocessorerror: isProcessorOwned() runs at entry (2 reads),
+                    // pre-getter in invokeMediaCallbackIf (2 reads), and post-getter (reads 5 & 6).
+                    // Disconnect on read 6 (after this.processor already matched) while returning origGen.
+                    if (genReadCount === 6) {
+                        disconnectedInFinalRead = true;
+                        env.mgr.disconnectMicrophone();
+                    }
+                    return origGen;
+                }
+                if (mode === "replaces") {
+                    if (!replaced) {
+                        replaced = true;
+                        replacePromise = env.mgr.connectMicrophone();
+                    }
+                    return origGen;
+                }
+                Object.defineProperty(env.mgr, "generation", {
+                    configurable: true,
+                    writable: true,
+                    enumerable: true,
+                    value: origGen + 1,
+                });
+                return origGen;
+            },
+            set() {},
+        });
+
+        if (mode === "disconnects-final") {
+            assert.doesNotThrow(
+                () => proc.onprocessorerror(new Error("boom")),
+                `${mode}: onprocessorerror does not throw`
+            );
+            assert.equal(disconnectedInFinalRead, true, `${mode}: disconnected on final post-getter generation read`);
+            assert.equal(failedCalls, 0, `${mode}: onMicrophoneFailed suppressed`);
+            env.mgr.disconnectMicrophone();
+            continue;
+        }
+
+        assert.doesNotThrow(() => proc.port.onmessage({ data: [1, 2, 3] }), `${mode}: onmessage does not throw`);
+        assert.doesNotThrow(() => proc.onprocessorerror(new Error("boom")), `${mode}: onprocessorerror does not throw`);
+        assert.doesNotThrow(() => env.streams[0].track.fireEnded(), `${mode}: onTrackEnded does not throw`);
+        if (replacePromise) await replacePromise;
+
+        assert.equal(env.mgr.pcmData.length, 0, `${mode}: onmessage suppressed`);
+        assert.equal(recordCalls, 0, `${mode}: recordChunk suppressed`);
+        assert.equal(failedCalls, 0, `${mode}: onMicrophoneFailed suppressed`);
+        assert.equal(env.errors.length, 0, `${mode}: onprocessorerror log suppressed`);
+        assert.equal(endedCalls, 0, `${mode}: onMicrophoneEnded suppressed`);
+        env.mgr.disconnectMicrophone();
+    }
+
+    // 3. Re-entrant direct this.generation++ inside getters and console.error during callback execution.
+    for (const hook of [
+        "processor-getter-error",
+        "console-error",
+        "onMicrophoneFailed-getter",
+        "processor-getter-message",
+        "event-data-getter",
+        "samples-length-getter",
+        "sample-index-getter",
+        "pcmData-getter",
+        "pcmData-push",
+        "recordChunk-getter",
+        "stream-getter",
+        "stream-getter-post-check",
+        "onMicrophoneEnded-getter",
+    ]) {
+        let consoleHookActive = false;
+        const env = makeEnv({
+            onConsoleError() {
+                if (hook === "console-error" && consoleHookActive) {
+                    consoleHookActive = false;
+                    env.mgr.generation++;
+                }
+            },
+        });
+        let failedCalls = 0;
+        let endedCalls = 0;
+        let recordCalls = 0;
+        let hookRan = 0;
+        env.mgr.intervalMs = 100;
+        env.mgr.onMicrophoneFailed = () => failedCalls++;
+        env.mgr.onMicrophoneEnded = () => endedCalls++;
+        env.mgr.recordChunk = () => recordCalls++;
+        await env.mgr.connectMicrophone();
+        const proc = env.processors[0];
+        const origProc = env.mgr.processor;
+        const origStream = env.mgr.stream;
+
+        if (hook === "processor-getter-error" || hook === "processor-getter-message") {
+            Object.defineProperty(env.mgr, "processor", {
+                configurable: true,
+                get() {
+                    hookRan++;
+                    env.mgr.generation++;
+                    return origProc;
+                },
+                set() {},
+            });
+            if (hook === "processor-getter-error") {
+                proc.onprocessorerror(new Error("boom"));
+                assert.equal(hookRan, 1, `${hook}: hook ran`);
+                assert.equal(env.errors.length, 0, `${hook}: error log suppressed`);
+                assert.equal(failedCalls, 0, `${hook}: onMicrophoneFailed suppressed`);
+            } else {
+                proc.port.onmessage({ data: [1, 2] });
+                assert.equal(hookRan, 1, `${hook}: hook ran`);
+                assert.equal(env.mgr.pcmData.length, 0, `${hook}: samples suppressed`);
+            }
+        } else if (hook === "console-error") {
+            consoleHookActive = true;
+            proc.onprocessorerror(new Error("boom"));
+            assert.equal(env.errors.length, 1, `${hook}: error log ran once`);
+            assert.equal(failedCalls, 0, `${hook}: onMicrophoneFailed suppressed after console.error bump`);
+        } else if (hook === "onMicrophoneFailed-getter") {
+            Object.defineProperty(env.mgr, "onMicrophoneFailed", {
+                configurable: true,
+                get() {
+                    hookRan++;
+                    env.mgr.generation++;
+                    return () => failedCalls++;
+                },
+            });
+            proc.onprocessorerror(new Error("boom"));
+            assert.equal(hookRan, 1, `${hook}: getter ran`);
+            assert.equal(failedCalls, 0, `${hook}: callback suppressed after getter bump`);
+        } else if (hook === "event-data-getter") {
+            const event = {};
+            Object.defineProperty(event, "data", {
+                get() {
+                    hookRan++;
+                    env.mgr.generation++;
+                    return [1, 2];
+                },
+            });
+            proc.port.onmessage(event);
+            assert.equal(hookRan, 1, `${hook}: getter ran`);
+            assert.equal(env.mgr.pcmData.length, 0, `${hook}: samples suppressed`);
+        } else if (hook === "samples-length-getter") {
+            const samples = {
+                0: 42,
+                get length() {
+                    hookRan++;
+                    env.mgr.generation++;
+                    return 1;
+                },
+            };
+            proc.port.onmessage({ data: samples });
+            assert.equal(hookRan, 1, `${hook}: getter ran`);
+            assert.equal(env.mgr.pcmData.length, 0, `${hook}: samples suppressed`);
+        } else if (hook === "sample-index-getter") {
+            const samples = {
+                length: 2,
+                get 0() {
+                    hookRan++;
+                    env.mgr.generation++;
+                    return 42;
+                },
+                1: 99,
+            };
+            proc.port.onmessage({ data: samples });
+            assert.equal(hookRan, 1, `${hook}: getter ran`);
+            assert.equal(env.mgr.pcmData.length, 0, `${hook}: sample not pushed after bump`);
+        } else if (hook === "pcmData-getter") {
+            const buf = [];
+            Object.defineProperty(env.mgr, "pcmData", {
+                configurable: true,
+                get() {
+                    hookRan++;
+                    env.mgr.generation++;
+                    return buf;
+                },
+                set() {},
+            });
+            proc.port.onmessage({ data: [1, 2] });
+            assert.equal(hookRan, 1, `${hook}: getter ran`);
+            assert.equal(buf.length, 0, `${hook}: samples not pushed after pcmData getter bump`);
+        } else if (hook === "pcmData-push") {
+            const buf = [];
+            buf.push = function (...args) {
+                hookRan++;
+                env.mgr.generation++;
+                return Array.prototype.push.apply(this, args);
+            };
+            env.mgr.pcmData = buf;
+            proc.port.onmessage({ data: [1, 2, 3] });
+            assert.equal(hookRan, 1, `${hook}: push ran only once before stopping`);
+            assert.equal(buf.length, 1, `${hook}: loop halted immediately after push bump`);
+        } else if (hook === "recordChunk-getter") {
+            Object.defineProperty(env.mgr, "recordChunk", {
+                configurable: true,
+                get() {
+                    hookRan++;
+                    env.mgr.generation++;
+                    return () => recordCalls++;
+                },
+            });
+            proc.port.onmessage({ data: new Int16Array(3200).fill(1) });
+            assert.equal(hookRan, 1, `${hook}: recordChunk getter ran`);
+            assert.equal(recordCalls, 0, `${hook}: recordChunk suppressed after getter bump`);
+        } else if (hook === "stream-getter" || hook === "stream-getter-post-check") {
+            let streamReads = 0;
+            Object.defineProperty(env.mgr, "stream", {
+                configurable: true,
+                get() {
+                    streamReads++;
+                    if (hook === "stream-getter" || streamReads === 3) {
+                        hookRan++;
+                        env.mgr.generation++;
+                    }
+                    return origStream;
+                },
+                set() {},
+            });
+            env.streams[0].track.fireEnded();
+            assert.equal(hookRan, 1, `${hook}: stream getter hook ran`);
+            assert.equal(endedCalls, 0, `${hook}: onMicrophoneEnded suppressed`);
+        } else if (hook === "onMicrophoneEnded-getter") {
+            Object.defineProperty(env.mgr, "onMicrophoneEnded", {
+                configurable: true,
+                get() {
+                    hookRan++;
+                    env.mgr.generation++;
+                    return () => endedCalls++;
+                },
+            });
+            env.streams[0].track.fireEnded();
+            assert.equal(hookRan, 1, `${hook}: getter ran`);
+            assert.equal(endedCalls, 0, `${hook}: callback suppressed after getter bump`);
+        }
+        assert.equal(env.warns.length, 0, `${hook}: no stray warnings`);
+    }
+
+    // 4. Setup wiring direct this.generation++ aborts before subsequent wiring steps and cleans up.
+    for (const stage of ["workletCtor", "onerrorSet", "portGet", "onmessageSet", "connectGet", "connectCall"]) {
+        let mgrRef = null;
+        let bumped = false;
+        let processorNonNullSets = 0;
+        const bumpOnce = () => {
+            if (!bumped) {
+                bumped = true;
+                mgrRef.generation++;
+            }
+        };
+        const env = makeEnv({
+            onWorkletConstruct: stage === "workletCtor" ? bumpOnce : null,
+            onOnerrorSet: stage === "onerrorSet" ? bumpOnce : null,
+            onPortGet: stage === "portGet" ? bumpOnce : null,
+            onOnmessageSet: stage === "onmessageSet" ? bumpOnce : null,
+            onConnectGet: stage === "connectGet" ? bumpOnce : null,
+            onConnectCall: stage === "connectCall" ? bumpOnce : null,
+        });
+        mgrRef = env.mgr;
+        if (stage === "workletCtor") {
+            let procVal = null;
+            Object.defineProperty(env.mgr, "processor", {
+                configurable: true,
+                get: () => procVal,
+                set(v) {
+                    if (v !== null) processorNonNullSets++;
+                    procVal = v;
+                },
+            });
+        }
+        await env.mgr.connectMicrophone();
+        const counts = env.getCounts();
+        assert.equal(bumped, true, `${stage}: trigger ran`);
+        assert.equal(env.scheduled.length, 0, `${stage}: no interval armed`);
+        assert.equal(env.streams[0].track.stopped, 1, `${stage}: track stopped on release`);
+        assert.equal(env.processors[0].disconnected, 1, `${stage}: processor disconnected on release`);
+        if (stage === "workletCtor") {
+            assert.equal(processorNonNullSets, 0, `${stage}: aborted before writing this.processor`);
+            assert.equal(counts.onerrorSets, 0, `${stage}: aborted before setting onprocessorerror`);
+            assert.equal(counts.portGets, 1, `${stage}: processor.port read only by cleanup`);
+            assert.equal(counts.onmessageSets, 0, `${stage}: aborted before setting onmessage`);
+            assert.equal(env.mgr.processor, null, `${stage}: aborted before storing this.processor`);
+        }
+        if (stage === "onerrorSet") {
+            assert.equal(counts.portGets, 1, `${stage}: aborted before wiring read of processor.port`);
+            assert.equal(counts.onmessageSets, 0, `${stage}: aborted before setting onmessage`);
+            assert.equal(counts.connectGets, 0, `${stage}: aborted before reading source.connect`);
+        }
+        if (stage === "portGet") {
+            assert.equal(counts.onmessageSets, 0, `${stage}: aborted before setting onmessage`);
+            assert.equal(counts.connectGets, 0, `${stage}: aborted before source.connect`);
+        }
+        if (stage === "onmessageSet") {
+            assert.equal(counts.connectGets, 0, `${stage}: aborted before source.connect`);
+            assert.equal(env.processors[0].port.onmessage, null, `${stage}: cleared port.onmessage on abort`);
+        }
+        if (stage === "connectGet") {
+            assert.equal(counts.connectCalls, 0, `${stage}: aborted before calling source.connect`);
+            assert.equal(counts.trackEndedRegs, 0, `${stage}: aborted before onTrackEnded`);
+        }
+        if (stage === "connectCall") {
+            assert.equal(counts.trackEndedRegs, 0, `${stage}: aborted before onTrackEnded`);
+        }
+    }
+
+    // 5. Controls: normal data generation, pre-existing NaN generation (until changed away from NaN),
+    //    and accessor returning unchanged generation still run all callbacks.
+    for (const control of ["normal", "nan", "accessor-unchanged"]) {
+        const env = makeEnv();
+        let failedCalls = 0;
+        let endedCalls = 0;
+        let recordCalls = 0;
+        if (control === "nan") {
+            env.mgr.generation = Number.NaN;
+            env.mgr.disconnectMicrophone = () => {};
+        } else if (control === "accessor-unchanged") {
+            let g = 7;
+            Object.defineProperty(env.mgr, "generation", {
+                configurable: true,
+                get: () => g,
+                set(v) {
+                    g = v;
+                },
+            });
+        }
+        env.mgr.intervalMs = 100;
+        env.mgr.onMicrophoneFailed = () => failedCalls++;
+        env.mgr.onMicrophoneEnded = () => endedCalls++;
+        env.mgr.recordChunk = () => {
+            recordCalls++;
+            env.mgr.pcmData = [];
+        };
+        await env.mgr.connectMicrophone();
+        const proc = env.processors[0];
+
+        proc.port.onmessage({ data: new Int16Array(3200).fill(3) });
+        assert.equal(recordCalls, 1, `${control}: port.onmessage flushed recordChunk`);
+        proc.onprocessorerror(new Error(`ctrl-${control}`));
+        assert.equal(env.errors.length, 1, `${control}: onprocessorerror logged`);
+        assert.equal(failedCalls, 1, `${control}: onMicrophoneFailed fired`);
+        env.streams[0].track.fireEnded();
+        assert.equal(endedCalls, 1, `${control}: onMicrophoneEnded fired`);
+        env.scheduled[0].fn();
+        assert.equal(recordCalls, 2, `${control}: interval still fires when generation unchanged`);
+
+        // For NaN control, changing away from NaN supersedes callbacks.
+        if (control === "nan") {
+            env.mgr.generation = 1;
+            proc.port.onmessage({ data: [9, 8] });
+            proc.onprocessorerror(new Error("after-nan-change"));
+            env.streams[0].track.fireEnded();
+            env.scheduled[0].fn();
+            assert.equal(env.mgr.pcmData.length, 0, "nan->1: onmessage suppressed");
+            assert.equal(failedCalls, 1, "nan->1: onMicrophoneFailed suppressed");
+            assert.equal(endedCalls, 1, "nan->1: onMicrophoneEnded suppressed");
+            assert.equal(recordCalls, 2, "nan->1: interval suppressed");
+        }
+        env.mgr.disconnectMicrophone();
+    }
+});

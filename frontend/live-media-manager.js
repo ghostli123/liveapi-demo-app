@@ -4528,6 +4528,16 @@ class LiveAudioInputManager {
         };
         const isDataGenerationChanged = () =>
             isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
+        const isGenerationOwned = () => {
+            if (isDisconnected()) return false;
+            let currentGeneration;
+            try {
+                currentGeneration = this.generation;
+            } catch {
+                return false;
+            }
+            return isSameMediaGeneration(generation, currentGeneration) && !isDisconnected();
+        };
         const AudioContextCtor = getAudioContextConstructor();
         if (isDisconnected()) return;
         if (!AudioContextCtor) {
@@ -5169,13 +5179,13 @@ class LiveAudioInputManager {
                 channelCountMode: "explicit",
             });
             createdProcessor = processor;
-            if (isDisconnected()) {
+            if (isDisconnected() || isDataGenerationChanged()) {
                 releaseIfStillOwned();
                 return;
             }
             processorAttempted = true;
             this.processor = processor;
-            if (isDisconnected()) {
+            if (isDisconnected() || isDataGenerationChanged()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -5189,8 +5199,16 @@ class LiveAudioInputManager {
             }
             // A worklet that throws is stopped by the browser and sends nothing
             // more, with the mic still on.
-            const isProcessorOwned = () =>
-                !isDisconnected() && readTeardownField(() => this.processor) === processor && !isDisconnected();
+            const isProcessorOwned = () => {
+                if (!isGenerationOwned()) return false;
+                let currentProcessor;
+                try {
+                    currentProcessor = this.processor;
+                } catch {
+                    return false;
+                }
+                return currentProcessor === processor && isGenerationOwned();
+            };
             processor.onprocessorerror = (event) => {
                 if (!isProcessorOwned()) {
                     return;
@@ -5198,7 +5216,7 @@ class LiveAudioInputManager {
                 errorMediaQuietly("The microphone's audio processor stopped:", event);
                 invokeMediaCallbackIf(this, "onMicrophoneFailed", isProcessorOwned);
             };
-            if (isDisconnected()) {
+            if (isDisconnected() || isDataGenerationChanged()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -5208,7 +5226,7 @@ class LiveAudioInputManager {
             // (Chrome: to once a second, once a minute after 5 minutes hidden), so
             // audio the timer hasn't sent within two intervals is sent from here.
             const processorPort = processor.port;
-            if (isDisconnected()) {
+            if (isDisconnected() || isDataGenerationChanged()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -5273,7 +5291,7 @@ class LiveAudioInputManager {
                     errorMediaQuietly("Error sending buffered microphone audio chunk:", error);
                 }
             };
-            if (isDisconnected()) {
+            if (isDisconnected() || isDataGenerationChanged()) {
                 try {
                     processorPort.onmessage = null;
                 } catch {
@@ -5285,19 +5303,21 @@ class LiveAudioInputManager {
 
             // Connect the microphone source to the worklet.
             const connectSource = /** @type {(destination: AudioNode) => AudioNode} */ (source.connect);
-            if (isDisconnected()) {
+            if (isDisconnected() || isDataGenerationChanged()) {
                 releaseIfStillOwned();
                 return;
             }
             connectSource.call(source, processor);
-            if (isDisconnected()) {
+            if (isDisconnected() || isDataGenerationChanged()) {
                 releaseIfStillOwned();
                 return;
             }
 
             onTrackEnded(audioTracks, () => {
                 const isStreamOwned = () =>
-                    !isDisconnected() && readTeardownField(() => this.stream) === stream && !isDisconnected();
+                    isGenerationOwned() &&
+                    readTeardownField(() => this.stream) === stream &&
+                    isGenerationOwned();
                 if (isStreamOwned()) {
                     invokeMediaCallbackIf(this, "onMicrophoneEnded", isStreamOwned);
                 }
@@ -5316,12 +5336,12 @@ class LiveAudioInputManager {
             }
 
             let intervalDisarmed = false;
-            const isIntervalOwned = () => {
-                if (intervalDisarmed || isDisconnected() || isDataGenerationChanged()) return false;
-                const gen = readGeneration();
-                if (!gen.ok || !isSameMediaGeneration(generation, gen.value)) return false;
-                return !intervalDisarmed && !isDisconnected() && !isDataGenerationChanged();
-            };
+            const isIntervalOwned = () =>
+                !intervalDisarmed &&
+                !isDataGenerationChanged() &&
+                isGenerationOwned() &&
+                !intervalDisarmed &&
+                !isDataGenerationChanged();
             const isTargetIntervalCleared = (targetInterval) => {
                 const cleared = audioInputClearedIntervals.get(this);
                 return Boolean(cleared && cleared.count > disconnectCount && cleared.interval === targetInterval);
