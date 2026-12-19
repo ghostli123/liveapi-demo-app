@@ -4292,12 +4292,15 @@ const audioInputClearedIntervals = new WeakMap();
  * already delegated to the prototype.
  * @param {LiveAudioInputManager} manager
  * @param {"_releaseConnectResources" | "disconnectMicrophone"} methodName
- * @param {{ args?: any[], shouldRun?: (() => boolean) | null }} [options]
+ * @param {{ args?: any[], shouldRun?: (() => boolean) | null, onSuperseded?: (() => void) | null }} [options]
  * @returns {boolean}
  */
 function runAudioInputMethod(manager, methodName, options = {}) {
-    const { args = [], shouldRun = null } = options;
-    if (shouldRun && !shouldRun()) return false;
+    const { args = [], shouldRun = null, onSuperseded = null } = options;
+    if (shouldRun && !shouldRun()) {
+        if (typeof onSuperseded === "function") onSuperseded();
+        return false;
+    }
     const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioInputManager.prototype[methodName]);
     const beforeConnectCount = audioInputConnectCounts.get(manager) || 0;
     const beforeDisconnectCount = audioInputDisconnectCounts.get(manager) || 0;
@@ -4320,7 +4323,10 @@ function runAudioInputMethod(manager, methodName, options = {}) {
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
-        if (lifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
+        if (lifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) {
+            if (typeof onSuperseded === "function") onSuperseded();
+            return false;
+        }
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
@@ -4330,6 +4336,7 @@ function runAudioInputMethod(manager, methodName, options = {}) {
             return true;
         }
         if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
+            if (typeof onSuperseded === "function") onSuperseded();
             return false;
         }
         if (
@@ -4344,7 +4351,15 @@ function runAudioInputMethod(manager, methodName, options = {}) {
         }
         return true;
     } catch {
-        if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
+        if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) {
+            if (
+                typeof onSuperseded === "function" &&
+                (called === null || otherLifecycleChanged() || !delegatedToPrototype())
+            ) {
+                onSuperseded();
+            }
+            return false;
+        }
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
@@ -4477,13 +4492,27 @@ class LiveAudioInputManager {
     async connectMicrophone() {
         const connectCount = (audioInputConnectCounts.get(this) || 0) + 1;
         audioInputConnectCounts.set(this, connectCount);
+        const disconnectCountBeforeEntry = audioInputDisconnectCounts.get(this) || 0;
+        let entryDisconnectSuperseded = false;
         // Release any active mic/interval and bump generation to abandon a
         // connect still in flight.
         runAudioInputMethod(this, "disconnectMicrophone", {
-            shouldRun: () => (audioInputConnectCounts.get(this) || 0) === connectCount,
+            shouldRun: () =>
+                (audioInputConnectCounts.get(this) || 0) === connectCount &&
+                (audioInputDisconnectCounts.get(this) || 0) === disconnectCountBeforeEntry,
+            onSuperseded: () => {
+                entryDisconnectSuperseded = true;
+            },
         });
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
         const isReplacedByNewerConnect = () => (audioInputConnectCounts.get(this) || 0) !== connectCount;
+        if (
+            entryDisconnectSuperseded ||
+            isReplacedByNewerConnect() ||
+            disconnectCount > disconnectCountBeforeEntry + 1
+        ) {
+            return;
+        }
         const isDisconnected = () =>
             (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount || isReplacedByNewerConnect();
         const generation = this.generation;
@@ -5732,10 +5761,15 @@ const activeMicLevelFrameArms = [];
  * changes lifecycle ownership (or `shouldRun()` returns false).
  * @param {MicLevelMeter} meter
  * @param {(() => boolean) | null} [shouldRun]
+ * @param {{ onSuperseded?: (() => void) | null } | null} [options]
  * @returns {boolean}
  */
-function runMicLevelMeterStop(meter, shouldRun = null) {
-    if (shouldRun && !shouldRun()) return false;
+function runMicLevelMeterStop(meter, shouldRun = null, options = null) {
+    const onSuperseded = options && typeof options.onSuperseded === "function" ? options.onSuperseded : null;
+    if (shouldRun && !shouldRun()) {
+        if (onSuperseded) onSuperseded();
+        return false;
+    }
     const fallback = MicLevelMeter.prototype.stop;
     const beforeStartCount = micLevelMeterStartCounts.get(meter) || 0;
     const beforeStopCount = micLevelMeterStopCounts.get(meter) || 0;
@@ -5754,7 +5788,10 @@ function runMicLevelMeterStop(meter, shouldRun = null) {
     let called = null;
     try {
         const method = /** @type {unknown} */ (meter.stop);
-        if (lifecycleChanged() || (shouldRun && !shouldRun())) return false;
+        if (lifecycleChanged() || (shouldRun && !shouldRun())) {
+            if (onSuperseded) onSuperseded();
+            return false;
+        }
         if (typeof method !== "function") {
             throw new TypeError("stop is not a function");
         }
@@ -5764,6 +5801,7 @@ function runMicLevelMeterStop(meter, shouldRun = null) {
             return true;
         }
         if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
+            if (onSuperseded) onSuperseded();
             return false;
         }
         if ((micLevelMeterStopCounts.get(meter) || 0) === beforeStopCount) {
@@ -5775,7 +5813,12 @@ function runMicLevelMeterStop(meter, shouldRun = null) {
         }
         return true;
     } catch {
-        if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
+        if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) {
+            if (onSuperseded && (called === null || otherLifecycleChanged() || !delegatedToPrototype())) {
+                onSuperseded();
+            }
+            return false;
+        }
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.call(meter);
@@ -5826,12 +5869,24 @@ class MicLevelMeter {
         if (!isClaimCurrent()) {
             return;
         }
-        runMicLevelMeterStop(this, isClaimCurrent);
+        let entryStopSuperseded = false;
+        runMicLevelMeterStop(this, isClaimCurrent, {
+            onSuperseded: () => {
+                entryStopSuperseded = true;
+            },
+        });
         const startStopCount = micLevelMeterStopCounts.get(this) || 0;
         const isStartCurrent = () =>
             (micLevelMeterStartCounts.get(this) || 0) === startCount &&
             (micLevelMeterStopCounts.get(this) || 0) === startStopCount;
-        if (!stream || !isStartCurrent() || this.generation !== generation || !isStartCurrent()) {
+        if (
+            entryStopSuperseded ||
+            startStopCount > stopCountBeforeClaim + 1 ||
+            !stream ||
+            !isStartCurrent() ||
+            this.generation !== generation ||
+            !isStartCurrent()
+        ) {
             return;
         }
         /** @type {AudioContext | null} */

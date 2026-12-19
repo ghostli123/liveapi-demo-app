@@ -81531,3 +81531,577 @@ test("G3RtcWebRtcManager startStatsPolling(), initiateSession(), and startMicrop
         }
     }
 });
+
+test("MicLevelMeter.start() and LiveAudioInputManager.connectMicrophone() abort on post-entry-teardown supersession", async () => {
+    // 1a. MicLevelMeter.start(): re-entrant stop(), nested start(), getter-triggered stop(),
+    //     extra stop(), and nested synthetic stop() during entry teardown abort without
+    //     re-reading this.generation, constructing AudioContext, or arming rAF.
+    {
+        for (const mode of [
+            "onLevel-stop",
+            "onLevel-start",
+            "frame-getter-stop",
+            "context-getter-stop",
+            "stop-getter-stop",
+            "stop-getter-stop-throw",
+            "delegating-extra-stop",
+            "delegating-extra-stop-throw",
+            "nested-synthetic-stop",
+            "nested-synthetic-stop-throw",
+            "non-delegating-nested-start",
+            "delegating-nested-start-no-extra-stop",
+        ]) {
+            const contexts = [];
+            let rafArms = 0;
+            const lmm = loadScript("live-media-manager.js", ["MicLevelMeter", "runMicLevelMeterStop"], {
+                requestAnimationFrame: () => ++rafArms,
+                cancelAnimationFrame() {},
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                        contexts.push(this);
+                    }
+                    createAnalyser() {
+                        return { fftSize: 512, getFloatTimeDomainData() {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            let triggered = false;
+            let outerEntryDone = false;
+            let genReadsAfterSupersede = 0;
+            let gen = 0;
+            let origStopCalls = 0;
+            const rawProtoStop = lmm.MicLevelMeter.prototype.stop;
+            const origStop = function () {
+                origStopCalls++;
+                return rawProtoStop.call(this);
+            };
+            const meter = new lmm.MicLevelMeter((level) => {
+                if (level !== 0 || triggered) return;
+                if (mode === "onLevel-stop") {
+                    triggered = true;
+                    meter.stop();
+                    outerEntryDone = true;
+                } else if (mode === "onLevel-start") {
+                    triggered = true;
+                    meter.start({ id: "s2" });
+                    outerEntryDone = true;
+                }
+            });
+            Object.defineProperty(meter, "generation", {
+                configurable: true,
+                get() {
+                    if (outerEntryDone) genReadsAfterSupersede++;
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+
+            if (mode === "frame-getter-stop") {
+                let storedFrame = null;
+                Object.defineProperty(meter, "frame", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            meter.stop();
+                            outerEntryDone = true;
+                        }
+                        return storedFrame;
+                    },
+                    set(v) {
+                        storedFrame = v;
+                    },
+                });
+            } else if (mode === "context-getter-stop") {
+                let storedContext = null;
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            meter.stop();
+                            outerEntryDone = true;
+                        }
+                        return storedContext;
+                    },
+                    set(v) {
+                        storedContext = v;
+                    },
+                });
+            } else if (mode === "stop-getter-stop" || mode === "stop-getter-stop-throw") {
+                Object.defineProperty(meter, "stop", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            origStop.call(meter);
+                            outerEntryDone = true;
+                            if (mode === "stop-getter-stop-throw") {
+                                throw new Error("stop getter boom");
+                            }
+                        }
+                        return origStop;
+                    },
+                });
+            } else if (mode === "delegating-extra-stop" || mode === "delegating-extra-stop-throw") {
+                meter.stop = function () {
+                    origStop.call(this);
+                    if (!triggered) {
+                        triggered = true;
+                        meter.stop();
+                        outerEntryDone = true;
+                        if (mode === "delegating-extra-stop-throw") {
+                            throw new Error("extra stop boom");
+                        }
+                    }
+                };
+            } else if (mode === "nested-synthetic-stop" || mode === "nested-synthetic-stop-throw") {
+                meter.stop = function () {
+                    if (!triggered) {
+                        triggered = true;
+                        lmm.runMicLevelMeterStop(this);
+                        outerEntryDone = true;
+                        if (mode === "nested-synthetic-stop-throw") {
+                            throw new Error("synthetic stop boom");
+                        }
+                    }
+                };
+            } else if (mode === "non-delegating-nested-start") {
+                meter.stop = function () {
+                    if (!triggered) {
+                        triggered = true;
+                        meter.start({ id: "s2" });
+                        outerEntryDone = true;
+                    }
+                };
+            } else if (mode === "delegating-nested-start-no-extra-stop") {
+                meter.stop = function () {
+                    origStop.call(this);
+                    if (!triggered) {
+                        triggered = true;
+                        const throwingProto = () => {
+                            throw new Error("inner proto stop boom");
+                        };
+                        lmm.MicLevelMeter.prototype.stop = throwingProto;
+                        meter.stop = throwingProto;
+                        try {
+                            meter.start({ id: "s2" });
+                        } finally {
+                            lmm.MicLevelMeter.prototype.stop = rawProtoStop;
+                            meter.stop = rawProtoStop;
+                        }
+                        outerEntryDone = true;
+                    }
+                };
+            }
+
+            meter.start({ id: "s1" });
+            assert.equal(triggered, true, `MicLevelMeter.start/${mode}: entry hook ran`);
+            assert.equal(
+                genReadsAfterSupersede,
+                0,
+                `MicLevelMeter.start/${mode}: outer start did not re-read this.generation after supersession`
+            );
+            if (mode === "stop-getter-stop" || mode === "stop-getter-stop-throw") {
+                assert.equal(origStopCalls, 1, `MicLevelMeter.start/${mode}: stop did not double-run`);
+            }
+            if (
+                mode === "onLevel-start" ||
+                mode === "non-delegating-nested-start" ||
+                mode === "delegating-nested-start-no-extra-stop"
+            ) {
+                assert.equal(contexts.length, 1, `MicLevelMeter.start/${mode}: only inner start created AudioContext`);
+                assert.equal(contexts[0].closed, 0, `MicLevelMeter.start/${mode}: inner AudioContext intact`);
+                assert.equal(meter.context, contexts[0], `MicLevelMeter.start/${mode}: inner context stored`);
+                assert.equal(rafArms, 1, `MicLevelMeter.start/${mode}: only inner start armed rAF`);
+                rawProtoStop.call(meter);
+            } else {
+                assert.equal(contexts.length, 0, `MicLevelMeter.start/${mode}: no AudioContext created`);
+                assert.equal(rafArms, 0, `MicLevelMeter.start/${mode}: no rAF armed`);
+                assert.equal(meter.context, null, `MicLevelMeter.start/${mode}: context stayed null`);
+            }
+        }
+
+        // 1b. Controls: normal (after prior stop), non-delegating, throwing fallback, and
+        //     delegating-then-throw overrides still start the meter normally.
+        for (const control of ["normal-after-stop", "non-delegating", "throwing-fallback", "delegating-then-throw"]) {
+            const contexts = [];
+            let rafArms = 0;
+            const lmm = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                requestAnimationFrame: () => ++rafArms,
+                cancelAnimationFrame() {},
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                        contexts.push(this);
+                    }
+                    createAnalyser() {
+                        return { fftSize: 512, getFloatTimeDomainData() {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const meter = new lmm.MicLevelMeter(() => {});
+            const origStop = lmm.MicLevelMeter.prototype.stop;
+            let protoStopCalls = 0;
+            if (control === "normal-after-stop") {
+                meter.stop();
+            } else if (control === "non-delegating") {
+                meter.stop = () => {};
+            } else if (control === "throwing-fallback") {
+                meter.stop = () => {
+                    throw new Error("stop boom");
+                };
+            } else if (control === "delegating-then-throw") {
+                meter.stop = function () {
+                    protoStopCalls++;
+                    origStop.call(this);
+                    throw new Error("post-delegate boom");
+                };
+            }
+            meter.start({ id: "ok" });
+            assert.equal(contexts.length, 1, `MicLevelMeter.start/control/${control}: created one AudioContext`);
+            assert.equal(contexts[0].closed, 0, `MicLevelMeter.start/control/${control}: AudioContext open`);
+            assert.equal(meter.context, contexts[0], `MicLevelMeter.start/control/${control}: context stored`);
+            assert.equal(rafArms, 1, `MicLevelMeter.start/control/${control}: armed rAF once`);
+            if (control === "delegating-then-throw") {
+                assert.equal(protoStopCalls, 1, "MicLevelMeter.start/control/delegating-then-throw: ran once");
+            }
+            origStop.call(meter);
+        }
+    }
+
+    // 2a. LiveAudioInputManager.connectMicrophone(): re-entrant disconnectMicrophone(),
+    //     nested connectMicrophone(), getter-triggered disconnect, extra disconnect, and
+    //     nested synthetic disconnect during entry teardown abort before reading
+    //     this.generation, constructing AudioContext, or calling getUserMedia().
+    {
+        const makeAudioStream = (id) => {
+            const track = {
+                id,
+                kind: "audio",
+                readyState: "live",
+                stopped: 0,
+                stop() {
+                    this.stopped++;
+                    this.readyState = "ended";
+                },
+                addEventListener() {},
+                removeEventListener() {},
+            };
+            return {
+                id,
+                track,
+                getAudioTracks: () => [track],
+                getTracks: () => [track],
+            };
+        };
+
+        for (const mode of [
+            "stream-getter-disconnect",
+            "generation-getter-disconnect",
+            "delegating-nested-connect",
+            "non-delegating-nested-connect",
+            "delegating-nested-connect-no-extra-disconnect",
+            "disconnect-getter-disconnect",
+            "disconnect-getter-disconnect-throw",
+            "delegating-extra-disconnect",
+            "delegating-extra-disconnect-throw",
+            "nested-synthetic-disconnect",
+            "nested-synthetic-disconnect-throw",
+        ]) {
+            const contexts = [];
+            const createdStreams = [];
+            let gumCalls = 0;
+            const isNestedConnect =
+                mode === "delegating-nested-connect" ||
+                mode === "non-delegating-nested-connect" ||
+                mode === "delegating-nested-connect-no-extra-disconnect";
+            const pendingGums = [];
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager", "runAudioInputMethod"], {
+                setInterval: () => 1,
+                clearInterval() {},
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                        this.audioWorklet = { addModule: async () => {} };
+                        this.createMediaStreamSource = () => ({ connect() {} });
+                        contexts.push(this);
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { onmessage: null };
+                    }
+                    disconnect() {}
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => {
+                            gumCalls++;
+                            const stream = makeAudioStream(`mic-${gumCalls}`);
+                            createdStreams.push(stream);
+                            if (isNestedConnect) {
+                                return new Promise((resolve) => {
+                                    pendingGums.push(() => resolve(stream));
+                                });
+                            }
+                            return Promise.resolve(stream);
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            const mgr = new lmm.LiveAudioInputManager();
+            const rawProtoDisconnect = lmm.LiveAudioInputManager.prototype.disconnectMicrophone;
+            let origDisconnectCalls = 0;
+            const origDisconnect = function () {
+                origDisconnectCalls++;
+                return rawProtoDisconnect.call(this);
+            };
+            let triggered = false;
+            let outerEntryDone = false;
+            let genReadsAfterSupersede = 0;
+            let gen = 0;
+            let innerConnectPromise = null;
+
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                get() {
+                    if (mode === "generation-getter-disconnect" && !triggered) {
+                        triggered = true;
+                        mgr.disconnectMicrophone();
+                        outerEntryDone = true;
+                        return gen;
+                    }
+                    if (outerEntryDone) genReadsAfterSupersede++;
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+
+            if (mode === "stream-getter-disconnect") {
+                let storedStream = null;
+                Object.defineProperty(mgr, "stream", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            mgr.disconnectMicrophone();
+                            outerEntryDone = true;
+                        }
+                        return storedStream;
+                    },
+                    set(v) {
+                        storedStream = v;
+                    },
+                });
+            } else if (mode === "delegating-nested-connect") {
+                mgr.disconnectMicrophone = function () {
+                    origDisconnect.call(this);
+                    if (!triggered) {
+                        triggered = true;
+                        innerConnectPromise = mgr.connectMicrophone();
+                        outerEntryDone = true;
+                    }
+                };
+            } else if (mode === "non-delegating-nested-connect") {
+                mgr.disconnectMicrophone = function () {
+                    if (!triggered) {
+                        triggered = true;
+                        innerConnectPromise = mgr.connectMicrophone();
+                        outerEntryDone = true;
+                    }
+                };
+            } else if (mode === "delegating-nested-connect-no-extra-disconnect") {
+                mgr.disconnectMicrophone = function () {
+                    origDisconnect.call(this);
+                    if (!triggered) {
+                        triggered = true;
+                        const throwingProto = () => {
+                            throw new Error("inner proto disconnect boom");
+                        };
+                        lmm.LiveAudioInputManager.prototype.disconnectMicrophone = throwingProto;
+                        mgr.disconnectMicrophone = throwingProto;
+                        try {
+                            innerConnectPromise = mgr.connectMicrophone();
+                        } finally {
+                            lmm.LiveAudioInputManager.prototype.disconnectMicrophone = rawProtoDisconnect;
+                            mgr.disconnectMicrophone = rawProtoDisconnect;
+                        }
+                        outerEntryDone = true;
+                    }
+                };
+            } else if (mode === "disconnect-getter-disconnect" || mode === "disconnect-getter-disconnect-throw") {
+                Object.defineProperty(mgr, "disconnectMicrophone", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            origDisconnect.call(mgr);
+                            outerEntryDone = true;
+                            if (mode === "disconnect-getter-disconnect-throw") {
+                                throw new Error("disconnect getter boom");
+                            }
+                        }
+                        return origDisconnect;
+                    },
+                });
+            } else if (mode === "delegating-extra-disconnect" || mode === "delegating-extra-disconnect-throw") {
+                mgr.disconnectMicrophone = function () {
+                    origDisconnect.call(this);
+                    if (!triggered) {
+                        triggered = true;
+                        mgr.disconnectMicrophone();
+                        outerEntryDone = true;
+                        if (mode === "delegating-extra-disconnect-throw") {
+                            throw new Error("extra disconnect boom");
+                        }
+                    }
+                };
+            } else if (mode === "nested-synthetic-disconnect" || mode === "nested-synthetic-disconnect-throw") {
+                mgr.disconnectMicrophone = function () {
+                    if (!triggered) {
+                        triggered = true;
+                        lmm.runAudioInputMethod(this, "disconnectMicrophone");
+                        outerEntryDone = true;
+                        if (mode === "nested-synthetic-disconnect-throw") {
+                            throw new Error("synthetic disconnect boom");
+                        }
+                    }
+                };
+            }
+
+            await mgr.connectMicrophone();
+            assert.equal(triggered, true, `connectMicrophone/${mode}: entry hook ran`);
+            assert.equal(
+                genReadsAfterSupersede,
+                0,
+                `connectMicrophone/${mode}: outer connect did not read this.generation after supersession`
+            );
+            outerEntryDone = false;
+            while (pendingGums.length > 0) {
+                pendingGums.shift()();
+            }
+            if (innerConnectPromise) await innerConnectPromise;
+
+            if (mode === "disconnect-getter-disconnect" || mode === "disconnect-getter-disconnect-throw") {
+                assert.equal(origDisconnectCalls, 1, `connectMicrophone/${mode}: disconnect did not double-run`);
+            }
+            if (isNestedConnect) {
+                assert.equal(contexts.length, 1, `connectMicrophone/${mode}: only inner connect created AudioContext`);
+                assert.equal(gumCalls, 1, `connectMicrophone/${mode}: only inner connect called getUserMedia`);
+                assert.equal(mgr.stream, createdStreams[0], `connectMicrophone/${mode}: inner stream stored`);
+                assert.equal(contexts[0].closed, 0, `connectMicrophone/${mode}: inner AudioContext intact`);
+                rawProtoDisconnect.call(mgr);
+            } else {
+                assert.equal(contexts.length, 0, `connectMicrophone/${mode}: no AudioContext created`);
+                assert.equal(gumCalls, 0, `connectMicrophone/${mode}: no getUserMedia called`);
+                assert.equal(mgr.audioContext, null, `connectMicrophone/${mode}: audioContext stayed null`);
+                assert.equal(mgr.stream, null, `connectMicrophone/${mode}: stream stayed null`);
+            }
+        }
+
+        // 2b. Controls: normal (after prior disconnect), non-delegating, throwing fallback, and
+        //     delegating-then-throw overrides still connect the microphone normally.
+        for (const control of ["normal-after-disconnect", "non-delegating", "throwing-fallback", "delegating-then-throw"]) {
+            const contexts = [];
+            const createdStreams = [];
+            let gumCalls = 0;
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                setInterval: () => 1,
+                clearInterval() {},
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                        this.audioWorklet = { addModule: async () => {} };
+                        this.createMediaStreamSource = () => ({ connect() {} });
+                        contexts.push(this);
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { onmessage: null };
+                    }
+                    disconnect() {}
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            gumCalls++;
+                            const stream = makeAudioStream(`ok-${gumCalls}`);
+                            createdStreams.push(stream);
+                            return stream;
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new lmm.LiveAudioInputManager();
+            const origDisconnect = lmm.LiveAudioInputManager.prototype.disconnectMicrophone;
+            let protoDisconnectCalls = 0;
+            if (control === "normal-after-disconnect") {
+                mgr.disconnectMicrophone();
+            } else if (control === "non-delegating") {
+                mgr.disconnectMicrophone = () => {};
+            } else if (control === "throwing-fallback") {
+                mgr.disconnectMicrophone = () => {
+                    throw new Error("disconnect boom");
+                };
+            } else if (control === "delegating-then-throw") {
+                mgr.disconnectMicrophone = function () {
+                    protoDisconnectCalls++;
+                    origDisconnect.call(this);
+                    throw new Error("post-delegate boom");
+                };
+            }
+            await mgr.connectMicrophone();
+            assert.equal(contexts.length, 1, `connectMicrophone/control/${control}: created one AudioContext`);
+            assert.equal(gumCalls, 1, `connectMicrophone/control/${control}: called getUserMedia once`);
+            assert.equal(mgr.stream, createdStreams[0], `connectMicrophone/control/${control}: stored stream`);
+            assert.equal(contexts[0].closed, 0, `connectMicrophone/control/${control}: AudioContext open`);
+            if (control === "delegating-then-throw") {
+                assert.equal(protoDisconnectCalls, 1, "connectMicrophone/control/delegating-then-throw: ran once");
+            }
+            origDisconnect.call(mgr);
+        }
+    }
+});
