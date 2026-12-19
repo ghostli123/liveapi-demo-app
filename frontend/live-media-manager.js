@@ -10467,11 +10467,18 @@ class G3RtcWebRtcManager {
                 const replaceTrack = this._replaceTrack;
                 ensureOpen();
                 if (!isMicChanged()) {
-                    await awaitOwnedMediaValue(
-                        replaceTrack.call(this, sendAudioSender, micTrack, isMicChanged),
-                        () => isSessionOpen() && !isMicChanged(),
-                        { fallbackNativePromise: true }
-                    );
+                    try {
+                        await awaitOwnedMediaValue(
+                            replaceTrack.call(this, sendAudioSender, micTrack, isMicChanged),
+                            () => isSessionOpen() && !isMicChanged(),
+                            { fallbackNativePromise: true }
+                        );
+                    } catch (error) {
+                        ensureOpen();
+                        if (!isMicChanged()) {
+                            throw error;
+                        }
+                    }
                     ensureOpen();
                 }
             }
@@ -10488,11 +10495,18 @@ class G3RtcWebRtcManager {
                 const replaceTrack = this._replaceTrack;
                 ensureOpen();
                 if (!isVideoChanged()) {
-                    await awaitOwnedMediaValue(
-                        replaceTrack.call(this, sendVideoSender, videoTrack, isVideoChanged),
-                        () => isSessionOpen() && !isVideoChanged(),
-                        { fallbackNativePromise: true }
-                    );
+                    try {
+                        await awaitOwnedMediaValue(
+                            replaceTrack.call(this, sendVideoSender, videoTrack, isVideoChanged),
+                            () => isSessionOpen() && !isVideoChanged(),
+                            { fallbackNativePromise: true }
+                        );
+                    } catch (error) {
+                        ensureOpen();
+                        if (!isVideoChanged()) {
+                            throw error;
+                        }
+                    }
                     ensureOpen();
                     if (!isVideoChanged()) {
                         await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
@@ -11734,10 +11748,9 @@ class G3RtcWebRtcManager {
                         );
                     }
                 } catch (error) {
-                    if (!isSupersededByNewerStart()) {
-                        clearOwnedMediaField(this, "micStream", stream, null, () => !isSupersededByNewerStart());
-                    }
-                    stopStreamOnce();
+                    const isSenderDropped = () =>
+                        (g3RtcCloseCounts.get(this) || 0) !== closeCountBeforeSender ||
+                        (g3RtcInitiateCounts.get(this) || 0) !== initiateCountBeforeSender;
                     let superseded = isStopped() || isSupersededByNewerStart();
                     if (!superseded) {
                         try {
@@ -11746,6 +11759,13 @@ class G3RtcWebRtcManager {
                             // Treat unreadable generation as still current so the error surfaces.
                         }
                     }
+                    if (!superseded && !isStopped() && !isSupersededByNewerStart() && isSenderDropped()) {
+                        return;
+                    }
+                    if (!isSupersededByNewerStart()) {
+                        clearOwnedMediaField(this, "micStream", stream, null, () => !isSupersededByNewerStart());
+                    }
+                    stopStreamOnce();
                     if (superseded || isStopped() || isSupersededByNewerStart()) return;
                     throw error;
                 }
@@ -11754,6 +11774,14 @@ class G3RtcWebRtcManager {
                         (g3RtcMicStartCounts.get(this) || 0) === micStartCount &&
                         (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeSender &&
                         (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeSender;
+                    if (
+                        !isStopped() &&
+                        !isSupersededByNewerStart() &&
+                        !isDataMicGenerationChanged() &&
+                        !hasSameAudioSenderCounts()
+                    ) {
+                        return;
+                    }
                     const isAudioSenderStillOwned = () =>
                         hasSameAudioSenderCounts() &&
                         !isSupersededByNewerStart() &&
@@ -11882,6 +11910,11 @@ class G3RtcWebRtcManager {
                 return;
             }
             await Promise.race([dropped, ownedPending]);
+        } catch (error) {
+            if (isAborted()) {
+                return;
+            }
+            throw error;
         } finally {
             if (registeredSendersDropped) {
                 try {
@@ -12299,13 +12332,19 @@ class G3RtcWebRtcManager {
                 );
             }
         } catch (error) {
+            const isSenderDropped = () =>
+                (g3RtcCloseCounts.get(this) || 0) !== closeCountBeforeSender ||
+                (g3RtcInitiateCounts.get(this) || 0) !== initiateCountBeforeSender;
             let superseded = isDetached() || isSupersededByNewerAttach();
             if (!superseded) {
                 try {
-                    superseded = generation !== this.videoGeneration;
+                    superseded = !isSameMediaGeneration(generation, this.videoGeneration);
                 } catch {
                     // Treat unreadable generation as still current so the error surfaces.
                 }
+            }
+            if (!superseded && !isDetached() && !isSupersededByNewerAttach() && isSenderDropped()) {
+                return;
             }
             releaseIfStillOwned();
             if (superseded || isDetached() || isSupersededByNewerAttach()) {
@@ -12318,6 +12357,14 @@ class G3RtcWebRtcManager {
                 (g3RtcVideoAttachCounts.get(this) || 0) === attachCount &&
                 (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeSender &&
                 (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeSender;
+            if (
+                !isDetached() &&
+                !isSupersededByNewerAttach() &&
+                !isDataVideoGenerationChanged() &&
+                !hasSameVideoSenderCounts()
+            ) {
+                return;
+            }
             const isVideoSenderStillOwned = () =>
                 hasSameVideoSenderCounts() &&
                 !isSupersededByNewerAttach() &&

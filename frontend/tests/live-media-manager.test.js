@@ -59188,7 +59188,7 @@ test("runVideoOutputMethod() and runWebRtcTeardownMethod() re-check ownership af
                 return { type: "offer", sdp: "v=0\r\n" };
             }
             async setLocalDescription(desc) {
-                this.localDescription = desc;
+                if (desc) this.localDescription = desc;
             }
             close() {}
         }
@@ -60541,7 +60541,7 @@ test("G3RtcWebRtcManager.initiateSession() onconnectionstatechange guards pre-lo
                 return { type: "offer", sdp: this.localDescription.sdp };
             }
             async setLocalDescription(desc) {
-                this.localDescription = desc;
+                if (desc) this.localDescription = desc;
             }
             addEventListener() {}
             removeEventListener() {}
@@ -79451,5 +79451,653 @@ test("LiveVideoOutputManager.attachVideoListeners() waiting listener validates d
             `${mode}: newer bitrate preserved`
         );
         assert.equal(subWarnings.length, mode === "warnSupersede" ? 1 : 0, `${mode}: warning count`);
+    }
+});
+
+test("G3RtcWebRtcManager _replaceTrack, initiateSession, startMicrophone, and attachVideoStream guard superseded rejections and keepLocalMedia close", async () => {
+    const settleMicrotasks = async () => {
+        for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+        }
+    };
+    const makeTrack = (kind, id) => {
+        const track = {
+            kind,
+            id,
+            readyState: "live",
+            stopped: 0,
+            addEventListener() {},
+            removeEventListener() {},
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+        };
+        return track;
+    };
+
+    // 1. _replaceTrack() suppresses rejections/throws when aborted via shouldAbort or close, and rethrows when active.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let aborted = false;
+        let rejectPending;
+        let replaceCalls = 0;
+        const p = rtc._replaceTrack(
+            {
+                replaceTrack() {
+                    replaceCalls++;
+                    return new Promise((_, reject) => {
+                        rejectPending = reject;
+                    });
+                },
+            },
+            makeTrack("audio", "a-1"),
+            () => aborted
+        );
+        assert.equal(replaceCalls, 1, "_replaceTrack: entry call ran");
+        assert.equal(rtc.onSendersDropped.size, 1, "_replaceTrack: listener registered");
+        aborted = true;
+        rejectPending(new Error("InvalidStateError: track ended"));
+        await assert.doesNotReject(() => p, "_replaceTrack: suppressed rejection when shouldAbort became true");
+        assert.equal(rtc.onSendersDropped.size, 0, "_replaceTrack: listener cleaned up");
+
+        // Microtask race: pending rejects before close({ keepLocalMedia: true }) runs without onSendersDropped.
+        const rtcRace = new G3RtcWebRtcManager(null);
+        rtcRace.onSendersDropped = null;
+        let rejectRace;
+        const raceP = rtcRace._replaceTrack(
+            {
+                replaceTrack() {
+                    return new Promise((_, reject) => {
+                        rejectRace = reject;
+                    });
+                },
+            },
+            makeTrack("audio", "a-race")
+        );
+        rejectRace(new Error("InvalidStateError: sender closed"));
+        rtcRace.close({ keepLocalMedia: true });
+        await assert.doesNotReject(() => raceP, "_replaceTrack: suppressed rejection racing with close()");
+
+        // Sync throw after abort vs active sync throw / active rejection.
+        let getterAborted = false;
+        const syncAbortedSender = {};
+        Object.defineProperty(syncAbortedSender, "replaceTrack", {
+            get() {
+                getterAborted = true;
+                throw new Error("getter failed after abort");
+            },
+        });
+        await assert.doesNotReject(
+            () => rtc._replaceTrack(syncAbortedSender, null, () => getterAborted),
+            "_replaceTrack: suppressed sync getter throw after abort"
+        );
+        let callAborted = false;
+        await assert.doesNotReject(
+            () =>
+                rtc._replaceTrack(
+                    {
+                        replaceTrack() {
+                            callAborted = true;
+                            throw new Error("call failed after abort");
+                        },
+                    },
+                    null,
+                    () => callAborted
+                ),
+            "_replaceTrack: suppressed sync call throw after abort"
+        );
+        await assert.rejects(
+            () =>
+                rtc._replaceTrack(
+                    {
+                        replaceTrack() {
+                            return Promise.reject(new Error("active replaceTrack failure"));
+                        },
+                    },
+                    null,
+                    () => false
+                ),
+            /active replaceTrack failure/,
+            "_replaceTrack: active rejection still surfaces"
+        );
+    }
+
+    // 2. initiateSession(): superseded audio/video replaceTrack rejections (real _replaceTrack and override)
+    //    do not abort setup or close the brand-new RTCPeerConnection, while active rejections still fail cleanly.
+    for (const scenario of [
+        "audio-stop",
+        "audio-restart",
+        "audio-override-stop",
+        "video-detach",
+        "video-reattach",
+        "video-override-detach",
+        "audio-close",
+        "audio-active-fail",
+        "video-active-fail",
+    ]) {
+        let rejectTarget;
+        let replaceCalls = 0;
+        let setParamsCalls = 0;
+        const createdPcs = [];
+        const targetKind = scenario.startsWith("video-") ? "video" : "audio";
+        class FakePeerConnection {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.connectionState = "new";
+                this.localDescription = {
+                    sdp:
+                        "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" +
+                        "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\n",
+                };
+                this.closed = 0;
+                createdPcs.push(this);
+            }
+            addTransceiver(kind, init) {
+                return {
+                    sender: {
+                        replaceTrack(track) {
+                            if (track === null) return Promise.resolve();
+                            if (init && init.direction === "sendonly" && kind === targetKind && replaceCalls === 0) {
+                                replaceCalls++;
+                                return new Promise((_, reject) => {
+                                    rejectTarget = reject;
+                                });
+                            }
+                            return Promise.resolve();
+                        },
+                        getParameters() {
+                            return { encodings: [{}] };
+                        },
+                        setParameters() {
+                            setParamsCalls++;
+                            return Promise.resolve();
+                        },
+                    },
+                    receiver: { track: { kind } },
+                };
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            async createOffer() {
+                return { type: "offer", sdp: this.localDescription.sdp };
+            }
+            async setLocalDescription(desc) {
+                if (desc) this.localDescription = desc;
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            close() {
+                this.closed++;
+            }
+        }
+        const replacementTrack = makeTrack(targetKind, `replacement-${scenario}`);
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            randomId: () => `id-${scenario}`,
+            RTCPeerConnection: FakePeerConnection,
+            MediaStream: class {
+                constructor() {
+                    this.id = `remote-${scenario}`;
+                }
+                addTrack() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [replacementTrack],
+                        getAudioTracks: () => [replacementTrack],
+                    }),
+                },
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const origTrack = makeTrack(targetKind, `orig-${scenario}`);
+        if (targetKind === "audio") {
+            rtc.micStream = {
+                getTracks: () => [origTrack],
+                getAudioTracks: () => [origTrack],
+            };
+        } else {
+            rtc.videoTrack = origTrack;
+        }
+        if (scenario.includes("-override-")) {
+            rtc._replaceTrack = () => {
+                replaceCalls++;
+                return new Promise((_, reject) => {
+                    rejectTarget = reject;
+                });
+            };
+        }
+        const initPromise = rtc.initiateSession();
+        await settleMicrotasks();
+        assert.equal(replaceCalls, 1, `${scenario}: initiateSession called replaceTrack`);
+        let restartPromise = null;
+        if (scenario === "audio-stop" || scenario === "audio-override-stop") {
+            rtc.stopMicrophone();
+        } else if (scenario === "audio-restart") {
+            restartPromise = rtc.startMicrophone();
+        } else if (scenario === "video-detach" || scenario === "video-override-detach") {
+            rtc.detachVideoStream();
+        } else if (scenario === "video-reattach") {
+            restartPromise = rtc.attachVideoStream({ getVideoTracks: () => [replacementTrack] });
+        } else if (scenario === "audio-close") {
+            rtc.close({ keepLocalMedia: true });
+        }
+        rejectTarget(new Error("InvalidStateError: track ended"));
+        if (scenario === "audio-close") {
+            await assert.rejects(() => initPromise, /WebRTC session was closed/, `${scenario}: closed session rejects`);
+            assert.equal(createdPcs[0].closed, 1, `${scenario}: closed pc once`);
+        } else if (scenario.endsWith("-active-fail")) {
+            await assert.rejects(() => initPromise, /InvalidStateError/, `${scenario}: active failure still rejects`);
+            assert.equal(createdPcs[0].closed, 1, `${scenario}: partial pc cleaned up`);
+            assert.equal(rtc.pc, null, `${scenario}: rtc.pc cleared on active failure`);
+        } else {
+            const offer = await initPromise;
+            assert.ok(offer && typeof offer === "string", `${scenario}: initiateSession completed with SDP offer`);
+            assert.equal(createdPcs[0].closed, 0, `${scenario}: brand-new pc stayed open`);
+            assert.equal(rtc.pc, createdPcs[0], `${scenario}: rtc.pc preserved`);
+            if (targetKind === "video") {
+                assert.equal(
+                    setParamsCalls,
+                    scenario === "video-reattach" ? 1 : 0,
+                    `${scenario}: initiateSession skipped _applyVideoSenderMaxFramerate after video change`
+                );
+            }
+        }
+        if (restartPromise) {
+            await assert.doesNotReject(() => restartPromise, `${scenario}: concurrent media restart settled cleanly`);
+        }
+    }
+
+    // 3. startMicrophone(): close({ keepLocalMedia: true }) or replacement initiateSession() during replaceTrack
+    //    rejection/throw preserves live micStream & tracks, while close({ keepLocalMedia: false }), stopMicrophone(),
+    //    direct micGeneration bump, newer startMicrophone(), and genuine active failures still tear down properly.
+    for (const mode of [
+        "keep-local-race",
+        "keep-local-override",
+        "keep-local-sender-getter",
+        "initiate-session",
+        "keep-local-post-replace-throw",
+        "close-drop-local",
+        "keep-local-then-stop",
+        "keep-local-direct-gen-bump",
+        "keep-local-newer-start",
+        "active-reject",
+    ]) {
+        const liveTrack = makeTrack("audio", `mic-${mode}`);
+        const liveStream = {
+            getTracks: () => [liveTrack],
+            getAudioTracks: () => [liveTrack],
+        };
+        const newerTrack = makeTrack("audio", `mic-newer-${mode}`);
+        const newerStream = {
+            getTracks: () => [newerTrack],
+            getAudioTracks: () => [newerTrack],
+        };
+        let gumCalls = 0;
+        let rejectReplace;
+        let resolveReplace;
+        let replaceCalls = 0;
+        class MinimalPc {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.connectionState = "new";
+                this.localDescription = { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" };
+            }
+            addTransceiver(kind) {
+                return {
+                    sender: { replaceTrack: () => Promise.resolve() },
+                    receiver: { track: { kind } },
+                };
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            async createOffer() {
+                return { type: "offer", sdp: this.localDescription.sdp };
+            }
+            async setLocalDescription(desc) {
+                if (desc) this.localDescription = desc;
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            close() {}
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            randomId: () => `mic-id-${mode}`,
+            RTCPeerConnection: MinimalPc,
+            MediaStream: class {
+                constructor() {
+                    this.id = `mic-remote-${mode}`;
+                }
+                addTrack() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        gumCalls++;
+                        return gumCalls === 1 ? liveStream : newerStream;
+                    },
+                },
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = { close() {} };
+        const fakeSender = {
+            replaceTrack(track) {
+                if (track === null) return Promise.resolve();
+                replaceCalls++;
+                return new Promise((resolve, reject) => {
+                    resolveReplace = resolve;
+                    rejectReplace = reject;
+                });
+            },
+        };
+        if (mode === "keep-local-sender-getter") {
+            let getterRan = false;
+            Object.defineProperty(rtc, "audioSender", {
+                configurable: true,
+                get() {
+                    if (!getterRan) {
+                        getterRan = true;
+                        rtc.close({ keepLocalMedia: true });
+                        throw new Error("sender getter boom after keepLocalMedia close");
+                    }
+                    return null;
+                },
+                set() {},
+            });
+        } else {
+            rtc.audioSender = fakeSender;
+        }
+        if (mode === "keep-local-override") {
+            rtc._replaceTrack = () => {
+                replaceCalls++;
+                return new Promise((_, reject) => {
+                    rejectReplace = reject;
+                });
+            };
+        }
+        let genVal = 0;
+        let throwGen = false;
+        if (mode === "keep-local-post-replace-throw") {
+            Object.defineProperty(rtc, "micGeneration", {
+                configurable: true,
+                get() {
+                    if (throwGen) throw new Error("post-replace micGeneration boom");
+                    return genVal;
+                },
+                set(v) {
+                    genVal = v;
+                },
+            });
+        }
+        const startPromise = rtc.startMicrophone();
+        await settleMicrotasks();
+        if (mode === "keep-local-sender-getter") {
+            await assert.doesNotReject(() => startPromise, `${mode}: resolved quietly`);
+            assert.equal(rtc.micStream, liveStream, `${mode}: kept micStream`);
+            assert.equal(liveTrack.stopped, 0, `${mode}: kept live track`);
+            continue;
+        }
+        assert.equal(replaceCalls, 1, `${mode}: entry check replaceTrack called`);
+        let extraPromise = null;
+        if (mode === "keep-local-race") {
+            rejectReplace(new Error("InvalidStateError: sender closed"));
+            await Promise.resolve();
+            rtc.close({ keepLocalMedia: true });
+        } else if (mode === "keep-local-override") {
+            rtc.close({ keepLocalMedia: true });
+            rejectReplace(new Error("InvalidStateError: override rejected"));
+        } else if (mode === "initiate-session") {
+            rejectReplace(new Error("InvalidStateError: sender dropped on resume"));
+            await Promise.resolve();
+            extraPromise = rtc.initiateSession();
+        } else if (mode === "keep-local-post-replace-throw") {
+            rtc.close({ keepLocalMedia: true });
+            throwGen = true;
+            resolveReplace();
+        } else if (mode === "close-drop-local") {
+            rejectReplace(new Error("InvalidStateError: sender closed"));
+            await Promise.resolve();
+            rtc.close({ keepLocalMedia: false });
+        } else if (mode === "keep-local-then-stop") {
+            rejectReplace(new Error("InvalidStateError: sender closed"));
+            await Promise.resolve();
+            rtc.close({ keepLocalMedia: true });
+            rtc.stopMicrophone();
+        } else if (mode === "keep-local-direct-gen-bump") {
+            rtc.close({ keepLocalMedia: true });
+            rtc.micGeneration++;
+            rejectReplace(new Error("InvalidStateError: sender closed"));
+        } else if (mode === "keep-local-newer-start") {
+            rtc.close({ keepLocalMedia: true });
+            extraPromise = rtc.startMicrophone();
+            rejectReplace(new Error("InvalidStateError: stale sender closed"));
+        } else if (mode === "active-reject") {
+            rejectReplace(new Error("InvalidStateError: real mic attach error"));
+        }
+
+        if (mode === "active-reject") {
+            await assert.rejects(() => startPromise, /real mic attach error/, `${mode}: active rejection surfaces`);
+            assert.equal(rtc.micStream, null, `${mode}: micStream cleared`);
+            assert.equal(liveTrack.stopped, 1, `${mode}: track stopped`);
+        } else if (
+            mode === "close-drop-local" ||
+            mode === "keep-local-then-stop" ||
+            mode === "keep-local-direct-gen-bump"
+        ) {
+            await assert.doesNotReject(() => startPromise, `${mode}: superseded start resolved quietly`);
+            assert.equal(rtc.micStream, null, `${mode}: micStream cleared`);
+            assert.equal(liveTrack.stopped, 1, `${mode}: track stopped`);
+        } else if (mode === "keep-local-newer-start") {
+            await assert.doesNotReject(() => startPromise, `${mode}: older start resolved quietly`);
+            await assert.doesNotReject(() => extraPromise, `${mode}: newer start resolved`);
+            assert.equal(rtc.micStream, newerStream, `${mode}: newer micStream preserved`);
+            assert.equal(liveTrack.stopped, 1, `${mode}: older track stopped`);
+            assert.equal(newerTrack.stopped, 0, `${mode}: newer track stayed live`);
+        } else {
+            await assert.doesNotReject(() => startPromise, `${mode}: keepLocalMedia race resolved quietly`);
+            if (extraPromise) {
+                await assert.doesNotReject(() => extraPromise, `${mode}: replacement initiateSession succeeded`);
+            }
+            assert.equal(rtc.micStream, liveStream, `${mode}: kept micStream alive for replacement PC`);
+            assert.equal(liveTrack.stopped, 0, `${mode}: kept live mic track unstopped`);
+        }
+    }
+
+    // 4. attachVideoStream(): same keepLocalMedia close / replacement initiateSession / teardown invariants.
+    for (const mode of [
+        "keep-local-race",
+        "keep-local-override",
+        "keep-local-sender-getter",
+        "initiate-session",
+        "keep-local-post-replace-throw",
+        "close-drop-local",
+        "keep-local-then-detach",
+        "keep-local-direct-gen-bump",
+        "keep-local-newer-attach",
+        "active-reject",
+    ]) {
+        const videoTrack = makeTrack("video", `vid-${mode}`);
+        const newerTrack = makeTrack("video", `vid-newer-${mode}`);
+        let rejectReplace;
+        let resolveReplace;
+        let replaceCalls = 0;
+        let setParamsCalls = 0;
+        class MinimalPc {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.connectionState = "new";
+                this.localDescription = { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" };
+            }
+            addTransceiver(kind) {
+                return {
+                    sender: {
+                        replaceTrack: () => Promise.resolve(),
+                        getParameters: () => ({ encodings: [{}] }),
+                        setParameters: () => Promise.resolve(),
+                    },
+                    receiver: { track: { kind } },
+                };
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            async createOffer() {
+                return { type: "offer", sdp: this.localDescription.sdp };
+            }
+            async setLocalDescription(desc) {
+                if (desc) this.localDescription = desc;
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            close() {}
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            randomId: () => `vid-id-${mode}`,
+            RTCPeerConnection: MinimalPc,
+            MediaStream: class {
+                constructor() {
+                    this.id = `vid-remote-${mode}`;
+                }
+                addTrack() {}
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = { close() {} };
+        const fakeSender = {
+            replaceTrack(track) {
+                if (track === null) return Promise.resolve();
+                replaceCalls++;
+                return new Promise((resolve, reject) => {
+                    resolveReplace = resolve;
+                    rejectReplace = reject;
+                });
+            },
+            getParameters() {
+                return { encodings: [{}] };
+            },
+            setParameters() {
+                setParamsCalls++;
+                return Promise.resolve();
+            },
+        };
+        if (mode === "keep-local-sender-getter") {
+            let getterRan = false;
+            Object.defineProperty(rtc, "videoSender", {
+                configurable: true,
+                get() {
+                    if (!getterRan) {
+                        getterRan = true;
+                        rtc.close({ keepLocalMedia: true });
+                        throw new Error("videoSender getter boom after keepLocalMedia close");
+                    }
+                    return null;
+                },
+                set() {},
+            });
+        } else {
+            rtc.videoSender = fakeSender;
+        }
+        if (mode === "keep-local-override") {
+            rtc._replaceTrack = () => {
+                replaceCalls++;
+                return new Promise((_, reject) => {
+                    rejectReplace = reject;
+                });
+            };
+        }
+        let genVal = 0;
+        let throwGen = false;
+        if (mode === "keep-local-post-replace-throw") {
+            Object.defineProperty(rtc, "videoGeneration", {
+                configurable: true,
+                get() {
+                    if (throwGen) throw new Error("post-replace videoGeneration boom");
+                    return genVal;
+                },
+                set(v) {
+                    genVal = v;
+                },
+            });
+        }
+        const attachPromise = rtc.attachVideoStream({ getVideoTracks: () => [videoTrack] });
+        await settleMicrotasks();
+        if (mode === "keep-local-sender-getter") {
+            await assert.doesNotReject(() => attachPromise, `${mode}: resolved quietly`);
+            assert.equal(rtc.videoTrack, videoTrack, `${mode}: kept videoTrack`);
+            continue;
+        }
+        assert.equal(replaceCalls, 1, `${mode}: entry check replaceTrack called`);
+        let extraPromise = null;
+        if (mode === "keep-local-race") {
+            rejectReplace(new Error("InvalidStateError: video sender closed"));
+            await Promise.resolve();
+            rtc.close({ keepLocalMedia: true });
+        } else if (mode === "keep-local-override") {
+            rtc.close({ keepLocalMedia: true });
+            rejectReplace(new Error("InvalidStateError: video override rejected"));
+        } else if (mode === "initiate-session") {
+            rejectReplace(new Error("InvalidStateError: video sender dropped on resume"));
+            await Promise.resolve();
+            extraPromise = rtc.initiateSession();
+        } else if (mode === "keep-local-post-replace-throw") {
+            rtc.close({ keepLocalMedia: true });
+            throwGen = true;
+            resolveReplace();
+        } else if (mode === "close-drop-local") {
+            rejectReplace(new Error("InvalidStateError: video sender closed"));
+            await Promise.resolve();
+            rtc.close({ keepLocalMedia: false });
+        } else if (mode === "keep-local-then-detach") {
+            rejectReplace(new Error("InvalidStateError: video sender closed"));
+            await Promise.resolve();
+            rtc.close({ keepLocalMedia: true });
+            rtc.detachVideoStream();
+        } else if (mode === "keep-local-direct-gen-bump") {
+            rtc.close({ keepLocalMedia: true });
+            rtc.videoGeneration++;
+            rejectReplace(new Error("InvalidStateError: video sender closed"));
+        } else if (mode === "keep-local-newer-attach") {
+            rtc.close({ keepLocalMedia: true });
+            extraPromise = rtc.attachVideoStream({ getVideoTracks: () => [newerTrack] });
+            rejectReplace(new Error("InvalidStateError: stale video sender closed"));
+        } else if (mode === "active-reject") {
+            rejectReplace(new Error("InvalidStateError: real video attach error"));
+        }
+
+        if (mode === "active-reject") {
+            await assert.rejects(() => attachPromise, /real video attach error/, `${mode}: active rejection surfaces`);
+            assert.equal(rtc.videoTrack, null, `${mode}: videoTrack cleared`);
+        } else if (
+            mode === "close-drop-local" ||
+            mode === "keep-local-then-detach" ||
+            mode === "keep-local-direct-gen-bump"
+        ) {
+            await assert.doesNotReject(() => attachPromise, `${mode}: superseded attach resolved quietly`);
+            assert.equal(rtc.videoTrack, null, `${mode}: videoTrack cleared`);
+        } else if (mode === "keep-local-newer-attach") {
+            await assert.doesNotReject(() => attachPromise, `${mode}: older attach resolved quietly`);
+            await assert.doesNotReject(() => extraPromise, `${mode}: newer attach resolved`);
+            assert.equal(rtc.videoTrack, newerTrack, `${mode}: newer videoTrack preserved`);
+        } else {
+            await assert.doesNotReject(() => attachPromise, `${mode}: keepLocalMedia race resolved quietly`);
+            if (extraPromise) {
+                await assert.doesNotReject(() => extraPromise, `${mode}: replacement initiateSession succeeded`);
+            }
+            assert.equal(rtc.videoTrack, videoTrack, `${mode}: kept videoTrack alive for replacement PC`);
+            assert.equal(setParamsCalls, 0, `${mode}: did not call setParameters on dropped videoSender`);
+        }
     }
 });
