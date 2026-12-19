@@ -846,9 +846,12 @@ function initApplicationManagers() {
             if (!micLevelBar || typeof level !== "number" || !Number.isFinite(level)) return;
             const levelGen = ++levelGeneration;
             const sessionAtStart = endSessionCount;
+            const resumeAtStart = resumeAttempt;
             const micRecord = snapshotAttempt("micAttempt");
             const hasScalarOwnership = () =>
-                levelGeneration === levelGen && endSessionCount === sessionAtStart;
+                levelGeneration === levelGen &&
+                endSessionCount === sessionAtStart &&
+                resumeAttempt === resumeAtStart;
             const isStillOwned = () =>
                 hasScalarOwnership() &&
                 !isAttemptRecordSuperseded("micAttempt", micRecord) &&
@@ -6544,16 +6547,18 @@ function newUserMessage() {
  */
 function webRtcManagerIfActive(api) {
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
+    const isSameConnection = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
     const currentApi = arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi");
-    if (endSessionCount !== sessionAtStart) return null;
-    if (!isWebRtcTransport(currentApi) || endSessionCount !== sessionAtStart) return null;
+    if (!isSameConnection()) return null;
+    if (!isWebRtcTransport(currentApi) || !isSameConnection()) return null;
     try {
         const webRtcManager = /** @type {G3RtcWebRtcManager | null} */ (
             /** @type {Record<string, unknown>} */ (currentApi).webRtcManager || null
         );
-        return endSessionCount === sessionAtStart ? webRtcManager : null;
+        return isSameConnection() ? webRtcManager : null;
     } catch (error) {
-        if (endSessionCount === sessionAtStart) {
+        if (isSameConnection()) {
             errorScriptQuietly("Failed to read WebRTC manager:", error);
         }
         return null;
@@ -6644,6 +6649,7 @@ function deviceErrorReason(err) {
 
 async function startAudioInput() {
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
     const initialMicCount = AppStateAttemptCounts.micAttempt;
     let attempt = 0;
     let attemptCount = 0;
@@ -6659,23 +6665,31 @@ async function startAudioInput() {
             : AppStateAttemptCounts.micAttempt !== initialMicCount + 1) ||
         endSessionCount !== sessionAtStart;
     const isOwned = () => !isSuperseded();
+    const isSameConnectionStreamOwned = () =>
+        resumeAttempt === resumeAtStart && isOwned() && resumeAttempt === resumeAtStart;
     const stopOwnedMic = () => {
+        const resumeAtStop = resumeAttempt;
         const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
         stopAudioInput();
         const micBump = AppStateAttemptLastBumped.micAttempt;
-        if (!micBump || micBump.count !== expectedMicCount) {
+        if (!micBump || micBump.count !== expectedMicCount || resumeAttempt !== resumeAtStop) {
             return () => false;
         }
         const postAttempt = micBump.attempt;
         return () => {
-            if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.micAttempt !== expectedMicCount) {
+            if (
+                endSessionCount !== sessionAtStart ||
+                resumeAttempt !== resumeAtStop ||
+                AppStateAttemptCounts.micAttempt !== expectedMicCount
+            ) {
                 return false;
             }
             if (postAttempt !== undefined) {
                 if (hasAttempt && postAttempt !== nextAttemptValue(attempt, expectedMicCount)) return false;
                 return (
                     !isAttemptSuperseded("micAttempt", postAttempt, expectedMicCount) &&
-                    endSessionCount === sessionAtStart
+                    endSessionCount === sessionAtStart &&
+                    resumeAttempt === resumeAtStop
                 );
             }
             return true;
@@ -6724,22 +6738,33 @@ async function startAudioInput() {
             // across disconnectMicrophone() and send what the old mic captured.
             const preProcessor = readProp(currentAudioInput, "processor");
             if (isStale()) return false;
-            if (preProcessor && readProp(initialApi, "isSetupComplete")) {
-                if (isStale()) return false;
-                writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive", isOwned);
-            }
-            if (isStale()) return false;
-            runCleanupStep(
-                "startAudioInput recordChunk",
-                () => {
-                    const recordChunk = currentAudioInput.recordChunk;
-                    if (!isStale() && typeof recordChunk === "function") {
-                        recordChunk.call(currentAudioInput);
+            if (resumeAttempt === resumeAtStart) {
+                if (preProcessor && readProp(initialApi, "isSetupComplete")) {
+                    if (isStale()) return false;
+                    if (resumeAttempt === resumeAtStart) {
+                        writeAppStateWithFallback(
+                            "wsAudioStreamActive",
+                            true,
+                            "set wsAudioStreamActive",
+                            isSameConnectionStreamOwned
+                        );
                     }
-                },
-                isOwned
-            );
-            if (isStale()) return false;
+                }
+                if (isStale()) return false;
+                if (resumeAttempt === resumeAtStart) {
+                    runCleanupStep(
+                        "startAudioInput recordChunk",
+                        () => {
+                            const recordChunk = currentAudioInput.recordChunk;
+                            if (!isStale() && resumeAttempt === resumeAtStart && typeof recordChunk === "function") {
+                                recordChunk.call(currentAudioInput);
+                            }
+                        },
+                        isSameConnectionStreamOwned
+                    );
+                }
+                if (isStale()) return false;
+            }
             currentAudioInput.deviceId = deviceId;
             if (isStale()) return false;
             const audioInterval = AppUI.getValue("audioInterval");
@@ -6760,17 +6785,24 @@ async function startAudioInput() {
             return false;
         }
         if (isStale()) return false;
-        if (!webRtcManager) {
+        if (!webRtcManager && resumeAttempt === resumeAtStart) {
             const postProcessor = readProp(audioInput, "processor");
             if (isStale()) return false;
-            if (postProcessor) {
+            if (postProcessor && resumeAttempt === resumeAtStart) {
                 const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
                     readProp(AppState, "geminiLiveApi")
                 );
                 if (isStale()) return false;
-                if (readProp(currentApi, "isSetupComplete")) {
+                if (resumeAttempt === resumeAtStart && readProp(currentApi, "isSetupComplete")) {
                     if (isStale()) return false;
-                    writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive", isOwned);
+                    if (resumeAttempt === resumeAtStart) {
+                        writeAppStateWithFallback(
+                            "wsAudioStreamActive",
+                            true,
+                            "set wsAudioStreamActive",
+                            isSameConnectionStreamOwned
+                        );
+                    }
                 }
             }
             if (isStale()) return false;
@@ -6821,11 +6853,14 @@ function startMicLevelMeter(stream) {
     // a stream; the newer start shows the meter once it has one.
     if (!stream) return;
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
     const micAttemptCount = AppStateAttemptCounts.micAttempt;
     const initialMicAttempt = readProp(AppState, "micAttempt");
     const hasFiniteInitialMicAttempt = typeof initialMicAttempt === "number" && Number.isFinite(initialMicAttempt);
     const isCounterStale = () =>
-        endSessionCount !== sessionAtStart || AppStateAttemptCounts.micAttempt !== micAttemptCount;
+        endSessionCount !== sessionAtStart ||
+        resumeAttempt !== resumeAtStart ||
+        AppStateAttemptCounts.micAttempt !== micAttemptCount;
     const isStale = () => {
         if (isCounterStale()) return true;
         if (hasFiniteInitialMicAttempt && readProp(AppState, "micAttempt") !== initialMicAttempt) {
@@ -7235,11 +7270,13 @@ function endAudioStream(api) {
 /** @param {GeminiLiveAPI | null | undefined} [api] */
 function stopAudioInput(api) {
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
+    const isSameConnection = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
     const initialMicRecord = arguments.length > 0 ? null : snapshotAttempt("micAttempt");
     const isInitialOwned = () =>
-        endSessionCount === sessionAtStart &&
+        isSameConnection() &&
         (!initialMicRecord || !isAttemptRecordSuperseded("micAttempt", initialMicRecord)) &&
-        endSessionCount === sessionAtStart;
+        isSameConnection();
     if (!isInitialOwned()) return;
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
@@ -7247,9 +7284,7 @@ function stopAudioInput(api) {
     if (!isInitialOwned()) return;
     const micBump = bumpAttempt("micAttempt", "increment micAttempt");
     const isStillOwned = () =>
-        endSessionCount === sessionAtStart &&
-        !isAttemptRecordSuperseded("micAttempt", micBump) &&
-        endSessionCount === sessionAtStart;
+        isSameConnection() && !isAttemptRecordSuperseded("micAttempt", micBump) && isSameConnection();
     if (!isStillOwned()) return;
     // A "Start speaking" waiting on this mic no longer owns a turn.
     runCleanupStep("cancelTurnStart", () => cancelTurnStart(), isStillOwned);
@@ -7305,11 +7340,11 @@ function stopAudioInput(api) {
 
 function micBtnClick() {
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
+    const isSameConnection = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
     const micRecord = snapshotAttempt("micAttempt");
     const isInitialOwned = () =>
-        endSessionCount === sessionAtStart &&
-        !isAttemptRecordSuperseded("micAttempt", micRecord) &&
-        endSessionCount === sessionAtStart;
+        isSameConnection() && !isAttemptRecordSuperseded("micAttempt", micRecord) && isSameConnection();
     if (!isInitialOwned()) return;
     runCleanupStep("endUserTurn", () => endUserTurn(), isInitialOwned); // Turning the mic off mid-turn ends the turn.
     if (!isInitialOwned()) return;
@@ -7317,17 +7352,17 @@ function micBtnClick() {
     runCleanupStep(
         "stopAudioInput",
         () => stopAudioInput(),
-        () => endSessionCount === sessionAtStart && AppStateAttemptCounts.micAttempt <= expectedMicCount
+        () => isSameConnection() && AppStateAttemptCounts.micAttempt <= expectedMicCount
     );
     const micBump = AppStateAttemptLastBumped.micAttempt;
     if (!micBump) {
         return;
     }
     const isPostStopOwned = () =>
-        endSessionCount === sessionAtStart &&
+        isSameConnection() &&
         micBump.count === expectedMicCount &&
         !isAttemptRecordSuperseded("micAttempt", micBump) &&
-        endSessionCount === sessionAtStart;
+        isSameConnection();
     if (!isPostStopOwned()) {
         return;
     }
@@ -8491,10 +8526,13 @@ let micSelectionGeneration = 0;
 
 function newMicSelected() {
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
     const selectionGen = ++micSelectionGeneration;
     const micRecord = snapshotAttempt("micAttempt");
     const hasScalarOwnership = () =>
-        endSessionCount === sessionAtStart && micSelectionGeneration === selectionGen;
+        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart &&
+        micSelectionGeneration === selectionGen;
     const isStillOwned = () =>
         hasScalarOwnership() &&
         !isAttemptRecordSuperseded("micAttempt", micRecord) &&

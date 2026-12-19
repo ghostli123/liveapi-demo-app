@@ -74136,3 +74136,821 @@ test("abandonActiveRecording() cleans up superseded live recordings after post-r
         assert.equal(context.AppState.cleanupRecording, newCleanup, "5: replacement cleanupRecording preserved");
     }
 });
+
+test("startAudioInput() WebSocket stream bookkeeping and webRtcManagerIfActive() snapshot resumeAttempt across session resumption (942-F3, Known Backlog #2)", async () => {
+    const setupResumableSession = (errors = []) => {
+        const app = loadSession({
+            console: {
+                error: (...args) => errors.push(args.join(" ")),
+                warn: () => {},
+                log: () => {},
+            },
+        });
+        const { context, element, api } = app;
+        api.isSetupComplete = true;
+        api.disableDetection = false;
+        api.transportMode = "websocket";
+        api.latestResumptionHandle = "resume-handle-942f3";
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        context.AppState.wsAudioStreamActive = false;
+        return app;
+    };
+
+    // 1. Pre-switch audioInput.processor getter triggering handleSessionResumptionReconnect():
+    //    mic startup itself stays alive across resumption (updateAudioInterval & meter run),
+    //    while both pre-switch and post-start wsAudioStreamActive writes and recordChunk() are skipped.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let preSwitchTrigger = 0;
+        let setupReads = 0;
+        Object.defineProperty(api, "isSetupComplete", {
+            configurable: true,
+            get() {
+                setupReads++;
+                return true;
+            },
+        });
+        let processorReads = 0;
+        let recordChunkReads = 0;
+        let recordChunkCalls = 0;
+        let updateCalls = 0;
+        let meterStartCalls = 0;
+        context.AppState.micLevelMeter = {
+            start() {
+                meterStartCalls++;
+            },
+            stop() {},
+        };
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            stream: { id: "mic-stream-1" },
+            get processor() {
+                processorReads++;
+                if (preSwitchTrigger === 0) {
+                    preSwitchTrigger++;
+                    void context.handleSessionResumptionReconnect();
+                }
+                return { port: {} };
+            },
+            get recordChunk() {
+                recordChunkReads++;
+                return () => {
+                    recordChunkCalls++;
+                };
+            },
+            updateAudioInterval() {
+                updateCalls++;
+                return Promise.resolve();
+            },
+            disconnectMicrophone() {},
+        };
+
+        const started = await context.startAudioInput();
+        assert.equal(preSwitchTrigger, 1, "1: processor getter triggered resumption");
+        assert.equal(processorReads, 1, "1: post-start processor getter skipped after resumption");
+        assert.equal(setupReads, 0, "1: isSetupComplete getter skipped after pre-switch resumption");
+        assert.equal(recordChunkReads, 0, "1: recordChunk getter skipped after pre-switch resumption");
+        assert.equal(resumeCalls, 1, "1: api.resume() ran");
+        assert.equal(updateCalls, 1, "1: updateAudioInterval() kept mic startup alive across resumption");
+        assert.equal(meterStartCalls, 1, "1: micLevelMeter still started on resumed mic");
+        assert.equal(started, true, "1: startAudioInput() returned true");
+        assert.equal(recordChunkCalls, 0, "1: pre-switch recordChunk() skipped on resumed connection");
+        assert.equal(context.AppState.wsAudioStreamActive, false, "1: wsAudioStreamActive stayed false across resumption");
+        assert.deepEqual(errors, [], "1: no stale error logs");
+    }
+
+    // 2. Pre-switch initialApi.isSetupComplete getter triggering resumption skips wsAudioStreamActive & recordChunk(),
+    //    while pre-switch recordChunk getter triggering resumption (and throwing) skips call and suppresses stale log.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let setupReads = 0;
+        Object.defineProperty(api, "isSetupComplete", {
+            configurable: true,
+            get() {
+                setupReads++;
+                if (setupReads === 1) {
+                    void context.handleSessionResumptionReconnect();
+                    return true;
+                }
+                return false;
+            },
+        });
+        let recordChunkCalls = 0;
+        let updateCalls = 0;
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            stream: { id: "mic-stream-2a" },
+            processor: { id: "old-proc" },
+            recordChunk() {
+                recordChunkCalls++;
+            },
+            updateAudioInterval() {
+                updateCalls++;
+                return Promise.resolve();
+            },
+            disconnectMicrophone() {},
+        };
+
+        const started = await context.startAudioInput();
+        assert.equal(setupReads, 1, "2a: pre-switch isSetupComplete getter ran");
+        assert.equal(resumeCalls, 1, "2a: api.resume() ran");
+        assert.equal(updateCalls, 1, "2a: updateAudioInterval() still started mic");
+        assert.equal(started, true, "2a: startAudioInput() returned true");
+        assert.equal(recordChunkCalls, 0, "2a: pre-switch recordChunk() skipped after resumption");
+        assert.equal(context.AppState.wsAudioStreamActive, false, "2a: wsAudioStreamActive stayed false");
+        assert.deepEqual(errors, [], "2a: no error logs");
+
+        for (const shouldThrow of [false, true]) {
+            const subErrors = [];
+            const sub = setupResumableSession(subErrors);
+            let subResumeCalls = 0;
+            sub.api.resume = () => {
+                subResumeCalls++;
+                return Promise.resolve();
+            };
+            let getterReads = 0;
+            let chunkCalls = 0;
+            let subUpdateCalls = 0;
+            sub.context.AppState.liveAudioInputManager = {
+                deviceId: null,
+                stream: { id: "mic-stream-2b" },
+                processor: null,
+                get recordChunk() {
+                    getterReads++;
+                    void sub.context.handleSessionResumptionReconnect();
+                    if (shouldThrow) throw new Error("recordChunk getter boom after resume");
+                    return () => {
+                        chunkCalls++;
+                    };
+                },
+                updateAudioInterval() {
+                    subUpdateCalls++;
+                    return Promise.resolve();
+                },
+                disconnectMicrophone() {},
+            };
+            const ok = await sub.context.startAudioInput();
+            assert.equal(getterReads, 1, `2b/${shouldThrow}: recordChunk getter ran`);
+            assert.equal(subResumeCalls, 1, `2b/${shouldThrow}: resumption ran`);
+            assert.equal(subUpdateCalls, 1, `2b/${shouldThrow}: updateAudioInterval() still started mic`);
+            assert.equal(ok, true, `2b/${shouldThrow}: startAudioInput() returned true`);
+            assert.equal(chunkCalls, 0, `2b/${shouldThrow}: stale recordChunk() not invoked after resumption`);
+            assert.deepEqual(subErrors, [], `2b/${shouldThrow}: stale error log suppressed`);
+        }
+    }
+
+    // 3. Post-start processor, AppState.geminiLiveApi, isSetupComplete, and throwing wsAudioStreamActive setter
+    //    triggering resumption all keep wsAudioStreamActive false (and suppress stale error logs), while
+    //    normal non-resumed startAudioInput() still marks wsAudioStreamActive true and flushes recordChunk().
+    for (const triggerPoint of ["postProcessor", "postApi", "postSetupComplete", "postWsSetterThrow"]) {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let triggerRan = 0;
+        let meterStartCalls = 0;
+        context.AppState.micLevelMeter = {
+            start() {
+                meterStartCalls++;
+            },
+            stop() {},
+        };
+        let proc = null;
+        let postPhase = false;
+        let postResumeDone = false;
+        let postApiReads = 0;
+        let postSetupReads = 0;
+        const audioInput = {
+            deviceId: null,
+            stream: { id: `mic-stream-3-${triggerPoint}` },
+            get processor() {
+                if (postPhase && triggerPoint === "postProcessor" && triggerRan === 0) {
+                    triggerRan++;
+                    void context.handleSessionResumptionReconnect();
+                    postResumeDone = true;
+                }
+                return proc;
+            },
+            recordChunk() {},
+            updateAudioInterval() {
+                proc = { id: "new-proc" };
+                postPhase = true;
+                return Promise.resolve();
+            },
+            disconnectMicrophone() {},
+        };
+        context.AppState.liveAudioInputManager = audioInput;
+        if (triggerPoint === "postProcessor" || triggerPoint === "postApi") {
+            let apiSlot = api;
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    if (postPhase) {
+                        if (triggerPoint === "postApi" && triggerRan === 0) {
+                            triggerRan++;
+                            void context.handleSessionResumptionReconnect();
+                            postResumeDone = true;
+                        } else if (triggerPoint === "postProcessor" && postResumeDone) {
+                            postApiReads++;
+                        }
+                    }
+                    return apiSlot;
+                },
+                set(v) {
+                    apiSlot = v;
+                },
+            });
+        }
+        if (triggerPoint === "postApi" || triggerPoint === "postSetupComplete") {
+            Object.defineProperty(api, "isSetupComplete", {
+                configurable: true,
+                get() {
+                    if (postPhase) {
+                        if (triggerPoint === "postApi" && postResumeDone) {
+                            postSetupReads++;
+                        }
+                        if (triggerPoint === "postSetupComplete" && triggerRan === 0) {
+                            triggerRan++;
+                            void context.handleSessionResumptionReconnect();
+                            postResumeDone = true;
+                        }
+                    }
+                    return true;
+                },
+            });
+        } else if (triggerPoint === "postWsSetterThrow") {
+            let wsActive = false;
+            Object.defineProperty(context.AppState, "wsAudioStreamActive", {
+                configurable: true,
+                get: () => wsActive,
+                set(v) {
+                    if (postPhase && v === true && triggerRan === 0) {
+                        triggerRan++;
+                        void context.handleSessionResumptionReconnect();
+                        throw new Error("wsAudioStreamActive setter boom after resume");
+                    }
+                    wsActive = v;
+                },
+            });
+        }
+
+        const started = await context.startAudioInput();
+        assert.equal(triggerRan, 1, `3/${triggerPoint}: trigger ran`);
+        assert.equal(resumeCalls, 1, `3/${triggerPoint}: api.resume() ran`);
+        assert.equal(started, true, `3/${triggerPoint}: startAudioInput() kept mic alive`);
+        assert.equal(meterStartCalls, 1, `3/${triggerPoint}: micLevelMeter started`);
+        if (triggerPoint === "postProcessor") {
+            assert.equal(postApiReads, 0, "3/postProcessor: AppState.geminiLiveApi not read after resumption");
+        } else if (triggerPoint === "postApi") {
+            assert.equal(postSetupReads, 0, "3/postApi: isSetupComplete not read after resumption");
+        }
+        assert.equal(context.AppState.wsAudioStreamActive, false, `3/${triggerPoint}: wsAudioStreamActive stayed false`);
+        assert.deepEqual(errors, [], `3/${triggerPoint}: no stale error logs`);
+    }
+
+    // Positive control: normal non-resumed WebSocket startAudioInput() flushes recordChunk() and sets wsAudioStreamActive.
+    {
+        const errors = [];
+        const { context } = setupResumableSession(errors);
+        let recordChunkCalls = 0;
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            stream: { id: "mic-stream-pos" },
+            processor: { id: "existing-proc" },
+            recordChunk() {
+                recordChunkCalls++;
+            },
+            updateAudioInterval() {
+                return Promise.resolve();
+            },
+            disconnectMicrophone() {},
+        };
+        const started = await context.startAudioInput();
+        assert.equal(started, true, "3/pos: startAudioInput() returned true");
+        assert.equal(recordChunkCalls, 1, "3/pos: pre-switch recordChunk() flushed");
+        assert.equal(context.AppState.wsAudioStreamActive, true, "3/pos: wsAudioStreamActive marked true");
+        assert.deepEqual(errors, [], "3/pos: no errors");
+    }
+
+    // 4. startAudioInput() catch rollback stopOwnedMic():
+    //    - when resumption happens BEFORE failure (during getUserMedia), rollback still stops mic, hides #micBtn, and shows error modal;
+    //    - when resumption happens RE-ENTRANTLY inside stopAudioInput() during catch rollback, skips showMicState(false) and error modal.
+    {
+        const errors = [];
+        const { context, element, api, dialogText } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let rejectPrompt = null;
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            processor: null,
+            recordChunk() {},
+            updateAudioInterval() {
+                return new Promise((_resolve, reject) => {
+                    rejectPrompt = reject;
+                });
+            },
+            disconnectMicrophone() {},
+        };
+        const pending = context.startAudioInput();
+        await context.handleSessionResumptionReconnect();
+        rejectPrompt(new Error("permission denied"));
+        const started = await pending;
+        assert.equal(resumeCalls, 1, "4a: resumption ran during prompt");
+        assert.equal(started, false, "4a: startAudioInput() returned false on rejection");
+        assert.equal(element("micBtn").hidden, true, "4a: micBtn hidden after rollback");
+        assert.match(String(dialogText()), /Could not start the microphone: permission denied/, "4a: modal shown");
+    }
+    {
+        const errors = [];
+        const { context, element, api, dialogText } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let meterReadTrigger = 0;
+        Object.defineProperty(context.AppState, "micLevelMeter", {
+            configurable: true,
+            get() {
+                if (meterReadTrigger === 0) {
+                    meterReadTrigger++;
+                    void context.handleSessionResumptionReconnect();
+                }
+                return { stop() {} };
+            },
+            set() {},
+        });
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            processor: null,
+            recordChunk() {},
+            updateAudioInterval() {
+                return Promise.reject(new Error("mic boom"));
+            },
+            disconnectMicrophone() {},
+        };
+        const started = await context.startAudioInput();
+        assert.equal(meterReadTrigger, 1, "4b: micLevelMeter getter triggered resumption inside stopAudioInput");
+        assert.equal(resumeCalls, 1, "4b: resumption ran");
+        assert.equal(started, false, "4b: startAudioInput() returned false");
+        assert.equal(element("micBtn").hidden, false, "4b: showMicState(false) skipped after re-entrant resumption");
+        assert.equal(dialogText(), undefined, "4b: stale error modal skipped after re-entrant resumption");
+    }
+
+    // 5. webRtcManagerIfActive(): re-entrant resumption inside AppState.geminiLiveApi, api.transportMode,
+    //    or api.webRtcManager (returning or throwing) returns null and suppresses stale error logs;
+    //    a fresh call after resumption still returns the manager.
+    {
+        const fakeRtc = { id: "rtc-mgr" };
+        for (const site of ["apiGetter", "transportGetter", "mgrGetter", "mgrThrow"]) {
+            const errors = [];
+            const { context, api } = setupResumableSession(errors);
+            let resumeCalls = 0;
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            let triggerRan = 0;
+            if (site === "apiGetter") {
+                api.transportMode = "webrtc";
+                api.webRtcManager = fakeRtc;
+                Object.defineProperty(context.AppState, "geminiLiveApi", {
+                    configurable: true,
+                    get() {
+                        if (triggerRan === 0) {
+                            triggerRan++;
+                            void context.handleSessionResumptionReconnect();
+                        }
+                        return api;
+                    },
+                    set() {},
+                });
+                const got = context.webRtcManagerIfActive();
+                assert.equal(triggerRan, 1, `5/${site}: trigger ran`);
+                assert.equal(resumeCalls, 1, `5/${site}: resumption ran`);
+                assert.equal(got, null, `5/${site}: returned null on re-entrant resumption`);
+                assert.deepEqual(errors, [], `5/${site}: no error logs`);
+                assert.strictEqual(context.webRtcManagerIfActive(), fakeRtc, `5/${site}: fresh call after resumption works`);
+            } else if (site === "transportGetter") {
+                api.webRtcManager = fakeRtc;
+                Object.defineProperty(api, "transportMode", {
+                    configurable: true,
+                    get() {
+                        if (triggerRan === 0) {
+                            triggerRan++;
+                            void context.handleSessionResumptionReconnect();
+                        }
+                        return "webrtc";
+                    },
+                });
+                const got = context.webRtcManagerIfActive(api);
+                assert.equal(triggerRan, 1, `5/${site}: trigger ran`);
+                assert.equal(resumeCalls, 1, `5/${site}: resumption ran`);
+                assert.equal(got, null, `5/${site}: returned null on re-entrant resumption`);
+                assert.deepEqual(errors, [], `5/${site}: no error logs`);
+                assert.strictEqual(context.webRtcManagerIfActive(api), fakeRtc, `5/${site}: fresh call works`);
+            } else {
+                api.transportMode = "webrtc";
+                Object.defineProperty(api, "webRtcManager", {
+                    configurable: true,
+                    get() {
+                        if (triggerRan === 0) {
+                            triggerRan++;
+                            void context.handleSessionResumptionReconnect();
+                            if (site === "mgrThrow") throw new Error("webRtcManager getter boom");
+                        }
+                        return fakeRtc;
+                    },
+                });
+                const got = context.webRtcManagerIfActive(api);
+                assert.equal(triggerRan, 1, `5/${site}: trigger ran`);
+                assert.equal(resumeCalls, 1, `5/${site}: resumption ran`);
+                assert.equal(got, null, `5/${site}: returned null on re-entrant resumption`);
+                assert.deepEqual(errors, [], `5/${site}: stale error log suppressed`);
+                assert.strictEqual(context.webRtcManagerIfActive(api), fakeRtc, `5/${site}: fresh call works`);
+            }
+        }
+    }
+});
+
+test("stopAudioInput(), micBtnClick(), newMicSelected(), startMicLevelMeter(), and micLevelMeter.onLevel snapshot resumeAttempt across session resumption (942-F3)", async () => {
+    const setupResumableSession = (errors = []) => {
+        const app = loadSession({
+            console: {
+                error: (...args) => errors.push(args.join(" ")),
+                warn: () => {},
+                log: () => {},
+            },
+        });
+        const { context, element, api } = app;
+        api.isSetupComplete = true;
+        api.disableDetection = false;
+        api.transportMode = "websocket";
+        api.latestResumptionHandle = "resume-handle-942f3-handlers";
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        return app;
+    };
+
+    // 1. micBtnClick(): re-entrant resumption inside endUserTurn() skips stopAudioInput() and showMicState(false);
+    //    re-entrant resumption inside stopAudioInput() skips remaining teardown, showMicState(false), and stale logs.
+    {
+        const errors = [];
+        const { context, element, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let sendVadCalls = 0;
+        api.sendVoiceActivityMessage = () => {
+            sendVadCalls++;
+            if (sendVadCalls === 1) {
+                void context.handleSessionResumptionReconnect();
+            }
+            return true;
+        };
+        context.AppState.userTurnActive = true;
+        let disconnectMicCalls = 0;
+        context.AppState.liveAudioInputManager = {
+            recordChunk() {},
+            disconnectMicrophone() {
+                disconnectMicCalls++;
+            },
+        };
+        let meterStopCalls = 0;
+        context.AppState.micLevelMeter = {
+            stop() {
+                meterStopCalls++;
+            },
+        };
+
+        context.micBtnClick();
+        assert.equal(sendVadCalls, 1, "1a: endUserTurn invoked sendVoiceActivityMessage");
+        assert.equal(resumeCalls, 1, "1a: resumption ran");
+        assert.equal(disconnectMicCalls, 0, "1a: micBtnClick skipped disconnectMicrophone after resumption");
+        assert.equal(meterStopCalls, 0, "1a: micBtnClick skipped micLevelMeter.stop after resumption");
+        assert.equal(element("micBtn").hidden, false, "1a: #micBtn stayed visible after resumption");
+        assert.equal(element("micOffBtn").hidden, true, "1a: #micOffBtn stayed hidden after resumption");
+        assert.deepEqual(errors, [], "1a: no error logs");
+    }
+    for (const shouldThrow of [false, true]) {
+        const errors = [];
+        const { context, element, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let disconnectMicCalls = 0;
+        context.AppState.liveAudioInputManager = {
+            recordChunk() {},
+            disconnectMicrophone() {
+                disconnectMicCalls++;
+            },
+        };
+        let meterTrigger = 0;
+        Object.defineProperty(context.AppState, "micLevelMeter", {
+            configurable: true,
+            get() {
+                if (meterTrigger === 0) {
+                    meterTrigger++;
+                    void context.handleSessionResumptionReconnect();
+                    if (shouldThrow) throw new Error("meter getter boom after resume");
+                }
+                return { stop() {} };
+            },
+            set() {},
+        });
+
+        context.micBtnClick();
+        assert.equal(meterTrigger, 1, `1b/${shouldThrow}: micLevelMeter getter triggered resumption`);
+        assert.equal(resumeCalls, 1, `1b/${shouldThrow}: resumption ran`);
+        assert.equal(disconnectMicCalls, 0, `1b/${shouldThrow}: disconnectMicrophone skipped after resumption`);
+        assert.equal(element("micBtn").hidden, false, `1b/${shouldThrow}: showMicState(false) skipped after resumption`);
+        assert.deepEqual(errors, [], `1b/${shouldThrow}: stale error log suppressed`);
+    }
+
+    // 2. stopAudioInput(): re-entrant resumption inside AppState.geminiLiveApi getter returns before bumping micAttempt
+    //    or disconnecting; re-entrant resumption inside micLevelMeter getter skips downstream teardown and stale logs;
+    //    fresh stopAudioInput() after resumption still tears down normally.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let disconnectMicCalls = 0;
+        context.AppState.liveAudioInputManager = {
+            recordChunk() {},
+            disconnectMicrophone() {
+                disconnectMicCalls++;
+            },
+        };
+        const micAttemptBefore = context.AppState.micAttempt;
+        let apiTrigger = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (apiTrigger === 0) {
+                    apiTrigger++;
+                    void context.handleSessionResumptionReconnect();
+                }
+                return api;
+            },
+            set() {},
+        });
+
+        context.stopAudioInput();
+        assert.equal(apiTrigger, 1, "2a: geminiLiveApi getter triggered resumption");
+        assert.equal(resumeCalls, 1, "2a: resumption ran");
+        assert.equal(context.AppState.micAttempt, micAttemptBefore, "2a: micAttempt not bumped after resumption");
+        assert.equal(disconnectMicCalls, 0, "2a: disconnectMicrophone skipped after resumption");
+        assert.deepEqual(errors, [], "2a: no error logs");
+
+        // Fresh call after resumption works normally.
+        context.stopAudioInput();
+        assert.equal(disconnectMicCalls, 1, "2a/pos: fresh stopAudioInput() disconnects mic");
+    }
+    for (const shouldThrow of [false, true]) {
+        const errors = [];
+        const { context, element, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let stopRtcMicCalls = 0;
+        api.webRtcManager = {
+            stopMicrophone() {
+                stopRtcMicCalls++;
+            },
+        };
+        let disconnectMicCalls = 0;
+        context.AppState.liveAudioInputManager = {
+            recordChunk() {},
+            disconnectMicrophone() {
+                disconnectMicCalls++;
+            },
+        };
+        element("micLevel").hidden = false;
+        let meterTrigger = 0;
+        Object.defineProperty(context.AppState, "micLevelMeter", {
+            configurable: true,
+            get() {
+                if (meterTrigger === 0) {
+                    meterTrigger++;
+                    void context.handleSessionResumptionReconnect();
+                    if (shouldThrow) throw new Error("stop meter boom after resume");
+                }
+                return { stop() {} };
+            },
+            set() {},
+        });
+
+        context.stopAudioInput(api);
+        assert.equal(meterTrigger, 1, `2b/${shouldThrow}: micLevelMeter getter triggered resumption`);
+        assert.equal(resumeCalls, 1, `2b/${shouldThrow}: resumption ran`);
+        assert.equal(element("micLevel").hidden, false, `2b/${shouldThrow}: #micLevel not hidden after resumption`);
+        assert.equal(stopRtcMicCalls, 0, `2b/${shouldThrow}: webRtcManager.stopMicrophone skipped`);
+        assert.equal(disconnectMicCalls, 0, `2b/${shouldThrow}: disconnectMicrophone skipped`);
+        assert.deepEqual(errors, [], `2b/${shouldThrow}: stale error log suppressed`);
+    }
+
+    // 3. newMicSelected(): re-entrant resumption inside liveAudioInputManager getter or deviceId setter
+    //    (returning or throwing) skips cancelTurnStart()/startAudioInput() and suppresses stale logs;
+    //    fresh newMicSelected() after resumption still restarts mic.
+    for (const mode of ["managerGetter", "deviceSetter", "deviceSetterThrow"]) {
+        const errors = [];
+        const { context, element, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        element("audioSource").value = "mic-2";
+        let triggerRan = 0;
+        let updateCalls = 0;
+        let storedDeviceId = null;
+        const audioInput = {
+            get deviceId() {
+                return storedDeviceId;
+            },
+            set deviceId(v) {
+                storedDeviceId = v;
+                if ((mode === "deviceSetter" || mode === "deviceSetterThrow") && triggerRan === 0) {
+                    triggerRan++;
+                    void context.handleSessionResumptionReconnect();
+                    if (mode === "deviceSetterThrow") throw new Error("deviceId setter boom after resume");
+                }
+            },
+            updateAudioInterval() {
+                updateCalls++;
+                return Promise.resolve();
+            },
+        };
+        if (mode === "managerGetter") {
+            Object.defineProperty(context.AppState, "liveAudioInputManager", {
+                configurable: true,
+                get() {
+                    if (triggerRan === 0) {
+                        triggerRan++;
+                        void context.handleSessionResumptionReconnect();
+                    }
+                    return audioInput;
+                },
+                set() {},
+            });
+        } else {
+            context.AppState.liveAudioInputManager = audioInput;
+        }
+
+        context.newMicSelected();
+        assert.equal(triggerRan, 1, `3/${mode}: trigger ran`);
+        assert.equal(resumeCalls, 1, `3/${mode}: resumption ran`);
+        assert.equal(updateCalls, 0, `3/${mode}: newMicSelected skipped startAudioInput() after resumption`);
+        if (mode === "managerGetter") {
+            assert.equal(storedDeviceId, null, "3/managerGetter: deviceId not written after resumption");
+        }
+        assert.deepEqual(errors, [], `3/${mode}: stale error log suppressed`);
+
+        // Fresh call after resumption works normally.
+        context.newMicSelected();
+        assert.equal(updateCalls, 1, `3/${mode}/pos: fresh newMicSelected() calls startAudioInput()`);
+    }
+
+    // 4. startMicLevelMeter(): re-entrant resumption inside AppState.micLevelMeter getter or meter.start()
+    //    (normal return or throw) leaves #micLevel untouched and suppresses stale error logs;
+    //    fresh call after resumption unhides #micLevel.
+    for (const mode of ["getter", "startReturn", "startThrow"]) {
+        const errors = [];
+        const { context, element, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        element("micLevel").hidden = mode === "startThrow" ? false : true;
+        let triggerRan = 0;
+        let startCalls = 0;
+        const meter = {
+            start() {
+                startCalls++;
+                if ((mode === "startReturn" || mode === "startThrow") && triggerRan === 0) {
+                    triggerRan++;
+                    void context.handleSessionResumptionReconnect();
+                    if (mode === "startThrow") throw new Error("meter.start boom after resume");
+                }
+            },
+        };
+        if (mode === "getter") {
+            Object.defineProperty(context.AppState, "micLevelMeter", {
+                configurable: true,
+                get() {
+                    if (triggerRan === 0) {
+                        triggerRan++;
+                        void context.handleSessionResumptionReconnect();
+                    }
+                    return meter;
+                },
+                set() {},
+            });
+        } else {
+            context.AppState.micLevelMeter = meter;
+        }
+
+        context.startMicLevelMeter({ id: "fake-stream" });
+        assert.equal(triggerRan, 1, `4/${mode}: trigger ran`);
+        assert.equal(resumeCalls, 1, `4/${mode}: resumption ran`);
+        if (mode === "getter") {
+            assert.equal(startCalls, 0, "4/getter: meter.start() not invoked after resumption");
+            assert.equal(element("micLevel").hidden, true, "4/getter: #micLevel stayed hidden");
+        } else if (mode === "startReturn") {
+            assert.equal(element("micLevel").hidden, true, "4/startReturn: #micLevel stayed hidden after resumption");
+        } else {
+            assert.equal(element("micLevel").hidden, false, "4/startThrow: catch did not hide #micLevel after resumption");
+        }
+        assert.deepEqual(errors, [], `4/${mode}: stale error log suppressed`);
+
+        // Fresh call after resumption unhides #micLevel.
+        element("micLevel").hidden = true;
+        context.startMicLevelMeter({ id: "fake-stream" });
+        assert.equal(element("micLevel").hidden, false, `4/${mode}/pos: fresh startMicLevelMeter unhides #micLevel`);
+    }
+
+    // 5. micLevelMeter.onLevel: re-entrant resumption inside micLevelBar.style getter or style.transform setter
+    //    skips transform write and suppresses stale error logs; fresh tick after resumption updates transform.
+    for (const mode of ["styleGetter", "styleGetterThrow", "transformThrow"]) {
+        const errors = [];
+        const { context, element, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        const bar = element("micLevelBar");
+        let triggerRan = 0;
+        let transformValue = "";
+        let transformWrites = 0;
+        const styleObj = {
+            get transform() {
+                return transformValue;
+            },
+            set transform(v) {
+                if (mode === "transformThrow" && triggerRan === 0) {
+                    triggerRan++;
+                    void context.handleSessionResumptionReconnect();
+                    throw new Error("transform boom after resume");
+                }
+                transformWrites++;
+                transformValue = v;
+            },
+        };
+        Object.defineProperty(bar, "style", {
+            configurable: true,
+            get() {
+                if ((mode === "styleGetter" || mode === "styleGetterThrow") && triggerRan === 0) {
+                    triggerRan++;
+                    void context.handleSessionResumptionReconnect();
+                    if (mode === "styleGetterThrow") throw new Error("style getter boom after resume");
+                }
+                return styleObj;
+            },
+        });
+
+        context.AppState.micLevelMeter.onLevel(0.75);
+        assert.equal(triggerRan, 1, `5/${mode}: trigger ran`);
+        assert.equal(resumeCalls, 1, `5/${mode}: resumption ran`);
+        assert.equal(transformWrites, 0, `5/${mode}: transform not written after resumption`);
+        assert.deepEqual(errors, [], `5/${mode}: stale error log suppressed`);
+
+        // Fresh tick after resumption updates transform normally.
+        context.AppState.micLevelMeter.onLevel(0.5);
+        assert.equal(transformWrites, 1, `5/${mode}/pos: fresh onLevel wrote transform`);
+        assert.equal(transformValue, "scaleY(0.500)", `5/${mode}/pos: transform value updated`);
+    }
+});
