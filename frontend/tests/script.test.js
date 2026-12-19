@@ -70076,3 +70076,479 @@ test("bufferToWave(), isScrolledToBottom(), and newSystemMessage() validate nume
         assert.equal(first.textContent, "Ping (×8)");
     }
 });
+
+test("connectBtnClick() snapshots resumeAttempt so stale connect failures and re-entrant setup cannot mutate config or kill a resumed session (912-F2)", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    try {
+        const makeConnectApp = (extra = {}) => {
+            const errors = [];
+            const app = loadApp({
+                getAvatarVideoElement: () => null,
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+                GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                    constructor(...args) {
+                        super(...args);
+                        this.disableDetection = false;
+                        this.transportMode = "webrtc";
+                        this.latestResumptionHandle = "handle-912";
+                        this.setTransportMode = (mode) => {
+                            this.transportMode = mode;
+                        };
+                        this.setModel = () => {};
+                        this.setTranscript = () => {};
+                        this.setResumption = () => {};
+                        this.setBitrates = () => {};
+                        this.setVoice = () => {};
+                        this.setVad = (_di, dd) => {
+                            this.disableDetection = Boolean(dd);
+                        };
+                        this.setCustomVoice = () => {};
+                        this.setCustomizedAvatar = () => {};
+                        this.setFunctionCall = () => {};
+                        this.setProactiveVideo = () => {};
+                        this.setS2ST = () => {};
+                        this.setLocation = () => {};
+                        this.setApiHost = () => {};
+                        this.connect = () => Promise.resolve();
+                        this.resume = () => Promise.resolve();
+                    }
+                },
+                ...extra,
+            });
+            const chatLines = [];
+            app.element("text-chat").appendChild = (node) => chatLines.push(node.textContent);
+            const dialogs = recordDialogs(app.context);
+            return { ...app, errors, chatLines, dialogs };
+        };
+
+        // 1. Stale api.connect() rejection after handleSessionResumptionReconnect() must not
+        //    kill the resumed session, while api.onConnectionStarted() still works for the resume.
+        {
+            const { context, element, errors, chatLines, dialogs } = makeConnectApp();
+            const micIcon = { disabled: true };
+            element("micOffBtn").querySelector = () => micIcon;
+            element("cameraOffBtn").querySelector = () => ({ disabled: true });
+            element("screenBtn").querySelector = () => ({ disabled: true });
+            element("disableDetection").checked = true;
+            const api = context.AppState.geminiLiveApi;
+            let rejectConnect;
+            let connectCalls = 0;
+            let resumeCalls = 0;
+            let disconnectCalls = 0;
+            api.connect = () => {
+                connectCalls++;
+                return new Promise((_res, rej) => {
+                    rejectConnect = rej;
+                });
+            };
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            api.disconnect = () => {
+                disconnectCalls++;
+            };
+
+            context.connectBtnClick();
+            assert.equal(connectCalls, 1, "entry check: connectBtnClick invoked api.connect()");
+
+            // Start session resumption (increments resumeAttempt without changing endSessionCount/connectAttempt).
+            context.handleSessionResumptionReconnect();
+            assert.equal(resumeCalls, 1, "entry check: handleSessionResumptionReconnect invoked api.resume()");
+            assert.equal(disconnectCalls, 0);
+
+            // Superseded connect() rejects asynchronously.
+            rejectConnect(new Error("stale-connect-failed"));
+            await settle();
+            await settle();
+
+            assert.equal(disconnectCalls, 0, "stale connect() rejection must not call endSession()");
+            assert.deepEqual(errors, [], "stale connect() rejection must not log error");
+            assert.deepEqual(chatLines, [], "stale connect() rejection must not post chat error");
+            assert.deepEqual(dialogs, [], "stale connect() rejection must not open error modal");
+            assert.equal(element("connecting").hidden, false, "resumed session remains connecting");
+            assert.equal(element("disconnected").hidden, true, "resumed session is not disconnected");
+
+            // Resumed connection's own onConnectionStarted() must still succeed (uses isCurrentConnect).
+            api.onConnectionStarted();
+            assert.equal(micIcon.disabled, false, "onConnectionStarted still enables media buttons after resume");
+            assert.equal(element("turnBtnWrap").hidden, false, "onConnectionStarted still updates turnBtnWrap");
+            assert.equal(element("connected").hidden, false, "onConnectionStarted still sets connected status");
+        }
+
+        // 2. Re-entrant handleSessionResumptionReconnect() during connectBtnClick() config setup
+        //    must halt subsequent API config writes, onConnectionStarted assignment, and api.connect().
+        {
+            const { context, errors, chatLines, dialogs } = makeConnectApp();
+            const api = context.AppState.geminiLiveApi;
+            let resumeCalls = 0;
+            let connectCalls = 0;
+            let disconnectCalls = 0;
+            let setterWritesAfterResume = 0;
+            let onStartedWritesAfterResume = 0;
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            api.connect = () => {
+                connectCalls++;
+                return Promise.resolve();
+            };
+            api.disconnect = () => {
+                disconnectCalls++;
+            };
+            const origSetTransportMode = api.setTransportMode.bind(api);
+            api.setTransportMode = (mode) => {
+                origSetTransportMode(mode);
+                if (resumeCalls === 0) {
+                    context.handleSessionResumptionReconnect();
+                }
+            };
+            for (const name of ["setModel", "setVoice", "setApiHost"]) {
+                api[name] = () => {
+                    if (resumeCalls > 0) setterWritesAfterResume++;
+                };
+            }
+            let currentOnStarted = api.onConnectionStarted;
+            Object.defineProperty(api, "onConnectionStarted", {
+                configurable: true,
+                get() {
+                    return currentOnStarted;
+                },
+                set(fn) {
+                    if (resumeCalls > 0) onStartedWritesAfterResume++;
+                    currentOnStarted = fn;
+                },
+            });
+
+            context.connectBtnClick();
+            await settle();
+            assert.equal(resumeCalls, 1, "entry check: resume ran re-entrantly during setTransportMode");
+            assert.equal(setterWritesAfterResume, 0, "no API config setters called after re-entrant resume");
+            assert.equal(onStartedWritesAfterResume, 0, "onConnectionStarted not overwritten after re-entrant resume");
+            assert.equal(connectCalls, 0, "api.connect() not called after re-entrant resume");
+            assert.equal(disconnectCalls, 0);
+            assert.deepEqual(errors, []);
+            assert.deepEqual(chatLines, []);
+            assert.deepEqual(dialogs, []);
+        }
+
+        // 2b. Re-entrant handleSessionResumptionReconnect() inside api.setModel getter skips invoking
+        //     the returned setter, and inside api.connect() skips invoking a custom thenable's .then().
+        {
+            const { context } = makeConnectApp();
+            const api = context.AppState.geminiLiveApi;
+            let resumeCalls = 0;
+            let setModelCalls = 0;
+            let connectCalls = 0;
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            api.connect = () => {
+                connectCalls++;
+                return Promise.resolve();
+            };
+            Object.defineProperty(api, "setModel", {
+                configurable: true,
+                get() {
+                    context.handleSessionResumptionReconnect();
+                    return () => {
+                        setModelCalls++;
+                    };
+                },
+            });
+            context.connectBtnClick();
+            await settle();
+            assert.equal(resumeCalls, 1, "entry check: resume ran in api.setModel getter");
+            assert.equal(setModelCalls, 0, "callApiSetter did not invoke setter after getter triggered resume");
+            assert.equal(connectCalls, 0, "api.connect() skipped after getter triggered resume");
+        }
+        {
+            const { context } = makeConnectApp();
+            const api = context.AppState.geminiLiveApi;
+            let resumeCalls = 0;
+            let thenReads = 0;
+            let thenCalls = 0;
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            api.connect = () => {
+                context.handleSessionResumptionReconnect();
+                return {
+                    get then() {
+                        thenReads++;
+                        return () => {
+                            thenCalls++;
+                        };
+                    },
+                };
+            };
+            context.connectBtnClick();
+            await settle();
+            assert.equal(resumeCalls, 1, "entry check: resume ran synchronously inside api.connect()");
+            assert.equal(thenReads, 0, "attachOwnedRejectionHandler skipped reading .then after sync resume");
+            assert.equal(thenCalls, 0, "attachOwnedRejectionHandler skipped invoking .then after sync resume");
+        }
+
+        // 3. Re-entrant handleSessionResumptionReconnect() during early cleanup (audioOutput.clear)
+        //    must halt resetPlayer, setTransportMode, and api.connect().
+        {
+            const { context } = makeConnectApp();
+            const api = context.AppState.geminiLiveApi;
+            let resumeCalls = 0;
+            let resetPlayerCalls = 0;
+            let connectCalls = 0;
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            api.connect = () => {
+                connectCalls++;
+                return Promise.resolve();
+            };
+            context.AppState.liveAudioOutputManager.clear = () => {
+                context.handleSessionResumptionReconnect();
+            };
+            context.AppState.liveVideoOutputManager.resetPlayer = () => {
+                resetPlayerCalls++;
+            };
+
+            context.connectBtnClick();
+            await settle();
+            assert.equal(resumeCalls, 1, "entry check: resume ran during liveAudioOutputManager.clear");
+            assert.equal(resetPlayerCalls, 0, "resetPlayer skipped after re-entrant resume");
+            assert.equal(connectCalls, 0, "api.connect() skipped after re-entrant resume");
+        }
+
+        // 4. Re-entrant handleSessionResumptionReconnect() followed by sync throw (in setVoice,
+        //    locationInput.value, transportSelect.value, or api.connect()) or rejected Promise
+        //    (from avatarVideo.play() or api.connect()) must not log or kill the resumed session.
+        for (const mode of [
+            "setVoice-throw",
+            "onStarted-setter",
+            "connect-sync-throw",
+            "connect-sync-reject",
+            "avatarPlay-reject",
+            "location-setter-throw",
+            "transport-setter-throw",
+        ]) {
+            let playCalled = 0;
+            const fakeVideo = {
+                muted: true,
+                play() {
+                    playCalled++;
+                    if (mode === "avatarPlay-reject") {
+                        app.context.handleSessionResumptionReconnect();
+                        return Promise.reject(new Error("stale-play-reject"));
+                    }
+                    return Promise.resolve();
+                },
+            };
+            const app = makeConnectApp({
+                getAvatarVideoElement: () => (mode === "avatarPlay-reject" ? fakeVideo : null),
+            });
+            const { context, element, errors, chatLines, dialogs } = app;
+            const api = context.AppState.geminiLiveApi;
+            let resumeCalls = 0;
+            let connectCalls = 0;
+            let disconnectCalls = 0;
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            api.disconnect = () => {
+                disconnectCalls++;
+            };
+            api.connect = () => {
+                connectCalls++;
+                if (mode === "connect-sync-throw") {
+                    context.handleSessionResumptionReconnect();
+                    throw new Error("stale-sync-connect-throw");
+                }
+                if (mode === "connect-sync-reject") {
+                    context.handleSessionResumptionReconnect();
+                    return Promise.reject(new Error("stale-sync-connect-reject"));
+                }
+                return Promise.resolve();
+            };
+            if (mode === "setVoice-throw") {
+                api.setVoice = () => {
+                    context.handleSessionResumptionReconnect();
+                    throw new Error("stale-setVoice-throw");
+                };
+            } else if (mode === "onStarted-setter") {
+                let stored;
+                Object.defineProperty(api, "onConnectionStarted", {
+                    configurable: true,
+                    get() {
+                        return stored;
+                    },
+                    set(fn) {
+                        stored = fn;
+                        context.handleSessionResumptionReconnect();
+                    },
+                });
+            } else if (mode === "location-setter-throw") {
+                const loc = element("location");
+                loc.value = "US-CENTRAL1";
+                Object.defineProperty(loc, "value", {
+                    configurable: true,
+                    get() {
+                        return "US-CENTRAL1";
+                    },
+                    set() {
+                        context.handleSessionResumptionReconnect();
+                        throw new Error("stale-location-setter");
+                    },
+                });
+            } else if (mode === "transport-setter-throw") {
+                element("envApiHost").value = "prod";
+                const transport = element("transportMode");
+                Object.defineProperty(transport, "value", {
+                    configurable: true,
+                    get() {
+                        return "webrtc";
+                    },
+                    set() {
+                        context.handleSessionResumptionReconnect();
+                        throw new Error("stale-transport-setter");
+                    },
+                });
+            }
+
+            context.connectBtnClick();
+            await settle();
+            await settle();
+
+            assert.equal(resumeCalls, 1, `${mode}: entry check resume ran`);
+            if (mode === "avatarPlay-reject") {
+                assert.equal(playCalled, 1, `${mode}: entry check avatarVideo.play() ran`);
+            }
+            const expectedConnects = mode === "connect-sync-throw" || mode === "connect-sync-reject" ? 1 : 0;
+            assert.equal(connectCalls, expectedConnects, `${mode}: api.connect() call count`);
+            assert.equal(disconnectCalls, 0, `${mode}: must not disconnect resumed session`);
+            assert.deepEqual(errors, [], `${mode}: must not log stale error`);
+            assert.deepEqual(chatLines, [], `${mode}: must not post stale chat error`);
+            assert.deepEqual(dialogs, [], `${mode}: must not show stale modal`);
+        }
+
+        // 5. Re-entrant handleSessionResumptionReconnect() inside reportConnectFailure()
+        //    (during error.message getter or endSession()) must stop remaining failure actions.
+        {
+            const { context, chatLines, dialogs } = makeConnectApp();
+            const api = context.AppState.geminiLiveApi;
+            let resumeCalls = 0;
+            let disconnectCalls = 0;
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            api.disconnect = () => {
+                disconnectCalls++;
+            };
+            api.connect = () => {
+                const err = {};
+                Object.defineProperty(err, "message", {
+                    get() {
+                        context.handleSessionResumptionReconnect();
+                        return "getter-triggered-resume";
+                    },
+                });
+                throw err;
+            };
+            context.connectBtnClick();
+            await settle();
+            assert.equal(resumeCalls, 1, "entry check: resume ran in error.message getter");
+            assert.equal(disconnectCalls, 0, "endSession() skipped after resume in errorReason()");
+            assert.deepEqual(chatLines, []);
+            assert.deepEqual(dialogs, []);
+        }
+        {
+            const { context, element, chatLines, dialogs } = makeConnectApp();
+            const api = context.AppState.geminiLiveApi;
+            let resumeCalls = 0;
+            let disconnectCalls = 0;
+            let audioCloses = 0;
+            let resetPlayerCalls = 0;
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            api.disconnect = () => {
+                disconnectCalls++;
+                context.handleSessionResumptionReconnect();
+            };
+            context.AppState.liveAudioOutputManager.close = () => {
+                audioCloses++;
+            };
+            context.AppState.liveVideoOutputManager.resetPlayer = () => {
+                resetPlayerCalls++;
+            };
+            api.connect = () => {
+                throw new Error("boom-before-resume-in-disconnect");
+            };
+            context.connectBtnClick();
+            await settle();
+            assert.equal(disconnectCalls, 1, "entry check: endSession() ran");
+            assert.equal(resumeCalls, 1, "entry check: resume ran in api.disconnect()");
+            assert.equal(audioCloses, 0, "endSession() skipped audio close after re-entrant resume");
+            assert.equal(resetPlayerCalls, 1, "only initial connectBtnClick resetPlayer ran, not post-resume endSession");
+            assert.equal(api.latestResumptionHandle, "handle-912", "endSession() preserved resumption handle");
+            assert.equal(element("connecting").hidden, false, "resumed session remains connecting");
+            assert.equal(element("disconnected").hidden, true, "endSession() did not clobber connecting to disconnected");
+            assert.deepEqual(chatLines, [], "stale chat error skipped after resume in endSession()");
+            assert.deepEqual(dialogs, [], "stale modal skipped after resume in endSession()");
+        }
+        {
+            const { context, element } = makeConnectApp();
+            const api = context.AppState.geminiLiveApi;
+            let resumeCalls = 0;
+            let stopCaptureCalls = 0;
+            api.resume = () => {
+                resumeCalls++;
+                return Promise.resolve();
+            };
+            context.AppState.liveVideoManager.stopWebcam = () => {
+                context.handleSessionResumptionReconnect();
+            };
+            context.AppState.liveScreenManager.stopCapture = () => {
+                stopCaptureCalls++;
+            };
+            context.endSession();
+            await settle();
+            assert.equal(resumeCalls, 1, "entry check: resume ran inside resetSessionResources()");
+            assert.equal(stopCaptureCalls, 0, "resetSessionResources() halted trailing stopCapture after resume");
+            assert.equal(element("connecting").hidden, false, "resumed session remains connecting");
+            assert.equal(element("disconnected").hidden, true, "endSession() halted after resetSessionResources() resume");
+        }
+
+        // 6. Control: a normal api.connect() rejection without resume still calls reportConnectFailure().
+        {
+            const { context, errors, chatLines, dialogs } = makeConnectApp();
+            const api = context.AppState.geminiLiveApi;
+            let disconnectCalls = 0;
+            api.disconnect = () => {
+                disconnectCalls++;
+            };
+            api.connect = () => Promise.reject(new Error("normal-connect-fail"));
+
+            context.connectBtnClick();
+            await settle();
+            await settle();
+
+            assert.equal(disconnectCalls, 1, "control: normal connect failure disconnects");
+            assert.ok(errors.some((e) => e.includes("Failed to start session:")));
+            assert.ok(chatLines.some((l) => l.includes("normal-connect-fail")));
+            assert.ok(dialogs.some((d) => d.includes("normal-connect-fail")));
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

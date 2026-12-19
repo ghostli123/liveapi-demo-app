@@ -9323,7 +9323,8 @@ function setMediaButtonsEnabled(enabled) {
  */
 function resetSessionResources(api) {
     const sessionAtReset = endSessionCount;
-    const isCurrentSession = () => endSessionCount === sessionAtReset;
+    const resumeAtReset = resumeAttempt;
+    const isCurrentSession = () => endSessionCount === sessionAtReset && resumeAttempt === resumeAtReset;
     const hasApi = arguments.length > 0;
     runCleanupStep("abortPendingFunctionCalls", () => abortPendingFunctionCalls("disconnected"), isCurrentSession);
     if (!isCurrentSession()) return;
@@ -9394,7 +9395,8 @@ function resetSessionResources(api) {
 function endSession() {
     endSessionCount++;
     const sessionAtEnd = endSessionCount;
-    const isCurrentEnd = () => endSessionCount === sessionAtEnd;
+    const resumeAtEnd = resumeAttempt;
+    const isCurrentEnd = () => endSessionCount === sessionAtEnd && resumeAttempt === resumeAtEnd;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!isCurrentEnd()) return;
     runCleanupStep(
@@ -9486,22 +9488,22 @@ function connectBtnClick() {
     endSessionCount++;
     const sessionAtConnect = endSessionCount;
     const attempt = ++connectAttempt;
+    const resumeAtConnect = resumeAttempt;
     const isCurrentConnect = () => endSessionCount === sessionAtConnect && attempt === connectAttempt;
+    const isCurrentConnectAttempt = () => isCurrentConnect() && resumeAttempt === resumeAtConnect;
     const reportConnectFailure = (/** @type {unknown} */ error) => {
-        if (!isCurrentConnect()) return;
-        const resumeAtStart = resumeAttempt;
+        if (!isCurrentConnectAttempt()) return;
         const modalOpenAtStart = modalOpenAttemptCount;
         const dialogGenAtStart = showModalGeneration;
-        const isCurrentFailure = () => isCurrentConnect() && resumeAttempt === resumeAtStart;
         errorScriptQuietly("Failed to start session:", error);
-        if (!isCurrentFailure()) return;
+        if (!isCurrentConnectAttempt()) return;
         const message = `Could not start the session: ${errorReason(error)}`;
-        if (!isCurrentFailure()) return;
+        if (!isCurrentConnectAttempt()) return;
         endSession();
         const isPostEndOwned = () =>
             endSessionCount === sessionAtConnect + 1 &&
             attempt === connectAttempt &&
-            resumeAttempt === resumeAtStart;
+            resumeAttempt === resumeAtConnect;
         if (!isPostEndOwned()) return;
         runCleanupStep("report connect error in chat", () => newErrorMessage(message), isPostEndOwned);
         if (
@@ -9516,46 +9518,46 @@ function connectBtnClick() {
 
     try {
         resetSessionResources();
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         runCleanupStep(
             "liveAudioOutputManager.clear",
             () => {
                 const audioOutput = AppState.liveAudioOutputManager;
-                if (!isCurrentConnect()) return;
+                if (!isCurrentConnectAttempt()) return;
                 const clear = audioOutput?.clear;
-                if (isCurrentConnect() && typeof clear === "function") {
+                if (isCurrentConnectAttempt() && typeof clear === "function") {
                     clear.call(audioOutput);
                 }
             },
-            isCurrentConnect
+            isCurrentConnectAttempt
         );
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         runCleanupStep(
             "liveVideoOutputManager.resetPlayer",
             () => {
                 const videoOutput = AppState.liveVideoOutputManager;
-                if (!isCurrentConnect()) return;
+                if (!isCurrentConnectAttempt()) return;
                 const resetPlayer = videoOutput?.resetPlayer;
-                if (isCurrentConnect() && typeof resetPlayer === "function") {
+                if (isCurrentConnectAttempt() && typeof resetPlayer === "function") {
                     resetPlayer.call(videoOutput);
                 }
             },
-            isCurrentConnect
+            isCurrentConnectAttempt
         );
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         setAppStatus("connecting");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         logScriptQuietly("Connecting...");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const api = AppState.geminiLiveApi;
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const connect = api?.connect;
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!api || typeof connect !== "function") {
             throw new Error("Live API client is unavailable");
         }
         releaseSavedVideoLinks();
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         // Runs inside the click, so the browser's autoplay policy allows audio.
         // Safari also needs play() on the video element during the click, or it
         // refuses to start the avatar's sound when the stream arrives later.
@@ -9563,61 +9565,61 @@ function connectBtnClick() {
             "liveAudioOutputManager.resume",
             () => {
                 const audioOutput = AppState.liveAudioOutputManager;
-                if (!isCurrentConnect()) return;
+                if (!isCurrentConnectAttempt()) return;
                 const resume = audioOutput?.resume;
-                if (isCurrentConnect() && typeof resume === "function") {
+                if (isCurrentConnectAttempt() && typeof resume === "function") {
                     resume.call(audioOutput);
                 }
             },
-            isCurrentConnect
+            isCurrentConnectAttempt
         );
-        if (!isCurrentConnect()) return;
-        const avatarVideo = getAvatarVideoElement(isCurrentConnect);
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
+        const avatarVideo = getAvatarVideoElement(isCurrentConnectAttempt);
+        if (!isCurrentConnectAttempt()) return;
         if (avatarVideo) {
             // No source yet; this only unlocks autoplay.
             try {
                 avatarVideo.muted = false;
-                if (!isCurrentConnect()) return;
+                if (!isCurrentConnectAttempt()) return;
                 const play = avatarVideo.play;
-                if (isCurrentConnect() && typeof play === "function") {
+                if (isCurrentConnectAttempt() && typeof play === "function") {
                     const result = /** @type {unknown} */ (play.call(avatarVideo));
-                    attachOwnedRejectionHandler(result, isCurrentConnect);
+                    attachOwnedRejectionHandler(result, isCurrentConnectAttempt);
                 }
             } catch {
                 // Autoplay unlock is best effort; proceed with connecting.
             }
-            if (!isCurrentConnect()) return;
+            if (!isCurrentConnectAttempt()) return;
         }
         usageDisplayGeneration++;
-        setOwnedText(AppUI, "usage-tokens", "--", isCurrentConnect);
-        if (!isCurrentConnect()) return;
-        setOwnedText(AppUI, "response-latency", "--", isCurrentConnect);
-        if (!isCurrentConnect()) return;
-        setOwnedText(AppUI, "server-session-id", "--", isCurrentConnect);
-        if (!isCurrentConnect()) return;
+        setOwnedText(AppUI, "usage-tokens", "--", isCurrentConnectAttempt);
+        if (!isCurrentConnectAttempt()) return;
+        setOwnedText(AppUI, "response-latency", "--", isCurrentConnectAttempt);
+        if (!isCurrentConnectAttempt()) return;
+        setOwnedText(AppUI, "server-session-id", "--", isCurrentConnectAttempt);
+        if (!isCurrentConnectAttempt()) return;
         resetLatencyTurn();
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
 
         handleModelChange();
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
 
         let transportMode = normalizeTransportMode(AppUI.getValue("transportMode", "webrtc"));
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const envApiHost = AppUI.getValue("envApiHost");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (isWebSocketOnlyEnvironment(envApiHost) && transportMode === "webrtc") {
             transportMode = "websocket";
             const transportSelect = AppUI.getControl("transportMode");
-            if (!isCurrentConnect()) return;
+            if (!isCurrentConnectAttempt()) return;
             if (transportSelect) {
                 try {
                     transportSelect.value = "websocket";
                 } catch (error) {
-                    if (!isCurrentConnect()) return;
+                    if (!isCurrentConnectAttempt()) return;
                     errorScriptQuietly("Failed to update transport mode control:", error);
                 }
-                if (!isCurrentConnect()) return;
+                if (!isCurrentConnectAttempt()) return;
             }
         }
         /**
@@ -9627,96 +9629,96 @@ function connectBtnClick() {
          */
         const callApiSetter = (methodName, ...args) => {
             const setter = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (api))[methodName];
-            if (!isCurrentConnect()) return false;
+            if (!isCurrentConnectAttempt()) return false;
             if (typeof setter !== "function") {
                 throw new TypeError(`api.${methodName} is not a function`);
             }
             setter.call(api, ...args);
-            return isCurrentConnect();
+            return isCurrentConnectAttempt();
         };
         if (!callApiSetter("setTransportMode", transportMode)) return;
         setOwnedText(
             AppUI,
             "active-transport",
             transportMode === "webrtc" ? "WebRTC" : "WebSocket",
-            isCurrentConnect
+            isCurrentConnectAttempt
         );
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         setOwnedText(
             AppUI,
             "webrtc-state",
             transportMode === "webrtc" ? "negotiating" : "n/a",
-            isCurrentConnect
+            isCurrentConnectAttempt
         );
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
 
         const videoOutput = AppState.liveVideoOutputManager;
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (videoOutput) {
             const recordingEnabled = AppUI.getChecked("saveAvatarVideo");
-            if (!isCurrentConnect()) return;
+            if (!isCurrentConnectAttempt()) return;
             videoOutput.recordingEnabled = recordingEnabled;
-            if (!isCurrentConnect()) return;
+            if (!isCurrentConnectAttempt()) return;
             if (transportMode === "websocket") {
                 const initMediaSource = videoOutput.initMediaSource;
-                if (isCurrentConnect() && typeof initMediaSource === "function") {
+                if (isCurrentConnectAttempt() && typeof initMediaSource === "function") {
                     initMediaSource.call(videoOutput);
                 }
-                if (!isCurrentConnect()) return;
+                if (!isCurrentConnectAttempt()) return;
             }
         }
 
-        const responseModality = getSelectedResponseModality(isCurrentConnect);
-        if (!isCurrentConnect()) return;
+        const responseModality = getSelectedResponseModality(isCurrentConnectAttempt);
+        if (!isCurrentConnectAttempt()) return;
         api.responseModalities = [responseModality];
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const systemInstructions = AppUI.getValue("systemInstructions");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         api.systemInstructions = systemInstructions;
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
 
         const liveApiModel = AppUI.getValue("liveApiModel");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setModel", liveApiModel)) return;
         const inputTranscript = AppUI.getChecked("inputTranscript");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const outputTranscript = AppUI.getChecked("outputTranscript");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setTranscript", inputTranscript, outputTranscript)) return;
         const resumptionChecked = AppUI.getChecked("resumption");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const handleValue = AppUI.getValue("handle");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setResumption", resumptionChecked, handleValue)) return;
         const audioBitrate = AppUI.getValue("audioBitrate");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const videoBitrate = AppUI.getValue("videoBitrate");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setBitrates", audioBitrate, videoBitrate)) return;
         const voiceName = AppUI.getValue("voiceName");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const voiceLocale = AppUI.getValue("voiceLocale");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setVoice", voiceName, voiceLocale)) return;
         const disableInterruption = AppUI.getChecked("disableInterruption");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const disableDetection = AppUI.getChecked("disableDetection");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const startSensitivity = AppUI.getValue("startSensitivity");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const endSensitivity = AppUI.getValue("endSensitivity");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setVad", disableInterruption, disableDetection, startSensitivity, endSensitivity)) return;
         const customVoiceBase64 = readAppStateWithFallback("customVoiceBase64", "");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setCustomVoice", customVoiceBase64)) return;
         const rawCustomAvatar = readAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" });
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const customAvatar = isNonArrayObject(rawCustomAvatar) ? rawCustomAvatar : null;
         const avatarImage = customAvatar ? readProp(customAvatar, "image", "") : "";
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const avatarMimeType = customAvatar ? readProp(customAvatar, "mimeType", "image/png") : "image/png";
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (
             !callApiSetter(
                 "setCustomizedAvatar",
@@ -9727,53 +9729,53 @@ function connectBtnClick() {
             return;
         }
         const functionCallDefinition = readAppStateWithFallback("functionCallDefinition", null);
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setFunctionCall", functionCallDefinition)) return;
         const toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         api.toolBehavior = toolBehavior;
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const fcScheduling = AppUI.getValue("fcScheduling", "WHEN_IDLE");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         api.fcScheduling = fcScheduling;
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const proactiveVideo = AppUI.getChecked("proactiveVideo");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setProactiveVideo", proactiveVideo)) return;
         const enableS2ST = AppUI.getChecked("enableS2ST");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const s2stTargetLanguage = AppUI.getValue("s2stTargetLanguage");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setS2ST", enableS2ST, s2stTargetLanguage)) return;
         // The backend normalizes the location for the host; use the same value in
         // the model URI.
         const rawLocation = AppUI.getValue("location");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const normalizedLocation = rawLocation.trim().toLowerCase();
         const locationInput = AppUI.getControl("location");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (locationInput) {
             try {
                 const currentLocationValue = locationInput.value;
-                if (!isCurrentConnect()) return;
+                if (!isCurrentConnectAttempt()) return;
                 if (typeof currentLocationValue === "string") {
                     locationInput.value = normalizedLocation;
                 }
             } catch (error) {
-                if (isCurrentConnect()) {
+                if (isCurrentConnectAttempt()) {
                     errorScriptQuietly("Failed to normalize location input:", error);
                 }
             }
-            if (!isCurrentConnect()) return;
+            if (!isCurrentConnectAttempt()) return;
         }
         if (!callApiSetter("setLocation", normalizedLocation)) return;
         const apiHost = AppUI.getValue("envApiHost");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         if (!callApiSetter("setApiHost", apiHost)) return;
         const googleSearchEnabled = AppUI.getChecked("enableGoogleSearch");
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         api.googleSearchEnabled = googleSearchEnabled;
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
 
         api.onConnectionStarted = () => {
             if (!isCurrentConnect()) return;
@@ -9787,15 +9789,15 @@ function connectBtnClick() {
             if (!isCallbackOwned()) return;
             setAppStatus("connected");
         };
-        if (!isCurrentConnect()) return;
+        if (!isCurrentConnectAttempt()) return;
         const connectResult = /** @type {unknown} */ (connect.call(api));
-        attachOwnedRejectionHandler(connectResult, isCurrentConnect, (error) => {
-            if (isCurrentConnect()) {
+        attachOwnedRejectionHandler(connectResult, isCurrentConnectAttempt, (error) => {
+            if (isCurrentConnectAttempt()) {
                 reportConnectFailure(error);
             }
         });
     } catch (error) {
-        if (isCurrentConnect()) {
+        if (isCurrentConnectAttempt()) {
             reportConnectFailure(error);
         }
     }
