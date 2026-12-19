@@ -671,6 +671,8 @@ async def handle_fr_post_request(request: web.Request):
     try:
         async with asyncio.timeout(FR_SIMULATOR_TIMEOUT_S):
             async with chat_session.fr_lock:
+                if await SESSION_MANAGER.search_item(session_id) is not chat_session:
+                    return _json_error("Unknown session", 404)
                 if not chat_session.fr_session:
                     return _json_error(
                         f"Function response simulator unavailable ({chat_session.fr_error or 'not initialized'}); see the server log",

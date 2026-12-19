@@ -1509,6 +1509,168 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.gather(first, second), [200, 503])
         self.assertEqual(len(chat.messages), 3)
 
+    async def test_fr_generate_waiting_on_lock_returns_404_after_session_removed_or_replaced(
+        self,
+    ):
+        class GatedChat:
+            def __init__(self):
+                self.messages = []
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def send_message(self, parts):
+                self.messages.append([p.text for p in parts])
+                if len(self.messages) == 1:
+                    self.started.set()
+                    await self.release.wait()
+                return mock.Mock(text='{"ok": true}')
+
+        async def post(session_id: str, fn: str):
+            resp = await self.client.post(
+                "/api/post_endpoint",
+                json={
+                    "session_id": session_id,
+                    "objective": "fr_generate",
+                    "functionName": fn,
+                    "functionArgs": {},
+                },
+            )
+            return resp.status, await resp.json()
+
+        async def wait_for_lock_waiter(record):
+            async with asyncio.timeout(2.0):
+                while not getattr(record.fr_lock, "_waiters", None):
+                    await asyncio.sleep(0.01)
+
+        # 1. SESSION_MANAGER.release() removes the record before del_session()
+        # clears fr_session: a queued fr_generate must return 404 without
+        # dispatching a second simulator call.
+        chat_release = GatedChat()
+        with mock.patch.object(
+            main, "initialize_gemini_chat_session", return_value=chat_release
+        ):
+            status, body = await self.connect_session("s23-release")
+        self.assertEqual(status, 200, body)
+        record_release = await main.SESSION_MANAGER.search_item("s23-release")
+        assert record_release is not None
+        first = asyncio.create_task(post("s23-release", "first"))
+        await asyncio.wait_for(chat_release.started.wait(), timeout=2.0)
+        second = asyncio.create_task(post("s23-release", "second"))
+        await wait_for_lock_waiter(record_release)
+        self.assertTrue(
+            await main.SESSION_MANAGER.release("s23-release", record_release)
+        )
+        self.assertIsNotNone(record_release.fr_session)
+        chat_release.release.set()
+        (s1, b1), (s2, b2) = await asyncio.gather(first, second)
+        self.assertEqual((s1, s2), (200, 404))
+        self.assertEqual(b1, {"response": '{"ok": true}'})
+        self.assertEqual(b2, {"error": "Unknown session"})
+        self.assertEqual(len(chat_release.messages), 1)
+        await record_release.del_session()
+
+        # 2. SESSION_MANAGER.delete_item() removes the record and clears
+        # fr_session = None: a queued fr_generate must return 404 (not 503).
+        chat_delete = GatedChat()
+        with mock.patch.object(
+            main, "initialize_gemini_chat_session", return_value=chat_delete
+        ):
+            status, body = await self.connect_session("s23-delete")
+        self.assertEqual(status, 200, body)
+        record_delete = await main.SESSION_MANAGER.search_item("s23-delete")
+        assert record_delete is not None
+        first = asyncio.create_task(post("s23-delete", "first"))
+        await asyncio.wait_for(chat_delete.started.wait(), timeout=2.0)
+        second = asyncio.create_task(post("s23-delete", "second"))
+        await wait_for_lock_waiter(record_delete)
+        await main.SESSION_MANAGER.delete_item("s23-delete", record_delete)
+        self.assertIsNone(record_delete.fr_session)
+        chat_delete.release.set()
+        (s1, _), (s2, b2) = await asyncio.gather(first, second)
+        self.assertEqual((s1, s2), (200, 404))
+        self.assertEqual(b2, {"error": "Unknown session"})
+        self.assertEqual(len(chat_delete.messages), 1)
+
+        # 3. Replacing the same session_id with a new record after release()
+        # must still reject the stale queued fr_generate with 404.
+        chat_old = GatedChat()
+        chat_new = GatedChat()
+        with mock.patch.object(
+            main, "initialize_gemini_chat_session", return_value=chat_old
+        ):
+            status, body = await self.connect_session("s23-replaced")
+        self.assertEqual(status, 200, body)
+        record_old = await main.SESSION_MANAGER.search_item("s23-replaced")
+        assert record_old is not None
+        first = asyncio.create_task(post("s23-replaced", "first"))
+        await asyncio.wait_for(chat_old.started.wait(), timeout=2.0)
+        second = asyncio.create_task(post("s23-replaced", "second"))
+        await wait_for_lock_waiter(record_old)
+        self.assertTrue(await main.SESSION_MANAGER.release("s23-replaced", record_old))
+        with mock.patch.object(
+            main, "initialize_gemini_chat_session", return_value=chat_new
+        ):
+            status, body = await self.connect_session("s23-replaced")
+        self.assertEqual(status, 200, body)
+        record_new = await main.SESSION_MANAGER.search_item("s23-replaced")
+        self.assertIsNotNone(record_new)
+        self.assertIsNot(record_new, record_old)
+        chat_old.release.set()
+        (s1, _), (s2, b2) = await asyncio.gather(first, second)
+        self.assertEqual((s1, s2), (200, 404))
+        self.assertEqual(b2, {"error": "Unknown session"})
+        self.assertEqual(len(chat_old.messages), 1)
+        self.assertEqual(len(chat_new.messages), 0)
+        await record_old.del_session()
+        assert record_new is not None
+        await main.SESSION_MANAGER.delete_item("s23-replaced", record_new)
+
+        # 4. End-to-end /ws close while upstream close is delayed:
+        # on_client_closed releases the session before delete_item() runs, and
+        # the queued fr_generate rejects with 404 without calling the model.
+        chat_ws = GatedChat()
+        async with UnresponsiveUpstream() as upstream:
+            with (
+                flagsaver.flagsaver(common_bag_ws_port=upstream.port, ws_heartbeat_s=0),
+                mock.patch.object(websocket_handler, "UPSTREAM_CLOSE_TIMEOUT_S", 1.5),
+                mock.patch.object(
+                    main, "initialize_gemini_chat_session", return_value=chat_ws
+                ),
+            ):
+                status, body = await self.connect_session("s23-ws-close")
+                self.assertEqual(status, 200, body)
+                ws = await self.client.ws_connect("/ws?session_id=s23-ws-close")
+                record_ws = await main.SESSION_MANAGER.search_item("s23-ws-close")
+                assert record_ws is not None and record_ws.websocket_handler is not None
+                handler = record_ws.websocket_handler
+                async with asyncio.timeout(5.0):
+                    while handler.server_websocket is None:
+                        await asyncio.sleep(0.02)
+
+                first = asyncio.create_task(post("s23-ws-close", "first"))
+                await asyncio.wait_for(chat_ws.started.wait(), timeout=2.0)
+                second = asyncio.create_task(post("s23-ws-close", "second"))
+                await wait_for_lock_waiter(record_ws)
+
+                await ws.close()
+                async with asyncio.timeout(2.0):
+                    while (
+                        await main.SESSION_MANAGER.search_item("s23-ws-close")
+                        is not None
+                    ):
+                        await asyncio.sleep(0.01)
+                # Upstream close is still pending, so fr_session has not been
+                # cleared by delete_item() yet.
+                self.assertIsNotNone(record_ws.fr_session)
+                chat_ws.release.set()
+                (s1, _), (s2, b2) = await asyncio.gather(first, second)
+                self.assertEqual((s1, s2), (200, 404))
+                self.assertEqual(b2, {"error": "Unknown session"})
+                self.assertEqual(len(chat_ws.messages), 1)
+                async with asyncio.timeout(5.0):
+                    while handler.connection_handler is not None:
+                        await asyncio.sleep(0.02)
+
     async def test_fr_call_that_never_returns_times_out_and_frees_the_chat(self):
         # The genai client sets no timeout, so a call that never returns held
         # fr_lock forever, and every later call queued behind it.
