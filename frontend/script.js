@@ -3066,9 +3066,15 @@ async function useSampleAvatar() {
         const ok = response.ok;
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         if (!ok) {
-            const status = response.status;
+            const status = /** @type {unknown} */ (response.status);
             if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
-            throw new Error(`HTTP ${status}`);
+            const statusLabel =
+                typeof status === "number" && Number.isFinite(status)
+                    ? String(status)
+                    : typeof status === "string" && status.trim()
+                      ? status.trim()
+                      : "unknown";
+            throw new Error(`HTTP ${statusLabel}`);
         }
         const readBlob = response.blob;
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;

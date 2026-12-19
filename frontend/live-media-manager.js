@@ -5250,8 +5250,10 @@ class LiveAudioInputManager {
                 try {
                     samples = event && event.data;
                     if (!isProcessorOwned() || !samples || typeof samples !== "object") return;
-                    length = samples.length;
-                    if (!isProcessorOwned() || !Number.isFinite(length) || length <= 0) return;
+                    const rawLength = samples.length;
+                    if (!isProcessorOwned() || typeof rawLength !== "number" || !Number.isFinite(rawLength)) return;
+                    length = Math.floor(rawLength);
+                    if (length <= 0) return;
                     pcmData = this.pcmData;
                     if (!isProcessorOwned()) return;
                     const pcmLen = isArrayValue(pcmData) ? readArrayLength(pcmData) : null;
@@ -5525,7 +5527,9 @@ class LiveAudioInputManager {
                     if (isSuperseded()) return;
                     const sample = pcmData[i];
                     if (isSuperseded()) return;
-                    view.setInt16(i * 2, sample, true);
+                    if (typeof sample === "number" && Number.isFinite(sample)) {
+                        view.setInt16(i * 2, sample, true);
+                    }
                 }
             } catch {
                 // Leave unreadable sample slot as silence (0).

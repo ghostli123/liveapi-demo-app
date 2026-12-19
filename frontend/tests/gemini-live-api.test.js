@@ -48043,3 +48043,295 @@ test("sendPostRequest() disarms captured setTimeout() callback when setTimeout()
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("initBackendService() error.timeouts, fetchJson() response.status, and updateBandwidthUsage() totalKbps validate numeric inputs safely", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+        }
+    };
+    try {
+        // 1. initBackendService(): Symbol error.timeouts does not throw uncaught TypeError,
+        //    preserves wrapped Error + cancelled: true, and still runs abandonSession() when abortedInFlight: true.
+        {
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            for (const abortedInFlight of [true, false]) {
+                const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+                const abandoned = [];
+                api.abandonSession = (id) => abandoned.push(id);
+                let postCalls = 0;
+                api.postWithRetry = async () => {
+                    postCalls++;
+                    throw Object.assign(new Error("boom"), {
+                        cancelled: true,
+                        abortedInFlight,
+                        timeouts: Symbol("bad-timeouts"),
+                    });
+                };
+                await assert.rejects(
+                    () => api.initBackendService(`sid-sym-${abortedInFlight}`),
+                    (err) =>
+                        err &&
+                        err.name === "Error" &&
+                        err.message === "Could not start the session: boom" &&
+                        err.cancelled === true
+                );
+                assert.equal(postCalls, 1, `1a/${abortedInFlight}: postWithRetry invoked once`);
+                assert.deepEqual(
+                    abandoned,
+                    abortedInFlight ? [`sid-sym-${abortedInFlight}`] : [],
+                    `1a/${abortedInFlight}: abandonSession follows abortedInFlight without TypeError`
+                );
+            }
+
+            // 1b. Non-finite, non-positive, and non-number error.timeouts values invoke zero coercions
+            //     and do not trigger spurious abandonSession().
+            let coercionCalls = 0;
+            const badTimeouts = [
+                {
+                    label: "valueOf",
+                    value: {
+                        valueOf() {
+                            coercionCalls++;
+                            return 1;
+                        },
+                    },
+                },
+                {
+                    label: "toPrimitive",
+                    value: {
+                        [Symbol.toPrimitive]() {
+                            coercionCalls++;
+                            return 2;
+                        },
+                    },
+                },
+                { label: "nullProto", value: Object.create(null) },
+                { label: "string1", value: "1" },
+                { label: "booleanTrue", value: true },
+                { label: "infinity", value: Infinity },
+                { label: "negInfinity", value: -Infinity },
+                { label: "nan", value: NaN },
+                { label: "zero", value: 0 },
+                { label: "negative", value: -1 },
+                { label: "bigint", value: 1n },
+            ];
+            for (const entry of badTimeouts) {
+                const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+                const abandoned = [];
+                api.abandonSession = (id) => abandoned.push(id);
+                let postCalls = 0;
+                api.postWithRetry = async () => {
+                    postCalls++;
+                    throw Object.assign(new Error("bad-req"), {
+                        abortedInFlight: false,
+                        timeouts: entry.value,
+                    });
+                };
+                await assert.rejects(
+                    () => api.initBackendService(`sid-${entry.label}`),
+                    (err) => err && err.name === "Error" && err.message === "Could not start the session: bad-req"
+                );
+                assert.equal(postCalls, 1, `1b/${entry.label}: postWithRetry invoked once`);
+                assert.deepEqual(abandoned, [], `1b/${entry.label}: no spurious abandonSession`);
+            }
+            assert.equal(coercionCalls, 0, "1b: zero valueOf/toPrimitive coercions on error.timeouts");
+
+            // 1c. Control: finite positive numeric error.timeouts still triggers abandonSession().
+            {
+                const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+                const abandoned = [];
+                api.abandonSession = (id) => abandoned.push(id);
+                api.postWithRetry = async () => {
+                    throw Object.assign(new Error("timed out"), {
+                        abortedInFlight: false,
+                        timeouts: 1,
+                    });
+                };
+                await assert.rejects(
+                    () => api.initBackendService("sid-timeout-1"),
+                    /Could not start the session: timed out/
+                );
+                assert.deepEqual(abandoned, ["sid-timeout-1"], "1c: finite positive timeouts triggers abandonSession");
+            }
+        }
+
+        // 2. fetchJson(): hostile response.status (Symbol, Object.create(null), throwing/side-effecting
+        //    toString/toPrimitive, NaN/Infinity/blank) formats safely as "unknown" on both !response.ok
+        //    and non-JSON ok responses while attaching error.status and reading response.status once.
+        {
+            let statusCoercionCalls = 0;
+            const sym = Symbol("503");
+            const nullProto = Object.create(null);
+            const throwingToString = {
+                toString() {
+                    statusCoercionCalls++;
+                    throw new Error("toString boom");
+                },
+            };
+            const hostileToPrimitive = {
+                [Symbol.toPrimitive]() {
+                    statusCoercionCalls++;
+                    return "503";
+                },
+            };
+            const cases = [
+                { label: "symbol", status: sym, expectedLabel: "unknown" },
+                { label: "nullProto", status: nullProto, expectedLabel: "unknown" },
+                { label: "throwingToString", status: throwingToString, expectedLabel: "unknown" },
+                { label: "hostileToPrimitive", status: hostileToPrimitive, expectedLabel: "unknown" },
+                { label: "nan", status: NaN, expectedLabel: "unknown" },
+                { label: "infinity", status: Infinity, expectedLabel: "unknown" },
+                { label: "undefined", status: undefined, expectedLabel: "unknown" },
+                { label: "null", status: null, expectedLabel: "unknown" },
+                { label: "blank", status: "   ", expectedLabel: "unknown" },
+                { label: "numeric503", status: 503, expectedLabel: "503" },
+                { label: "numeric0", status: 0, expectedLabel: "0" },
+                { label: "trimmedString", status: " 502 ", expectedLabel: "502" },
+            ];
+            for (const entry of cases) {
+                let fetchCalls = 0;
+                let statusReads = 0;
+                let mode = "notOk";
+                const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    console: { log() {}, warn() {}, error() {} },
+                    fetch: async () => {
+                        fetchCalls++;
+                        const resp =
+                            mode === "notOk"
+                                ? {
+                                      ok: false,
+                                      statusText: "Service Unavailable",
+                                      json: async () => ({ error: "overloaded" }),
+                                  }
+                                : {
+                                      ok: true,
+                                      headers: { get: () => "text/html" },
+                                      json: async () => "<html>not json</html>",
+                                  };
+                        Object.defineProperty(resp, "status", {
+                            configurable: true,
+                            get() {
+                                statusReads++;
+                                return entry.status;
+                            },
+                        });
+                        return resp;
+                    },
+                });
+                const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+
+                mode = "notOk";
+                await assert.rejects(
+                    () => api.fetchJson("/api/control", { command: "connect" }),
+                    (err) =>
+                        err &&
+                        err.name === "Error" &&
+                        err.message === `HTTP ${entry.expectedLabel}: overloaded` &&
+                        Object.is(err.status, entry.status),
+                    `2a/${entry.label}: !response.ok error message and status`
+                );
+                assert.equal(fetchCalls, 1, `2a/${entry.label}: fetch invoked once`);
+                assert.equal(statusReads, 1, `2a/${entry.label}: response.status read once`);
+
+                mode = "nonJson";
+                await assert.rejects(
+                    () => api.fetchJson("/api/control", { command: "connect" }),
+                    (err) =>
+                        err &&
+                        err.name === "Error" &&
+                        err.message ===
+                            `the server's reply wasn't JSON (HTTP ${entry.expectedLabel}, text/html); ` +
+                                "a proxy or captive portal may be in the way",
+                    `2b/${entry.label}: non-JSON error message`
+                );
+                assert.equal(fetchCalls, 2, `2b/${entry.label}: fetch invoked twice`);
+                assert.equal(statusReads, 2, `2b/${entry.label}: response.status read once per call`);
+            }
+            assert.equal(statusCoercionCalls, 0, "2: zero toString/toPrimitive coercions on response.status");
+
+            // 2c. postWithRetry() propagates Symbol response.status without retrying or throwing TypeError.
+            {
+                let fetchCalls = 0;
+                const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    console: { log() {}, warn() {}, error() {} },
+                    AbortController,
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    fetch: async () => {
+                        fetchCalls++;
+                        return {
+                            ok: false,
+                            status: sym,
+                            statusText: "Bad Gateway",
+                            json: async () => ({ error: "upstream fail" }),
+                        };
+                    },
+                });
+                const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", { command: "connect" }),
+                    (err) =>
+                        err &&
+                        err.name === "Error" &&
+                        err.message === "HTTP unknown: upstream fail" &&
+                        err.status === sym &&
+                        err.timeouts === 0
+                );
+                assert.equal(fetchCalls, 1, "2c: Symbol status does not trigger retries");
+            }
+        }
+
+        // 3. updateBandwidthUsage(): clamps stats.totalKbps to finite Number.MAX_VALUE on overflow
+        //    while preserving exact finite sums for ordinary values.
+        {
+            let tickFn = null;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error() {} },
+                setInterval(fn) {
+                    tickFn = fn;
+                    return 7;
+                },
+                clearInterval() {},
+            });
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            api.intervalMs = 1;
+            api.bytesOut = Number.MAX_VALUE;
+            api.bytesIn = Number.MAX_VALUE;
+            api.updateBandwidthUsage();
+            assert.equal(typeof tickFn, "function", "3a: bandwidth interval armed");
+            tickFn();
+            assert.equal(api.history.length, 1, "3a: recorded one overflow sample");
+            assert.equal(Number.isFinite(api.history[0].uploadKbps), true, "3a: uploadKbps finite");
+            assert.equal(Number.isFinite(api.history[0].downloadKbps), true, "3a: downloadKbps finite");
+            assert.equal(Number.isFinite(api.history[0].totalKbps), true, "3a: totalKbps finite");
+            assert.equal(api.history[0].totalKbps, Number.MAX_VALUE, "3a: totalKbps clamped to Number.MAX_VALUE");
+            api.stopUpdateBandwidthUsage();
+
+            // 3b. Control: ordinary values compute exact upload/download/total KB/s.
+            tickFn = null;
+            api.history = [];
+            api.intervalMs = 1000;
+            api.bytesOut = 2048;
+            api.bytesIn = 4096;
+            api.updateBandwidthUsage();
+            assert.equal(typeof tickFn, "function", "3b: bandwidth interval re-armed");
+            tickFn();
+            assert.equal(api.history.length, 1, "3b: recorded one ordinary sample");
+            assert.equal(api.history[0].uploadKbps, 2, "3b: exact uploadKbps");
+            assert.equal(api.history[0].downloadKbps, 4, "3b: exact downloadKbps");
+            assert.equal(api.history[0].totalKbps, 6, "3b: exact totalKbps");
+            api.stopUpdateBandwidthUsage();
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

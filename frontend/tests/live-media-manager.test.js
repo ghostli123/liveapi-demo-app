@@ -84987,3 +84987,207 @@ test("LiveAudioInputManager.connectMicrophone() and G3RtcWebRtcManager.waitForIc
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioInputManager.recordChunk() validates finite numeric samples and processorPort.onmessage floors samples.length", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+        }
+    };
+    try {
+        // 1. recordChunk(): hostile valueOf/toPrimitive objects, strings, booleans, Symbols, BigInts,
+        //    NaN/Infinity, and null/undefined encode as silence (0) with zero coercions, while valid
+        //    finite numeric neighbors encode as exact 16-bit LE PCM.
+        {
+            const emitted = [];
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                window: {},
+                btoa: (str) => Buffer.from(str, "binary").toString("base64"),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const manager = new LiveAudioInputManager();
+            manager.onNewAudioRecordingChunk = (b64) => emitted.push(b64);
+            let valueOfCalls = 0;
+            let toPrimitiveCalls = 0;
+            manager.pcmData = [
+                100,
+                {
+                    valueOf() {
+                        valueOfCalls++;
+                        return 1234;
+                    },
+                },
+                {
+                    [Symbol.toPrimitive]() {
+                        toPrimitiveCalls++;
+                        return -567;
+                    },
+                },
+                "42",
+                true,
+                Symbol("sample"),
+                1n,
+                NaN,
+                Infinity,
+                -Infinity,
+                null,
+                undefined,
+                -32768,
+                32767,
+                12.9,
+            ];
+            manager.recordChunk();
+            assert.equal(valueOfCalls, 0, "1: zero valueOf() calls on hostile sample");
+            assert.equal(toPrimitiveCalls, 0, "1: zero Symbol.toPrimitive calls on hostile sample");
+            assert.equal(emitted.length, 1, "1: emitted one encoded PCM chunk");
+            const buf = Buffer.from(emitted[0], "base64");
+            const decoded = [];
+            for (let i = 0; i < buf.byteLength; i += 2) {
+                decoded.push(buf.readInt16LE(i));
+            }
+            assert.deepEqual(
+                decoded,
+                [100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -32768, 32767, 12],
+                "1: non-numeric/non-finite samples encoded as silence (0), finite numbers preserved"
+            );
+            assert.equal(manager.pcmData.length, 0, "1: pcmData cleared after recordChunk()");
+        }
+
+        // 2. processorPort.onmessage: floors fractional samples.length (1.5 -> 1, 0.5 -> 0) and rejects
+        //    non-number/non-finite/non-positive lengths without reading out-of-bounds slots or pcmData.
+        {
+            let portOnMessage = null;
+            const fakeTrack = { readyState: "live", stop() {}, addEventListener() {}, removeEventListener() {} };
+            const fakeStream = { getTracks: () => [fakeTrack], getAudioTracks: () => [fakeTrack] };
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            class FakeAudioWorkletNode {
+                constructor() {
+                    this.port = {
+                        set onmessage(fn) {
+                            portOnMessage = fn;
+                        },
+                        get onmessage() {
+                            return portOnMessage;
+                        },
+                    };
+                }
+                disconnect() {}
+            }
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                window: {},
+                AudioContext: FakeAudioContext,
+                AudioWorkletNode: FakeAudioWorkletNode,
+                navigator: { mediaDevices: { getUserMedia: async () => fakeStream } },
+                setInterval: () => 1,
+                clearInterval() {},
+                btoa: (str) => Buffer.from(str, "binary").toString("base64"),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const manager = new LiveAudioInputManager();
+            await manager.connectMicrophone();
+            assert.equal(typeof portOnMessage, "function", "2: processorPort.onmessage wired");
+
+            // 2a. Fractional length 1.5 reads only slot 0 and never accesses slot 1.
+            let slot1Reads = 0;
+            const fracSamples = { length: 1.5, 0: 100 };
+            Object.defineProperty(fracSamples, 1, {
+                get() {
+                    slot1Reads++;
+                    return 200;
+                },
+            });
+            portOnMessage({ data: fracSamples });
+            assert.equal(slot1Reads, 0, "2a: slot 1 not read past Math.floor(1.5)");
+            assert.deepEqual(
+                JSON.parse(JSON.stringify(manager.pcmData)),
+                [100],
+                "2a: buffered exactly Math.floor(1.5) = 1 sample"
+            );
+
+            // 2b. Fractional length 0.5, non-positive, non-finite, and non-number lengths return early
+            //     without reading slot 0, invoking valueOf(), or touching pcmData.
+            let pcmReads = 0;
+            const existingPcm = manager.pcmData;
+            Object.defineProperty(manager, "pcmData", {
+                configurable: true,
+                get() {
+                    pcmReads++;
+                    return existingPcm;
+                },
+                set(v) {
+                    Object.defineProperty(manager, "pcmData", {
+                        configurable: true,
+                        writable: true,
+                        value: v,
+                    });
+                },
+            });
+            let slot0Reads = 0;
+            let lengthCoercions = 0;
+            const badLengths = [
+                0.5,
+                0,
+                -1,
+                -0.5,
+                NaN,
+                Infinity,
+                -Infinity,
+                "2",
+                Symbol("len"),
+                {
+                    valueOf() {
+                        lengthCoercions++;
+                        return 2;
+                    },
+                },
+            ];
+            for (const badLen of badLengths) {
+                const payload = { length: badLen };
+                Object.defineProperty(payload, 0, {
+                    get() {
+                        slot0Reads++;
+                        return 999;
+                    },
+                });
+                portOnMessage({ data: payload });
+            }
+            assert.equal(slot0Reads, 0, "2b: invalid/sub-1 lengths never read slot 0");
+            assert.equal(lengthCoercions, 0, "2b: zero valueOf() coercions on samples.length");
+            assert.equal(pcmReads, 0, "2b: invalid/sub-1 lengths return before reading this.pcmData");
+
+            // 2c. Control: normal Int16Array still appends all samples.
+            Object.defineProperty(manager, "pcmData", {
+                configurable: true,
+                writable: true,
+                value: existingPcm,
+            });
+            portOnMessage({ data: new Int16Array([300, -400]) });
+            assert.deepEqual(
+                JSON.parse(JSON.stringify(manager.pcmData)),
+                [100, 300, -400],
+                "2c: normal Int16Array samples appended cleanly"
+            );
+            manager.disconnectMicrophone();
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

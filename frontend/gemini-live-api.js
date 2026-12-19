@@ -481,6 +481,24 @@ function httpErrorDetail(receivedData, statusText) {
 }
 
 /**
+ * Formats an HTTP response status for error messages without invoking hostile
+ * coercions (`Symbol`, `Object.create(null)`, or throwing/side-effecting
+ * `toString()` / `valueOf()`).
+ * @param {unknown} status
+ * @returns {string}
+ */
+function formatHttpStatus(status) {
+    if (typeof status === "number" && Number.isFinite(status)) {
+        return String(status);
+    }
+    if (typeof status === "string") {
+        const trimmed = status.trim();
+        if (trimmed) return trimmed;
+    }
+    return "unknown";
+}
+
+/**
  * Extracts a non-empty human-readable reason from a caught error or rejection
  * value (mirrors `errorReason()` in `script.js`).
  * @param {*} error
@@ -5512,7 +5530,10 @@ class GeminiLiveAPI {
             if (errorCancelled) {
                 cancelled = true;
             }
-            if (readErrorProp(error, "timeouts") > 0 || readErrorProp(error, "abortedInFlight")) {
+            const rawTimeouts = readErrorProp(error, "timeouts");
+            const hasTimeouts =
+                typeof rawTimeouts === "number" && Number.isFinite(rawTimeouts) && rawTimeouts > 0;
+            if (hasTimeouts || readErrorProp(error, "abortedInFlight")) {
                 // The server may still create the record for an attempt we
                 // gave up on, even if a later one failed another way. Run
                 // before logging so a replacement connect() started inside
@@ -7358,13 +7379,17 @@ class GeminiLiveAPI {
                             : 0;
 
                     // Convert to Kilobytes per second (KB/s)
-                    const uploadSpeed = (bytesOut / 1024) / timeSec;
-                    const downloadSpeed = (bytesIn / 1024) / timeSec;
+                    const rawUploadSpeed = (bytesOut / 1024) / timeSec;
+                    const uploadSpeed = Number.isFinite(rawUploadSpeed) ? rawUploadSpeed : Number.MAX_VALUE;
+                    const rawDownloadSpeed = (bytesIn / 1024) / timeSec;
+                    const downloadSpeed = Number.isFinite(rawDownloadSpeed) ? rawDownloadSpeed : Number.MAX_VALUE;
+                    const rawTotalSpeed = uploadSpeed + downloadSpeed;
+                    const totalSpeed = Number.isFinite(rawTotalSpeed) ? rawTotalSpeed : Number.MAX_VALUE;
 
                     const stats = {
                         uploadKbps: uploadSpeed,
                         downloadKbps: downloadSpeed,
-                        totalKbps: uploadSpeed + downloadSpeed,
+                        totalKbps: totalSpeed,
                     };
 
                     const rawHistory = readErrorProp(this, "history");
@@ -8777,7 +8802,7 @@ class GeminiLiveAPI {
                     throw abortSentinel;
                 }
                 throw Object.assign(
-                    new Error(`HTTP ${status}${detail ? `: ${detail}` : ""}`),
+                    new Error(`HTTP ${formatHttpStatus(status)}${detail ? `: ${detail}` : ""}`),
                     { status }
                 );
             }
@@ -8820,7 +8845,7 @@ class GeminiLiveAPI {
                     throw abortSentinel;
                 }
                 throw new Error(
-                    `the server's reply wasn't JSON (HTTP ${status}, ${type}); ` +
+                    `the server's reply wasn't JSON (HTTP ${formatHttpStatus(status)}, ${type}); ` +
                         "a proxy or captive portal may be in the way"
                 );
             }

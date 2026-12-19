@@ -72009,3 +72009,63 @@ test("simulateFunctionResponse() disarms captured setTimeout() callback when set
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("useSampleAvatar() formats hostile response.status safely without coercion or TypeError", async () => {
+    let statusCoercionCalls = 0;
+    const cases = [
+        { label: "symbol", status: Symbol("503"), expected: "HTTP unknown" },
+        { label: "nullProto", status: Object.create(null), expected: "HTTP unknown" },
+        {
+            label: "throwingToString",
+            status: {
+                toString() {
+                    statusCoercionCalls++;
+                    throw new Error("toString boom");
+                },
+            },
+            expected: "HTTP unknown",
+        },
+        {
+            label: "hostileToPrimitive",
+            status: {
+                [Symbol.toPrimitive]() {
+                    statusCoercionCalls++;
+                    return "503";
+                },
+            },
+            expected: "HTTP unknown",
+        },
+        { label: "nan", status: NaN, expected: "HTTP unknown" },
+        { label: "blank", status: "   ", expected: "HTTP unknown" },
+        { label: "numeric503", status: 503, expected: "HTTP 503" },
+        { label: "trimmedString", status: " 502 ", expected: "HTTP 502" },
+    ];
+    for (const entry of cases) {
+        let fetchCalls = 0;
+        let statusReads = 0;
+        const app = loadApp({
+            fetch: async () => {
+                fetchCalls++;
+                const resp = { ok: false };
+                Object.defineProperty(resp, "status", {
+                    configurable: true,
+                    get() {
+                        statusReads++;
+                        return entry.status;
+                    },
+                });
+                return resp;
+            },
+        });
+        const dialogs = recordDialogs(app.context);
+        await app.context.useSampleAvatar();
+        assert.equal(fetchCalls, 1, `${entry.label}: fetch invoked once`);
+        assert.equal(statusReads, 1, `${entry.label}: response.status read once`);
+        assert.equal(dialogs.length, 1, `${entry.label}: showed one error dialog`);
+        assert.ok(
+            dialogs[0].includes(entry.expected),
+            `${entry.label}: expected ${entry.expected} in "${dialogs[0]}"`
+        );
+    }
+    assert.equal(statusCoercionCalls, 0, "zero toString/toPrimitive coercions on response.status");
+});
