@@ -69087,3 +69087,490 @@ test("handleAudioFileInputChange() and startAudioInput() compare post-bump attem
         assert.equal(context.AppState.micAttempt, 1000, `mic direct-mutation control (${startVal}): bumped from shifted value`);
     }
 });
+
+test("stopRecording() and abandonActiveRecording() use SameValueZero for recordingAttempt snapshots so NaN does not self-supersede (906-F1)", () => {
+    // 1. stopRecording() with plain, getter-backed, and frozen NaN AppState.recordingAttempt stops the recorder
+    //    and clears isRecording instead of self-superseding via NaN !== NaN.
+    for (const mode of ["plain", "getter", "frozen"]) {
+        const { context } = loadApp();
+        let stopCalls = 0;
+        let getterReads = 0;
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = {
+            stop() {
+                stopCalls++;
+            },
+        };
+        if (mode === "plain") {
+            context.AppState.recordingAttempt = NaN;
+        } else if (mode === "getter") {
+            Object.defineProperty(context.AppState, "recordingAttempt", {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    getterReads++;
+                    return NaN;
+                },
+                set() {},
+            });
+        } else {
+            context.AppState.recordingAttempt = NaN;
+            Object.freeze(context.AppState);
+        }
+
+        context.stopRecording();
+
+        if (mode === "getter") {
+            assert.ok(getterReads >= 1, "getter mode: recordingAttempt getter ran");
+        }
+        assert.equal(stopCalls, 1, `${mode}: stopRecording() called recorder.stop()`);
+        if (mode !== "frozen") {
+            assert.equal(context.AppState.isRecording, false, `${mode}: cleared AppState.isRecording`);
+        }
+    }
+
+    // 2. stopRecording() still detects direct external mutation away from NaN (NaN -> 5) as supersession,
+    //    and does not treat NaN as superseded beyond stop when a nested stopRecording() runs inside recorder.stop getter.
+    {
+        const { context } = loadApp();
+        let stopCalls = 0;
+        let cleanupCalls = 0;
+        let mutated = false;
+        context.AppState.isRecording = true;
+        context.AppState.recordingAttempt = NaN;
+        context.AppState.cleanupRecording = () => {
+            cleanupCalls++;
+        };
+        const recorder = {};
+        Object.defineProperty(recorder, "stop", {
+            configurable: true,
+            get() {
+                mutated = true;
+                context.AppState.recordingAttempt = 5;
+                return () => {
+                    stopCalls++;
+                };
+            },
+        });
+        context.AppState.mediaRecorder = recorder;
+
+        context.stopRecording();
+
+        assert.equal(mutated, true, "control: recorder.stop getter mutated recordingAttempt");
+        assert.equal(stopCalls, 0, "control: skipped stale recorder.stop() after NaN -> 5 mutation");
+        assert.equal(cleanupCalls, 1, "control: cleaned up superseded take after NaN -> 5 mutation");
+    }
+    {
+        const { context } = loadApp();
+        let stopCalls = 0;
+        let cleanupCalls = 0;
+        let nestedRan = false;
+        context.AppState.isRecording = true;
+        context.AppState.recordingAttempt = NaN;
+        context.AppState.cleanupRecording = () => {
+            cleanupCalls++;
+        };
+        const recorder = {};
+        Object.defineProperty(recorder, "stop", {
+            configurable: true,
+            get() {
+                if (!nestedRan) {
+                    nestedRan = true;
+                    context.stopRecording();
+                }
+                return () => {
+                    stopCalls++;
+                };
+            },
+        });
+        context.AppState.mediaRecorder = recorder;
+
+        context.stopRecording();
+
+        assert.equal(nestedRan, true, "nested stop: inner stopRecording() ran");
+        assert.equal(stopCalls, 1, "nested stop: inner stopRecording() stopped the recorder once");
+        assert.equal(
+            cleanupCalls,
+            0,
+            "nested stop: outer isTakeSupersededBeyondStop() did not treat NaN !== NaN as superseded beyond stop"
+        );
+    }
+
+    // 3. stopRecording() post-bump failure path with unwritable NaN recordingAttempt runs cleanup,
+    //    resetRecordButton(), and shows the error modal, while still honoring external NaN -> 7 mutation.
+    for (const mutateAfterBump of [false, true]) {
+        const { context } = loadApp();
+        const dialogs = recordDialogs(context);
+        let stopCalls = 0;
+        let setterCalls = 0;
+        let cleanupCalls = 0;
+        let attemptValue = 1;
+        context.AppState.isRecording = true;
+        context.AppState.cleanupRecording = () => {
+            cleanupCalls++;
+            if (mutateAfterBump) {
+                attemptValue = 7;
+            }
+        };
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return attemptValue;
+            },
+            set() {
+                setterCalls++;
+                attemptValue = NaN;
+                throw new TypeError("read-only recordingAttempt");
+            },
+        });
+        context.AppState.mediaRecorder = {
+            stop() {
+                stopCalls++;
+                throw new Error("stop failed");
+            },
+        };
+
+        context.stopRecording();
+
+        assert.equal(stopCalls, 1, `post-bump (mutate=${mutateAfterBump}): throwing recorder.stop() ran`);
+        assert.equal(setterCalls, 1, `post-bump (mutate=${mutateAfterBump}): bumpAttempt() setter ran`);
+        assert.equal(cleanupCalls, 1, `post-bump (mutate=${mutateAfterBump}): cleanup ran once`);
+        if (mutateAfterBump) {
+            assert.deepEqual(dialogs, [], "post-bump control: external NaN -> 7 mutation suppressed stale modal");
+        } else {
+            assert.deepEqual(dialogs, ["Could not stop recording: stop failed"], "post-bump NaN: showed error modal");
+        }
+    }
+
+    // 4. abandonActiveRecording() on frozen AppState with NaN recordingAttempt cancels or stops/cleans up the active
+    //    take, while still respecting external NaN -> 42 supersession during teardown.
+    for (const pathKind of ["cancel", "fallbackRecorder"]) {
+        const { context } = loadApp();
+        let cancelCalls = 0;
+        let stopCalls = 0;
+        let cleanupCalls = 0;
+        context.AppState.isRecording = true;
+        if (pathKind === "cancel") {
+            context.AppState.cancelRecording = () => {
+                cancelCalls++;
+            };
+        } else {
+            context.AppState.cancelRecording = null;
+            context.AppState.mediaRecorder = {
+                stop() {
+                    stopCalls++;
+                },
+            };
+            context.AppState.cleanupRecording = () => {
+                cleanupCalls++;
+            };
+        }
+        context.AppState.recordingAttempt = NaN;
+        Object.freeze(context.AppState);
+
+        context.abandonActiveRecording();
+
+        if (pathKind === "cancel") {
+            assert.equal(cancelCalls, 1, "frozen NaN abandon: ran cancelRecording()");
+        } else {
+            assert.equal(stopCalls, 1, "frozen NaN abandon fallback: ran mediaRecorder.stop()");
+            assert.equal(cleanupCalls, 1, "frozen NaN abandon fallback: ran cleanupRecording()");
+        }
+    }
+    {
+        const { context } = loadApp();
+        let cancelCalls = 0;
+        let setterCalls = 0;
+        let attemptValue = NaN;
+        context.AppState.isRecording = true;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return attemptValue;
+            },
+            set() {
+                setterCalls++;
+                throw new TypeError("read-only recordingAttempt");
+            },
+        });
+        Object.defineProperty(context.AppState, "cancelRecording", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                attemptValue = 42;
+                return () => {
+                    cancelCalls++;
+                };
+            },
+            set() {},
+        });
+
+        context.abandonActiveRecording();
+
+        assert.equal(setterCalls, 1, "abandon control: bumpAttempt() setter ran");
+        assert.equal(cancelCalls, 0, "abandon control: skipped stale cancelRecording() after NaN -> 42 mutation");
+    }
+});
+
+test("startCameraCapture() stops stale void (undefined-resolving) startWebcam() captures without breaking superseded wrappers (906-F2)", async () => {
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Async supersession (cameraBtnClick, endSession, newer startCameraCapture) on void Promise and
+        //    null-.then native Promise resolving undefined vs false.
+        for (const scenario of [
+            "cameraBtnClickUndefined",
+            "endSessionUndefined",
+            "newerCameraUndefined",
+            "nullThenUndefined",
+            "nullThenFalse",
+        ]) {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            let startCalls = 0;
+            let stopCalls = 0;
+            let attachCalls = 0;
+            const start1 = Promise.withResolvers();
+            const start2 = Promise.withResolvers();
+            if (scenario === "nullThenUndefined" || scenario === "nullThenFalse") {
+                Object.defineProperty(start1.promise, "then", { configurable: true, value: null });
+            }
+            context.AppState.liveVideoManager = {
+                deviceId: null,
+                intervalMs: 1000,
+                stream: { id: `cam-${scenario}` },
+                startWebcam() {
+                    startCalls++;
+                    return startCalls === 1 ? start1.promise : start2.promise;
+                },
+                stopWebcam() {
+                    stopCalls++;
+                },
+                startSendingFrames() {},
+            };
+            context.AppState.geminiLiveApi.transportMode = "webrtc";
+            context.AppState.geminiLiveApi.webRtcManager = {
+                closed: false,
+                attachVideoStream: async () => {
+                    attachCalls++;
+                },
+                detachVideoStream() {},
+            };
+
+            const p1 = context.startCameraCapture();
+            await settle();
+            assert.equal(startCalls, 1, `${scenario}: startWebcam ran`);
+
+            if (scenario === "newerCameraUndefined") {
+                const p2 = context.startCameraCapture();
+                await settle();
+                start2.resolve(undefined);
+                await p2;
+                const stopsBeforeLate = stopCalls;
+                start1.resolve(undefined);
+                await p1;
+                await settle();
+                assert.equal(stopCalls, stopsBeforeLate, `${scenario}: late undefined did not stop newer camera`);
+                assert.equal(attachCalls, 1, `${scenario}: only newer camera attached`);
+            } else {
+                if (scenario === "endSessionUndefined") {
+                    context.endSession();
+                } else {
+                    context.cameraBtnClick();
+                }
+                const stopsAfterSupersede = stopCalls;
+                start1.resolve(scenario === "nullThenFalse" ? false : undefined);
+                await p1;
+                await settle();
+                assert.equal(
+                    stopCalls,
+                    scenario === "nullThenFalse" ? stopsAfterSupersede : stopsAfterSupersede + 1,
+                    `${scenario}: expected stale stopWebcam count`
+                );
+                assert.equal(attachCalls, 0, `${scenario}: skipped attachVideoStream`);
+            }
+            assert.deepEqual(dialogs, [], `${scenario}: suppressed stale modal`);
+        }
+
+        // 2. Synchronous supersession inside startWebcam() returning Promise.resolve(undefined) or pending native
+        //    Promise resolving undefined (and controls: newer camera, Promise.resolve(false), plainUndefined).
+        for (const kind of [
+            "syncResolveUndefined",
+            "syncPendingUndefined",
+            "syncEndSessionUndefined",
+            "syncNewerCameraUndefined",
+            "syncResolveFalse",
+            "syncPlainUndefined",
+        ]) {
+            const { context } = loadSession();
+            let startCalls = 0;
+            let stopCalls = 0;
+            let stopsAfterSupersede = 0;
+            const deferred = Promise.withResolvers();
+            context.AppState.liveVideoManager = {
+                deviceId: null,
+                intervalMs: 1000,
+                startWebcam() {
+                    startCalls++;
+                    if (startCalls > 1) return Promise.resolve(false);
+                    if (kind === "syncNewerCameraUndefined") {
+                        void context.startCameraCapture();
+                        stopsAfterSupersede = stopCalls;
+                        return Promise.resolve(undefined);
+                    }
+                    if (kind === "syncEndSessionUndefined") {
+                        context.endSession();
+                    } else {
+                        context.cameraBtnClick();
+                    }
+                    stopsAfterSupersede = stopCalls;
+                    if (kind === "syncPendingUndefined") return deferred.promise;
+                    if (kind === "syncResolveFalse") return Promise.resolve(false);
+                    if (kind === "syncPlainUndefined") return undefined;
+                    return Promise.resolve(undefined);
+                },
+                stopWebcam() {
+                    stopCalls++;
+                },
+                startSendingFrames() {},
+            };
+
+            const pending = context.startCameraCapture();
+            if (kind === "syncPendingUndefined") {
+                await settle();
+                deferred.resolve(undefined);
+            }
+            await pending;
+            await settle();
+
+            assert.equal(startCalls, kind === "syncNewerCameraUndefined" ? 2 : 1, `${kind}: startWebcam ran`);
+            const shouldStop =
+                kind === "syncResolveUndefined" ||
+                kind === "syncPendingUndefined" ||
+                kind === "syncEndSessionUndefined";
+            assert.equal(
+                stopCalls,
+                shouldStop ? stopsAfterSupersede + 1 : stopsAfterSupersede,
+                `${kind}: expected post-supersession stopWebcam count`
+            );
+        }
+
+        // 3. awaitOwnedValue() onSupersededValue and superseded wrapper guard:
+        //    - shadowed .then rejecting/resolving false while native resolves undefined -> stops once via onSupersededValue
+        //    - native .then getter superseding: settleSuperseded wrapper does NOT prematurely stop; late undefined stops
+        //      once, late false stops 0 times
+        //    - custom thenable whose .then getter supersedes -> settleSuperseded wrapper does NOT stop
+        //    - custom thenable whose .then() supersedes and resolves undefined -> stops once
+        for (const mode of [
+            "shadowedRejectNativeUndefined",
+            "shadowedFalseNativeUndefined",
+            "nativeGetterSupersedesThenUndefined",
+            "nativeGetterSupersedesThenFalse",
+            "customGetterSupersedes",
+            "customThenResolvesUndefined",
+        ]) {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            let stopCalls = 0;
+            let stopsBeforeNativeResolve = 0;
+            const deferred = Promise.withResolvers();
+            context.AppState.liveVideoManager = {
+                deviceId: null,
+                intervalMs: 1000,
+                stream: { id: `cam-${mode}` },
+                startWebcam() {
+                    if (mode === "customGetterSupersedes") {
+                        const thenable = {};
+                        Object.defineProperty(thenable, "then", {
+                            configurable: true,
+                            get() {
+                                context.cameraBtnClick();
+                                stopsBeforeNativeResolve = stopCalls;
+                                return (res) => res(undefined);
+                            },
+                        });
+                        return thenable;
+                    }
+                    if (mode === "customThenResolvesUndefined") {
+                        return {
+                            then(res) {
+                                context.cameraBtnClick();
+                                stopsBeforeNativeResolve = stopCalls;
+                                res(undefined);
+                            },
+                        };
+                    }
+                    const p = deferred.promise;
+                    if (mode === "nativeGetterSupersedesThenUndefined" || mode === "nativeGetterSupersedesThenFalse") {
+                        Object.defineProperty(p, "then", {
+                            configurable: true,
+                            get() {
+                                context.cameraBtnClick();
+                                stopsBeforeNativeResolve = stopCalls;
+                                return Promise.prototype.then;
+                            },
+                        });
+                        return p;
+                    }
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        value(onFulfilled, onRejected) {
+                            context.cameraBtnClick();
+                            stopsBeforeNativeResolve = stopCalls;
+                            if (mode === "shadowedFalseNativeUndefined") {
+                                onFulfilled(false);
+                            } else {
+                                onRejected(new Error("shadowed reject"));
+                            }
+                        },
+                    });
+                    return p;
+                },
+                stopWebcam() {
+                    stopCalls++;
+                },
+                startSendingFrames() {},
+            };
+
+            const pending = context.startCameraCapture();
+            await settle();
+            if (mode === "nativeGetterSupersedesThenUndefined" || mode === "nativeGetterSupersedesThenFalse") {
+                await pending;
+                await settle();
+                assert.equal(
+                    stopCalls,
+                    stopsBeforeNativeResolve,
+                    `${mode}: superseded wrapper did not prematurely stop before native settlement`
+                );
+                deferred.resolve(mode === "nativeGetterSupersedesThenFalse" ? false : undefined);
+                await settle();
+            } else {
+                if (mode === "shadowedRejectNativeUndefined" || mode === "shadowedFalseNativeUndefined") {
+                    deferred.resolve(undefined);
+                }
+                await pending;
+                await settle();
+            }
+
+            const shouldStop =
+                mode === "shadowedRejectNativeUndefined" ||
+                mode === "shadowedFalseNativeUndefined" ||
+                mode === "nativeGetterSupersedesThenUndefined" ||
+                mode === "customThenResolvesUndefined";
+            assert.equal(
+                stopCalls,
+                shouldStop ? stopsBeforeNativeResolve + 1 : stopsBeforeNativeResolve,
+                `${mode}: expected stale stopWebcam count`
+            );
+            assert.deepEqual(dialogs, [], `${mode}: suppressed stale modal`);
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandled rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -3749,7 +3749,7 @@ function hasPossibleScriptThenProperty(target) {
  * @param {unknown} value
  * @param {() => boolean} isOwned
  * @param {{fallbackNativePromise?: boolean, settleSupersededNativePromise?: boolean, onSupersededValue?: ((resolved: unknown) => void) | null}} [options]
- * @returns {Promise<{value: unknown}>}
+ * @returns {Promise<{value: unknown, superseded?: boolean}>}
  */
 function awaitOwnedValue(value, isOwned, options) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
@@ -3831,7 +3831,7 @@ function awaitOwnedValue(value, isOwned, options) {
     /**
      * @param {unknown} current
      * @param {boolean} cleanupNonNative
-     * @returns {Promise<{value: unknown}>}
+     * @returns {Promise<{value: unknown, superseded?: boolean}>}
      */
     const settleSuperseded = (current, cleanupNonNative) => {
         if (options && options.settleSupersededNativePromise) {
@@ -3843,7 +3843,7 @@ function awaitOwnedValue(value, isOwned, options) {
         if (!cleanupAbandonedNative(current) && cleanupNonNative) {
             cleanupNonNativeResolved(current);
         }
-        const supersededResult = { value: undefined };
+        const supersededResult = { value: undefined, superseded: true };
         supersededWrappers.add(supersededResult);
         return Promise.resolve(supersededResult);
     };
@@ -3851,7 +3851,7 @@ function awaitOwnedValue(value, isOwned, options) {
      * @param {unknown} current
      * @param {Set<unknown> | null} seen
      * @param {boolean} fromFinish
-     * @returns {Promise<{value: unknown}>}
+     * @returns {Promise<{value: unknown, superseded?: boolean}>}
      */
     const awaitValue = (current, seen, fromFinish) => {
         if (!current || (typeof current !== "object" && typeof current !== "function")) {
@@ -3935,7 +3935,7 @@ function awaitOwnedValue(value, isOwned, options) {
                 }
             }
             const isNativePromise = cleanupAbandonedNative(current);
-            return Promise.resolve({ value: isNativePromise ? undefined : current });
+            return Promise.resolve(isNativePromise ? { value: undefined, superseded: true } : { value: current });
         }
         const isNativeThen = then === Promise.prototype.then || isCrossRealmNativeScriptPromiseThen(current, then);
         if (isNativeThen) {
@@ -6929,6 +6929,18 @@ function nextAttemptValue(raw, count) {
 }
 
 /**
+ * Compares two attempt snapshots using SameValueZero semantics (`NaN` equals
+ * `NaN`, `-0` equals `+0`) so a pre-existing `NaN` `AppState[key]` does not
+ * self-supersede while any external mutation away from it is still detected.
+ * @param {unknown} a
+ * @param {unknown} b
+ * @returns {boolean}
+ */
+function isSameAttemptValue(a, b) {
+    return a === b || (Number.isNaN(a) && Number.isNaN(b));
+}
+
+/**
  * Claims a new attempt by incrementing `AppState[key]` in strict mode so a
  * frozen `AppState` or read-only property throws instead of silently failing
  * and making the new attempt look superseded on the next comparison.
@@ -7762,7 +7774,7 @@ async function startCameraCapture() {
                 isNative = attachScriptNativePromiseHandlers(
                     startPromise,
                     (lateStarted) => {
-                        if (lateStarted) stopStaleCameraCapture();
+                        if (lateStarted !== false) stopStaleCameraCapture();
                         if (done) done();
                     },
                     () => {
@@ -7784,16 +7796,15 @@ async function startCameraCapture() {
             }
             return;
         }
-        const started = (
-            await awaitOwnedValue(startPromise, isNotStale, {
-                fallbackNativePromise: true,
-                onSupersededValue: (lateStarted) => {
-                    if (lateStarted) stopStaleCameraCapture();
-                },
-            })
-        ).value;
+        const startResult = await awaitOwnedValue(startPromise, isNotStale, {
+            fallbackNativePromise: true,
+            onSupersededValue: (lateStarted) => {
+                if (lateStarted !== false) stopStaleCameraCapture();
+            },
+        });
+        const started = startResult.value;
         if (isStale()) {
-            if (started) stopStaleCameraCapture();
+            if (!startResult.superseded && started !== false) stopStaleCameraCapture();
             return;
         }
         if (started === false) {
@@ -10016,7 +10027,10 @@ function abandonActiveRecording() {
         !isAttemptRecordSuperseded("recordingAttempt", bumped) &&
         (!attemptReadAtStart ||
             !attemptReadAtStart.ok ||
-            readProp(AppState, "recordingAttempt", attemptReadAtStart.value) === attemptReadAtStart.value) &&
+            isSameAttemptValue(
+                readProp(AppState, "recordingAttempt", attemptReadAtStart.value),
+                attemptReadAtStart.value
+            )) &&
         hasScalarOwnership();
     if (!isSameTake()) return;
     writeAppStateWithFallback("isRecording", false, "clear isRecording", isSameTake);
@@ -11163,7 +11177,7 @@ function stopRecording() {
         if (!isSameTakeCounters()) return false;
         if (attemptReadAtStart.ok) {
             const currentAttempt = readProp(AppState, "recordingAttempt", attemptReadAtStart.value);
-            if (!isSameTakeCounters() || currentAttempt !== attemptReadAtStart.value) return false;
+            if (!isSameTakeCounters() || !isSameAttemptValue(currentAttempt, attemptReadAtStart.value)) return false;
         }
         return true;
     };
@@ -11172,7 +11186,7 @@ function stopRecording() {
         if (!isSameTakeExceptStopCounters()) return true;
         if (attemptReadAtStart.ok) {
             const currentAttempt = readProp(AppState, "recordingAttempt", attemptReadAtStart.value);
-            if (!isSameTakeExceptStopCounters() || currentAttempt !== attemptReadAtStart.value) {
+            if (!isSameTakeExceptStopCounters() || !isSameAttemptValue(currentAttempt, attemptReadAtStart.value)) {
                 return true;
             }
         }
@@ -11336,7 +11350,7 @@ function stopRecording() {
         }
         if (attemptReadAfterBump && attemptReadAfterBump.ok) {
             const currentAttempt = readProp(AppState, "recordingAttempt", attemptReadAfterBump.value);
-            if (!isSameTakeCountersAfterBump() || currentAttempt !== attemptReadAfterBump.value) {
+            if (!isSameTakeCountersAfterBump() || !isSameAttemptValue(currentAttempt, attemptReadAfterBump.value)) {
                 return false;
             }
         }
