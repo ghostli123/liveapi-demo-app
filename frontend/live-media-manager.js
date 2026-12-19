@@ -10334,15 +10334,20 @@ const g3RtcSyntheticTeardownCounters = {
  * function, or throws during execution (without double-running when the
  * prototype itself ran). When `options.shouldRun` is provided, aborts before
  * invoking the method, bumping the fallback counter, or running the prototype
- * fallback if `shouldRun()` becomes false.
+ * fallback if `shouldRun()` becomes false, and notifies `options.onSuperseded`
+ * when aborted due to supersession (including when a property getter
+ * re-entrantly invokes the prototype method before returning).
  * @param {G3RtcWebRtcManager} manager
  * @param {"close" | "stopStatsPolling" | "clearConnectTimer" | "_failConnection" | "stopMicrophone" | "detachVideoStream" | "_clearSenderTrack"} methodName
- * @param {{ args?: any[], warnLabel?: string, shouldRun?: (() => boolean) | null }} [options]
+ * @param {{ args?: any[], warnLabel?: string, shouldRun?: (() => boolean) | null, onSuperseded?: (() => void) | null }} [options]
  * @returns {boolean}
  */
 function runWebRtcTeardownMethod(manager, methodName, options = {}) {
-    const { args = [], warnLabel, shouldRun = null } = options;
-    if (shouldRun && !shouldRun()) return false;
+    const { args = [], warnLabel, shouldRun = null, onSuperseded = null } = options;
+    if (shouldRun && !shouldRun()) {
+        if (typeof onSuperseded === "function") onSuperseded();
+        return false;
+    }
     const fallback = /** @type {(...a: any[]) => any} */ (G3RtcWebRtcManager.prototype[methodName]);
     const counterMap = Object.prototype.hasOwnProperty.call(g3RtcTeardownCounters, methodName)
         ? g3RtcTeardownCounters[methodName]
@@ -10360,7 +10365,10 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
-        if (delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
+        if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+            if (typeof onSuperseded === "function") onSuperseded();
+            return false;
+        }
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
@@ -10370,6 +10378,7 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
             return true;
         }
         if (shouldRun && !shouldRun()) {
+            if (typeof onSuperseded === "function") onSuperseded();
             return false;
         }
         if (counterMap && (counterMap.get(manager) || 0) === beforeCount) {
@@ -10381,11 +10390,15 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         return true;
     } catch (error) {
         if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+            if (typeof onSuperseded === "function" && (called === null || !delegatedToPrototype())) {
+                onSuperseded();
+            }
             return false;
         }
         if (warnLabel) {
             warnMediaQuietly(warnLabel, error);
             if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+                if (typeof onSuperseded === "function") onSuperseded();
                 return false;
             }
         }
@@ -10514,6 +10527,7 @@ class G3RtcWebRtcManager {
         ) {
             throw new Error("The WebRTC session was closed.");
         }
+        let entryCloseSuperseded = false;
         // Session resumption renegotiates; keep sending the same mic and camera.
         runWebRtcTeardownMethod(this, "close", {
             args: [{ keepLocalMedia: true }],
@@ -10521,12 +10535,16 @@ class G3RtcWebRtcManager {
                 (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeEntry &&
                 (g3RtcFullCloseCounts.get(this) || 0) === fullCloseCountBeforeEntry &&
                 (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeEntry,
+            onSuperseded: () => {
+                entryCloseSuperseded = true;
+            },
         });
 
         const closeCount = g3RtcCloseCounts.get(this) || 0;
         const fullCloseCountAfterEntry = g3RtcFullCloseCounts.get(this) || 0;
         const initiateCountAfterEntry = g3RtcInitiateCounts.get(this) || 0;
         if (
+            entryCloseSuperseded ||
             initiateCountAfterEntry !== initiateCountBeforeEntry ||
             fullCloseCountAfterEntry !== fullCloseCountBeforeEntry ||
             closeCount > closeCountBeforeEntry + 1
@@ -11242,25 +11260,29 @@ class G3RtcWebRtcManager {
     }
 
     async completeSession(answerSdp) {
-        const pc = this.pc;
-        if (!pc) {
-            throw new Error("RTCPeerConnection is not initialized");
-        }
         const closeCount = g3RtcCloseCounts.get(this) || 0;
         const initiateCount = g3RtcInitiateCounts.get(this) || 0;
         const isSessionOwned = () =>
             (g3RtcCloseCounts.get(this) || 0) === closeCount &&
             (g3RtcInitiateCounts.get(this) || 0) === initiateCount;
+        const pc = this.pc;
+        if (!isSessionOwned()) return;
+        if (!pc) {
+            throw new Error("RTCPeerConnection is not initialized");
+        }
         const isSessionStillOwned = () =>
             isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
+        if (!isSessionStillOwned()) return;
         const setRemoteDescription = /** @type {(desc: RTCSessionDescriptionInit) => Promise<void>} */ (
             pc.setRemoteDescription
         );
         if (!isSessionStillOwned()) return;
+        const fixedSdp = G3RtcWebRtcManager.fixAnswerSdp(answerSdp);
+        if (!isSessionStillOwned()) return;
         await awaitOwnedMediaValue(
             setRemoteDescription.call(pc, {
                 type: "answer",
-                sdp: G3RtcWebRtcManager.fixAnswerSdp(answerSdp),
+                sdp: fixedSdp,
             }),
             isSessionStillOwned,
             { fallbackNativePromise: true }
@@ -11670,16 +11692,21 @@ class G3RtcWebRtcManager {
         const micStartCountBeforeEntry = g3RtcMicStartCounts.get(this) || 0;
         const micStopCountBeforeEntry = g3RtcMicStopCounts.get(this) || 0;
         const fullCloseCountBeforeEntry = g3RtcFullCloseCounts.get(this) || 0;
+        let entryStopSuperseded = false;
         runWebRtcTeardownMethod(this, "stopMicrophone", {
             shouldRun: () =>
                 (g3RtcMicStartCounts.get(this) || 0) === micStartCountBeforeEntry &&
                 (g3RtcMicStopCounts.get(this) || 0) === micStopCountBeforeEntry &&
                 (g3RtcFullCloseCounts.get(this) || 0) === fullCloseCountBeforeEntry,
+            onSuperseded: () => {
+                entryStopSuperseded = true;
+            },
         });
         const stopCount = g3RtcMicStopCounts.get(this) || 0;
         const micStartCountAfterEntry = g3RtcMicStartCounts.get(this) || 0;
         const fullCloseCountAfterEntry = g3RtcFullCloseCounts.get(this) || 0;
         if (
+            entryStopSuperseded ||
             micStartCountAfterEntry !== micStartCountBeforeEntry ||
             fullCloseCountAfterEntry !== fullCloseCountBeforeEntry ||
             stopCount > micStopCountBeforeEntry + 1
@@ -12768,18 +12795,23 @@ class G3RtcWebRtcManager {
         const statsStopCountBeforeEntry = g3RtcStatsStopCounts.get(this) || 0;
         const closeCountBeforeEntry = g3RtcCloseCounts.get(this) || 0;
         const initiateCountBeforeEntry = g3RtcInitiateCounts.get(this) || 0;
+        let entryStopSuperseded = false;
         runWebRtcTeardownMethod(this, "stopStatsPolling", {
             shouldRun: () =>
                 (g3RtcStatsStartCounts.get(this) || 0) === statsStartCountBeforeEntry &&
                 (g3RtcStatsStopCounts.get(this) || 0) === statsStopCountBeforeEntry &&
                 (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeEntry &&
                 (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeEntry,
+            onSuperseded: () => {
+                entryStopSuperseded = true;
+            },
         });
         const closeCount = g3RtcCloseCounts.get(this) || 0;
         const initiateCount = g3RtcInitiateCounts.get(this) || 0;
         const stopCount = g3RtcStatsStopCounts.get(this) || 0;
         const statsStartCountAfterEntry = g3RtcStatsStartCounts.get(this) || 0;
         if (
+            entryStopSuperseded ||
             closeCount !== closeCountBeforeEntry ||
             initiateCount !== initiateCountBeforeEntry ||
             statsStartCountAfterEntry !== statsStartCountBeforeEntry ||

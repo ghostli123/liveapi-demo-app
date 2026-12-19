@@ -85411,3 +85411,409 @@ test("LiveAudioOutputManager.reportFailure() normalizes hostile reasons before l
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("runWebRtcTeardownMethod() onSuperseded aborts superseded entry teardowns and completeSession() snapshots lifecycle counters before this.pc (930-F1, 930-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    try {
+        // 1. Direct runWebRtcTeardownMethod() onSuperseded contracts.
+        {
+            const { G3RtcWebRtcManager, runWebRtcTeardownMethod } = loadScript(
+                "live-media-manager.js",
+                ["G3RtcWebRtcManager", "runWebRtcTeardownMethod"],
+                { console: { log() {}, warn() {}, error() {} } }
+            );
+
+            // 1a. Entry shouldRun() === false invokes onSuperseded without reading the property.
+            const rtcPre = new G3RtcWebRtcManager();
+            let preReads = 0;
+            let preSuperseded = 0;
+            Object.defineProperty(rtcPre, "stopStatsPolling", {
+                configurable: true,
+                get() {
+                    preReads++;
+                    return () => {};
+                },
+            });
+            assert.equal(
+                runWebRtcTeardownMethod(rtcPre, "stopStatsPolling", {
+                    shouldRun: () => false,
+                    onSuperseded: () => preSuperseded++,
+                }),
+                false
+            );
+            assert.equal(preReads, 0, "1a: property not read when shouldRun() is initially false");
+            assert.equal(preSuperseded, 1, "1a: onSuperseded invoked once");
+
+            // 1b. Property getter delegating to prototype (returning fn or throwing) invokes onSuperseded.
+            for (const mode of ["return-fn", "throw"]) {
+                const rtc = new G3RtcWebRtcManager();
+                let returnedFnCalls = 0;
+                let superseded = 0;
+                Object.defineProperty(rtc, "stopStatsPolling", {
+                    configurable: true,
+                    get() {
+                        G3RtcWebRtcManager.prototype.stopStatsPolling.call(rtc);
+                        if (mode === "throw") throw new Error("getter-boom");
+                        return () => {
+                            returnedFnCalls++;
+                        };
+                    },
+                });
+                assert.equal(
+                    runWebRtcTeardownMethod(rtc, "stopStatsPolling", {
+                        onSuperseded: () => superseded++,
+                    }),
+                    false,
+                    `1b/${mode}: returns false`
+                );
+                assert.equal(returnedFnCalls, 0, `1b/${mode}: returned fn not called`);
+                assert.equal(superseded, 1, `1b/${mode}: onSuperseded invoked once`);
+            }
+
+            // 1c. Non-delegating override flipping shouldRun() false (returning or throwing) invokes onSuperseded.
+            for (const mode of ["return", "throw"]) {
+                const rtc = new G3RtcWebRtcManager();
+                let owned = true;
+                let superseded = 0;
+                rtc.stopStatsPolling = () => {
+                    owned = false;
+                    if (mode === "throw") throw new Error("override-boom");
+                };
+                assert.equal(
+                    runWebRtcTeardownMethod(rtc, "stopStatsPolling", {
+                        shouldRun: () => owned,
+                        onSuperseded: () => superseded++,
+                    }),
+                    false,
+                    `1c/${mode}: returns false`
+                );
+                assert.equal(superseded, 1, `1c/${mode}: onSuperseded invoked once`);
+            }
+
+            // 1d. warnLabel whose console.warn re-entrantly calls prototype invokes onSuperseded and skips fallback.
+            {
+                let clearCalls = 0;
+                let warnCalls = 0;
+                let rtcRef = null;
+                const { G3RtcWebRtcManager: WarnRtc, runWebRtcTeardownMethod: runWarnTeardown } = loadScript(
+                    "live-media-manager.js",
+                    ["G3RtcWebRtcManager", "runWebRtcTeardownMethod"],
+                    {
+                        clearInterval() {
+                            clearCalls++;
+                        },
+                        console: {
+                            log() {},
+                            warn() {
+                                warnCalls++;
+                                WarnRtc.prototype.stopStatsPolling.call(rtcRef);
+                            },
+                            error() {},
+                        },
+                    }
+                );
+                const rtc = new WarnRtc();
+                rtcRef = rtc;
+                rtc.statsInterval = 42;
+                let superseded = 0;
+                rtc.stopStatsPolling = () => {
+                    throw new Error("override-fail");
+                };
+                assert.equal(
+                    runWarnTeardown(rtc, "stopStatsPolling", {
+                        warnLabel: "[test] warn:",
+                        onSuperseded: () => superseded++,
+                    }),
+                    false
+                );
+                assert.equal(warnCalls, 1, "1d: warn called once");
+                assert.equal(clearCalls, 1, "1d: fallback not double-invoked after warn delegated");
+                assert.equal(superseded, 1, "1d: onSuperseded invoked after warn delegated");
+            }
+
+            // 1e. Normal prototype call and delegating override (returning or throwing) do not invoke onSuperseded.
+            for (const mode of ["proto", "delegate-return", "delegate-throw"]) {
+                const rtc = new G3RtcWebRtcManager();
+                let superseded = 0;
+                let protoRan = false;
+                if (mode !== "proto") {
+                    rtc.stopStatsPolling = function () {
+                        G3RtcWebRtcManager.prototype.stopStatsPolling.call(this);
+                        protoRan = true;
+                        if (mode === "delegate-throw") throw new Error("post-delegate-boom");
+                    };
+                }
+                const expected = mode !== "delegate-throw";
+                assert.equal(
+                    runWebRtcTeardownMethod(rtc, "stopStatsPolling", {
+                        onSuperseded: () => superseded++,
+                    }),
+                    expected,
+                    `1e/${mode}: return value`
+                );
+                if (mode !== "proto") assert.equal(protoRan, true, `1e/${mode}: override ran`);
+                assert.equal(superseded, 0, `1e/${mode}: onSuperseded not called`);
+            }
+        }
+
+        // 2a. startStatsPolling() aborts when stopStatsPolling getter delegates to prototype (930-F1a).
+        for (const mode of ["return-fn", "non-fn", "throw", "control-delegate"]) {
+            let setIntervalCalls = 0;
+            let getterOrOverrideCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval() {
+                    setIntervalCalls++;
+                    return 77;
+                },
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager();
+            if (mode === "control-delegate") {
+                rtc.stopStatsPolling = function () {
+                    getterOrOverrideCalls++;
+                    G3RtcWebRtcManager.prototype.stopStatsPolling.call(this);
+                };
+            } else {
+                Object.defineProperty(rtc, "stopStatsPolling", {
+                    configurable: true,
+                    get() {
+                        getterOrOverrideCalls++;
+                        G3RtcWebRtcManager.prototype.stopStatsPolling.call(rtc);
+                        if (mode === "throw") throw new Error("getter-boom");
+                        return mode === "non-fn" ? null : () => {};
+                    },
+                });
+            }
+            rtc.startStatsPolling();
+            assert.equal(getterOrOverrideCalls, 1, `2a/${mode}: entry mock ran`);
+            if (mode === "control-delegate") {
+                assert.equal(setIntervalCalls, 1, "2a/control: delegating override still arms statsInterval");
+                assert.equal(rtc.statsInterval, 77);
+                G3RtcWebRtcManager.prototype.stopStatsPolling.call(rtc);
+            } else {
+                assert.equal(setIntervalCalls, 0, `2a/${mode}: did not arm leaked statsInterval`);
+                assert.equal(rtc.statsInterval, null, `2a/${mode}: statsInterval remained null`);
+            }
+        }
+
+        // 2b. startMicrophone() aborts when stopMicrophone getter delegates to prototype (930-F1b).
+        for (const mode of ["return-fn", "throw", "control-delegate"]) {
+            let getterOrOverrideCalls = 0;
+            let gumCalls = 0;
+            const track = fakeTrack();
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            gumCalls++;
+                            return { getTracks: () => [track], getAudioTracks: () => [track] };
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager();
+            if (mode === "control-delegate") {
+                rtc.stopMicrophone = function () {
+                    getterOrOverrideCalls++;
+                    G3RtcWebRtcManager.prototype.stopMicrophone.call(this);
+                };
+            } else {
+                Object.defineProperty(rtc, "stopMicrophone", {
+                    configurable: true,
+                    get() {
+                        getterOrOverrideCalls++;
+                        G3RtcWebRtcManager.prototype.stopMicrophone.call(rtc);
+                        if (mode === "throw") throw new Error("getter-boom");
+                        return () => {};
+                    },
+                });
+            }
+            await rtc.startMicrophone();
+            assert.equal(getterOrOverrideCalls, 1, `2b/${mode}: entry mock ran`);
+            if (mode === "control-delegate") {
+                assert.equal(gumCalls, 1, "2b/control: delegating override still opens getUserMedia");
+                assert.notEqual(rtc.micStream, null);
+                G3RtcWebRtcManager.prototype.stopMicrophone.call(rtc);
+            } else {
+                assert.equal(gumCalls, 0, `2b/${mode}: did not call getUserMedia`);
+                assert.equal(rtc.micStream, null, `2b/${mode}: micStream remained null`);
+            }
+        }
+
+        // 2c. initiateSession() aborts before constructing RTCPeerConnection when close getter delegates (930-F1c).
+        for (const mode of ["return-fn", "throw", "control-delegate"]) {
+            let getterOrOverrideCalls = 0;
+            let pcConstructed = 0;
+            class FakePC {
+                constructor() {
+                    pcConstructed++;
+                    throw new Error("stop-after-construct");
+                }
+            }
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                RTCPeerConnection: FakePC,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager();
+            if (mode === "control-delegate") {
+                rtc.close = function (opts) {
+                    getterOrOverrideCalls++;
+                    G3RtcWebRtcManager.prototype.close.call(this, opts);
+                };
+            } else {
+                Object.defineProperty(rtc, "close", {
+                    configurable: true,
+                    get() {
+                        getterOrOverrideCalls++;
+                        G3RtcWebRtcManager.prototype.close.call(rtc, { keepLocalMedia: true });
+                        if (mode === "throw") throw new Error("getter-boom");
+                        return () => {};
+                    },
+                });
+            }
+            if (mode === "control-delegate") {
+                await assert.rejects(() => rtc.initiateSession(), /stop-after-construct/);
+                assert.equal(pcConstructed, 1, "2c/control: delegating override reached RTCPeerConnection");
+            } else {
+                await assert.rejects(() => rtc.initiateSession(), /The WebRTC session was closed\./);
+                assert.equal(pcConstructed, 0, `2c/${mode}: RTCPeerConnection not constructed`);
+            }
+            assert.equal(getterOrOverrideCalls, 1, `2c/${mode}: entry mock ran`);
+        }
+
+        // 3. completeSession() snapshots lifecycle counters before this.pc and guards pc.setRemoteDescription / fixAnswerSdp (930-F3).
+        for (const scenario of [
+            "close-then-null",
+            "close-readonly-pc",
+            "initiate-readonly-pc",
+            "close-returns-null",
+            "swap-without-close",
+            "fixAnswerSdp-close",
+            "control-null-pc",
+            "control-valid",
+        ]) {
+            let pcGetterCalls = 0;
+            let setRemoteGetterCalls = 0;
+            let setRemoteCalls = 0;
+            let intervalArms = 0;
+            let timeoutArms = 0;
+            const videoEl = { srcObject: null, removeAttribute() {}, play: () => Promise.resolve() };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                RTCPeerConnection: class {
+                    constructor() {
+                        throw new Error("initiate-stop");
+                    }
+                },
+                setInterval() {
+                    intervalArms++;
+                    return 10;
+                },
+                clearInterval() {},
+                setTimeout() {
+                    timeoutArms++;
+                    return 20;
+                },
+                clearTimeout() {},
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(videoEl);
+            rtc.remoteStream = { id: `remote-${scenario}` };
+            const pc = {
+                connectionState: "connecting",
+                close() {},
+                get setRemoteDescription() {
+                    setRemoteGetterCalls++;
+                    return async () => {
+                        setRemoteCalls++;
+                    };
+                },
+                async getStats() {
+                    return [];
+                },
+            };
+
+            if (scenario === "control-null-pc") {
+                await assert.rejects(() => rtc.completeSession("v=0\r\n"), /RTCPeerConnection is not initialized/);
+                assert.equal(setRemoteGetterCalls, 0);
+                continue;
+            }
+            if (scenario === "control-valid") {
+                rtc.pc = pc;
+                await rtc.completeSession("v=0\r\n");
+                assert.equal(setRemoteGetterCalls, 1, "3/control: read setRemoteDescription once");
+                assert.equal(setRemoteCalls, 1, "3/control: invoked setRemoteDescription");
+                assert.equal(videoEl.srcObject, rtc.remoteStream, "3/control: attached remoteStream");
+                assert.equal(intervalArms, 1, "3/control: armed statsInterval");
+                assert.equal(timeoutArms, 1, "3/control: armed connectTimer");
+                rtc.close();
+                continue;
+            }
+            if (scenario === "fixAnswerSdp-close") {
+                rtc.pc = pc;
+                const origFix = G3RtcWebRtcManager.fixAnswerSdp;
+                G3RtcWebRtcManager.fixAnswerSdp = (sdp) => {
+                    rtc.close();
+                    return origFix(sdp);
+                };
+                await rtc.completeSession("v=0\r\n");
+                assert.equal(setRemoteGetterCalls, 1, "3/fixAnswerSdp-close: read getter before fixAnswerSdp");
+                assert.equal(setRemoteCalls, 0, "3/fixAnswerSdp-close: did not invoke setRemoteDescription after close");
+                assert.equal(videoEl.srcObject, null);
+                assert.equal(intervalArms, 0);
+                assert.equal(timeoutArms, 0);
+                continue;
+            }
+
+            let triggered = false;
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    pcGetterCalls++;
+                    if (!triggered) {
+                        triggered = true;
+                        if (scenario === "close-then-null" || scenario === "close-readonly-pc") {
+                            rtc.close();
+                            return pc;
+                        }
+                        if (scenario === "close-returns-null") {
+                            rtc.close();
+                            return null;
+                        }
+                        if (scenario === "initiate-readonly-pc") {
+                            rtc.initiateSession().catch(() => {});
+                            return pc;
+                        }
+                        if (scenario === "swap-without-close") {
+                            return pc;
+                        }
+                    }
+                    if (scenario === "close-readonly-pc" || scenario === "initiate-readonly-pc") {
+                        return pc;
+                    }
+                    return null;
+                },
+                set() {},
+            });
+
+            await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"), `3/${scenario}: resolves quietly`);
+            assert.ok(pcGetterCalls >= 1, `3/${scenario}: pc getter ran`);
+            assert.equal(setRemoteGetterCalls, 0, `3/${scenario}: pc.setRemoteDescription getter never invoked`);
+            assert.equal(setRemoteCalls, 0, `3/${scenario}: setRemoteDescription never invoked`);
+            assert.equal(videoEl.srcObject, null, `3/${scenario}: remoteStream not attached`);
+            assert.equal(intervalArms, 0, `3/${scenario}: statsInterval not armed`);
+            assert.equal(timeoutArms, 0, `3/${scenario}: connectTimer not armed`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
