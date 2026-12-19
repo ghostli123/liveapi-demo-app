@@ -8362,6 +8362,15 @@ const videoOutputRecordChunkCounts = new WeakMap();
 const videoOutputFinishRecordingCounts = new WeakMap();
 
 /**
+ * Counts superseded finishRecording() -> _finishRecording() dispatches per
+ * LiveVideoOutputManager so recordChunk() notices when a _finishRecording
+ * getter re-entrantly finalizes the recording and causes runVideoOutputMethod()
+ * to bail.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputFinishSupersededCounts = new WeakMap();
+
+/**
  * Counts JPEG/image avatar frame renders per LiveVideoOutputManager so
  * resetPlayer() and hideAvatarFrame() do not wipe a newer frame started
  * re-entrantly during teardown.
@@ -8505,15 +8514,23 @@ function removeActiveVideoInit(record) {
  * function, or throws during execution (without double-running when the
  * prototype itself ran). Aborts before invoking the method, bumping fallback
  * counters, or running the prototype fallback if a re-entrant lifecycle call
- * changes ownership (or `options.shouldRun()` returns false).
+ * changes ownership (or `options.shouldRun()` returns false), and notifies
+ * `options.onSuperseded` when aborted due to supersession (including when a
+ * property getter re-entrantly invokes the prototype method before returning).
  * @param {LiveVideoOutputManager} manager
  * @param {"failPlayback" | "markUnplayable" | "finishRecording" | "_finishRecording" | "clearRecordedChunks" | "hideAvatarFrame"} methodName
- * @param {{ args?: any[], errorLabel?: string, shouldRun?: (() => boolean) | null }} [options]
+ * @param {{ args?: any[], errorLabel?: string, shouldRun?: (() => boolean) | null, onSuperseded?: (() => void) | null }} [options]
  * @returns {any}
  */
 function runVideoOutputMethod(manager, methodName, options = {}) {
-    const { args = [], errorLabel, shouldRun = null } = options;
-    if (shouldRun && !shouldRun()) return undefined;
+    const { args = [], errorLabel, shouldRun = null, onSuperseded = null } = options;
+    const notifySuperseded = () => {
+        if (typeof onSuperseded === "function") onSuperseded();
+    };
+    if (shouldRun && !shouldRun()) {
+        notifySuperseded();
+        return undefined;
+    }
     const fallback = /** @type {(...a: any[]) => any} */ (LiveVideoOutputManager.prototype[methodName]);
     const beforeResetCount = videoOutputResetCounts.get(manager) || 0;
     const beforeInitCount = videoOutputInitCounts.get(manager) || 0;
@@ -8557,13 +8574,20 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
-        if (hasLifecycleChanged() || (shouldRun && !shouldRun())) return undefined;
+        if (hasLifecycleChanged() || (shouldRun && !shouldRun())) {
+            notifySuperseded();
+            return undefined;
+        }
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
         const result = /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
-        if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
+        if (otherLifecycleChanged() || (!delegatedToPrototype() && shouldRun && !shouldRun())) {
+            notifySuperseded();
+            return undefined;
+        }
+        if (shouldRun && !shouldRun()) {
             return undefined;
         }
         if (
@@ -8591,23 +8615,33 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
         return result;
     } catch (error) {
         if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) {
+            if (called === null || otherLifecycleChanged() || !delegatedToPrototype()) {
+                notifySuperseded();
+            }
             return undefined;
         }
         if (errorLabel) {
             errorMediaQuietly(errorLabel, error);
             if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) {
+                notifySuperseded();
                 return undefined;
             }
         }
         if (called !== fallback && typeof fallback === "function") {
             try {
                 const fallbackResult = fallback.apply(manager, args);
-                if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
+                if (otherLifecycleChanged() || (!delegatedToPrototype() && shouldRun && !shouldRun())) {
+                    notifySuperseded();
+                    return undefined;
+                }
+                if (shouldRun && !shouldRun()) {
                     return undefined;
                 }
                 return fallbackResult;
             } catch (fallbackError) {
-                if (errorLabel && !otherLifecycleChanged() && (!shouldRun || shouldRun())) {
+                if (otherLifecycleChanged() || (!delegatedToPrototype() && shouldRun && !shouldRun())) {
+                    notifySuperseded();
+                } else if (errorLabel && (!shouldRun || shouldRun())) {
                     errorMediaQuietly(errorLabel, fallbackError);
                 }
             }
@@ -9911,6 +9945,7 @@ class LiveVideoOutputManager {
         const clearBefore = videoOutputRecordClearCounts.get(this) || 0;
         const initBefore = videoOutputInitCounts.get(this) || 0;
         const finishBefore = videoOutputFinishRecordingCounts.get(this) || 0;
+        const finishSupersededBefore = videoOutputFinishSupersededCounts.get(this) || 0;
         const isLifecycleOrChunkSuperseded = () =>
             (videoOutputResetCounts.get(this) || 0) !== resetBefore ||
             (videoOutputRecordClearCounts.get(this) || 0) !== clearBefore ||
@@ -9918,7 +9953,8 @@ class LiveVideoOutputManager {
             (videoOutputRecordChunkCounts.get(this) || 0) !== recordChunkCount;
         const isRecordingSuperseded = () =>
             isLifecycleOrChunkSuperseded() ||
-            (videoOutputFinishRecordingCounts.get(this) || 0) !== finishBefore;
+            (videoOutputFinishRecordingCounts.get(this) || 0) !== finishBefore ||
+            (videoOutputFinishSupersededCounts.get(this) || 0) !== finishSupersededBefore;
 
         const byteLength = chunk.byteLength;
         if (isRecordingSuperseded()) return;
@@ -9936,14 +9972,21 @@ class LiveVideoOutputManager {
             if (isRecordingSuperseded()) return;
             // Ends the file like Disconnect does, between two chunks; this
             // stream's later chunks are all left out.
+            let finishSuperseded = false;
             runVideoOutputMethod(this, "finishRecording", {
                 shouldRun: () => !isRecordingSuperseded(),
+                onSuperseded: () => {
+                    finishSuperseded = true;
+                },
             });
-            if (isLifecycleOrChunkSuperseded()) return;
             const finishAfter = videoOutputFinishRecordingCounts.get(this) || 0;
             const isLimitCallbackSuperseded = () =>
+                finishSuperseded ||
+                (videoOutputFinishSupersededCounts.get(this) || 0) !== finishSupersededBefore ||
                 isLifecycleOrChunkSuperseded() ||
+                finishAfter > finishBefore + 1 ||
                 (videoOutputFinishRecordingCounts.get(this) || 0) !== finishAfter;
+            if (isLimitCallbackSuperseded()) return;
             const megabytes = Math.round(maxRecordedBytes / (1024 * 1024));
             invokeMediaCallbackIf(
                 this,
@@ -10075,7 +10118,14 @@ class LiveVideoOutputManager {
 
     /** Closes the current stream's recording; each stream is its own MP4. */
     finishRecording() {
-        runVideoOutputMethod(this, "_finishRecording");
+        runVideoOutputMethod(this, "_finishRecording", {
+            onSuperseded: () => {
+                videoOutputFinishSupersededCounts.set(
+                    this,
+                    (videoOutputFinishSupersededCounts.get(this) || 0) + 1
+                );
+            },
+        });
     }
 
     /** @returns {Blob[]} One MP4 per stream received since the last clear. */

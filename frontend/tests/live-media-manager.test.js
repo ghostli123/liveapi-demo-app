@@ -87605,3 +87605,309 @@ test("LiveFrameSource startSendingFrames(), captureFrameB64(), and newFrame() gu
         assert.equal(track1.readyState, "ended", "3: stopCapture stops track");
     }
 });
+
+test("runVideoOutputMethod() onSuperseded and LiveVideoOutputManager.recordChunk() guard finishRecording supersession before onRecordingLimit() (930-F6)", () => {
+    class FakeBlob {
+        constructor(parts, opts) {
+            this.parts = parts;
+            this.type = opts?.type;
+        }
+    }
+
+    // 1. Direct runVideoOutputMethod() onSuperseded contracts.
+    {
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "runVideoOutputMethod"], {
+            Blob: FakeBlob,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const { LiveVideoOutputManager, runVideoOutputMethod } = ctx;
+
+        // 1a. Entry shouldRun() === false notifies onSuperseded and skips getter.
+        {
+            const mgr = new LiveVideoOutputManager();
+            let getterCalls = 0;
+            let supersededCalls = 0;
+            Object.defineProperty(mgr, "finishRecording", {
+                configurable: true,
+                get() {
+                    getterCalls++;
+                    return () => {};
+                },
+            });
+            runVideoOutputMethod(mgr, "finishRecording", {
+                shouldRun: () => false,
+                onSuperseded: () => {
+                    supersededCalls++;
+                },
+            });
+            assert.equal(getterCalls, 0, "1a: getter skipped when entry shouldRun() is false");
+            assert.equal(supersededCalls, 1, "1a: onSuperseded invoked once");
+        }
+
+        // 1b. Getter delegating to prototype (returning fn or throwing) notifies onSuperseded without running fn/fallback.
+        for (const mode of ["return-fn", "throw"]) {
+            const mgr = new LiveVideoOutputManager();
+            let getterCalls = 0;
+            let fnCalls = 0;
+            let supersededCalls = 0;
+            Object.defineProperty(mgr, "finishRecording", {
+                configurable: true,
+                get() {
+                    getterCalls++;
+                    LiveVideoOutputManager.prototype.finishRecording.call(mgr);
+                    if (mode === "throw") throw new Error("getter-boom");
+                    return () => {
+                        fnCalls++;
+                    };
+                },
+            });
+            runVideoOutputMethod(mgr, "finishRecording", {
+                onSuperseded: () => {
+                    supersededCalls++;
+                },
+            });
+            assert.equal(getterCalls, 1, `1b/${mode}: getter ran once`);
+            assert.equal(fnCalls, 0, `1b/${mode}: returned fn not called`);
+            assert.equal(supersededCalls, 1, `1b/${mode}: onSuperseded invoked once`);
+        }
+
+        // 1c. Method body triggering otherLifecycleChanged() (clearRecordedChunks) notifies onSuperseded (return and throw).
+        for (const mode of ["return", "throw"]) {
+            const mgr = new LiveVideoOutputManager();
+            let overrideCalls = 0;
+            let supersededCalls = 0;
+            mgr.finishRecording = function () {
+                overrideCalls++;
+                this.clearRecordedChunks();
+                if (mode === "throw") throw new Error("override-boom");
+            };
+            runVideoOutputMethod(mgr, "finishRecording", {
+                onSuperseded: () => {
+                    supersededCalls++;
+                },
+            });
+            assert.equal(overrideCalls, 1, `1c/${mode}: override ran once`);
+            assert.equal(supersededCalls, 1, `1c/${mode}: onSuperseded invoked once`);
+        }
+
+        // 1d. Non-delegating override invalidating shouldRun() notifies onSuperseded (return and throw).
+        for (const mode of ["return", "throw"]) {
+            const mgr = new LiveVideoOutputManager();
+            let allowed = true;
+            let overrideCalls = 0;
+            let supersededCalls = 0;
+            mgr.finishRecording = function () {
+                overrideCalls++;
+                allowed = false;
+                if (mode === "throw") throw new Error("override-boom");
+            };
+            runVideoOutputMethod(mgr, "finishRecording", {
+                shouldRun: () => allowed,
+                onSuperseded: () => {
+                    supersededCalls++;
+                },
+            });
+            assert.equal(overrideCalls, 1, `1d/${mode}: override ran once`);
+            assert.equal(supersededCalls, 1, `1d/${mode}: onSuperseded invoked once`);
+        }
+
+        // 1e. errorLabel console.error superseding notifies onSuperseded and skips fallback.
+        {
+            let errorCalls = 0;
+            let supersededCalls = 0;
+            let allowed = true;
+            const ctx1e = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "runVideoOutputMethod"], {
+                Blob: FakeBlob,
+                console: {
+                    log() {},
+                    warn() {},
+                    error() {
+                        errorCalls++;
+                        allowed = false;
+                    },
+                },
+            });
+            const mgr = new ctx1e.LiveVideoOutputManager();
+            mgr.finishRecording = () => {
+                throw new Error("boom");
+            };
+            let protoCalls = 0;
+            mgr._finishRecording = () => {
+                protoCalls++;
+            };
+            ctx1e.runVideoOutputMethod(mgr, "finishRecording", {
+                errorLabel: "finish failed:",
+                shouldRun: () => allowed,
+                onSuperseded: () => {
+                    supersededCalls++;
+                },
+            });
+            assert.equal(errorCalls, 1, "1e: errorLabel logged once");
+            assert.equal(supersededCalls, 1, "1e: onSuperseded invoked after console.error supersession");
+            assert.equal(protoCalls, 0, "1e: prototype fallback skipped");
+        }
+    }
+
+    // 2. recordChunk() suppresses onRecordingLimit when finishRecording or _finishRecording supersedes.
+    {
+        const cases = [
+            "getter-proto-return",
+            "getter-proto-throw",
+            "inner-getter-proto-return",
+            "inner-getter-proto-throw",
+            "override-double-proto-return",
+            "override-double-proto-throw",
+            "override-clear",
+            "override-reset",
+            "override-init",
+            "override-reentrant-recordChunk",
+            "limit-getter-finish",
+            "limit-getter-inner-bail",
+        ];
+        for (const mode of cases) {
+            let entryRan = 0;
+            const limitMessages = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                Blob: FakeBlob,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new ctx.LiveVideoOutputManager();
+            mgr.maxRecordedBytes = 4;
+            mgr.recordedChunks = [new ArrayBuffer(2)];
+            mgr.recordedBytes = 2;
+
+            if (mode === "limit-getter-finish" || mode === "limit-getter-inner-bail") {
+                Object.defineProperty(mgr, "onRecordingLimit", {
+                    configurable: true,
+                    get() {
+                        entryRan++;
+                        if (mode === "limit-getter-finish") {
+                            mgr.finishRecording();
+                        } else {
+                            Object.defineProperty(mgr, "_finishRecording", {
+                                configurable: true,
+                                get() {
+                                    ctx.LiveVideoOutputManager.prototype._finishRecording.call(mgr);
+                                    return () => {};
+                                },
+                            });
+                            mgr.finishRecording();
+                        }
+                        return (msg) => limitMessages.push(msg);
+                    },
+                });
+            } else {
+                mgr.onRecordingLimit = (msg) => limitMessages.push(msg);
+            }
+
+            if (mode === "getter-proto-return" || mode === "getter-proto-throw") {
+                Object.defineProperty(mgr, "finishRecording", {
+                    configurable: true,
+                    get() {
+                        entryRan++;
+                        ctx.LiveVideoOutputManager.prototype.finishRecording.call(mgr);
+                        if (mode === "getter-proto-throw") throw new Error("getter-boom");
+                        return () => {};
+                    },
+                });
+            } else if (mode === "inner-getter-proto-return" || mode === "inner-getter-proto-throw") {
+                Object.defineProperty(mgr, "_finishRecording", {
+                    configurable: true,
+                    get() {
+                        entryRan++;
+                        ctx.LiveVideoOutputManager.prototype._finishRecording.call(mgr);
+                        if (mode === "inner-getter-proto-throw") throw new Error("inner-getter-boom");
+                        return () => {};
+                    },
+                });
+            } else if (mode === "override-double-proto-return" || mode === "override-double-proto-throw") {
+                mgr.finishRecording = function () {
+                    entryRan++;
+                    ctx.LiveVideoOutputManager.prototype.finishRecording.call(this);
+                    ctx.LiveVideoOutputManager.prototype.finishRecording.call(this);
+                    if (mode === "override-double-proto-throw") throw new Error("double-proto-boom");
+                };
+            } else if (mode === "override-clear") {
+                mgr.finishRecording = function () {
+                    entryRan++;
+                    this.clearRecordedChunks();
+                };
+            } else if (mode === "override-reset") {
+                mgr.finishRecording = function () {
+                    entryRan++;
+                    this.resetPlayer();
+                };
+            } else if (mode === "override-init") {
+                mgr.finishRecording = function () {
+                    entryRan++;
+                    this.initMediaSource();
+                };
+            } else if (mode === "override-reentrant-recordChunk") {
+                mgr.finishRecording = function () {
+                    entryRan++;
+                    this.recordChunk(new ArrayBuffer(1));
+                };
+            }
+
+            assert.doesNotThrow(() => mgr.recordChunk(new ArrayBuffer(4)), `2/${mode}: recordChunk does not throw`);
+            assert.ok(entryRan >= 1, `2/${mode}: entry mock ran`);
+            assert.deepEqual(limitMessages, [], `2/${mode}: stale onRecordingLimit suppressed`);
+        }
+    }
+
+    // 3. Controls: legitimate limit hits still invoke onRecordingLimit once.
+    {
+        const controls = [
+            "normal-prototype",
+            "non-delegating-override",
+            "non-function-fallback",
+            "throwing-non-delegating-fallback",
+            "single-delegating-then-throw",
+        ];
+        for (const mode of controls) {
+            let overrideCalls = 0;
+            const limitMessages = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                Blob: FakeBlob,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new ctx.LiveVideoOutputManager();
+            mgr.maxRecordedBytes = 2 * 1024 * 1024;
+            mgr.recordedChunks = [new ArrayBuffer(1024 * 1024)];
+            mgr.recordedBytes = 1024 * 1024;
+            mgr.onRecordingLimit = (msg) => limitMessages.push(msg);
+
+            if (mode === "non-delegating-override") {
+                mgr.finishRecording = () => {
+                    overrideCalls++;
+                };
+            } else if (mode === "non-function-fallback") {
+                mgr.finishRecording = null;
+            } else if (mode === "throwing-non-delegating-fallback") {
+                mgr.finishRecording = () => {
+                    overrideCalls++;
+                    throw new Error("override-boom");
+                };
+            } else if (mode === "single-delegating-then-throw") {
+                mgr.finishRecording = function () {
+                    overrideCalls++;
+                    ctx.LiveVideoOutputManager.prototype.finishRecording.call(this);
+                    throw new Error("post-delegate-boom");
+                };
+            }
+
+            assert.doesNotThrow(
+                () => mgr.recordChunk(new ArrayBuffer(2 * 1024 * 1024)),
+                `3/${mode}: recordChunk does not throw`
+            );
+            if (mode !== "normal-prototype" && mode !== "non-function-fallback") {
+                assert.equal(overrideCalls, 1, `3/${mode}: override invoked once`);
+            }
+            assert.equal(limitMessages.length, 1, `3/${mode}: onRecordingLimit fired once`);
+            assert.match(limitMessages[0], /Stopped saving the avatar video at 2 MB/, `3/${mode}: message has MB cap`);
+            if (mode !== "non-delegating-override") {
+                assert.equal(mgr.finishedRecordings.length, 1, `3/${mode}: recording finalized once`);
+            }
+        }
+    }
+});
