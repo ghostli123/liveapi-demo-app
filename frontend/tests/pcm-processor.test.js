@@ -816,3 +816,179 @@ test("warnPcmQuietly() retries once on one-shot throwing .constructor getters fo
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("process() validates finite integer this.offset once per chunk without coercion throws, valueOf calls, fractional drift, or post-write re-reads", () => {
+    // 1. Non-number values (Symbol, BigInt, valueOf/toPrimitive objects, strings, booleans, null, undefined, arrays)
+    //    do not throw or invoke coercion hooks and safely start from offset 0.
+    let valueOfCalls = 0;
+    let toPrimitiveCalls = 0;
+    const hostileOffsets = [
+        ["Symbol", Symbol("bad")],
+        ["BigInt", 1n],
+        [
+            "valueOf",
+            {
+                valueOf() {
+                    valueOfCalls++;
+                    return 1;
+                },
+            },
+        ],
+        [
+            "Symbol.toPrimitive",
+            {
+                [Symbol.toPrimitive]() {
+                    toPrimitiveCalls++;
+                    return 1;
+                },
+            },
+        ],
+        ["numeric string", "1"],
+        ["float string", "2.5"],
+        ["boolean true", true],
+        ["null", null],
+        ["undefined", undefined],
+        ["array", [1]],
+    ];
+    for (const [label, badOffset] of hostileOffsets) {
+        const processor = new registered.cls();
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3, 4]) });
+        processor.offset = badOffset;
+        assert.deepEqual(render(processor, 4), [1, 2, 3, 4], `${label}: plays chunk from 0 without throwing`);
+        assert.equal(processor.queue.length, 0, `${label}: consumed chunk`);
+        assert.equal(processor.offset, 0, `${label}: reset offset to 0`);
+    }
+    assert.equal(valueOfCalls, 0, "never invokes valueOf() on this.offset");
+    assert.equal(toPrimitiveCalls, 0, "never invokes Symbol.toPrimitive on this.offset");
+
+    // 2. Non-finite and non-positive numeric offsets (+Infinity, -Infinity, -0, -0.5, -3, NaN) recover to 0.
+    for (const [label, badNum] of [
+        ["+Infinity", Number.POSITIVE_INFINITY],
+        ["-Infinity", Number.NEGATIVE_INFINITY],
+        ["-0", -0],
+        ["-0.5", -0.5],
+        ["-3", -3],
+        ["NaN", Number.NaN],
+    ]) {
+        const processor = new registered.cls();
+        processor.port.onmessage({ data: new Float32Array([10, 20]) });
+        processor.offset = badNum;
+        assert.deepEqual(render(processor, 2), [10, 20], `${label}: recovers to 0 and plays audio`);
+        assert.equal(processor.queue.length, 0, `${label}: consumed chunk`);
+        assert.equal(processor.offset, 0, `${label}: reset offset to 0`);
+    }
+
+    // 3. Positive fractional offsets floor to an exact integer so subarray() and count agree (no dropped samples or silence gaps).
+    {
+        const processor = new registered.cls();
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3, 4]) });
+        processor.port.onmessage({ data: new Float32Array([5, 6, 7, 8]) });
+        processor.offset = 1.5;
+        assert.deepEqual(render(processor, 4), [2, 3, 4, 5], "1.5 floors to 1 across chunk boundary");
+        assert.equal(processor.queue.length, 1);
+        assert.equal(processor.offset, 1, "stored integer offset in second chunk");
+        assert.deepEqual(render(processor, 4), [6, 7, 8, 0]);
+        assert.equal(processor.queue.length, 0);
+        assert.equal(processor.offset, 0);
+    }
+    {
+        const processor = new registered.cls();
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3, 4]) });
+        processor.offset = 0.5;
+        assert.deepEqual(render(processor, 4), [1, 2, 3, 4], "0.5 floors to 0");
+        assert.equal(processor.queue.length, 0);
+        assert.equal(processor.offset, 0);
+    }
+    {
+        const processor = new registered.cls();
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3, 4]) });
+        processor.port.onmessage({ data: new Float32Array([5, 6]) });
+        processor.offset = 3.9;
+        assert.deepEqual(render(processor, 4), [4, 5, 6, 0], "3.9 floors to 3 and advances to next chunk");
+        assert.equal(processor.queue.length, 0);
+        assert.equal(processor.offset, 0);
+    }
+    {
+        const processor = new registered.cls();
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3, 4]) });
+        processor.offset = 1.5;
+        assert.deepEqual(render(processor, 2), [2, 3], "partial quantum with fractional offset");
+        assert.equal(processor.offset, 3, "stores integer nextOffset");
+        assert.deepEqual(render(processor, 2), [4, 0]);
+        assert.equal(processor.queue.length, 0);
+        assert.equal(processor.offset, 0);
+    }
+    for (const [label, pastEnd] of [
+        ["4.5", 4.5],
+        ["1e30", 1e30],
+        ["Number.MAX_VALUE", Number.MAX_VALUE],
+    ]) {
+        const processor = new registered.cls();
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3, 4]) });
+        processor.port.onmessage({ data: new Float32Array([7, 8]) });
+        processor.offset = pastEnd;
+        assert.deepEqual(render(processor, 2), [7, 8], `${label}: skips past-end chunk cleanly`);
+        assert.equal(processor.queue.length, 0);
+        assert.equal(processor.offset, 0);
+    }
+
+    // 4. Reads this.offset once per chunk iteration and writes once using local nextOffset (no post-write re-read).
+    {
+        const processor = new registered.cls();
+        let stored = 0;
+        let reads = 0;
+        const writes = [];
+        Object.defineProperty(processor, "offset", {
+            configurable: true,
+            get() {
+                reads++;
+                return stored;
+            },
+            set(v) {
+                writes.push(v);
+                stored = v;
+            },
+        });
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3, 4]) });
+        assert.deepEqual(render(processor, 2), [1, 2]);
+        assert.equal(reads, 1, "partial chunk reads this.offset once");
+        assert.deepEqual(writes, [2], "partial chunk writes nextOffset once");
+
+        reads = 0;
+        writes.length = 0;
+        assert.deepEqual(render(processor, 2), [3, 4]);
+        assert.equal(reads, 1, "completing chunk reads this.offset once (no post-write re-read)");
+        assert.deepEqual(writes, [0], "completing chunk writes 0 once (no intermediate write)");
+        assert.equal(processor.queue.length, 0);
+    }
+
+    // 5. Custom getter returning Symbol on read #2 or silent non-storing setter still shifts completed chunk without throwing.
+    {
+        const processor = new registered.cls();
+        let reads = 0;
+        Object.defineProperty(processor, "offset", {
+            configurable: true,
+            get() {
+                reads++;
+                return reads === 1 ? 0 : Symbol("second-read");
+            },
+            set() {
+                // Silent non-storing setter
+            },
+        });
+        processor.port.onmessage({ data: new Float32Array([9, 10]) });
+        assert.deepEqual(render(processor, 2), [9, 10]);
+        assert.equal(reads, 1, "did not perform a second read of this.offset after write");
+        assert.equal(processor.queue.length, 0, "shifted completed chunk even with silent setter");
+    }
+
+    // 6. Normal valid integer offset control.
+    {
+        const processor = new registered.cls();
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3, 4]) });
+        processor.offset = 2;
+        assert.deepEqual(render(processor, 2), [3, 4]);
+        assert.equal(processor.queue.length, 0);
+        assert.equal(processor.offset, 0);
+    }
+});

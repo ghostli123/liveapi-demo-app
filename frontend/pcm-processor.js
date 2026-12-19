@@ -108,19 +108,25 @@ class PCMProcessor extends AudioWorkletProcessor {
         while (written < channelData.length && this.queue.length > 0) {
             const chunk = this.queue[0];
             const chunkLength = chunk.length;
-            const offset = this.offset > 0 ? this.offset : 0;
+            const rawOffset = /** @type {unknown} */ (this.offset);
+            const offset =
+                typeof rawOffset === "number" && Number.isFinite(rawOffset) && rawOffset > 0
+                    ? Math.floor(rawOffset)
+                    : 0;
             if (!(chunkLength > offset)) {
                 this.queue.shift();
                 this.offset = 0;
                 continue;
             }
             const count = Math.min(channelData.length - written, chunkLength - offset);
-            channelData.set(chunk.subarray(offset, offset + count), written);
+            const nextOffset = offset + count;
+            channelData.set(chunk.subarray(offset, nextOffset), written);
             written += count;
-            this.offset = offset + count;
-            if (this.offset >= chunkLength) {
+            if (nextOffset >= chunkLength) {
                 this.queue.shift();
                 this.offset = 0;
+            } else {
+                this.offset = nextOffset;
             }
         }
         // Samples past `written` stay zero, i.e. silence on underrun.
