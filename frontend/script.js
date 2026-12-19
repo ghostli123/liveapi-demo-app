@@ -847,10 +847,13 @@ function initApplicationManagers() {
     if (liveAudioInputManager) {
         liveAudioInputManager.onNewAudioRecordingChunk = (audioData) => {
             const sessionAtStart = endSessionCount;
+            const resumeAtStart = resumeAttempt;
             const streamEndAtStart = audioStreamEndCount;
             const micRecord = snapshotAttempt("micAttempt");
             const hasScalarOwnership = () =>
-                endSessionCount === sessionAtStart && audioStreamEndCount === streamEndAtStart;
+                endSessionCount === sessionAtStart &&
+                resumeAttempt === resumeAtStart &&
+                audioStreamEndCount === streamEndAtStart;
             const isStillOwned = () =>
                 hasScalarOwnership() &&
                 !isAttemptRecordSuperseded("micAttempt", micRecord) &&
@@ -7154,11 +7157,11 @@ let audioStreamEndCount = 0;
 /** @param {GeminiLiveAPI | null | undefined} [api] */
 function endAudioStream(api) {
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
     const micRecord = snapshotAttempt("micAttempt");
+    const hasScalarOwnership = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
     const isStillOwned = () =>
-        endSessionCount === sessionAtStart &&
-        !isAttemptRecordSuperseded("micAttempt", micRecord) &&
-        endSessionCount === sessionAtStart;
+        hasScalarOwnership() && !isAttemptRecordSuperseded("micAttempt", micRecord) && hasScalarOwnership();
     if (!isStillOwned()) return;
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
@@ -7431,11 +7434,13 @@ async function turnBtnClick() {
     }
     if (readAppStateWithFallback("turnStarting", false)) return; // Already waiting for the microphone.
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
     const modalOpenAtStart = modalOpenAttemptCount;
     const dialogGenAtStart = showModalGeneration;
     const turnAttemptCountAtStart = AppStateAttemptCounts.turnAttempt;
+    const isSameConnection = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
     const isTurnPreOwned = () =>
-        endSessionCount === sessionAtStart && AppStateAttemptCounts.turnAttempt === turnAttemptCountAtStart;
+        isSameConnection() && AppStateAttemptCounts.turnAttempt === turnAttemptCountAtStart;
     const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!isTurnPreOwned()) return;
     const isSetupComplete = initialApi ? readProp(initialApi, "isSetupComplete") : false;
@@ -7465,15 +7470,14 @@ async function turnBtnClick() {
     let attemptCount = 0;
     let hasAttempt = false;
     const isCatchSuperseded = () =>
-        endSessionCount !== sessionAtStart ||
+        !isSameConnection() ||
         (hasAttempt
             ? isAttemptSuperseded("turnAttempt", attempt, attemptCount)
             : AppStateAttemptCounts.turnAttempt !== expectedAttemptCount) ||
-        endSessionCount !== sessionAtStart;
+        !isSameConnection();
     const isTurnStale = () =>
-        endSessionCount !== sessionAtStart ||
-        isAttemptStale("turnAttempt", attempt, attemptCount) ||
-        endSessionCount !== sessionAtStart;
+        !isSameConnection() || isAttemptStale("turnAttempt", attempt, attemptCount) || !isSameConnection();
+    const isTurnCountOwned = () => isSameConnection() && AppStateAttemptCounts.turnAttempt === attemptCount;
     /** @type {GeminiLiveAPI | null | undefined} */
     let activeApi = initialApi;
     /** @type {((active: boolean) => unknown) | null} */
@@ -7482,14 +7486,14 @@ async function turnBtnClick() {
     try {
         ({ attempt, count: attemptCount } = nextAttempt("turnAttempt"));
         hasAttempt = true;
-        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
+        if (!isTurnCountOwned()) return;
         setAppState("turnStarting", true);
-        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
+        if (!isTurnCountOwned()) return;
         const micOn = isMicOn();
-        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
+        if (!isTurnCountOwned()) return;
         if (!micOn) {
             showMicState(true);
-            if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
+            if (!isTurnCountOwned()) return;
             const started = await startAudioInput();
             // The session ended, resumed, or the mic was stopped/switched during
             // the permission prompt; this click no longer owns the turn.
@@ -7499,8 +7503,6 @@ async function turnBtnClick() {
             // The session may have started resuming during the permission prompt.
             activeApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         }
-        const isTurnCountOwned = () =>
-            endSessionCount === sessionAtStart && AppStateAttemptCounts.turnAttempt === attemptCount;
         // Over WebSocket, audio is sent every audioInterval ms; send what the mic
         // captured before the click first, or it arrives inside the turn.
         runCleanupStep(
@@ -7530,21 +7532,18 @@ async function turnBtnClick() {
         if (isTurnStale()) {
             if (
                 activityStarted &&
-                endSessionCount === sessionAtStart &&
-                !readAppStateWithFallback("userTurnActive", false)
+                isSameConnection() &&
+                !readAppStateWithFallback("userTurnActive", false) &&
+                isSameConnection()
             ) {
                 runCleanupStep(
                     "rollback activity_start on superseded turn start",
                     () => {
-                        if (
-                            endSessionCount === sessionAtStart &&
-                            activeApi &&
-                            typeof sendVoiceActivityMessage === "function"
-                        ) {
+                        if (isSameConnection() && activeApi && typeof sendVoiceActivityMessage === "function") {
                             sendVoiceActivityMessage.call(activeApi, false);
                         }
                     },
-                    () => endSessionCount === sessionAtStart
+                    isSameConnection
                 );
                 activityStarted = false;
             }
@@ -7552,9 +7551,9 @@ async function turnBtnClick() {
         }
         if (!sent) {
             const isSentFalseModalOwned = () =>
-                endSessionCount === sessionAtStart &&
+                isSameConnection() &&
                 !isAttemptSuperseded("turnAttempt", attempt, attemptCount) &&
-                endSessionCount === sessionAtStart &&
+                isSameConnection() &&
                 modalOpenAttemptCount === modalOpenBeforeSend &&
                 showModalGeneration === dialogGenBeforeSend;
             if (!isSentFalseModalOwned()) return;
@@ -7567,7 +7566,7 @@ async function turnBtnClick() {
         setAppState("userTurnActive", true);
         activityStarted = false;
         const isTurnTextOwned = () =>
-            endSessionCount === sessionAtStart &&
+            isSameConnection() &&
             AppStateAttemptCounts.turnAttempt === attemptCount &&
             userTurnStateGeneration === turnStateGen;
         if (!isTurnTextOwned()) {
@@ -7618,9 +7617,9 @@ async function turnBtnClick() {
     } finally {
         const isFinallyOwned = () =>
             hasAttempt &&
-            endSessionCount === sessionAtStart &&
+            isSameConnection() &&
             !isAttemptSuperseded("turnAttempt", attempt, attemptCount) &&
-            endSessionCount === sessionAtStart;
+            isSameConnection();
         if (isFinallyOwned()) {
             writeAppStateWithFallback("turnStarting", false, "clear turnStarting", isFinallyOwned);
         }
@@ -7629,11 +7628,21 @@ async function turnBtnClick() {
 
 function endUserTurn() {
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
     const turnGenAtStart = userTurnStateGeneration;
     if (!readAppStateWithFallback("userTurnActive", false)) return;
-    if (endSessionCount !== sessionAtStart || userTurnStateGeneration !== turnGenAtStart) return;
+    if (
+        endSessionCount !== sessionAtStart ||
+        resumeAttempt !== resumeAtStart ||
+        userTurnStateGeneration !== turnGenAtStart
+    ) {
+        return;
+    }
     const turnGen = ++userTurnStateGeneration;
-    const isStillOwned = () => endSessionCount === sessionAtStart && userTurnStateGeneration === turnGen;
+    const isStillOwned = () =>
+        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart &&
+        userTurnStateGeneration === turnGen;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!isStillOwned()) return;
     // Over WebSocket, audio is sent every audioInterval ms; send what is
@@ -7672,6 +7681,7 @@ function endUserTurn() {
         () => setUserTurnActive(false),
         () =>
             endSessionCount === sessionAtStart &&
+            resumeAttempt === resumeAtStart &&
             (userTurnStateGeneration === turnGen || userTurnStateGeneration === turnGen + 1)
     );
 }

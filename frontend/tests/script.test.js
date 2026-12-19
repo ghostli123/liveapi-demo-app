@@ -72842,3 +72842,505 @@ test("stopRecording() cleans up inactive MediaRecorder when stop() bumps recordB
         );
     }
 });
+
+test("turnBtnClick(), endAudioStream(), onNewAudioRecordingChunk, and endUserTurn() snapshot resumeAttempt across session resumption (936-F3)", async () => {
+    const setupResumableSession = (errors = []) => {
+        const app = loadSession({
+            console: {
+                error: (...args) => errors.push(args.join(" ")),
+                warn: () => {},
+                log: () => {},
+            },
+        });
+        const { context, element, api } = app;
+        api.isSetupComplete = true;
+        api.disableDetection = false;
+        api.transportMode = "websocket";
+        api.latestResumptionHandle = "resume-handle-936f3";
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        return app;
+    };
+
+    // 1a. turnBtnClick() rollback skips activity_end(false) when sendVoiceActivityMessage(true) triggers resumption.
+    {
+        const errors = [];
+        const { context, api, dialogText } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            api.isSetupComplete = true;
+            return Promise.resolve();
+        };
+        const sent = [];
+        let userTurnActiveValue = false;
+        let userTurnReadsAfterResume = 0;
+        let resumed = false;
+        Object.defineProperty(context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                if (resumed) userTurnReadsAfterResume++;
+                return userTurnActiveValue;
+            },
+            set(v) {
+                userTurnActiveValue = v;
+            },
+        });
+        api.sendVoiceActivityMessage = (active) => {
+            sent.push(active);
+            if (active === true) {
+                context.handleSessionResumptionReconnect();
+                resumed = true;
+            }
+            return true;
+        };
+
+        await context.turnBtnClick();
+
+        assert.equal(resumeCalls, 1, "1a: handleSessionResumptionReconnect() resumed");
+        assert.deepEqual(sent, [true], "1a: rollback activity_end(false) skipped on resumed connection");
+        assert.equal(userTurnReadsAfterResume, 0, "1a: userTurnActive not read for rollback after resumption");
+        assert.equal(context.AppState.userTurnActive, false, "1a: userTurnActive stays false");
+        assert.equal(context.AppState.turnStarting, false, "1a: turnStarting stays false");
+        assert.deepEqual(errors, [], "1a: no error logs");
+        assert.equal(dialogText(), undefined, "1a: no dialog");
+    }
+
+    // 1b. turnBtnClick() skips rollback when same-connection cancelTurnStart() runs in sendVoiceActivityMessage(true)
+    //     and reading AppState.userTurnActive then triggers resumption; without resumption, rollback still runs.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            api.isSetupComplete = true;
+            return Promise.resolve();
+        };
+        const sent = [];
+        let userTurnActiveValue = false;
+        let triggerOnRead = false;
+        api.sendVoiceActivityMessage = (active) => {
+            sent.push(active);
+            if (active === true) {
+                context.cancelTurnStart();
+                triggerOnRead = true;
+            }
+            return true;
+        };
+        Object.defineProperty(context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                if (triggerOnRead) {
+                    triggerOnRead = false;
+                    context.handleSessionResumptionReconnect();
+                }
+                return userTurnActiveValue;
+            },
+            set(v) {
+                userTurnActiveValue = v;
+            },
+        });
+
+        await context.turnBtnClick();
+
+        assert.equal(resumeCalls, 1, "1b: resumption ran inside userTurnActive getter");
+        assert.deepEqual(sent, [true], "1b: rollback activity_end(false) skipped after resumption in userTurnActive getter");
+        assert.deepEqual(errors, [], "1b: no error logs");
+
+        // Same-connection cancelTurnStart() without resumption still rolls back activity_start.
+        const sameConn = setupResumableSession();
+        const sameSent = [];
+        sameConn.api.sendVoiceActivityMessage = (active) => {
+            sameSent.push(active);
+            if (active === true) {
+                sameConn.context.cancelTurnStart();
+            }
+            return true;
+        };
+        await sameConn.context.turnBtnClick();
+        assert.deepEqual(sameSent, [true, false], "1b: same-connection supersession still rolls back activity_start");
+    }
+
+    // 1c. turnBtnClick() suppresses rollback error log when rollback sendVoiceActivityMessage(false) triggers resumption and throws.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            api.isSetupComplete = true;
+            return Promise.resolve();
+        };
+        api.sendVoiceActivityMessage = (active) => {
+            if (active === true) {
+                context.cancelTurnStart();
+                return true;
+            }
+            context.handleSessionResumptionReconnect();
+            throw new Error("stale rollback throw");
+        };
+
+        await context.turnBtnClick();
+
+        assert.equal(resumeCalls, 1, "1c: resumption ran inside rollback");
+        assert.deepEqual(errors, [], "1c: rollback throw after resumption does not log");
+    }
+
+    // 1d. turnBtnClick() catch skips rollback/modal/log when setAppState("userTurnActive", true) triggers early-exit resumption and throws.
+    {
+        const errors = [];
+        const { context, api, dialogText } = setupResumableSession(errors);
+        const replacementApi = { ...api, isSetupComplete: true };
+        const sent = [];
+        let resumeTriggered = false;
+        let userTurnActiveValue = false;
+        api.sendVoiceActivityMessage = (active) => {
+            sent.push(active);
+            return true;
+        };
+        // Swap AppState.geminiLiveApi on first resume lookup so handleSessionResumptionReconnect()
+        // increments resumeAttempt and exits before cancelTurnStart().
+        let swapOnResume = false;
+        let currentApi = api;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (swapOnResume) {
+                    swapOnResume = false;
+                    currentApi = replacementApi;
+                    return api;
+                }
+                return currentApi;
+            },
+            set(v) {
+                currentApi = v;
+            },
+        });
+        Object.defineProperty(context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                return userTurnActiveValue;
+            },
+            set(v) {
+                if (v === true && !resumeTriggered) {
+                    resumeTriggered = true;
+                    swapOnResume = true;
+                    context.handleSessionResumptionReconnect();
+                    throw new Error("userTurnActive setter boom");
+                }
+                userTurnActiveValue = v;
+            },
+        });
+
+        await context.turnBtnClick();
+
+        assert.equal(resumeTriggered, true, "1d: resumption triggered inside userTurnActive setter");
+        assert.deepEqual(sent, [true], "1d: catch rollback activity_end(false) skipped after resumption");
+        assert.deepEqual(errors, [], "1d: no catch error log after resumption");
+        assert.equal(dialogText(), undefined, "1d: no catch dialog after resumption");
+    }
+
+    // 1e. turnBtnClick() pre-check suppresses stale "not ready" dialog when isSetupComplete triggers early-exit resumption.
+    {
+        const errors = [];
+        const { context, api, dialogText } = setupResumableSession(errors);
+        const replacementApi = { ...api, isSetupComplete: true };
+        let currentApi = api;
+        let swapOnResume = false;
+        let setupReads = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (swapOnResume) {
+                    swapOnResume = false;
+                    currentApi = replacementApi;
+                    return api;
+                }
+                return currentApi;
+            },
+            set(v) {
+                currentApi = v;
+            },
+        });
+        Object.defineProperty(api, "isSetupComplete", {
+            configurable: true,
+            get() {
+                setupReads++;
+                swapOnResume = true;
+                context.handleSessionResumptionReconnect();
+                return false;
+            },
+        });
+
+        await context.turnBtnClick();
+
+        assert.equal(setupReads, 1, "1e: isSetupComplete getter ran");
+        assert.equal(dialogText(), undefined, "1e: stale not-ready modal skipped after resumption");
+        assert.deepEqual(errors, [], "1e: no error logs");
+    }
+
+    // 2a. endAudioStream() skips sendAudioStreamEnd() and state clear when recordChunk() triggers resumption.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        let streamEndCalls = 0;
+        let recordChunkCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            api.isSetupComplete = true;
+            // Simulate the resumed connection immediately sending audio.
+            context.AppState.wsAudioStreamActive = true;
+            return Promise.resolve();
+        };
+        api.sendAudioStreamEnd = () => {
+            streamEndCalls++;
+        };
+        context.AppState.liveAudioInputManager = {
+            processor: { id: "proc" },
+            recordChunk() {
+                recordChunkCalls++;
+                context.handleSessionResumptionReconnect();
+            },
+        };
+        context.AppState.wsAudioStreamActive = true;
+
+        context.endAudioStream(api);
+
+        assert.equal(recordChunkCalls, 1, "2a: recordChunk() ran");
+        assert.equal(resumeCalls, 1, "2a: resumption ran");
+        assert.equal(streamEndCalls, 0, "2a: sendAudioStreamEnd() skipped on resumed connection");
+        assert.equal(context.AppState.wsAudioStreamActive, true, "2a: resumed connection's wsAudioStreamActive preserved");
+        assert.deepEqual(errors, [], "2a: no error logs");
+    }
+
+    // 2b. endAudioStream() suppresses error log when recordChunk() throws after resumption,
+    //     and skips invoking sendAudioStreamEnd() when its getter triggers resumption.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let streamEndCalls = 0;
+        api.resume = () => {
+            api.isSetupComplete = true;
+            return Promise.resolve();
+        };
+        api.sendAudioStreamEnd = () => {
+            streamEndCalls++;
+        };
+        context.AppState.liveAudioInputManager = {
+            processor: { id: "proc" },
+            recordChunk() {
+                context.handleSessionResumptionReconnect();
+                throw new Error("stale recordChunk throw");
+            },
+        };
+        context.AppState.wsAudioStreamActive = true;
+
+        context.endAudioStream(api);
+
+        assert.equal(streamEndCalls, 0, "2b-1: sendAudioStreamEnd() skipped after throwing recordChunk resumption");
+        assert.deepEqual(errors, [], "2b-1: stale recordChunk throw suppressed");
+
+        const getterApp = setupResumableSession(errors);
+        let getterCalls = 0;
+        let invokeCalls = 0;
+        getterApp.api.resume = () => {
+            getterApp.api.isSetupComplete = true;
+            return Promise.resolve();
+        };
+        Object.defineProperty(getterApp.api, "sendAudioStreamEnd", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                getterApp.context.handleSessionResumptionReconnect();
+                return () => {
+                    invokeCalls++;
+                };
+            },
+        });
+        getterApp.context.AppState.liveAudioInputManager = {
+            processor: { id: "proc" },
+            recordChunk() {},
+        };
+        getterApp.context.AppState.wsAudioStreamActive = true;
+
+        getterApp.context.endAudioStream(getterApp.api);
+
+        assert.equal(getterCalls, 1, "2b-2: sendAudioStreamEnd getter ran");
+        assert.equal(invokeCalls, 0, "2b-2: sendAudioStreamEnd() not called when getter triggered resumption");
+        assert.deepEqual(errors, [], "2b-2: no error logs");
+    }
+
+    // 2c. endAudioStream() suppresses error log and preserves resumed wsAudioStreamActive when sendAudioStreamEnd() triggers resumption and throws.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            api.isSetupComplete = true;
+            context.AppState.wsAudioStreamActive = true;
+            return Promise.resolve();
+        };
+        api.sendAudioStreamEnd = () => {
+            context.handleSessionResumptionReconnect();
+            throw new Error("stale sendAudioStreamEnd throw");
+        };
+        context.AppState.liveAudioInputManager = {
+            processor: { id: "proc" },
+            recordChunk() {},
+        };
+        context.AppState.wsAudioStreamActive = true;
+
+        context.endAudioStream(api);
+
+        assert.equal(resumeCalls, 1, "2c: resumption ran inside sendAudioStreamEnd()");
+        assert.equal(context.AppState.wsAudioStreamActive, true, "2c: resumed connection's wsAudioStreamActive preserved");
+        assert.deepEqual(errors, [], "2c: stale sendAudioStreamEnd throw suppressed");
+    }
+
+    // 3a. onNewAudioRecordingChunk does not set wsAudioStreamActive=true when sendAudioMessage() triggers resumption,
+    //     and still works normally for subsequent chunks on the resumed connection.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let resumeCalls = 0;
+        let sendCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            api.isSetupComplete = true;
+            return Promise.resolve();
+        };
+        api.sendAudioMessage = () => {
+            sendCalls++;
+            if (sendCalls === 1) {
+                context.handleSessionResumptionReconnect();
+            }
+            return true;
+        };
+        context.AppState.wsAudioStreamActive = false;
+
+        context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+
+        assert.equal(sendCalls, 1, "3a: first sendAudioMessage() ran");
+        assert.equal(resumeCalls, 1, "3a: resumption ran");
+        assert.equal(
+            context.AppState.wsAudioStreamActive,
+            false,
+            "3a: old chunk does not mark resumed connection's wsAudioStreamActive true"
+        );
+        assert.deepEqual(errors, [], "3a: no error logs");
+
+        // Fresh chunk on the resumed connection marks wsAudioStreamActive true normally.
+        context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("BBBB");
+        assert.equal(sendCalls, 2, "3a: post-resume chunk sent");
+        assert.equal(context.AppState.wsAudioStreamActive, true, "3a: post-resume chunk marks wsAudioStreamActive true");
+    }
+
+    // 3b. onNewAudioRecordingChunk suppresses error log when sendAudioMessage() throws after resumption,
+    //     and skips sending / marking active when sendAudioMessage or isSetupComplete getter triggers resumption.
+    {
+        const errors = [];
+        const app1 = setupResumableSession(errors);
+        app1.api.resume = () => {
+            app1.api.isSetupComplete = true;
+            return Promise.resolve();
+        };
+        app1.api.sendAudioMessage = () => {
+            app1.context.handleSessionResumptionReconnect();
+            throw new Error("stale sendAudioMessage throw");
+        };
+        app1.context.AppState.wsAudioStreamActive = false;
+        app1.context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+        assert.equal(app1.context.AppState.wsAudioStreamActive, false, "3b-1: wsAudioStreamActive stays false");
+        assert.deepEqual(errors, [], "3b-1: stale sendAudioMessage throw suppressed");
+
+        const app2 = setupResumableSession(errors);
+        let getterCalls = 0;
+        let invokeCalls = 0;
+        app2.api.resume = () => {
+            app2.api.isSetupComplete = true;
+            return Promise.resolve();
+        };
+        Object.defineProperty(app2.api, "sendAudioMessage", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                app2.context.handleSessionResumptionReconnect();
+                return () => {
+                    invokeCalls++;
+                    return true;
+                };
+            },
+        });
+        app2.context.AppState.wsAudioStreamActive = false;
+        app2.context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+        assert.equal(getterCalls, 1, "3b-2: sendAudioMessage getter ran");
+        assert.equal(invokeCalls, 0, "3b-2: sendAudioMessage() skipped after getter resumption");
+        assert.equal(app2.context.AppState.wsAudioStreamActive, false, "3b-2: wsAudioStreamActive stays false");
+
+        const app3 = setupResumableSession(errors);
+        let setupReads = 0;
+        app3.api.resume = () => Promise.resolve();
+        app3.api.sendAudioMessage = () => true;
+        Object.defineProperty(app3.api, "isSetupComplete", {
+            configurable: true,
+            get() {
+                setupReads++;
+                app3.context.handleSessionResumptionReconnect();
+                return true;
+            },
+        });
+        app3.context.AppState.wsAudioStreamActive = false;
+        app3.context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+        assert.equal(setupReads, 1, "3b-3: isSetupComplete getter ran");
+        assert.equal(app3.context.AppState.wsAudioStreamActive, false, "3b-3: wsAudioStreamActive stays false");
+        assert.deepEqual(errors, [], "3b: no error logs");
+    }
+
+    // 4. endUserTurn() skips sendVoiceActivityMessage(false) when recordChunk() triggers early-exit resumption
+    //    before setUserTurnActive(false) runs.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        const replacementApi = { ...api, isSetupComplete: true };
+        let currentApi = api;
+        let swapOnResume = false;
+        let recordChunkCalls = 0;
+        const sent = [];
+        api.sendVoiceActivityMessage = (active) => {
+            sent.push(active);
+            return true;
+        };
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (swapOnResume) {
+                    swapOnResume = false;
+                    currentApi = replacementApi;
+                    return api;
+                }
+                return currentApi;
+            },
+            set(v) {
+                currentApi = v;
+            },
+        });
+        context.AppState.liveAudioInputManager = {
+            recordChunk() {
+                recordChunkCalls++;
+                swapOnResume = true;
+                context.handleSessionResumptionReconnect();
+            },
+        };
+        context.AppState.userTurnActive = true;
+
+        context.endUserTurn();
+
+        assert.equal(recordChunkCalls, 1, "4: recordChunk() ran");
+        assert.deepEqual(sent, [], "4: sendVoiceActivityMessage(false) skipped after resumption");
+        assert.deepEqual(errors, [], "4: no error logs");
+    }
+});
