@@ -1804,13 +1804,12 @@ function runAudioOutputMethodIf(manager, methodName, shouldRun, ...args) {
     const otherCoreLifecycleChanged = () =>
         (audioOutputResumeCounts.get(manager) || 0) !== beforeResumeCount ||
         (audioOutputInitCounts.get(manager) || 0) !== beforeInitCount ||
-        (audioOutputCrashCounts.get(manager) || 0) !== beforeCrashCount;
+        (audioOutputCrashCounts.get(manager) || 0) !== beforeCrashCount ||
+        (audioOutputBackOffCounts.get(manager) || 0) !== beforeBackOffCount;
     const coreLifecycleChanged = () =>
         (audioOutputCloseCounts.get(manager) || 0) !== beforeCloseCount || otherCoreLifecycleChanged();
     const lifecycleChanged = () =>
         coreLifecycleChanged() ||
-        ((methodName === "backOff" || methodName === "resumeContext" || methodName === "_resumeAudioContext") &&
-            (audioOutputBackOffCounts.get(manager) || 0) !== beforeBackOffCount) ||
         (methodName === "reportFailure" && (audioOutputReportCounts.get(manager) || 0) !== beforeReportCount) ||
         (methodName === "resumeContext" &&
             (audioOutputResumeContextCounts.get(manager) || 0) !== beforeResumeContextCount) ||
@@ -1881,7 +1880,7 @@ function runAudioOutputMethodIf(manager, methodName, shouldRun, ...args) {
         ) {
             try {
                 fallback.apply(manager, args);
-                return true;
+                return methodName === "close" ? !otherCoreLifecycleChanged() : true;
             } catch {
                 // Best effort; never let audio output cleanup or resume throw.
             }
@@ -2359,13 +2358,17 @@ class LiveAudioOutputManager {
                     !isCatchSuperseded() &&
                     (audioOutputInitCounts.get(this) || 0) === initBeforeLog
                 ) {
-                    runAudioOutputMethod(this, "reportFailure");
+                    runAudioOutputMethodIf(
+                        this,
+                        "reportFailure",
+                        () => !isCatchSuperseded() && (audioOutputInitCounts.get(this) || 0) === initBeforeLog
+                    );
                 }
             }
             return;
         }
         if (isFailureSuperseded()) return;
-        runAudioOutputMethod(this, "_resumeAudioContext", audioContext);
+        runAudioOutputMethodIf(this, "_resumeAudioContext", () => !isFailureSuperseded(), audioContext);
     }
 
     /** Drops audio that hasn't played yet, e.g. when the model is interrupted. */
@@ -2724,7 +2727,7 @@ class LiveAudioOutputManager {
             (ready && !workletNode) ||
             (!ready && (audioContext || workletNode))
         ) {
-            if (!runAudioOutputMethod(this, "close", audioContext, workletNode, ready)) return;
+            if (!runAudioOutputMethodIf(this, "close", () => !isSuperseded(), audioContext, workletNode, ready)) return;
             expectedCloseCount += 1;
             if (isSuperseded()) return;
             audioContext = null;
@@ -2760,7 +2763,7 @@ class LiveAudioOutputManager {
             });
             if (isSuperseded()) return;
         }
-        runAudioOutputMethod(this, "resumeContext", audioContext, ready, workletNode);
+        runAudioOutputMethodIf(this, "resumeContext", () => !isSuperseded(), audioContext, ready, workletNode);
     }
 
     /** @param {AudioContext | null} audioContext */
@@ -2970,7 +2973,7 @@ class LiveAudioOutputManager {
             // Best effort; skip resuming an unreadable audioContext.
         }
         if (isSupersededAfterInit()) return;
-        runAudioOutputMethod(this, "_resumeAudioContext", audioContext);
+        runAudioOutputMethodIf(this, "_resumeAudioContext", () => !isSupersededAfterInit(), audioContext);
     }
 
     /**
@@ -3002,11 +3005,13 @@ class LiveAudioOutputManager {
         const resumeBeforeEntry = audioOutputResumeCounts.get(this) || 0;
         const initBeforeEntry = audioOutputInitCounts.get(this) || 0;
         const crashBeforeEntry = audioOutputCrashCounts.get(this) || 0;
+        const backOffBeforeEntry = audioOutputBackOffCounts.get(this) || 0;
         const isEntrySuperseded = () =>
             (audioOutputCloseCounts.get(this) || 0) !== expectedCloseCount ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeBeforeEntry ||
             (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry ||
-            (audioOutputCrashCounts.get(this) || 0) !== crashBeforeEntry;
+            (audioOutputCrashCounts.get(this) || 0) !== crashBeforeEntry ||
+            (audioOutputBackOffCounts.get(this) || 0) !== backOffBeforeEntry;
         let currentAudioContext = arguments.length >= 1 ? cachedAudioContext || null : this.audioContext;
         if (isEntrySuperseded()) {
             return { ready: rejectedSuperseded(), audioContext: null };
@@ -3028,9 +3033,10 @@ class LiveAudioOutputManager {
                     return { ready: rejectedSuperseded(), audioContext: null };
                 }
             }
-            const ranClose = runAudioOutputMethod(
+            const ranClose = runAudioOutputMethodIf(
                 this,
                 "close",
+                () => !isEntrySuperseded(),
                 currentAudioContext,
                 hasCachedWorkletNode ? staleWorkletNode || null : undefined,
                 existingReady || null
@@ -3814,7 +3820,7 @@ class LiveAudioOutputManager {
                 return;
             }
             const reason = "The audio player stopped, so some of the model's speech wasn't played.";
-            runAudioOutputMethod(this, "reportFailure", reason);
+            runAudioOutputMethodIf(this, "reportFailure", () => !isSuperseded(), reason);
         } finally {
             unregisterAudioOutputInit(this, teardownRecord);
         }

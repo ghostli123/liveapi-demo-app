@@ -87911,3 +87911,496 @@ test("runVideoOutputMethod() onSuperseded and LiveVideoOutputManager.recordChunk
         }
     }
 });
+
+test("runAudioOutputMethodIf() and LiveAudioOutputManager guard audioOutputBackOffCounts supersession across close, init, and reportFailure", async () => {
+    const makeEnv = (extraGlobals = {}) => {
+        const createdContexts = [];
+        const errors = [];
+        class FakeAudioContext {
+            constructor() {
+                this.state = "suspended";
+                this.closed = false;
+                this.resumeCalls = 0;
+                this.audioWorklet = { addModule: async () => {} };
+                createdContexts.push(this);
+            }
+            close() {
+                this.closed = true;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+            resume() {
+                this.resumeCalls++;
+                this.state = "running";
+                return Promise.resolve();
+            }
+        }
+        class FakeWorkletNode {
+            constructor() {
+                this.port = { postMessage() {}, onmessage: null };
+                this.disconnected = false;
+            }
+            connect() {}
+            disconnect() {
+                this.disconnected = true;
+            }
+        }
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeWorkletNode,
+            performance: { now: () => 1000 },
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args);
+                },
+            },
+            atob: (s) => Buffer.from(s, "base64").toString("binary"),
+            btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+            ...extraGlobals,
+        });
+        return { ctx, createdContexts, errors };
+    };
+
+    const makeRejected = (msg) => {
+        const p = Promise.reject(new Error(msg));
+        p.catch(() => {});
+        return p;
+    };
+
+    // 1. LiveAudioOutputManager.resume(): re-entrant backOff() inside this.close getter, override, or
+    //    prototype fallback preserves backoff state and aborts resumeContext().
+    {
+        const modes = [
+            "getter-return-proto",
+            "getter-return-null",
+            "getter-throw",
+            "override-return",
+            "override-delegate-then-backoff",
+            "override-throw",
+            "fallback-setter-backoff",
+        ];
+        for (const mode of modes) {
+            const { ctx, createdContexts } = makeEnv();
+            const mgr = new ctx.LiveAudioOutputManager();
+            const staleCtx = {
+                state: "closed",
+                closeCalls: 0,
+                close() {
+                    this.closeCalls++;
+                    return Promise.resolve();
+                },
+            };
+            mgr.audioContext = staleCtx;
+            const backedOffPromise = makeRejected(`resume-${mode}`);
+            let entryRan = 0;
+            let resumeContextCalls = 0;
+            mgr.resumeContext = () => {
+                resumeContextCalls++;
+            };
+
+            if (mode === "getter-return-proto" || mode === "getter-return-null" || mode === "getter-throw") {
+                Object.defineProperty(mgr, "close", {
+                    configurable: true,
+                    get() {
+                        entryRan++;
+                        mgr.backOff(backedOffPromise);
+                        if (mode === "getter-throw") throw new Error("close-getter-boom");
+                        return mode === "getter-return-null" ? null : ctx.LiveAudioOutputManager.prototype.close;
+                    },
+                });
+            } else if (mode === "override-return" || mode === "override-delegate-then-backoff" || mode === "override-throw") {
+                mgr.close = function (...args) {
+                    entryRan++;
+                    if (mode === "override-delegate-then-backoff") {
+                        ctx.LiveAudioOutputManager.prototype.close.apply(this, args);
+                    }
+                    this.backOff(backedOffPromise);
+                    if (mode === "override-throw") throw new Error("close-override-boom");
+                };
+            } else if (mode === "fallback-setter-backoff") {
+                let storedFailed = null;
+                let triggered = false;
+                Object.defineProperty(mgr, "failed", {
+                    configurable: true,
+                    get() {
+                        return storedFailed;
+                    },
+                    set(v) {
+                        storedFailed = v;
+                        if (!triggered && v === null) {
+                            triggered = true;
+                            entryRan++;
+                            mgr.backOff(backedOffPromise);
+                        }
+                    },
+                });
+                Object.defineProperty(mgr, "close", {
+                    configurable: true,
+                    get() {
+                        throw new Error("force-fallback");
+                    },
+                });
+            }
+
+            assert.doesNotThrow(() => mgr.resume(), `1/${mode}: resume() does not throw`);
+            assert.ok(entryRan >= 1, `1/${mode}: entry mock ran`);
+            assert.equal(resumeContextCalls, 0, `1/${mode}: stale resumeContext() suppressed`);
+            assert.equal(createdContexts.length, 0, `1/${mode}: no replacement AudioContext created`);
+            assert.equal(mgr.failed, backedOffPromise, `1/${mode}: backOff failed promise preserved`);
+            assert.equal(mgr.retryAt, 2000, `1/${mode}: backOff retryAt preserved`);
+            assert.equal(mgr.retryDelayMs, 1000, `1/${mode}: backOff retryDelayMs preserved`);
+            if (mode !== "override-delegate-then-backoff" && mode !== "fallback-setter-backoff") {
+                assert.equal(staleCtx.closeCalls, 0, `1/${mode}: stale close() did not run`);
+            }
+        }
+    }
+
+    // 2. LiveAudioOutputManager._initializeAudioContext(): re-entrant backOff() inside this.close
+    //    getter/override/fallback or entry getters aborts init without wiping backoff or creating a context.
+    {
+        const closeModes = [
+            "getter-return-proto",
+            "getter-return-null",
+            "getter-throw",
+            "override-return",
+            "override-delegate-then-backoff",
+            "override-throw",
+            "fallback-setter-backoff",
+        ];
+        for (const mode of closeModes) {
+            const { ctx, createdContexts } = makeEnv();
+            const mgr = new ctx.LiveAudioOutputManager();
+            const staleCtx = {
+                state: "closed",
+                closeCalls: 0,
+                close() {
+                    this.closeCalls++;
+                    return Promise.resolve();
+                },
+            };
+            mgr.audioContext = staleCtx;
+            const backedOffPromise = makeRejected(`init-${mode}`);
+            let entryRan = 0;
+
+            if (mode === "getter-return-proto" || mode === "getter-return-null" || mode === "getter-throw") {
+                Object.defineProperty(mgr, "close", {
+                    configurable: true,
+                    get() {
+                        entryRan++;
+                        mgr.backOff(backedOffPromise);
+                        if (mode === "getter-throw") throw new Error("close-getter-boom");
+                        return mode === "getter-return-null" ? null : ctx.LiveAudioOutputManager.prototype.close;
+                    },
+                });
+            } else if (mode === "override-return" || mode === "override-delegate-then-backoff" || mode === "override-throw") {
+                mgr.close = function (...args) {
+                    entryRan++;
+                    if (mode === "override-delegate-then-backoff") {
+                        ctx.LiveAudioOutputManager.prototype.close.apply(this, args);
+                    }
+                    this.backOff(backedOffPromise);
+                    if (mode === "override-throw") throw new Error("close-override-boom");
+                };
+            } else if (mode === "fallback-setter-backoff") {
+                let storedFailed = null;
+                let triggered = false;
+                Object.defineProperty(mgr, "failed", {
+                    configurable: true,
+                    get() {
+                        return storedFailed;
+                    },
+                    set(v) {
+                        storedFailed = v;
+                        if (!triggered && v === null) {
+                            triggered = true;
+                            entryRan++;
+                            mgr.backOff(backedOffPromise);
+                        }
+                    },
+                });
+                Object.defineProperty(mgr, "close", {
+                    configurable: true,
+                    get() {
+                        throw new Error("force-fallback");
+                    },
+                });
+            }
+
+            const init = mgr._initializeAudioContext();
+            await assert.rejects(() => init.ready, /Audio player initialization superseded/, `2a/${mode}: rejects superseded`);
+            assert.equal(init.audioContext, null, `2a/${mode}: returns null audioContext`);
+            assert.ok(entryRan >= 1, `2a/${mode}: entry mock ran`);
+            assert.equal(createdContexts.length, 0, `2a/${mode}: no replacement AudioContext created`);
+            assert.equal(mgr.failed, backedOffPromise, `2a/${mode}: backOff failed promise preserved`);
+            assert.equal(mgr.retryAt, 2000, `2a/${mode}: backOff retryAt preserved`);
+            assert.equal(mgr.retryDelayMs, 1000, `2a/${mode}: backOff retryDelayMs preserved`);
+            if (mode !== "override-delegate-then-backoff" && mode !== "fallback-setter-backoff") {
+                assert.equal(staleCtx.closeCalls, 0, `2a/${mode}: stale close() did not run`);
+            }
+        }
+
+        // 2b. Entry getters (audioContext, audioContext.state, ready, failed, retryAt, performance.now)
+        //     invoking backOff() abort _initializeAudioContext() without calling close() or creating a context.
+        const entryHooks = ["audioContext", "contextState", "readyClosed", "readyOpen", "failed", "retryAt", "now"];
+        for (const hook of entryHooks) {
+            let entryRan = 0;
+            let mgrRef = null;
+            const backedOffPromise = makeRejected(`entry-${hook}`);
+            const extraGlobals =
+                hook === "now"
+                    ? {
+                          performance: {
+                              now() {
+                                  if (entryRan === 0 && mgrRef) {
+                                      entryRan++;
+                                      mgrRef.backOff(backedOffPromise);
+                                  }
+                                  return 5000;
+                              },
+                          },
+                      }
+                    : {};
+            const { ctx, createdContexts } = makeEnv(extraGlobals);
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgrRef = mgr;
+            let closeCalls = 0;
+            mgr.close = () => {
+                closeCalls++;
+            };
+            const staleCtx = {
+                state: "closed",
+                close: () => Promise.resolve(),
+            };
+
+            if (hook === "audioContext") {
+                Object.defineProperty(mgr, "audioContext", {
+                    configurable: true,
+                    get() {
+                        if (entryRan === 0) {
+                            entryRan++;
+                            mgr.backOff(backedOffPromise);
+                        }
+                        return staleCtx;
+                    },
+                    set() {},
+                });
+            } else if (hook === "contextState") {
+                mgr.audioContext = {
+                    get state() {
+                        if (entryRan === 0) {
+                            entryRan++;
+                            mgr.backOff(backedOffPromise);
+                        }
+                        return "closed";
+                    },
+                    close: () => Promise.resolve(),
+                };
+            } else if (hook === "readyClosed") {
+                mgr.audioContext = staleCtx;
+                Object.defineProperty(mgr, "ready", {
+                    configurable: true,
+                    get() {
+                        if (entryRan === 0) {
+                            entryRan++;
+                            mgr.backOff(backedOffPromise);
+                        }
+                        return null;
+                    },
+                    set() {},
+                });
+            } else if (hook === "readyOpen") {
+                Object.defineProperty(mgr, "ready", {
+                    configurable: true,
+                    get() {
+                        if (entryRan === 0) {
+                            entryRan++;
+                            mgr.backOff(backedOffPromise);
+                        }
+                        return null;
+                    },
+                    set() {},
+                });
+            } else if (hook === "failed") {
+                let storedFailed = null;
+                Object.defineProperty(mgr, "failed", {
+                    configurable: true,
+                    get() {
+                        if (entryRan === 0) {
+                            entryRan++;
+                            mgr.backOff(backedOffPromise);
+                            return null;
+                        }
+                        return storedFailed;
+                    },
+                    set(v) {
+                        storedFailed = v;
+                    },
+                });
+            } else if (hook === "retryAt") {
+                mgr.failed = makeRejected("expired-failure");
+                let storedRetryAt = 0;
+                Object.defineProperty(mgr, "retryAt", {
+                    configurable: true,
+                    get() {
+                        if (entryRan === 0) {
+                            entryRan++;
+                            mgr.backOff(backedOffPromise);
+                            return 0;
+                        }
+                        return storedRetryAt;
+                    },
+                    set(v) {
+                        storedRetryAt = v;
+                    },
+                });
+            } else if (hook === "now") {
+                mgr.failed = makeRejected("expired-failure");
+                mgr.retryAt = 500;
+            }
+
+            const init = mgr._initializeAudioContext();
+            await assert.rejects(() => init.ready, /Audio player initialization superseded/, `2b/${hook}: rejects superseded`);
+            assert.ok(entryRan >= 1, `2b/${hook}: entry hook ran`);
+            assert.equal(closeCalls, 0, `2b/${hook}: close() skipped`);
+            assert.equal(createdContexts.length, 0, `2b/${hook}: no AudioContext created`);
+            assert.equal(mgr.failed, backedOffPromise, `2b/${hook}: backOff failed preserved`);
+            assert.equal(mgr.retryDelayMs, 1000, `2b/${hook}: backOff retryDelayMs preserved`);
+        }
+
+        // 2c. resumeContext(): prototype close() fallback interrupted by re-entrant backOff() returns false so
+        //     _initializeAudioContext() does not bump audioOutputSelfCloseCounts and resumeContext() skips _resumeAudioContext().
+        {
+            const { ctx } = makeEnv();
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr.audioContext = { state: "closed", close: () => Promise.resolve() };
+            const backedOffPromise = makeRejected("resumeContext-fallback-backoff");
+            let entryRan = 0;
+            let resumeAudioContextCalls = 0;
+            mgr._resumeAudioContext = () => {
+                resumeAudioContextCalls++;
+            };
+            let storedFailed = null;
+            let triggered = false;
+            Object.defineProperty(mgr, "failed", {
+                configurable: true,
+                get() {
+                    return storedFailed;
+                },
+                set(v) {
+                    storedFailed = v;
+                    if (!triggered && v === null) {
+                        triggered = true;
+                        entryRan++;
+                        mgr.backOff(backedOffPromise);
+                    }
+                },
+            });
+            Object.defineProperty(mgr, "close", {
+                configurable: true,
+                get() {
+                    throw new Error("force-fallback");
+                },
+            });
+            mgr.resumeContext();
+            assert.equal(entryRan, 1, "2c: fallback setter backOff ran");
+            assert.equal(resumeAudioContextCalls, 0, "2c: stale _resumeAudioContext suppressed after fallback backOff");
+            assert.equal(mgr.failed, backedOffPromise, "2c: backOff failed preserved");
+            assert.equal(mgr.retryAt, 2000, "2c: backOff retryAt preserved");
+        }
+    }
+
+    // 3. runAudioOutputMethodIf() for reportFailure across playAudioChunk() rejected ready,
+    //    playAudioChunk() catch, and processorFailed(): re-entrant backOff() skips reportFailure and fallback.
+    {
+        const reportSites = ["play-rejected-ready", "play-catch", "processor-failed"];
+        const reportModes = ["getter-return-proto", "getter-return-null", "getter-throw", "override-throw"];
+        for (const site of reportSites) {
+            for (const mode of reportModes) {
+                const { ctx } = makeEnv();
+                const mgr = new ctx.LiveAudioOutputManager();
+                let onPlayerErrorCalls = 0;
+                mgr.onPlayerError = () => {
+                    onPlayerErrorCalls++;
+                };
+                const backedOffPromise = makeRejected(`report-${site}-${mode}`);
+                let entryRan = 0;
+
+                if (mode === "override-throw") {
+                    mgr.reportFailure = () => {
+                        entryRan++;
+                        mgr.backOff(backedOffPromise);
+                        throw new Error("report-override-boom");
+                    };
+                } else {
+                    Object.defineProperty(mgr, "reportFailure", {
+                        configurable: true,
+                        get() {
+                            entryRan++;
+                            mgr.backOff(backedOffPromise);
+                            if (mode === "getter-throw") throw new Error("report-getter-boom");
+                            return mode === "getter-return-null"
+                                ? null
+                                : ctx.LiveAudioOutputManager.prototype.reportFailure;
+                        },
+                    });
+                }
+
+                if (site === "play-rejected-ready") {
+                    mgr.failed = makeRejected("earlier-init-fail");
+                    mgr.retryAt = 5000;
+                    mgr.playAudioChunk("AAAA");
+                    await new Promise((r) => setImmediate(r));
+                } else if (site === "play-catch") {
+                    mgr._initializeAudioContext = () => ({ ready: /** @type {any} */ ({}), audioContext: null });
+                    mgr.playAudioChunk("AAAA");
+                } else if (site === "processor-failed") {
+                    const node = { port: { postMessage() {} }, disconnect() {}, onprocessorerror: null };
+                    mgr.workletNode = node;
+                    mgr.audioContext = { state: "running", close: () => Promise.resolve() };
+                    mgr.processorFailed(node, new Error("worklet boom"));
+                }
+
+                assert.ok(entryRan >= 1, `3/${site}/${mode}: entry mock ran`);
+                assert.equal(onPlayerErrorCalls, 0, `3/${site}/${mode}: stale onPlayerError suppressed`);
+                assert.equal(mgr.crashReported, false, `3/${site}/${mode}: crashReported stays false`);
+                assert.equal(mgr.failed, backedOffPromise, `3/${site}/${mode}: backOff failed preserved`);
+                assert.equal(mgr.retryAt, 2000, `3/${site}/${mode}: backOff retryAt preserved`);
+                assert.equal(mgr.retryDelayMs, 1000, `3/${site}/${mode}: backOff retryDelayMs preserved`);
+            }
+        }
+    }
+
+    // 4. Positive controls: normal closed-context resume()/_initializeAudioContext() and reportFailure() still work.
+    {
+        const { ctx, createdContexts } = makeEnv();
+        const mgr = new ctx.LiveAudioOutputManager();
+        mgr.audioContext = { state: "closed", close: () => Promise.resolve() };
+        mgr.failed = makeRejected("old-failure");
+        mgr.retryAt = 9999;
+        mgr.retryDelayMs = 4000;
+        mgr.resume();
+        assert.equal(mgr.failed, null, "4a: resume() cleared old failed");
+        assert.equal(mgr.retryAt, 0, "4a: resume() cleared old retryAt");
+        assert.equal(createdContexts.length, 1, "4a: resume() created fresh AudioContext");
+        assert.equal(createdContexts[0].resumeCalls, 1, "4a: resume() resumed fresh AudioContext");
+        await mgr.ready;
+
+        createdContexts[0].state = "closed";
+        const init2 = mgr._initializeAudioContext();
+        assert.equal(createdContexts.length, 2, "4b: _initializeAudioContext() rebuilt closed context");
+        await init2.ready;
+
+        const { ctx: ctx2 } = makeEnv();
+        const mgr2 = new ctx2.LiveAudioOutputManager();
+        const reported = [];
+        mgr2.onPlayerError = (msg) => reported.push(msg);
+        mgr2.failed = makeRejected("init-fail");
+        mgr2.retryAt = 5000;
+        mgr2.playAudioChunk("AAAA");
+        await new Promise((r) => setImmediate(r));
+        assert.equal(reported.length, 1, "4c: playAudioChunk() rejection still notifies onPlayerError");
+        assert.equal(mgr2.crashReported, true, "4c: crashReported set");
+    }
+});
