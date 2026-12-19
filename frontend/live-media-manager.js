@@ -10735,19 +10735,33 @@ class G3RtcWebRtcManager {
                 (g3RtcMicStartCounts.get(this) || 0) !== micStartCount;
             const micStream = this.micStream;
             ensureOpen();
-            const micTracks = readStreamTracksSafe(
-                micStream,
-                "getAudioTracks",
-                "microphone",
-                () =>
-                    !isSuperseded() &&
-                    !isMicChanged() &&
-                    readTeardownField(() => this.pc) === pc &&
-                    !isSuperseded() &&
-                    !isMicChanged()
-            );
+            const micTracks = isMicChanged()
+                ? []
+                : readStreamTracksSafe(
+                      micStream,
+                      "getAudioTracks",
+                      "microphone",
+                      () =>
+                          !isSuperseded() &&
+                          !isMicChanged() &&
+                          readTeardownField(() => this.pc) === pc &&
+                          !isSuperseded() &&
+                          !isMicChanged()
+                  );
             ensureOpen();
-            const micTrack = micTracks.find((track) => readTrackReadyState(track) === "live") || null;
+            /** @type {MediaStreamTrack | null} */
+            let micTrack = null;
+            if (!isMicChanged()) {
+                for (const track of micTracks) {
+                    if (readTrackReadyState(track) === "live") {
+                        micTrack = track;
+                        break;
+                    }
+                    if (!isSessionOpen() || isMicChanged()) {
+                        break;
+                    }
+                }
+            }
             ensureOpen();
             if (micTrack && !isMicChanged()) {
                 const replaceTrack = this._replaceTrack;
@@ -10775,7 +10789,7 @@ class G3RtcWebRtcManager {
                 (g3RtcVideoAttachCounts.get(this) || 0) !== videoAttachCount;
             const videoTrack = this.videoTrack;
             ensureOpen();
-            const videoTrackLive = readTrackReadyState(videoTrack) === "live";
+            const videoTrackLive = !isVideoChanged() && readTrackReadyState(videoTrack) === "live";
             ensureOpen();
             if (videoTrackLive && !isVideoChanged()) {
                 const replaceTrack = this._replaceTrack;
@@ -11733,7 +11747,9 @@ class G3RtcWebRtcManager {
         }
         const micStartCount = micStartCountAfterEntry + 1;
         g3RtcMicStartCounts.set(this, micStartCount);
-        const isStopped = () => (g3RtcMicStopCounts.get(this) || 0) !== stopCount;
+        const isStopped = () =>
+            (g3RtcMicStopCounts.get(this) || 0) !== stopCount ||
+            (g3RtcFullCloseCounts.get(this) || 0) !== fullCloseCountAfterEntry;
         const isNewerStart = () => (g3RtcMicStartCounts.get(this) || 0) !== micStartCount;
         const generation = this.micGeneration;
         if (isStopped() || isNewerStart()) {
@@ -11786,15 +11802,15 @@ class G3RtcWebRtcManager {
         let streamPromise;
         try {
             const nav = navigator;
-            if (isStopped() || isSupersededByNewerStart()) {
+            if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
                 return;
             }
             const mediaDevices = nav.mediaDevices;
-            if (isStopped() || isSupersededByNewerStart()) {
+            if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
                 return;
             }
             const getUserMedia = mediaDevices.getUserMedia;
-            if (isStopped() || isSupersededByNewerStart()) {
+            if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
                 return;
             }
             streamPromise = getUserMedia.call(mediaDevices, {
@@ -11870,10 +11886,20 @@ class G3RtcWebRtcManager {
             // tracks on the stream and report it like a later unplug instead of
             // keeping or sending it.
             let audioTracks;
-            let endedBeforeAttach;
+            let endedBeforeAttach = false;
             try {
                 audioTracks = readStreamTracks(stream, "getAudioTracks");
-                endedBeforeAttach = audioTracks.some((track) => readTrackReadyState(track) === "ended");
+                if (!isStopped() && !isSupersededByNewerStart() && !isDataMicGenerationChanged()) {
+                    for (const track of audioTracks) {
+                        if (readTrackReadyState(track) === "ended") {
+                            endedBeforeAttach = true;
+                            break;
+                        }
+                        if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
+                            break;
+                        }
+                    }
+                }
             } catch (error) {
                 const superseded = isSupersededOrGenerationChanged();
                 stopStreamOnce();
@@ -11894,21 +11920,24 @@ class G3RtcWebRtcManager {
                 invokeMediaCallbackIf(this, "onMicrophoneEnded", isMicStillActive);
                 return;
             }
-            let audioTrack;
+            /** @type {MediaStreamTrack | null} */
+            let audioTrack = null;
             let micStreamAttempted = false;
             try {
                 micStreamAttempted = true;
                 this.micStream = stream;
-                onTrackEnded(audioTracks, () => {
-                    const isMicStreamOwned = () =>
-                        isMicStillActive() &&
-                        readTeardownField(() => this.micStream) === stream &&
-                        isMicStillActive();
-                    if (isMicStreamOwned()) {
-                        invokeMediaCallbackIf(this, "onMicrophoneEnded", isMicStreamOwned);
-                    }
-                });
-                audioTrack = audioTracks[0] || null;
+                if (!isStopped() && !isSupersededByNewerStart() && !isDataMicGenerationChanged()) {
+                    onTrackEnded(audioTracks, () => {
+                        const isMicStreamOwned = () =>
+                            isMicStillActive() &&
+                            readTeardownField(() => this.micStream) === stream &&
+                            isMicStillActive();
+                        if (isMicStreamOwned()) {
+                            invokeMediaCallbackIf(this, "onMicrophoneEnded", isMicStreamOwned);
+                        }
+                    });
+                    audioTrack = audioTracks[0] || null;
+                }
             } catch (error) {
                 const superseded = isSupersededOrGenerationChanged();
                 if (micStreamAttempted && !isSupersededByNewerStart()) {
@@ -11940,7 +11969,7 @@ class G3RtcWebRtcManager {
                 }
                 return false;
             };
-            if (isStopped() || isSupersededByNewerStart()) {
+            if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
                 releaseIfStillOwned();
                 stopStreamOnce();
                 return;

@@ -86078,3 +86078,502 @@ test("LiveVideoOutputManager.initMediaSource() formats codec safely with shouldR
         }
     }
 });
+
+test("G3RtcWebRtcManager.startMicrophone() guards early-superseded full close(), per-track readiness supersession, and post-micStream onTrackEnded() (930-F7b)", async () => {
+    const makeAudioTrack = (state = "live") => ({
+        kind: "audio",
+        readyState: state,
+        stopped: 0,
+        addListenerCalls: 0,
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+        addEventListener() {
+            this.addListenerCalls++;
+        },
+    });
+    const makeStream = (...tracks) => ({
+        getAudioTracks: () => tracks,
+        getTracks: () => tracks,
+    });
+
+    // 1. Early-superseded full close() (before stopMicrophone() runs) while getUserMedia()
+    //    is pending or rejecting aborts startMicrophone() and stops the late stream, while
+    //    close({ keepLocalMedia: true }) still keeps the granted microphone.
+    for (const mode of ["stopStatsPolling-full-close", "markClosed-full-close", "full-close-reject", "keepLocalMedia"]) {
+        let resolveGum;
+        let rejectGum;
+        let gumCalls = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia() {
+                        gumCalls++;
+                        return new Promise((res, rej) => {
+                            resolveGum = res;
+                            rejectGum = rej;
+                        });
+                    },
+                },
+            },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        const starting = rtc.startMicrophone();
+        assert.equal(gumCalls, 1, `1/${mode}: getUserMedia called`);
+
+        if (mode === "stopStatsPolling-full-close" || mode === "full-close-reject") {
+            rtc.stopStatsPolling = () => {
+                rtc.close({ keepLocalMedia: true });
+            };
+            rtc.close();
+        } else if (mode === "markClosed-full-close") {
+            rtc.close({
+                keepLocalMedia: false,
+                get markClosed() {
+                    rtc.close({ keepLocalMedia: true });
+                    return true;
+                },
+            });
+        } else {
+            rtc.close({ keepLocalMedia: true });
+        }
+
+        if (mode === "full-close-reject") {
+            rejectGum(new Error("permission denied after full close"));
+            await starting;
+            assert.equal(rtc.micStream, null, `1/${mode}: micStream stayed null`);
+        } else {
+            const track = makeAudioTrack("live");
+            const stream = makeStream(track);
+            resolveGum(stream);
+            await starting;
+            if (mode === "keepLocalMedia") {
+                assert.equal(rtc.micStream, stream, `1/${mode}: keepLocalMedia kept micStream`);
+                assert.equal(track.stopped, 0, `1/${mode}: keepLocalMedia kept track live`);
+                assert.equal(track.addListenerCalls, 1, `1/${mode}: keepLocalMedia attached ended listener`);
+            } else {
+                assert.equal(rtc.micStream, null, `1/${mode}: early-superseded full close prevented micStream attach`);
+                assert.equal(track.stopped, 1, `1/${mode}: late track stopped`);
+                assert.equal(track.addListenerCalls, 0, `1/${mode}: ended listener skipped`);
+            }
+        }
+    }
+
+    // 1b. Direct this.micGeneration bump inside navigator.mediaDevices / getUserMedia getter
+    //     aborts before reading getUserMedia or calling getUserMedia().
+    for (const hook of ["mediaDevices", "getUserMedia"]) {
+        let getUserMediaGetterReads = 0;
+        let gumCalls = 0;
+        let rtc;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                get mediaDevices() {
+                    if (hook === "mediaDevices") rtc.micGeneration++;
+                    return {
+                        get getUserMedia() {
+                            getUserMediaGetterReads++;
+                            if (hook === "getUserMedia") rtc.micGeneration++;
+                            return async () => {
+                                gumCalls++;
+                                return makeStream(makeAudioTrack("live"));
+                            };
+                        },
+                    };
+                },
+            },
+        });
+        rtc = new G3RtcWebRtcManager();
+        await rtc.startMicrophone();
+        assert.equal(
+            getUserMediaGetterReads,
+            hook === "mediaDevices" ? 0 : 1,
+            `1b/${hook}: getUserMedia getter read count`
+        );
+        assert.equal(gumCalls, 0, `1b/${hook}: getUserMedia skipped after direct micGeneration bump`);
+        assert.equal(rtc.micStream, null, `1b/${hook}: micStream stayed null`);
+    }
+
+    // 2. Per-track readiness loop stops immediately on supersession without reading subsequent
+    //    tracks' readyState (and stops before track 0 if getAudioTracks() itself supersedes).
+    for (const trigger of ["getAudioTracks-stop", "stopMicrophone", "fullClose", "newerStart", "micGeneration", "ended-then-stop"]) {
+        let track0Reads = 0;
+        let track1Reads = 0;
+        let endedCallbacks = 0;
+        let gumCall = 0;
+        const replacementTrack = makeAudioTrack("live");
+        const replacementStream = makeStream(replacementTrack);
+        let rtc;
+        let t0;
+        let t1;
+        let firstStream;
+
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        gumCall++;
+                        return gumCall === 1 ? firstStream : replacementStream;
+                    },
+                },
+            },
+        });
+        rtc = new G3RtcWebRtcManager();
+        rtc.onMicrophoneEnded = () => {
+            endedCallbacks++;
+        };
+        const fireTrigger = () => {
+            if (trigger === "stopMicrophone" || trigger === "ended-then-stop" || trigger === "getAudioTracks-stop") {
+                rtc.stopMicrophone();
+            } else if (trigger === "fullClose") {
+                rtc.stopStatsPolling = () => {
+                    rtc.close({ keepLocalMedia: true });
+                };
+                rtc.close();
+            } else if (trigger === "newerStart") {
+                rtc.startMicrophone();
+            } else if (trigger === "micGeneration") {
+                rtc.micGeneration++;
+            }
+        };
+        t0 = {
+            kind: "audio",
+            stopped: 0,
+            addListenerCalls: 0,
+            get readyState() {
+                track0Reads++;
+                fireTrigger();
+                return trigger === "ended-then-stop" ? "ended" : "live";
+            },
+            stop() {
+                this.stopped++;
+            },
+            addEventListener() {
+                this.addListenerCalls++;
+            },
+        };
+        t1 = {
+            kind: "audio",
+            stopped: 0,
+            addListenerCalls: 0,
+            get readyState() {
+                track1Reads++;
+                return "live";
+            },
+            stop() {
+                this.stopped++;
+            },
+            addEventListener() {
+                this.addListenerCalls++;
+            },
+        };
+        firstStream = {
+            getAudioTracks() {
+                if (trigger === "getAudioTracks-stop") fireTrigger();
+                return [t0, t1];
+            },
+            getTracks: () => [t0, t1],
+        };
+
+        await rtc.startMicrophone();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(track0Reads, trigger === "getAudioTracks-stop" ? 0 : 1, `2/${trigger}: track0 readyState reads`);
+        assert.equal(track1Reads, 0, `2/${trigger}: track1 readyState not read after supersession`);
+        assert.equal(t0.stopped, 1, `2/${trigger}: stale track0 stopped`);
+        assert.equal(t1.stopped, 1, `2/${trigger}: stale track1 stopped`);
+        assert.equal(t0.addListenerCalls, 0, `2/${trigger}: stale track0 got no listener`);
+        assert.equal(endedCallbacks, 0, `2/${trigger}: onMicrophoneEnded not fired after supersession`);
+        if (trigger === "newerStart") {
+            assert.equal(rtc.micStream, replacementStream, `2/${trigger}: newer micStream preserved`);
+        } else {
+            assert.equal(rtc.micStream, null, `2/${trigger}: micStream stayed null`);
+        }
+    }
+
+    // 2-control: normal two-track [live, ended] stream still checks track 1 and reports endedBeforeAttach.
+    {
+        let track0Reads = 0;
+        let track1Reads = 0;
+        let endedCallbacks = 0;
+        const t0 = {
+            kind: "audio",
+            stopped: 0,
+            get readyState() {
+                track0Reads++;
+                return "live";
+            },
+            stop() {
+                this.stopped++;
+            },
+        };
+        const t1 = {
+            kind: "audio",
+            stopped: 0,
+            get readyState() {
+                track1Reads++;
+                return "ended";
+            },
+            stop() {
+                this.stopped++;
+            },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream(t0, t1),
+                },
+            },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        rtc.onMicrophoneEnded = () => {
+            endedCallbacks++;
+        };
+        await rtc.startMicrophone();
+        assert.equal(track0Reads, 1, "2-control: track0 read");
+        assert.equal(track1Reads, 1, "2-control: track1 read");
+        assert.equal(endedCallbacks, 1, "2-control: onMicrophoneEnded fired once");
+        assert.equal(t0.stopped, 1, "2-control: track0 stopped");
+        assert.equal(t1.stopped, 1, "2-control: track1 stopped");
+    }
+
+    // 3. Re-check supersession immediately after `this.micStream = stream` before calling onTrackEnded() (930-F7b).
+    for (const trigger of ["stopMicrophone", "fullClose", "newerStart", "micGeneration", "normal"]) {
+        let setterCalls = 0;
+        let gumCall = 0;
+        const firstTrack = makeAudioTrack("live");
+        const firstStream = makeStream(firstTrack);
+        const secondTrack = makeAudioTrack("live");
+        const secondStream = makeStream(secondTrack);
+        let rtc;
+        let newerStartPromise = null;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        gumCall++;
+                        return gumCall === 1 ? firstStream : secondStream;
+                    },
+                },
+            },
+        });
+        rtc = new G3RtcWebRtcManager();
+        let backing = null;
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get: () => backing,
+            set(v) {
+                backing = v;
+                if (v === firstStream) {
+                    setterCalls++;
+                    if (trigger === "stopMicrophone") {
+                        rtc.stopMicrophone();
+                    } else if (trigger === "fullClose") {
+                        rtc.stopStatsPolling = () => {
+                            rtc.close({ keepLocalMedia: true });
+                        };
+                        rtc.close();
+                    } else if (trigger === "newerStart") {
+                        newerStartPromise = rtc.startMicrophone();
+                    } else if (trigger === "micGeneration") {
+                        rtc.micGeneration++;
+                    }
+                }
+            },
+        });
+        await rtc.startMicrophone();
+        if (newerStartPromise) await newerStartPromise;
+        assert.equal(setterCalls, 1, `3/${trigger}: micStream setter ran`);
+        if (trigger === "normal") {
+            assert.equal(firstTrack.addListenerCalls, 1, `3/${trigger}: onTrackEnded attached listener`);
+            assert.equal(firstTrack.stopped, 0, `3/${trigger}: track stayed live`);
+            assert.equal(rtc.micStream, firstStream, `3/${trigger}: micStream kept`);
+        } else {
+            assert.equal(firstTrack.addListenerCalls, 0, `3/${trigger}: onTrackEnded skipped after supersession`);
+            assert.equal(firstTrack.stopped, 1, `3/${trigger}: stale track stopped`);
+            if (trigger === "newerStart") {
+                assert.equal(rtc.micStream, secondStream, `3/${trigger}: newer micStream preserved`);
+                assert.equal(secondTrack.addListenerCalls, 1, `3/${trigger}: newer track got ended listener`);
+            } else {
+                assert.equal(rtc.micStream, null, `3/${trigger}: micStream cleared back to null`);
+            }
+        }
+    }
+});
+
+test("G3RtcWebRtcManager.initiateSession() breaks micTracks readiness loop on close, pc swap, or mic change and skips stale track reads (930-F7a)", async () => {
+    const makePcClass = (replacedTracks) =>
+        class FakePC {
+            constructor() {
+                this.iceGatheringState = "complete";
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind) {
+                return {
+                    mid: kind === "audio" ? "0" : "1",
+                    sender: {
+                        replaceTrack: async (track) => {
+                            replacedTracks.push({ kind, track });
+                        },
+                        getParameters: () => ({ encodings: [{}] }),
+                        setParameters: async () => {},
+                    },
+                    receiver: { track: {} },
+                };
+            }
+            async createOffer() {
+                return { type: "offer", sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" };
+            }
+            async setLocalDescription(offer) {
+                this.localDescription = offer;
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            close() {}
+        };
+    const commonGlobals = () => ({
+        randomId: () => "group-1",
+        MediaStream: class {
+            addTrack() {}
+        },
+        console: { log() {}, warn() {}, error() {} },
+    });
+
+    // 1. track1.readyState getter superseding via close(), pc swap, stopMicrophone(), or newer startMicrophone()
+    //    must stop before reading track2.readyState.
+    for (const trigger of ["close", "pcSwap", "stopMicrophone", "startMicrophone"]) {
+        let track1Reads = 0;
+        let track2Reads = 0;
+        const replacedTracks = [];
+        let rtc;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            ...commonGlobals(),
+            RTCPeerConnection: makePcClass(replacedTracks),
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => new Promise(() => {}),
+                },
+            },
+        });
+        rtc = new G3RtcWebRtcManager();
+        const t1 = {
+            kind: "audio",
+            get readyState() {
+                track1Reads++;
+                if (trigger === "close") {
+                    rtc.close();
+                } else if (trigger === "pcSwap") {
+                    rtc.pc = { close() {} };
+                } else if (trigger === "stopMicrophone") {
+                    rtc.stopMicrophone();
+                } else if (trigger === "startMicrophone") {
+                    rtc.startMicrophone();
+                }
+                return "ended";
+            },
+            stop() {},
+        };
+        const t2 = {
+            kind: "audio",
+            get readyState() {
+                track2Reads++;
+                return "live";
+            },
+            stop() {},
+        };
+        rtc.micStream = { getAudioTracks: () => [t1, t2], getTracks: () => [t1, t2] };
+        if (trigger === "close" || trigger === "pcSwap") {
+            await assert.rejects(() => rtc.initiateSession(), /closed/);
+        } else {
+            const sdp = await rtc.initiateSession();
+            assert.equal(typeof sdp, "string", `1/${trigger}: initiateSession still returned SDP`);
+        }
+        assert.equal(track1Reads, 1, `1/${trigger}: track1 readyState read once`);
+        assert.equal(track2Reads, 0, `1/${trigger}: track2 readyState skipped after ${trigger}`);
+        assert.equal(
+            replacedTracks.filter((r) => r.track !== null).length,
+            0,
+            `1/${trigger}: stale mic track not sent`
+        );
+    }
+
+    // 2. this.micStream getter calling stopMicrophone() skips getAudioTracks() and
+    //    this.videoTrack getter calling detachVideoStream() skips videoTrack.readyState.
+    {
+        let getAudioTracksCalls = 0;
+        let videoReadyStateReads = 0;
+        const replacedTracks = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            ...commonGlobals(),
+            RTCPeerConnection: makePcClass(replacedTracks),
+        });
+        const rtc = new G3RtcWebRtcManager();
+        let micBacking = {
+            getAudioTracks() {
+                getAudioTracksCalls++;
+                return [{ kind: "audio", readyState: "live", stop() {} }];
+            },
+            getTracks: () => [],
+        };
+        let videoBacking = {
+            kind: "video",
+            get readyState() {
+                videoReadyStateReads++;
+                return "live";
+            },
+            stop() {},
+        };
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                const current = micBacking;
+                if (current) rtc.stopMicrophone();
+                return current;
+            },
+            set(v) {
+                micBacking = v;
+            },
+        });
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                const current = videoBacking;
+                if (current) rtc.detachVideoStream();
+                return current;
+            },
+            set(v) {
+                videoBacking = v;
+            },
+        });
+        const sdp = await rtc.initiateSession();
+        assert.equal(typeof sdp, "string", "2: initiateSession returned SDP");
+        assert.equal(getAudioTracksCalls, 0, "2: getAudioTracks skipped after micStream getter stopped mic");
+        assert.equal(videoReadyStateReads, 0, "2: videoTrack.readyState skipped after videoTrack getter detached video");
+        assert.equal(replacedTracks.filter((r) => r.track !== null).length, 0, "2: no stale tracks sent");
+    }
+
+    // 3-control: normal [ended, live] micTracks finds and sends track 2.
+    {
+        const replacedTracks = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            ...commonGlobals(),
+            RTCPeerConnection: makePcClass(replacedTracks),
+        });
+        const rtc = new G3RtcWebRtcManager();
+        const t1 = { kind: "audio", readyState: "ended", stop() {} };
+        const t2 = { kind: "audio", readyState: "live", stop() {} };
+        rtc.micStream = { getAudioTracks: () => [t1, t2], getTracks: () => [t1, t2] };
+        const sdp = await rtc.initiateSession();
+        assert.equal(typeof sdp, "string", "3-control: initiateSession returned SDP");
+        assert.equal(replacedTracks.length, 1, "3-control: live audio track sent");
+        assert.equal(replacedTracks[0].kind, "audio");
+        assert.equal(replacedTracks[0].track, t2);
+    }
+});
