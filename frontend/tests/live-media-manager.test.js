@@ -81016,3 +81016,518 @@ test("MicLevelMeter.start() catch closes AudioContext via closedMicLevelContexts
         assert.equal(ctxCloses, 1, "audioContext closed once across closeOnce + re-entrant close()");
     }
 });
+
+test("G3RtcWebRtcManager startStatsPolling(), initiateSession(), and startMicrophone() abort on post-entry-teardown supersession (912-F8a)", async () => {
+    const makeTrack = (kind) => ({
+        kind,
+        readyState: "live",
+        stopped: 0,
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+        removeEventListener() {},
+    });
+
+    const makeFakePcClass = (createdPcs) =>
+        class FakeRTCPeerConnection {
+            constructor() {
+                this.connectionState = "new";
+                this.iceGatheringState = "complete";
+                this.localDescription = { type: "offer", sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" };
+                this.closed = 0;
+                this.onconnectionstatechange = null;
+                this.ontrack = null;
+                createdPcs.push(this);
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind) {
+                return {
+                    mid: `${kind}-0`,
+                    sender: {
+                        replaceTrack: async () => {},
+                        getParameters: () => ({ encodings: [{}] }),
+                        setParameters: async () => {},
+                    },
+                    receiver: {
+                        track: makeTrack(kind),
+                    },
+                };
+            }
+            async createOffer() {
+                return this.localDescription;
+            }
+            async setLocalDescription(desc) {
+                this.localDescription = desc;
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            close() {
+                this.closed++;
+            }
+        };
+
+    // 1. startStatsPolling(): re-entrant close, initiateSession, nested startStatsPolling, and extra stopStatsPolling
+    //    inside entry stopStatsPolling() abort without arming setInterval or mutating state.
+    {
+        for (const mode of [
+            "delegating-close",
+            "non-delegating-close",
+            "getter-close",
+            "extra-stop",
+            "statsInterval-getter-extra-stop",
+        ]) {
+            let intervalArms = 0;
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval: () => {
+                    intervalArms++;
+                    return 99;
+                },
+                clearInterval() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            rtc.pc = { close() {} };
+            rtc.lastBytesReceived = 777;
+            const origStop = rtc.stopStatsPolling.bind(rtc);
+            let triggered = false;
+            if (mode === "delegating-close") {
+                rtc.stopStatsPolling = () => {
+                    origStop();
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.close();
+                    }
+                };
+            } else if (mode === "non-delegating-close") {
+                rtc.stopStatsPolling = () => {
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.close();
+                    }
+                };
+            } else if (mode === "getter-close") {
+                Object.defineProperty(rtc, "stopStatsPolling", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            rtc.close();
+                        }
+                        return origStop;
+                    },
+                });
+            } else if (mode === "extra-stop") {
+                rtc.stopStatsPolling = () => {
+                    origStop();
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.stopStatsPolling();
+                    }
+                };
+            } else {
+                let stored = null;
+                Object.defineProperty(rtc, "statsInterval", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            rtc.stopStatsPolling();
+                        }
+                        return stored;
+                    },
+                    set(v) {
+                        stored = v;
+                    },
+                });
+            }
+            rtc.startStatsPolling();
+            assert.equal(triggered, true, `startStatsPolling/${mode}: entry trigger ran`);
+            assert.equal(intervalArms, 0, `startStatsPolling/${mode}: did not arm setInterval`);
+            assert.equal(rtc.statsInterval, null, `startStatsPolling/${mode}: statsInterval remained null`);
+            assert.equal(rtc.lastBytesReceived, 777, `startStatsPolling/${mode}: did not overwrite counters`);
+        }
+
+        // 1b. Re-entrant initiateSession() inside stopStatsPolling() aborts outer startStatsPolling().
+        {
+            const createdPcs = [];
+            let intervalArms = 0;
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                RTCPeerConnection: makeFakePcClass(createdPcs),
+                MediaStream: class {
+                    addTrack() {}
+                },
+                randomId: () => "g1",
+                setInterval: () => {
+                    intervalArms++;
+                    return 55;
+                },
+                clearInterval() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            rtc.pc = { close() {} };
+            const origStop = rtc.stopStatsPolling.bind(rtc);
+            let initiated = false;
+            let innerPromise = null;
+            rtc.stopStatsPolling = () => {
+                origStop();
+                if (!initiated) {
+                    initiated = true;
+                    innerPromise = rtc.initiateSession({ wantsVideo: false });
+                }
+            };
+            rtc.startStatsPolling();
+            await innerPromise;
+            assert.equal(initiated, true, "startStatsPolling/initiate: entry check");
+            assert.equal(intervalArms, 0, "startStatsPolling/initiate: superseded outer did not arm setInterval");
+            assert.equal(createdPcs.length, 1, "startStatsPolling/initiate: inner session created pc");
+            assert.equal(rtc.pc, createdPcs[0], "startStatsPolling/initiate: inner session pc preserved");
+        }
+
+        // 1c. Re-entrant nested startStatsPolling() inside delegating and non-delegating stopStatsPolling()
+        //     leaves only the inner interval.
+        for (const nestedMode of ["delegating", "non-delegating"]) {
+            let intervalArms = 0;
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval: () => ++intervalArms,
+                clearInterval() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            rtc.pc = { close() {} };
+            const origStop = rtc.stopStatsPolling.bind(rtc);
+            let nested = false;
+            rtc.stopStatsPolling = () => {
+                if (nestedMode === "delegating") origStop();
+                if (!nested) {
+                    nested = true;
+                    rtc.startStatsPolling();
+                }
+            };
+            rtc.startStatsPolling();
+            assert.equal(nested, true, `startStatsPolling/nested/${nestedMode}: entry check`);
+            assert.equal(intervalArms, 1, `startStatsPolling/nested/${nestedMode}: only inner armed setInterval`);
+            assert.equal(rtc.statsInterval, 1, `startStatsPolling/nested/${nestedMode}: inner statsInterval preserved`);
+        }
+
+        // 1d. Controls: normal, non-delegating override, and throwing override (prototype fallback) still arm setInterval.
+        for (const control of ["normal", "non-delegating", "throwing-fallback"]) {
+            let intervalArms = 0;
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval: () => ++intervalArms,
+                clearInterval() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            rtc.pc = { close() {} };
+            if (control === "non-delegating") {
+                rtc.stopStatsPolling = () => {};
+            } else if (control === "throwing-fallback") {
+                rtc.stopStatsPolling = () => {
+                    throw new Error("stop boom");
+                };
+            }
+            rtc.startStatsPolling();
+            assert.equal(intervalArms, 1, `startStatsPolling/control/${control}: armed setInterval`);
+            assert.equal(rtc.statsInterval, 1, `startStatsPolling/control/${control}: stored statsInterval`);
+        }
+    }
+
+    // 2. initiateSession(): re-entrant close/initiateSession inside wantsVideo getter, close getter/override,
+    //    or onSendersDropped aborts with "The WebRTC session was closed." without creating RTCPeerConnection.
+    {
+        for (const mode of [
+            "wantsVideo-close",
+            "wantsVideo-keepLocalMedia-close",
+            "wantsVideo-initiate",
+            "delegating-extra-close",
+            "delegating-extra-keepLocalMedia-close",
+            "getter-full-close",
+            "onSendersDropped-close",
+            "override-reentrant-initiate",
+            "non-delegating-reentrant-initiate",
+        ]) {
+            const createdPcs = [];
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                RTCPeerConnection: makeFakePcClass(createdPcs),
+                MediaStream: class {
+                    addTrack() {}
+                },
+                randomId: () => "g1",
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            const origClose = rtc.close.bind(rtc);
+            let triggered = false;
+            let innerPromise = null;
+            let options = { wantsVideo: false };
+
+            if (mode === "wantsVideo-close") {
+                options = {};
+                Object.defineProperty(options, "wantsVideo", {
+                    get() {
+                        triggered = true;
+                        rtc.close();
+                        return false;
+                    },
+                });
+            } else if (mode === "wantsVideo-keepLocalMedia-close") {
+                options = {};
+                Object.defineProperty(options, "wantsVideo", {
+                    get() {
+                        triggered = true;
+                        rtc.close({ keepLocalMedia: true });
+                        return false;
+                    },
+                });
+            } else if (mode === "wantsVideo-initiate") {
+                options = {};
+                Object.defineProperty(options, "wantsVideo", {
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            innerPromise = rtc.initiateSession({ wantsVideo: false });
+                        }
+                        return false;
+                    },
+                });
+            } else if (mode === "delegating-extra-close") {
+                rtc.close = (opts) => {
+                    origClose(opts);
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.close();
+                    }
+                };
+            } else if (mode === "delegating-extra-keepLocalMedia-close") {
+                rtc.close = (opts) => {
+                    origClose(opts);
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.close({ keepLocalMedia: true });
+                    }
+                };
+            } else if (mode === "getter-full-close") {
+                Object.defineProperty(rtc, "close", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            origClose(); // Full close (keepLocalMedia: false) during lookup.
+                        }
+                        return () => {};
+                    },
+                });
+            } else if (mode === "onSendersDropped-close") {
+                rtc.onSendersDropped.add(() => {
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.close();
+                    }
+                });
+            } else if (mode === "override-reentrant-initiate") {
+                rtc.close = (opts) => {
+                    origClose(opts);
+                    if (!triggered) {
+                        triggered = true;
+                        innerPromise = rtc.initiateSession({ wantsVideo: false });
+                    }
+                };
+            } else {
+                rtc.close = () => {
+                    if (!triggered) {
+                        triggered = true;
+                        innerPromise = rtc.initiateSession({ wantsVideo: false });
+                    }
+                };
+            }
+
+            await assert.rejects(
+                () => rtc.initiateSession(options),
+                /The WebRTC session was closed\./,
+                `initiateSession/${mode}: outer rejected as closed`
+            );
+            assert.equal(triggered, true, `initiateSession/${mode}: entry trigger ran`);
+            if (innerPromise) {
+                const offer = await innerPromise;
+                assert.equal(typeof offer, "string", `initiateSession/${mode}: inner returned SDP offer`);
+                assert.equal(createdPcs.length, 1, `initiateSession/${mode}: only inner created RTCPeerConnection`);
+                assert.equal(rtc.pc, createdPcs[0], `initiateSession/${mode}: inner pc preserved`);
+            } else {
+                assert.equal(createdPcs.length, 0, `initiateSession/${mode}: no RTCPeerConnection constructed`);
+                assert.equal(rtc.pc, null, `initiateSession/${mode}: pc stayed null`);
+            }
+        }
+
+        // 2b. Controls: normal, delegating keepLocalMedia override, and non-delegating close override still succeed.
+        for (const control of ["normal", "delegating-keepLocalMedia", "non-delegating"]) {
+            const createdPcs = [];
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                RTCPeerConnection: makeFakePcClass(createdPcs),
+                MediaStream: class {
+                    addTrack() {}
+                },
+                randomId: () => "g1",
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            const origClose = rtc.close.bind(rtc);
+            if (control === "delegating-keepLocalMedia") {
+                rtc.close = (opts) => origClose(opts);
+            } else if (control === "non-delegating") {
+                rtc.close = () => {};
+            }
+            const offer = await rtc.initiateSession({ wantsVideo: false });
+            assert.equal(typeof offer, "string", `initiateSession/control/${control}: returned SDP`);
+            assert.equal(createdPcs.length, 1, `initiateSession/control/${control}: created one pc`);
+            assert.equal(rtc.pc, createdPcs[0], `initiateSession/control/${control}: stored pc`);
+        }
+    }
+
+    // 3. startMicrophone(): re-entrant full close, extra stopMicrophone, or nested startMicrophone inside entry
+    //    stopMicrophone() aborts before getUserMedia(); keepLocalMedia close and normal overrides still proceed.
+    {
+        for (const mode of [
+            "delegating-full-close",
+            "non-delegating-full-close",
+            "getter-full-close",
+            "extra-stop",
+            "nested-start",
+        ]) {
+            let gumCalls = 0;
+            const createdStreams = [];
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            gumCalls++;
+                            const track = makeTrack("audio");
+                            const stream = {
+                                getAudioTracks: () => [track],
+                                getTracks: () => [track],
+                            };
+                            createdStreams.push(stream);
+                            return stream;
+                        },
+                    },
+                },
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            const origStop = rtc.stopMicrophone.bind(rtc);
+            let triggered = false;
+            let innerPromise = null;
+
+            if (mode === "delegating-full-close") {
+                rtc.stopMicrophone = () => {
+                    origStop();
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.close();
+                    }
+                };
+            } else if (mode === "non-delegating-full-close") {
+                rtc.stopMicrophone = () => {
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.close();
+                    }
+                };
+            } else if (mode === "getter-full-close") {
+                Object.defineProperty(rtc, "stopMicrophone", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            rtc.close();
+                        }
+                        return origStop;
+                    },
+                });
+            } else if (mode === "extra-stop") {
+                rtc.stopMicrophone = () => {
+                    origStop();
+                    if (!triggered) {
+                        triggered = true;
+                        rtc.stopMicrophone();
+                    }
+                };
+            } else {
+                rtc.stopMicrophone = () => {
+                    origStop();
+                    if (!triggered) {
+                        triggered = true;
+                        innerPromise = rtc.startMicrophone();
+                    }
+                };
+            }
+
+            await rtc.startMicrophone();
+            if (innerPromise) await innerPromise;
+            assert.equal(triggered, true, `startMicrophone/${mode}: entry trigger ran`);
+            if (mode === "nested-start") {
+                assert.equal(gumCalls, 1, "startMicrophone/nested-start: only inner startMicrophone called getUserMedia");
+                assert.equal(rtc.micStream, createdStreams[0], "startMicrophone/nested-start: inner micStream stored");
+            } else {
+                assert.equal(gumCalls, 0, `startMicrophone/${mode}: did not call getUserMedia`);
+                assert.equal(rtc.micStream, null, `startMicrophone/${mode}: micStream remained null`);
+            }
+        }
+
+        // 3b. Controls: normal, non-delegating, throwing fallback, and keepLocalMedia close still open mic.
+        for (const control of ["normal", "non-delegating", "throwing-fallback", "keepLocalMedia-close"]) {
+            let gumCalls = 0;
+            const createdStreams = [];
+            const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            gumCalls++;
+                            const track = makeTrack("audio");
+                            const stream = {
+                                getAudioTracks: () => [track],
+                                getTracks: () => [track],
+                            };
+                            createdStreams.push(stream);
+                            return stream;
+                        },
+                    },
+                },
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new lmm.G3RtcWebRtcManager(null);
+            const origStop = rtc.stopMicrophone.bind(rtc);
+            if (control === "non-delegating") {
+                rtc.stopMicrophone = () => {};
+            } else if (control === "throwing-fallback") {
+                rtc.stopMicrophone = () => {
+                    throw new Error("stopMicrophone boom");
+                };
+            } else if (control === "keepLocalMedia-close") {
+                let closed = false;
+                rtc.stopMicrophone = () => {
+                    origStop();
+                    if (!closed) {
+                        closed = true;
+                        rtc.close({ keepLocalMedia: true });
+                    }
+                };
+            }
+            await rtc.startMicrophone();
+            assert.equal(gumCalls, 1, `startMicrophone/control/${control}: called getUserMedia once`);
+            assert.equal(rtc.micStream, createdStreams[0], `startMicrophone/control/${control}: stored micStream`);
+        }
+    }
+});

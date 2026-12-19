@@ -45942,3 +45942,136 @@ test("startIdleTimer() and updateBandwidthUsage() validate finite numbers before
         }
     }
 });
+
+test("GEMINI_TEARDOWN_COUNTER_MAPS tracks _closeWebRtcManager for non-delegating overrides (912-F8b)", async () => {
+    // 1. 912-F8b: non-delegating _closeWebRtcManager override is invoked once (not twice) when
+    //    onTransportFallback() throws after fallBackToWebSocketMedia() already closed WebRTC.
+    {
+        const errors = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("localhost");
+        api.transportMode = "webrtc";
+        api.webSocket = { readyState: 1, close() {} };
+        let closeCalls = 0;
+        api._closeWebRtcManager = () => {
+            closeCalls++;
+        };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onTransportFallback = () => {
+            throw new Error("fallback-ui-boom");
+        };
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(closeCalls, 1, "onTransportFallback throw: non-delegating _closeWebRtcManager invoked once");
+        assert.equal(errors.length, 1, "onTransportFallback throw: error reported once");
+        assert.match(errors[0], /fallback-ui-boom/);
+    }
+
+    // 2. Same when transportMode setter throws inside fallBackToWebSocketMedia() before rethrowing to onReceiveMessage.
+    {
+        const errors = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("localhost");
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get: () => "webrtc",
+            set() {
+                throw new Error("transportMode-set-boom");
+            },
+        });
+        api.webSocket = { readyState: 1, close() {} };
+        let closeCalls = 0;
+        api._closeWebRtcManager = () => {
+            closeCalls++;
+        };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(closeCalls, 1, "transportMode setter throw: non-delegating _closeWebRtcManager invoked once");
+        assert.equal(errors.length, 1, "transportMode setter throw: error reported once");
+        assert.match(errors[0], /transportMode-set-boom/);
+    }
+
+    // 3. Throwing non-delegating _closeWebRtcManager override falls back to prototype once and does not double-close.
+    {
+        let mgrCloses = 0;
+        let overrideCalls = 0;
+        const errors = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("localhost");
+        api.transportMode = "webrtc";
+        api.webSocket = { readyState: 1, close() {} };
+        api.webRtcManager = {
+            close() {
+                mgrCloses++;
+            },
+        };
+        api._closeWebRtcManager = () => {
+            overrideCalls++;
+            throw new Error("close-override-boom");
+        };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onTransportFallback = () => {
+            throw new Error("fallback-after-throw");
+        };
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(overrideCalls, 1, "throwing override: override tried once");
+        assert.equal(mgrCloses, 1, "throwing override: prototype closed webRtcManager once");
+        assert.equal(errors.length, 1, "throwing override: error reported once");
+    }
+
+    // 4. Delegating _closeWebRtcManager override that throws after calling prototype does not double-run prototype.
+    {
+        let mgrCloses = 0;
+        let overrideCalls = 0;
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("localhost");
+        api.transportMode = "webrtc";
+        api.webSocket = { readyState: 1, close() {} };
+        api.webRtcManager = {
+            close() {
+                mgrCloses++;
+            },
+        };
+        api._closeWebRtcManager = function (opts) {
+            overrideCalls++;
+            GeminiLiveAPI.prototype._closeWebRtcManager.call(this, opts);
+            throw new Error("post-delegate-boom");
+        };
+        api.onTransportFallback = () => {
+            throw new Error("fallback-after-delegate-throw");
+        };
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(overrideCalls, 1, "delegating throw: override invoked once");
+        assert.equal(mgrCloses, 1, "delegating throw: webRtcManager closed once");
+    }
+
+    // 5. Control: if fallBackToWebSocketMedia() throws before closing WebRTC, error teardown still closes once.
+    {
+        let closeCalls = 0;
+        const errors = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("localhost");
+        api.transportMode = "webrtc";
+        api.webSocket = { readyState: 1, close() {} };
+        api._closeWebRtcManager = () => {
+            closeCalls++;
+        };
+        api.fallBackToWebSocketMedia = () => {
+            throw new Error("fallback-before-close-boom");
+        };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(closeCalls, 1, "control before-close throw: teardown still closed WebRTC once");
+        assert.equal(errors.length, 1, "control before-close throw: error reported once");
+        assert.match(errors[0], /fallback-before-close-boom/);
+    }
+});

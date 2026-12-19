@@ -2214,6 +2214,7 @@ const GEMINI_TEARDOWN_COUNTER_MAPS = {
     clearIdleTimer: idleTimerClearCounts,
     stopUpdateBandwidthUsage: bandwidthStopCounts,
     cancelPrepare: cancelPrepareCounts,
+    _closeWebRtcManager: webRtcCloseCounts,
     _teardownSession: sessionTeardownCounts,
     _teardownSessionQuietly: sessionTeardownCounts,
     disconnect: sessionTeardownCounts,

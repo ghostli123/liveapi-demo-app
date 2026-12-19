@@ -10000,6 +10000,15 @@ const connectionFailureDepths = new WeakMap();
 const g3RtcCloseCounts = new WeakMap();
 
 /**
+ * Counts full close() runs (keepLocalMedia !== true) per G3RtcWebRtcManager so
+ * initiateSession() and startMicrophone() can detect a re-entrant disconnect
+ * during entry teardown even when a non-delegating override or getter absorbs
+ * the teardown counter delta.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcFullCloseCounts = new WeakMap();
+
+/**
  * Counts stopStatsPolling() runs per G3RtcWebRtcManager so startStatsPolling()
  * can detect re-entrant stopStatsPolling() calls across clock, setInterval(),
  * and statsInterval setter callbacks.
@@ -10321,19 +10330,37 @@ class G3RtcWebRtcManager {
 
     /** @param {{wantsVideo?: boolean} | null} [options] */
     async initiateSession(options = {}) {
-        const wantsVideo = readBooleanOption(options, "wantsVideo", true);
-        // Session resumption renegotiates; keep sending the same mic and camera.
         const closeCountBeforeEntry = g3RtcCloseCounts.get(this) || 0;
+        const fullCloseCountBeforeEntry = g3RtcFullCloseCounts.get(this) || 0;
         const initiateCountBeforeEntry = g3RtcInitiateCounts.get(this) || 0;
+        const wantsVideo = readBooleanOption(options, "wantsVideo", true);
+        if (
+            (g3RtcCloseCounts.get(this) || 0) !== closeCountBeforeEntry ||
+            (g3RtcFullCloseCounts.get(this) || 0) !== fullCloseCountBeforeEntry ||
+            (g3RtcInitiateCounts.get(this) || 0) !== initiateCountBeforeEntry
+        ) {
+            throw new Error("The WebRTC session was closed.");
+        }
+        // Session resumption renegotiates; keep sending the same mic and camera.
         runWebRtcTeardownMethod(this, "close", {
             args: [{ keepLocalMedia: true }],
             shouldRun: () =>
                 (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeEntry &&
+                (g3RtcFullCloseCounts.get(this) || 0) === fullCloseCountBeforeEntry &&
                 (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeEntry,
         });
 
         const closeCount = g3RtcCloseCounts.get(this) || 0;
-        const initiateCount = (g3RtcInitiateCounts.get(this) || 0) + 1;
+        const fullCloseCountAfterEntry = g3RtcFullCloseCounts.get(this) || 0;
+        const initiateCountAfterEntry = g3RtcInitiateCounts.get(this) || 0;
+        if (
+            initiateCountAfterEntry !== initiateCountBeforeEntry ||
+            fullCloseCountAfterEntry !== fullCloseCountBeforeEntry ||
+            closeCount > closeCountBeforeEntry + 1
+        ) {
+            throw new Error("The WebRTC session was closed.");
+        }
+        const initiateCount = initiateCountAfterEntry + 1;
         g3RtcInitiateCounts.set(this, initiateCount);
 
         const pc = new RTCPeerConnection({
@@ -11465,13 +11492,24 @@ class G3RtcWebRtcManager {
     async startMicrophone(deviceId = null) {
         const micStartCountBeforeEntry = g3RtcMicStartCounts.get(this) || 0;
         const micStopCountBeforeEntry = g3RtcMicStopCounts.get(this) || 0;
+        const fullCloseCountBeforeEntry = g3RtcFullCloseCounts.get(this) || 0;
         runWebRtcTeardownMethod(this, "stopMicrophone", {
             shouldRun: () =>
                 (g3RtcMicStartCounts.get(this) || 0) === micStartCountBeforeEntry &&
-                (g3RtcMicStopCounts.get(this) || 0) === micStopCountBeforeEntry,
+                (g3RtcMicStopCounts.get(this) || 0) === micStopCountBeforeEntry &&
+                (g3RtcFullCloseCounts.get(this) || 0) === fullCloseCountBeforeEntry,
         });
         const stopCount = g3RtcMicStopCounts.get(this) || 0;
-        const micStartCount = (g3RtcMicStartCounts.get(this) || 0) + 1;
+        const micStartCountAfterEntry = g3RtcMicStartCounts.get(this) || 0;
+        const fullCloseCountAfterEntry = g3RtcFullCloseCounts.get(this) || 0;
+        if (
+            micStartCountAfterEntry !== micStartCountBeforeEntry ||
+            fullCloseCountAfterEntry !== fullCloseCountBeforeEntry ||
+            stopCount > micStopCountBeforeEntry + 1
+        ) {
+            return;
+        }
+        const micStartCount = micStartCountAfterEntry + 1;
         g3RtcMicStartCounts.set(this, micStartCount);
         const isStopped = () => (g3RtcMicStopCounts.get(this) || 0) !== stopCount;
         const isNewerStart = () => (g3RtcMicStartCounts.get(this) || 0) !== micStartCount;
@@ -12525,7 +12563,16 @@ class G3RtcWebRtcManager {
         const closeCount = g3RtcCloseCounts.get(this) || 0;
         const initiateCount = g3RtcInitiateCounts.get(this) || 0;
         const stopCount = g3RtcStatsStopCounts.get(this) || 0;
-        const startCount = (g3RtcStatsStartCounts.get(this) || 0) + 1;
+        const statsStartCountAfterEntry = g3RtcStatsStartCounts.get(this) || 0;
+        if (
+            closeCount !== closeCountBeforeEntry ||
+            initiateCount !== initiateCountBeforeEntry ||
+            statsStartCountAfterEntry !== statsStartCountBeforeEntry ||
+            stopCount > statsStopCountBeforeEntry + 1
+        ) {
+            return;
+        }
+        const startCount = statsStartCountAfterEntry + 1;
         g3RtcStatsStartCounts.set(this, startCount);
         const isPollOwned = () =>
             (g3RtcCloseCounts.get(this) || 0) === closeCount &&
@@ -12951,6 +12998,9 @@ class G3RtcWebRtcManager {
         }
         const keepLocalMedia = readBooleanOption(options, "keepLocalMedia", false);
         if (isSuperseded()) return;
+        if (!keepLocalMedia) {
+            g3RtcFullCloseCounts.set(this, (g3RtcFullCloseCounts.get(this) || 0) + 1);
+        }
         const markClosed = readBooleanOption(options, "markClosed", true);
         if (isSuperseded()) return;
         const statsStartCount = g3RtcStatsStartCounts.get(this) || 0;
