@@ -64872,6 +64872,7 @@ test("startCameraCapture() stops stale webcam via cameraCaptureAttempt, onSupers
                 kind === "nativeTrue" ||
                 kind === "nativeTrueEndSession" ||
                 kind === "plainTrue" ||
+                kind === "plainUndefined" ||
                 kind === "plainObject" ||
                 kind === "plainNullThen" ||
                 kind === "plainFunction";
@@ -69396,8 +69397,8 @@ test("startCameraCapture() stops stale void (undefined-resolving) startWebcam() 
             assert.deepEqual(dialogs, [], `${scenario}: suppressed stale modal`);
         }
 
-        // 2. Synchronous supersession inside startWebcam() returning Promise.resolve(undefined) or pending native
-        //    Promise resolving undefined (and controls: newer camera, Promise.resolve(false), plainUndefined).
+        // 2. Synchronous supersession inside startWebcam() returning Promise.resolve(undefined), pending native
+        //    Promise resolving undefined, or plain undefined (and controls: newer camera, Promise.resolve(false)).
         for (const kind of [
             "syncResolveUndefined",
             "syncPendingUndefined",
@@ -69451,7 +69452,8 @@ test("startCameraCapture() stops stale void (undefined-resolving) startWebcam() 
             const shouldStop =
                 kind === "syncResolveUndefined" ||
                 kind === "syncPendingUndefined" ||
-                kind === "syncEndSessionUndefined";
+                kind === "syncEndSessionUndefined" ||
+                kind === "syncPlainUndefined";
             assert.equal(
                 stopCalls,
                 shouldStop ? stopsAfterSupersede + 1 : stopsAfterSupersede,
@@ -72376,5 +72378,467 @@ test("stopRecording() and cancelTake() clean up spec-inactive MediaRecorder with
         assert.equal(devices.recorders[0].state, "inactive", "1g: stop() transitioned recorder to inactive");
         assert.equal(element("recordButton").disabled, true, "1g: active stop enters Processing...");
         assert.equal(element("processingSpinner").hidden, false, "1g: processing spinner visible");
+    }
+});
+
+test("startCameraCapture() stops superseded synchronous void and non-false primitive startWebcam() captures (936-F1)", async () => {
+    for (const [label, retVal, shouldStop, supersedeMode] of [
+        ["undefined-cameraBtn", undefined, true, "cameraBtn"],
+        ["undefined-endSession", undefined, true, "endSession"],
+        ["null-cameraBtn", null, true, "cameraBtn"],
+        ["zero-cameraBtn", 0, true, "cameraBtn"],
+        ["emptyString-cameraBtn", "", true, "cameraBtn"],
+        ["true-cameraBtn", true, true, "cameraBtn"],
+        ["false-cameraBtn", false, false, "cameraBtn"],
+        ["undefined-newerCamera", undefined, false, "newerCamera"],
+    ]) {
+        const { context } = loadSession();
+        const dialogs = recordDialogs(context);
+        let startCalls = 0;
+        let stopCalls = 0;
+        let stopsAfterSupersede = 0;
+        context.AppState.liveVideoManager = {
+            deviceId: null,
+            intervalMs: 1000,
+            stream: { id: `cam-${label}` },
+            startWebcam() {
+                startCalls++;
+                if (startCalls > 1) return Promise.resolve(false);
+                if (supersedeMode === "newerCamera") {
+                    void context.startCameraCapture();
+                } else if (supersedeMode === "endSession") {
+                    context.endSession();
+                } else {
+                    context.cameraBtnClick();
+                }
+                stopsAfterSupersede = stopCalls;
+                return retVal;
+            },
+            stopWebcam() {
+                stopCalls++;
+            },
+            startSendingFrames() {},
+        };
+
+        await context.startCameraCapture();
+        await settle();
+
+        assert.equal(startCalls, supersedeMode === "newerCamera" ? 2 : 1, `${label}: startWebcam executed`);
+        assert.equal(
+            stopCalls,
+            shouldStop ? stopsAfterSupersede + 1 : stopsAfterSupersede,
+            `${label}: expected stale stopWebcam count`
+        );
+        assert.deepEqual(dialogs, [], `${label}: no stale dialog`);
+    }
+});
+
+test("stopRecording() cleans up inactive MediaRecorder when stop() bumps recordButtonUiGeneration without onstop, while preserving sync onstop processing (936-F2)", async () => {
+    // 1a. Superseded inactive recorder whose stop() installs a replacement take and calls resetRecordButton()
+    //     or showRecordingProcessing() still cleans up the old take's hook and mic track.
+    for (const uiAction of ["resetRecordButton", "showRecordingProcessing"]) {
+        const errors = [];
+        let stopCalls = 0;
+        let oldCleanupCalls = 0;
+        let oldTrackStops = 0;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        });
+        const dialogs = recordDialogs(context);
+        const replacementRecorder = { state: "recording", stop() {} };
+        const oldRecorder = {
+            state: "inactive",
+            stream: {
+                getTracks: () => [
+                    {
+                        kind: "audio",
+                        readyState: "live",
+                        stop() {
+                            oldTrackStops++;
+                        },
+                    },
+                ],
+            },
+            stop() {
+                stopCalls++;
+                context.AppState.mediaRecorder = replacementRecorder;
+                context.AppState.isRecording = true;
+                context[uiAction]();
+            },
+        };
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = oldRecorder;
+        context.AppState.cleanupRecording = () => {
+            oldCleanupCalls++;
+            oldRecorder.stream.getTracks().forEach((tr) => tr.stop());
+        };
+
+        context.stopRecording();
+
+        assert.equal(stopCalls, 1, `1a/${uiAction}: stop() ran`);
+        assert.equal(oldCleanupCalls, 1, `1a/${uiAction}: old cleanupRecording ran`);
+        assert.equal(oldTrackStops, 1, `1a/${uiAction}: old mic track stopped`);
+        assert.equal(context.AppState.mediaRecorder, replacementRecorder, `1a/${uiAction}: replacement preserved`);
+        assert.equal(
+            context.AppState.isRecording,
+            uiAction === "resetRecordButton",
+            `1a/${uiAction}: replacement isRecording state preserved`
+        );
+        assert.equal(
+            element("recordButton").disabled,
+            uiAction === "showRecordingProcessing",
+            `1a/${uiAction}: replacement UI preserved`
+        );
+        assert.deepEqual(errors, [], `1a/${uiAction}: no error logs`);
+        assert.deepEqual(dialogs, [], `1a/${uiAction}: no error dialogs`);
+    }
+
+    // 1b. Superseded inactive recorder without cleanupRecording falls back to stopping oldRecorder.stream tracks.
+    {
+        let stopCalls = 0;
+        let oldTrackStops = 0;
+        const { context } = loadApp();
+        const replacementRecorder = { state: "recording", stop() {} };
+        const oldRecorder = {
+            state: "inactive",
+            stream: {
+                getTracks: () => [
+                    {
+                        kind: "audio",
+                        readyState: "live",
+                        stop() {
+                            oldTrackStops++;
+                        },
+                    },
+                ],
+            },
+            stop() {
+                stopCalls++;
+                context.AppState.mediaRecorder = replacementRecorder;
+                context.AppState.isRecording = true;
+                context.resetRecordButton();
+            },
+        };
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = oldRecorder;
+        context.AppState.cleanupRecording = null;
+
+        context.stopRecording();
+
+        assert.equal(stopCalls, 1, "1b: stop() ran");
+        assert.equal(oldTrackStops, 1, "1b: old stream track stopped via fallback");
+        assert.equal(context.AppState.mediaRecorder, replacementRecorder, "1b: replacement preserved");
+    }
+
+    // 1c. Non-superseded handleRecordClick() inactive take whose stop() calls resetRecordButton() without
+    //     calling cleanupTake() or firing onstop cleans up stream, limitTimer, and AppState, and abandons late onstop.
+    {
+        const errors = [];
+        const activeTimers = new Map();
+        let nextTimer = 1;
+        let stopCalls = 0;
+        let activeRec = null;
+        let track = null;
+        class InactiveUiBumpRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                activeRec = this;
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                stopCalls++;
+            }
+        }
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+            MediaRecorder: InactiveUiBumpRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        track = {
+                            kind: "audio",
+                            readyState: "live",
+                            stop() {
+                                this.readyState = "ended";
+                            },
+                        };
+                        return { getTracks: () => [track] };
+                    },
+                },
+            },
+            setTimeout: (fn) => {
+                const id = nextTimer++;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimers.delete(id);
+            },
+        });
+        const dialogs = recordDialogs(context);
+        context.openModal();
+        element("newVoiceName").value = "InactiveResetUi";
+        await context.handleRecordClick();
+        assert.ok(activeRec && track, "1c: recorder and track created");
+        assert.equal(track.readyState, "live", "1c: mic track starts live");
+        assert.equal(activeTimers.size, 1, "1c: limitTimer armed");
+
+        activeRec.state = "inactive";
+        activeRec.stop = () => {
+            stopCalls++;
+            context.resetRecordButton();
+        };
+        const attemptBeforeStop = context.AppState.recordingAttempt;
+        context.stopRecording();
+
+        assert.equal(stopCalls, 1, "1c: stop() ran");
+        assert.equal(track.readyState, "ended", "1c: mic track stopped");
+        assert.equal(activeTimers.size, 0, "1c: limitTimer cleared");
+        assert.equal(context.AppState.isRecording, false, "1c: isRecording cleared");
+        assert.equal(context.AppState.mediaRecorder, null, "1c: mediaRecorder cleared");
+        assert.equal(context.AppState.cleanupRecording, null, "1c: cleanupRecording cleared");
+        assert.equal(context.AppState.cancelRecording, null, "1c: cancelRecording cleared");
+        assert.equal(element("recordButton").disabled, false, "1c: #recordButton unlocked");
+        assert.equal(element("processingSpinner").hidden, true, "1c: #processingSpinner hidden");
+        assert.notEqual(context.AppState.recordingAttempt, attemptBeforeStop, "1c: recordingAttempt bumped");
+        assert.deepEqual(errors, [], "1c: no error logs");
+        assert.deepEqual(dialogs, [], "1c: no error dialogs");
+    }
+
+    // 1d. Direct-API non-superseded inactive recorder whose stop() calls showRecordingProcessing() without
+    //     handleRecordClick()'s onstop still runs cleanupRecording and clears AppState while preserving Processing... UI.
+    {
+        let stopCalls = 0;
+        let cleanupCalls = 0;
+        const { context, element } = loadApp();
+        context.AppState.isRecording = true;
+        context.AppState.cleanupRecording = () => {
+            cleanupCalls++;
+        };
+        context.AppState.mediaRecorder = {
+            state: "inactive",
+            stop() {
+                stopCalls++;
+                context.showRecordingProcessing();
+            },
+        };
+
+        context.stopRecording();
+
+        assert.equal(stopCalls, 1, "1d: stop() ran");
+        assert.equal(cleanupCalls, 1, "1d: cleanupRecording ran");
+        assert.equal(context.AppState.mediaRecorder, null, "1d: mediaRecorder cleared");
+        assert.equal(context.AppState.cleanupRecording, null, "1d: cleanupRecording cleared");
+        assert.equal(element("recordButton").disabled, true, "1d: Processing... UI preserved");
+        assert.equal(element("processingSpinner").hidden, false, "1d: spinner preserved");
+    }
+
+    // 1e. handleRecordClick() inactive recorder firing onstop synchronously completes async voice decode
+    //     (does not bump recordingAttempt or wipe Processing... UI), including when a singleton recorder is reused.
+    for (const restoreIsRecording of [true, false]) {
+        const errors = [];
+        let singletonRec = null;
+        let now = 1000;
+        class ReusableSyncInactiveRecorder {
+            constructor(stream) {
+                if (!singletonRec) {
+                    singletonRec = this;
+                }
+                singletonRec.stream = stream;
+                singletonRec.mimeType = "audio/webm";
+                singletonRec.state = "inactive";
+                singletonRec.ondataavailable = null;
+                singletonRec.onstop = null;
+                return singletonRec;
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+                if (this.onstop) this.onstop();
+            }
+        }
+        const activeTimers = new Map();
+        let nextTimer = 1;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+            MediaRecorder: ReusableSyncInactiveRecorder,
+            OfflineAudioContext: fakeOfflineAudioContext(12),
+            FileReader: FakeFileReader,
+            Blob,
+            performance: { now: () => now },
+            setTimeout: (fn) => {
+                const id = nextTimer++;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimers.delete(id);
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop() { this.readyState = "ended"; } }],
+                    }),
+                },
+            },
+        });
+        const dialogs = recordDialogs(context);
+        const voices = [];
+        element("voice-dropdown").appendChild = (option) => voices.push(option.textContent);
+
+        for (let take = 1; take <= 2; take++) {
+            const voiceName = `SyncOnStop-${restoreIsRecording}-${take}`;
+            context.openModal();
+            element("newVoiceName").value = voiceName;
+            await context.handleRecordClick();
+            assert.ok(singletonRec, `1e/${restoreIsRecording}/${take}: recorder created`);
+            singletonRec.ondataavailable({ data: new Blob([new Uint8Array(64)]) });
+            now += 12000;
+            singletonRec.state = "inactive";
+            if (restoreIsRecording) {
+                const origOnStop = singletonRec.onstop;
+                singletonRec.onstop = () => {
+                    context.AppState.isRecording = true;
+                    return origOnStop();
+                };
+            }
+            context.stopRecording();
+            assert.equal(element("recordButton").disabled, true, `1e/${restoreIsRecording}/${take}: Processing... active`);
+            assert.equal(element("processingSpinner").hidden, false, `1e/${restoreIsRecording}/${take}: spinner visible`);
+            await flush();
+            assert.ok(
+                voices.includes(voiceName),
+                `1e/${restoreIsRecording}/${take}: sync onstop decode completed and registered voice`
+            );
+            assert.ok(
+                context.AppState.customVoiceBase64.length > 0,
+                `1e/${restoreIsRecording}/${take}: customVoiceBase64 populated`
+            );
+            assert.deepEqual(errors, [], `1e/${restoreIsRecording}/${take}: no error logs`);
+        }
+        assert.equal(dialogs.length, 2, `1e/${restoreIsRecording}: both takes showed success dialog`);
+        assert.match(dialogs[0], /New branded voice "SyncOnStop-/, `1e/${restoreIsRecording}: take 1 success dialog`);
+        assert.match(dialogs[1], /New branded voice "SyncOnStop-/, `1e/${restoreIsRecording}: take 2 success dialog`);
+    }
+
+    // 1f. Superseded inactive recorder whose stop() triggers a different recorder's onstop still cleans up old take.
+    {
+        let oldCleanupCalls = 0;
+        let oldStopCalls = 0;
+        let newRec = null;
+        class DifferentRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                newRec = this;
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+                if (this.onstop) this.onstop();
+            }
+        }
+        const activeTimers = new Map();
+        let nextTimer = 1;
+        const { context, element } = loadApp({
+            MediaRecorder: DifferentRecorder,
+            setTimeout: (fn) => {
+                const id = nextTimer++;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimers.delete(id);
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop() {} }],
+                    }),
+                },
+            },
+        });
+        context.openModal();
+        element("newVoiceName").value = "NewTake";
+        await context.handleRecordClick();
+        assert.ok(newRec, "1f: new take recorder created");
+        const oldRecorder = {
+            state: "inactive",
+            stop() {
+                oldStopCalls++;
+                context.AppState.mediaRecorder = newRec;
+                context.AppState.isRecording = true;
+                newRec.stop();
+            },
+        };
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = oldRecorder;
+        context.AppState.cleanupRecording = () => {
+            oldCleanupCalls++;
+        };
+
+        context.stopRecording();
+
+        assert.equal(oldStopCalls, 1, "1f: old stop() ran");
+        assert.equal(oldCleanupCalls, 1, "1f: old inactive take cleaned up despite newRec.onstop firing");
+    }
+
+    // 1g. Post-stop AppState.recordingAttempt getter supersession across every post-stop check
+    //     still cleans up the old inactive recorder.
+    for (const triggerAfterStop of [1, 3, 4, 5]) {
+        let stopCalls = 0;
+        let oldCleanupCalls = 0;
+        let postStopAttemptReads = 0;
+        let attemptValue = 5;
+        const { context } = loadApp();
+        const oldRecorder = {
+            state: "inactive",
+            stop() {
+                stopCalls++;
+            },
+        };
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = oldRecorder;
+        context.AppState.cleanupRecording = () => {
+            oldCleanupCalls++;
+        };
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (stopCalls === 1) {
+                    postStopAttemptReads++;
+                    if (postStopAttemptReads === triggerAfterStop) {
+                        attemptValue = 99;
+                    }
+                }
+                return attemptValue;
+            },
+            set(v) {
+                attemptValue = v;
+            },
+        });
+
+        context.stopRecording();
+
+        assert.equal(stopCalls, 1, `1g/${triggerAfterStop}: stop() ran`);
+        assert.equal(
+            postStopAttemptReads >= triggerAfterStop,
+            true,
+            `1g/${triggerAfterStop}: reached target post-stop recordingAttempt read`
+        );
+        assert.equal(
+            oldCleanupCalls,
+            1,
+            `1g/${triggerAfterStop}: stale inactive recorder cleaned up after post-stop attempt supersession`
+        );
     }
 });
