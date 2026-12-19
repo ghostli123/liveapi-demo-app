@@ -80101,3 +80101,492 @@ test("G3RtcWebRtcManager _replaceTrack, initiateSession, startMicrophone, and at
         }
     }
 });
+
+test("awaitOwnedMediaValue() keeps live streams alive when shadowed .then calls onFulfilled then throws while cleaning up throws and mismatches (912-F4a)", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Direct awaitOwnedMediaValue(): fulfill-then-throw with same liveStream keeps it alive.
+        {
+            const lmm = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "Promise"]);
+            const stopped = [];
+            const liveStream = { id: "live-mic" };
+            const p = lmm.Promise.resolve(liveStream);
+            let thenCalls = 0;
+            p.then = function (onFulfilled) {
+                thenCalls++;
+                onFulfilled(liveStream);
+                throw new Error("spy-post-hook-error");
+            };
+            const res = await lmm.awaitOwnedMediaValue(p, () => true, {
+                fallbackNativePromise: true,
+                onSupersededValue: (v) => stopped.push(v),
+            });
+            await settle();
+            await settle();
+            assert.equal(thenCalls, 1, "entry check: shadowed .then ran");
+            assert.equal(res.value, liveStream, "caller received liveStream");
+            assert.deepEqual(stopped, [], "must not call onSupersededValue on live stream handed to caller");
+        }
+
+        // 2. End-to-end LiveAudioInputManager.connectMicrophone(): shadowed .then fulfill-then-throw leaves mic track live.
+        {
+            const track = fakeTrack("audio");
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            let thenCalls = 0;
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager", "Promise"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            const p = lmm.Promise.resolve(stream);
+                            p.then = function (onFulfilled) {
+                                thenCalls++;
+                                onFulfilled(stream);
+                                throw new Error("post-fulfill-boom");
+                            };
+                            return p;
+                        },
+                    },
+                },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {}, disconnect() {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { onmessage: null, postMessage() {} };
+                    }
+                    disconnect() {}
+                },
+                setInterval: () => 1,
+                clearInterval() {},
+            });
+            const mic = new lmm.LiveAudioInputManager(() => {});
+            await mic.connectMicrophone();
+            await settle();
+            await settle();
+            assert.equal(thenCalls, 1, "entry check: shadowed getUserMedia .then ran");
+            assert.equal(track.readyState, "live", "mic track stays live after fulfill-then-throw");
+            mic.disconnectMicrophone();
+            assert.equal(track.readyState, "ended", "disconnectMicrophone still stops the live track");
+        }
+
+        // 3. Shadowed .then calling onFulfilled(otherStream) then throwing still cleans up native realStream.
+        {
+            const lmm = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "Promise"]);
+            const stopped = [];
+            const realStream = { id: "real-mic" };
+            const otherStream = { id: "other-mic" };
+            const p = lmm.Promise.resolve(realStream);
+            p.then = function (onFulfilled) {
+                onFulfilled(otherStream);
+                throw new Error("spy-post-hook-error");
+            };
+            const res = await lmm.awaitOwnedMediaValue(p, () => true, {
+                fallbackNativePromise: true,
+                onSupersededValue: (v) => stopped.push(v),
+            });
+            await settle();
+            await settle();
+            assert.equal(res.value, otherStream);
+            assert.deepEqual(stopped, [realStream], "mismatched native value is still cleaned up");
+        }
+
+        // 4. Shadowed .then throwing BEFORE settling rejects and still cleans up native realStream.
+        {
+            const lmm = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "Promise"]);
+            const stopped = [];
+            const realStream = { id: "abandoned-mic" };
+            const p = lmm.Promise.resolve(realStream);
+            p.then = function () {
+                throw new Error("pre-settle-boom");
+            };
+            await assert.rejects(
+                () =>
+                    lmm.awaitOwnedMediaValue(p, () => true, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => stopped.push(v),
+                    }),
+                /pre-settle-boom/
+            );
+            await settle();
+            await settle();
+            assert.deepEqual(stopped, [realStream], "abandoned native value cleaned up on pre-settle throw");
+        }
+
+        // 5. Shadowed .then calling onRejected(firstErr) then throwing secondErr rejects with firstErr and cleans up native value.
+        {
+            const lmm = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "Promise"]);
+            const stopped = [];
+            const realStream = { id: "rejected-mic" };
+            const p = lmm.Promise.resolve(realStream);
+            p.then = function (_onFulfilled, onRejected) {
+                onRejected(new Error("first-reject"));
+                throw new Error("second-throw");
+            };
+            await assert.rejects(
+                () =>
+                    lmm.awaitOwnedMediaValue(p, () => true, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => stopped.push(v),
+                    }),
+                /first-reject/
+            );
+            await settle();
+            await settle();
+            assert.deepEqual(stopped, [realStream], "native value cleaned up after onRejected-then-throw");
+        }
+
+        // 6. Rejected native Promise with shadowed .then throwing suppresses the underlying native rejection.
+        {
+            const lmm = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "Promise"]);
+            const p = lmm.Promise.reject(new Error("underlying-native-reject"));
+            p.then = function () {
+                throw new Error("sync-then-boom");
+            };
+            await assert.rejects(
+                () =>
+                    lmm.awaitOwnedMediaValue(p, () => true, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: () => {},
+                    }),
+                /sync-then-boom/
+            );
+            await settle();
+            await settle();
+        }
+
+        // 7. Nested deferred thenable passed to onFulfilled before throw: preserves same stream, cleans up mismatch or supersession.
+        for (const mode of ["same", "mismatch", "superseded"]) {
+            const lmm = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "Promise"]);
+            const stopped = [];
+            const liveStream = { id: `nested-${mode}` };
+            const otherStream = { id: `other-${mode}` };
+            let owned = true;
+            let resolveNested;
+            const nested = {
+                then(onFulfilled) {
+                    resolveNested = onFulfilled;
+                },
+            };
+            const p = lmm.Promise.resolve(liveStream);
+            p.then = function (onFulfilled) {
+                onFulfilled(nested);
+                throw new Error("nested-post-hook-boom");
+            };
+            const pending = lmm.awaitOwnedMediaValue(p, () => owned, {
+                fallbackNativePromise: true,
+                onSupersededValue: (v) => stopped.push(v),
+            });
+            await settle();
+            if (mode === "superseded") {
+                owned = false;
+                resolveNested(liveStream);
+            } else if (mode === "mismatch") {
+                resolveNested(otherStream);
+            } else {
+                resolveNested(liveStream);
+            }
+            const res = await pending;
+            await settle();
+            await settle();
+            if (mode === "same") {
+                assert.equal(res.value, liveStream, `${mode}: caller received liveStream`);
+                assert.deepEqual(stopped, [], `${mode}: liveStream not stopped`);
+            } else if (mode === "mismatch") {
+                assert.equal(res.value, otherStream, `${mode}: caller received otherStream`);
+                assert.deepEqual(stopped, [liveStream], `${mode}: native liveStream cleaned up`);
+            } else {
+                assert.equal(res.value, undefined, `${mode}: superseded returns undefined`);
+                assert.ok(stopped.includes(liveStream), `${mode}: superseded liveStream cleaned up`);
+            }
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveAudioOutputManager._initializeAudioContext() clears adopted audioContext/ready on re-entrant resume() and guards rollbackSyncSetup() with readingAudioOutputReady (912-F5)", async () => {
+    // 1. 912-F5a: Re-entrant resume() after this.workletNode = workletNode across phases (including
+    //    async close() leaving state === 'running', store-then-resume-then-throw, and pre-existing this.failed)
+    //    clears dangling audioContext/ready/workletNode so subsequent playAudioChunk() rebuilds and plays.
+    const phases = [
+        "now",
+        "now-with-failed",
+        "startedAt",
+        "startedAt-resume-then-throw",
+        "failed",
+        "retryDelayMs",
+        "workletNode-store-then-resume",
+        "workletNode-store-then-resume-then-throw",
+    ];
+    for (const phase of phases) {
+        const posted = [];
+        const errors = [];
+        let resumeTriggered = false;
+        let disconnected = 0;
+        let closeCalls = 0;
+        let ctxCount = 0;
+        let mgr;
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+            atob,
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            performance: {
+                now() {
+                    if ((phase === "now" || phase === "now-with-failed") && !resumeTriggered && mgr && mgr.workletNode) {
+                        resumeTriggered = true;
+                        mgr.resume();
+                    }
+                    return 100;
+                },
+            },
+            AudioContext: class {
+                constructor() {
+                    this.id = ++ctxCount;
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                resume() {
+                    return Promise.resolve();
+                }
+                close() {
+                    closeCalls++;
+                    // Async close: state stays "running" while close() is pending.
+                    return new Promise(() => {});
+                }
+            },
+            AudioWorkletNode: class {
+                constructor(ctx) {
+                    this.ctx = ctx;
+                    this.port = { postMessage: (m) => posted.push({ ctxId: ctx.id, m }) };
+                }
+                connect() {}
+                disconnect() {
+                    disconnected++;
+                }
+            },
+        });
+        mgr = new lmm.LiveAudioOutputManager();
+        if (phase === "now-with-failed") {
+            // Pre-existing failed (expired retryAt) causes resume()'s else branch to bump closeCounts without calling close().
+            mgr.failed = Promise.reject(new Error("old-fail"));
+            mgr.failed.catch(() => {});
+            mgr.retryAt = 0;
+        }
+        if (phase === "workletNode-store-then-resume" || phase === "workletNode-store-then-resume-then-throw") {
+            let storedWorklet = null;
+            Object.defineProperty(mgr, "workletNode", {
+                configurable: true,
+                get: () => storedWorklet,
+                set(v) {
+                    storedWorklet = v;
+                    if (v && !resumeTriggered) {
+                        resumeTriggered = true;
+                        mgr.resume();
+                        if (phase === "workletNode-store-then-resume-then-throw") {
+                            throw new Error("workletNode-resume-throw");
+                        }
+                    }
+                },
+            });
+        } else if (phase === "startedAt" || phase === "startedAt-resume-then-throw" || phase === "failed" || phase === "retryDelayMs") {
+            const prop = phase === "startedAt-resume-then-throw" ? "startedAt" : phase;
+            let storedVal = prop === "failed" ? null : 0;
+            Object.defineProperty(mgr, prop, {
+                configurable: true,
+                get: () => storedVal,
+                set(v) {
+                    storedVal = v;
+                    if (!resumeTriggered && mgr.workletNode) {
+                        resumeTriggered = true;
+                        mgr.resume();
+                        if (phase === "startedAt-resume-then-throw") {
+                            throw new Error("startedAt-resume-throw");
+                        }
+                    }
+                },
+            });
+        }
+
+        mgr.playAudioChunk("AAAA");
+        await settle();
+        await settle();
+        assert.equal(resumeTriggered, true, `${phase}: entry check re-entrant resume() ran`);
+        assert.equal(disconnected, 1, `${phase}: adopted workletNode disconnected once`);
+        assert.equal(closeCalls, 1, `${phase}: adopted audioContext closed once`);
+        assert.equal(mgr.workletNode, null, `${phase}: workletNode cleared to null`);
+        assert.equal(mgr.audioContext, null, `${phase}: dangling audioContext cleared to null`);
+        assert.equal(mgr.ready, null, `${phase}: dangling ready cleared to null`);
+        assert.equal(errors.length, 0, `${phase}: no spurious error logs`);
+
+        // Subsequent playback must rebuild cleanly on a fresh AudioContext and deliver audio.
+        mgr.playAudioChunk("AAAA");
+        await settle();
+        await settle();
+        assert.equal(ctxCount, 2, `${phase}: rebuilt a fresh AudioContext`);
+        assert.equal(posted.length, 1, `${phase}: subsequent playAudioChunk delivered audio`);
+        assert.equal(posted[0].ctxId, 2, `${phase}: audio delivered on replacement AudioContext`);
+    }
+
+    // 2. Re-entrant replacement inside this.audioContext / this.ready getters during the resume-adoption
+    //    cleanup in loaded.then() catch must preserve the replacement context and ready promise.
+    for (const getterProp of ["audioContext", "ready"]) {
+        let ctxCount = 0;
+        const created = [];
+        let resumeTriggered = false;
+        let resumeDone = false;
+        let replaced = false;
+        let mgr;
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+            atob,
+            performance: {
+                now() {
+                    if (!resumeTriggered && mgr && mgr.workletNode) {
+                        resumeTriggered = true;
+                        mgr.resume();
+                        resumeDone = true;
+                    }
+                    return 100;
+                },
+            },
+            AudioContext: class {
+                constructor() {
+                    this.id = ++ctxCount;
+                    this.state = "running";
+                    this.destination = {};
+                    this.closeCalls = 0;
+                    this.audioWorklet = {
+                        addModule: () => (this.id === 1 ? Promise.resolve() : new Promise(() => {})),
+                    };
+                    created.push(this);
+                }
+                resume() {
+                    return Promise.resolve();
+                }
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                }
+                connect() {}
+                disconnect() {}
+            },
+        });
+        mgr = new lmm.LiveAudioOutputManager();
+        let storedAc = null;
+        let storedReady = null;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                const prev = storedAc;
+                if (getterProp === "audioContext" && resumeDone && !replaced && prev && prev.id === 1) {
+                    replaced = true;
+                    mgr.close();
+                    mgr._initializeAudioContext();
+                    return prev;
+                }
+                return storedAc;
+            },
+            set(v) {
+                storedAc = v;
+            },
+        });
+        Object.defineProperty(mgr, "ready", {
+            configurable: true,
+            get() {
+                const prev = storedReady;
+                if (getterProp === "ready" && resumeDone && !replaced && prev !== null) {
+                    replaced = true;
+                    mgr.close();
+                    mgr._initializeAudioContext();
+                    return prev;
+                }
+                return storedReady;
+            },
+            set(v) {
+                storedReady = v;
+            },
+        });
+        await assert.rejects(() => mgr._initializeAudioContext().ready, /superseded/);
+        await settle();
+        await settle();
+        assert.equal(replaced, true, `${getterProp}: entry check getter replaced init`);
+        assert.equal(created.length, 2, `${getterProp}: replacement context created`);
+        assert.equal(storedAc, created[1], `${getterProp}: replacement audioContext preserved`);
+        assert.notEqual(storedReady, null, `${getterProp}: replacement ready preserved`);
+        assert.equal(created[0].closeCalls, 1, `${getterProp}: old audioContext closed once`);
+    }
+
+    // 3. 912-F5b: rollbackSyncSetup() guards clearOwnedMediaField(this, "ready", ...) with
+    //    readingAudioOutputReady so a custom this.ready getter calling close() does not re-enter.
+    {
+        let ctxCloseCalls = 0;
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: () => new Promise(() => {}) };
+                }
+                close() {
+                    ctxCloseCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const mgr = new lmm.LiveAudioOutputManager();
+        let stored = null;
+        let depth = 0;
+        let maxDepth = 0;
+        let closeCalls = 0;
+        const origClose = mgr.close.bind(mgr);
+        mgr.close = (...args) => {
+            closeCalls++;
+            return origClose(...args);
+        };
+        Object.defineProperty(mgr, "ready", {
+            configurable: true,
+            get() {
+                depth++;
+                maxDepth = Math.max(maxDepth, depth);
+                try {
+                    if (stored && depth === 1) {
+                        mgr.close();
+                    }
+                    return stored;
+                } finally {
+                    depth--;
+                }
+            },
+            set(v) {
+                stored = v;
+                if (v !== null) throw new Error("ready-setter-boom");
+            },
+        });
+        assert.throws(() => mgr._initializeAudioContext(), /ready-setter-boom/, "entry check: ready setter threw");
+        assert.equal(closeCalls, 1, "entry check: close() called inside rollbackSyncSetup getter");
+        assert.equal(maxDepth, 1, "rollbackSyncSetup must not re-enter this.ready getter");
+        assert.equal(stored, null, "ready cleared to null");
+        assert.equal(mgr.audioContext, null, "audioContext cleared to null");
+        assert.equal(ctxCloseCalls, 1, "audioContext closed once");
+    }
+});

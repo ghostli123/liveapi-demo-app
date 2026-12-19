@@ -4122,15 +4122,17 @@ function awaitOwnedValue(value, isOwned, options) {
                 flushPendingNative();
                 reject(error);
             };
+            let chained;
+            let hasChained = false;
             try {
-                const chained = then.call(current, finish, fail);
-                watchAbandonedNative(current);
-                if (chained !== current) {
-                    suppressScriptNativePromiseRejection(chained);
-                }
+                chained = then.call(current, finish, fail);
+                hasChained = true;
             } catch (error) {
-                cleanupAbandonedNative(current);
                 fail(error);
+            }
+            watchAbandonedNative(current);
+            if (hasChained && chained !== current) {
+                suppressScriptNativePromiseRejection(chained);
             }
         });
     };

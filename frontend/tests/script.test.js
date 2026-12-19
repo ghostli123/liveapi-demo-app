@@ -71175,3 +71175,227 @@ test("handleRecordClick() preserves spontaneous recorder.onstop after isRecordin
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedValue() keeps live streams alive when shadowed .then calls onFulfilled then throws while cleaning up throws and mismatches (912-F4b)", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Direct awaitOwnedValue(): fulfill-then-throw with same liveStream keeps it alive.
+        {
+            const { context } = loadApp();
+            const stopped = [];
+            const liveStream = { id: "live-recording-mic" };
+            const p = context.globalThis.Promise.resolve(liveStream);
+            let thenCalls = 0;
+            p.then = function (onFulfilled) {
+                thenCalls++;
+                onFulfilled(liveStream);
+                throw new Error("spy-post-hook-error");
+            };
+            const res = await context.awaitOwnedValue(p, () => true, {
+                fallbackNativePromise: true,
+                onSupersededValue: (v) => stopped.push(v),
+            });
+            await settle();
+            await settle();
+            assert.equal(thenCalls, 1, "entry check: shadowed .then ran");
+            assert.equal(res.value, liveStream, "caller received liveStream");
+            assert.deepEqual(stopped, [], "must not call onSupersededValue on live stream handed to caller");
+        }
+
+        // 2. End-to-end handleRecordClick(): shadowed getUserMedia .then fulfill-then-throw keeps recording track live.
+        {
+            let stoppedTracks = 0;
+            const track = {
+                kind: "audio",
+                readyState: "live",
+                stop() {
+                    stoppedTracks++;
+                    this.readyState = "ended";
+                },
+                addEventListener() {},
+                removeEventListener() {},
+            };
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            let thenCalls = 0;
+            let appRef;
+            appRef = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            const p = appRef.context.globalThis.Promise.resolve(stream);
+                            p.then = function (onFulfilled) {
+                                thenCalls++;
+                                onFulfilled(stream);
+                                throw new Error("post-fulfill-boom");
+                            };
+                            return p;
+                        },
+                    },
+                },
+                MediaRecorder: class {
+                    constructor(s) {
+                        this.stream = s;
+                        this.state = "inactive";
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                        this.onstop?.();
+                    }
+                },
+                setTimeout: () => 42,
+                clearTimeout() {},
+            });
+            appRef.context.openModal();
+            appRef.element("newVoiceName").value = "ShadowedVoice";
+            await appRef.context.handleRecordClick();
+            await settle();
+            await settle();
+            assert.equal(thenCalls, 1, "entry check: shadowed getUserMedia .then ran");
+            assert.equal(appRef.context.AppState.isRecording, true, "recording started");
+            assert.equal(stoppedTracks, 0, "live recording mic track was not stopped");
+            assert.equal(track.readyState, "live", "recording mic track stays live");
+            appRef.context.closeModal();
+            assert.equal(track.readyState, "ended", "closeModal still stops the live track");
+        }
+
+        // 3. Shadowed .then calling onFulfilled(otherStream) then throwing still cleans up native realStream.
+        {
+            const { context } = loadApp();
+            const stopped = [];
+            const realStream = { id: "real-recording-mic" };
+            const otherStream = { id: "other-recording-mic" };
+            const p = context.globalThis.Promise.resolve(realStream);
+            p.then = function (onFulfilled) {
+                onFulfilled(otherStream);
+                throw new Error("spy-post-hook-error");
+            };
+            const res = await context.awaitOwnedValue(p, () => true, {
+                fallbackNativePromise: true,
+                onSupersededValue: (v) => stopped.push(v),
+            });
+            await settle();
+            await settle();
+            assert.equal(res.value, otherStream);
+            assert.deepEqual(stopped, [realStream], "mismatched native value is still cleaned up");
+        }
+
+        // 4. Shadowed .then throwing BEFORE settling rejects and cleans up native realStream.
+        {
+            const { context } = loadApp();
+            const stopped = [];
+            const realStream = { id: "abandoned-recording-mic" };
+            const p = context.globalThis.Promise.resolve(realStream);
+            p.then = function () {
+                throw new Error("pre-settle-boom");
+            };
+            await assert.rejects(
+                () =>
+                    context.awaitOwnedValue(p, () => true, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => stopped.push(v),
+                    }),
+                /pre-settle-boom/
+            );
+            await settle();
+            await settle();
+            assert.deepEqual(stopped, [realStream], "abandoned native value cleaned up on pre-settle throw");
+        }
+
+        // 5. Shadowed .then calling onRejected(firstErr) then throwing secondErr rejects with firstErr and cleans up native value.
+        {
+            const { context } = loadApp();
+            const stopped = [];
+            const realStream = { id: "rejected-recording-mic" };
+            const p = context.globalThis.Promise.resolve(realStream);
+            p.then = function (_onFulfilled, onRejected) {
+                onRejected(new Error("first-reject"));
+                throw new Error("second-throw");
+            };
+            await assert.rejects(
+                () =>
+                    context.awaitOwnedValue(p, () => true, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => stopped.push(v),
+                    }),
+                /first-reject/
+            );
+            await settle();
+            await settle();
+            assert.deepEqual(stopped, [realStream], "native value cleaned up after onRejected-then-throw");
+        }
+
+        // 6. Rejected native Promise with shadowed .then throwing suppresses the underlying native rejection.
+        {
+            const { context } = loadApp();
+            const p = context.globalThis.Promise.reject(new Error("underlying-native-reject"));
+            p.then = function () {
+                throw new Error("sync-then-boom");
+            };
+            await assert.rejects(
+                () =>
+                    context.awaitOwnedValue(p, () => true, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: () => {},
+                    }),
+                /sync-then-boom/
+            );
+            await settle();
+            await settle();
+        }
+
+        // 7. Nested deferred thenable passed to onFulfilled before throw: preserves same stream, cleans up mismatch or supersession.
+        for (const mode of ["same", "mismatch", "superseded"]) {
+            const { context } = loadApp();
+            const stopped = [];
+            const liveStream = { id: `nested-${mode}` };
+            const otherStream = { id: `other-${mode}` };
+            let owned = true;
+            let resolveNested;
+            const nested = {
+                then(onFulfilled) {
+                    resolveNested = onFulfilled;
+                },
+            };
+            const p = context.globalThis.Promise.resolve(liveStream);
+            p.then = function (onFulfilled) {
+                onFulfilled(nested);
+                throw new Error("nested-post-hook-boom");
+            };
+            const pending = context.awaitOwnedValue(p, () => owned, {
+                fallbackNativePromise: true,
+                onSupersededValue: (v) => stopped.push(v),
+            });
+            await settle();
+            if (mode === "superseded") {
+                owned = false;
+                resolveNested(liveStream);
+            } else if (mode === "mismatch") {
+                resolveNested(otherStream);
+            } else {
+                resolveNested(liveStream);
+            }
+            const res = await pending;
+            await settle();
+            await settle();
+            if (mode === "same") {
+                assert.equal(res.value, liveStream, `${mode}: caller received liveStream`);
+                assert.deepEqual(stopped, [], `${mode}: liveStream not stopped`);
+            } else if (mode === "mismatch") {
+                assert.equal(res.value, otherStream, `${mode}: caller received otherStream`);
+                assert.deepEqual(stopped, [liveStream], `${mode}: native liveStream cleaned up`);
+            } else {
+                assert.equal(res.value, undefined, `${mode}: superseded returns undefined`);
+                assert.ok(stopped.includes(liveStream), `${mode}: superseded liveStream cleaned up`);
+            }
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

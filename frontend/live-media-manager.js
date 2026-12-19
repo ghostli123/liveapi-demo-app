@@ -1048,15 +1048,17 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 flushPendingNative();
                 reject(error);
             };
+            let chained;
+            let hasChained = false;
             try {
-                const chained = then.call(current, finish, fail);
-                watchAbandonedNative(current);
-                if (chained !== current) {
-                    suppressNativePromiseRejection(chained);
-                }
+                chained = then.call(current, finish, fail);
+                hasChained = true;
             } catch (error) {
-                cleanupAbandonedNative(current);
                 fail(error);
+            }
+            watchAbandonedNative(current);
+            if (hasChained && chained !== current) {
+                suppressNativePromiseRejection(chained);
             }
         });
     };
@@ -3448,6 +3450,48 @@ class LiveAudioOutputManager {
                         );
                     }
                 }
+                if (workletNodeAttempted && !isReplaced() && (audioOutputResumeCounts.get(this) || 0) !== resumeBefore) {
+                    supersededAudioOutputPromises.add(ready);
+                    if (audioOutputLastReady.get(this) === ready) {
+                        audioOutputLastReady.delete(this);
+                    }
+                    const closeBeforeAudioContextRead = audioOutputCloseCounts.get(this) || 0;
+                    const resumeBeforeAudioContextRead = audioOutputResumeCounts.get(this) || 0;
+                    clearOwnedMediaField(
+                        this,
+                        "audioContext",
+                        audioContext,
+                        () => false,
+                        () =>
+                            !isReplaced() &&
+                            (audioOutputCloseCounts.get(this) || 0) === closeBeforeAudioContextRead &&
+                            (audioOutputResumeCounts.get(this) || 0) === resumeBeforeAudioContextRead
+                    );
+                    if (!isReplaced()) {
+                        const closeBeforeReadyRead = audioOutputCloseCounts.get(this) || 0;
+                        const resumeBeforeReadyRead = audioOutputResumeCounts.get(this) || 0;
+                        const trackCatchReadyRead = isWeakKey(this) && !readingAudioOutputReady.has(this);
+                        if (trackCatchReadyRead) {
+                            readingAudioOutputReady.add(this);
+                        }
+                        try {
+                            clearOwnedMediaField(
+                                this,
+                                "ready",
+                                ready,
+                                () => false,
+                                () =>
+                                    !isReplaced() &&
+                                    (audioOutputCloseCounts.get(this) || 0) === closeBeforeReadyRead &&
+                                    (audioOutputResumeCounts.get(this) || 0) === resumeBeforeReadyRead
+                            );
+                        } finally {
+                            if (trackCatchReadyRead) {
+                                readingAudioOutputReady.delete(this);
+                            }
+                        }
+                    }
+                }
                 releaseNodeOnce(workletNode);
                 throw error;
             }
@@ -3543,7 +3587,17 @@ class LiveAudioOutputManager {
                 clearOwnedMediaField(this, "audioContext", audioContext, () => !isReplaced(), () => !isReplaced());
             }
             if (readyAttempted && !isReplaced()) {
-                clearOwnedMediaField(this, "ready", ready, () => !isReplaced(), () => !isReplaced());
+                const trackRollbackReadyRead = isWeakKey(this) && !readingAudioOutputReady.has(this);
+                if (trackRollbackReadyRead) {
+                    readingAudioOutputReady.add(this);
+                }
+                try {
+                    clearOwnedMediaField(this, "ready", ready, () => !isReplaced(), () => !isReplaced());
+                } finally {
+                    if (trackRollbackReadyRead) {
+                        readingAudioOutputReady.delete(this);
+                    }
+                }
             }
             closeOnce();
             unregisterAudioOutputInit(this, initRecord);
