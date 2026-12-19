@@ -71439,3 +71439,327 @@ test("bufferToWave() caps numberOfChannels at 0x7fff to prevent 16-bit WAV block
     assert.equal(view.getUint16(32, true), 0xfffe, "boundary: blockAlign === 65534 (no Uint16 wrap)");
     assert.equal(view.getUint32(40, true), 0x7fff * 2, "boundary: data chunk size");
 });
+
+test("awaitOwnedValue() and attachOwnedRejectionHandler() re-check isOwned() after retry failure in the isNativeThen branch (924-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    const app = loadApp();
+    const awaitOwned = app.context.awaitOwnedValue;
+    const attachOwned = app.context.attachOwnedRejectionHandler;
+
+    const makeNativeCtorPromise = (
+        PromiseCtor,
+        { fulfilled = false, value = "script-ok", error = null, failCount = 2, onRead = null } = {}
+    ) => {
+        const p = fulfilled
+            ? PromiseCtor.resolve(value)
+            : PromiseCtor.reject(error || new Error("script-native-reject"));
+        let reads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                reads++;
+                if (onRead) onRead(reads);
+                if (reads <= failCount) throw new Error(`script-native-ctor-${reads}`);
+                return PromiseCtor;
+            },
+        });
+        return { p, getReads: () => reads };
+    };
+
+    try {
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", app.context.globalThis.Promise],
+        ]) {
+            // 1. awaitOwnedValue(): fulfilled unmodified native Promise superseding on read #2 -> settles superseded and cleans up late value.
+            {
+                let owned = true;
+                let ownedCalls = 0;
+                const cleaned = [];
+                const stream = { id: `script-stream-${realm}` };
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: stream,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) owned = false;
+                    },
+                });
+                const res = await awaitOwned(
+                    p,
+                    () => {
+                        ownedCalls++;
+                        return owned;
+                    },
+                    {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    }
+                );
+                await settle();
+                assert.equal(res.value, undefined, `${realm}/await-ful-sup: value is undefined`);
+                assert.equal(res.superseded, true, `${realm}/await-ful-sup: marked superseded`);
+                assert.deepEqual(cleaned, [stream], `${realm}/await-ful-sup: cleaned late stream`);
+                assert.equal(getReads(), 3, `${realm}/await-ful-sup: read #1/#2 threw, read #3 attached cleanup`);
+                assert.equal(ownedCalls, 4, `${realm}/await-ful-sup: pre-then, post-then, retry, post-retry`);
+            }
+
+            // 2. awaitOwnedValue(): rejected unmodified native Promise superseding on read #2 -> suppresses rejection & settles superseded.
+            {
+                let owned = true;
+                const cleaned = [];
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`await-rej-${realm}`),
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) owned = false;
+                    },
+                });
+                const res = await awaitOwned(p, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                await settle();
+                assert.equal(res.value, undefined, `${realm}/await-rej-sup: value is undefined`);
+                assert.equal(res.superseded, true, `${realm}/await-rej-sup: marked superseded`);
+                assert.deepEqual(cleaned, [], `${realm}/await-rej-sup: did not call onSupersededValue on rejection`);
+                assert.equal(getReads(), 3, `${realm}/await-rej-sup: suppressed after retry failure`);
+            }
+
+            // 3. awaitOwnedValue(): settleSupersededNativePromise: true preserves real native resolution and rejection after read #2 supersession.
+            {
+                let ownedFul = true;
+                const { p: pFul, getReads: getFulReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `keep-${realm}`,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedFul = false;
+                    },
+                });
+                const resFul = await awaitOwned(pFul, () => ownedFul, {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                });
+                assert.equal(resFul.value, `keep-${realm}`, `${realm}/await-settle-ful: preserved native fulfillment`);
+                assert.equal(getFulReads(), 3, `${realm}/await-settle-ful: settled on read #3`);
+
+                let ownedRej = true;
+                const realErr = new Error(`real-script-fail-${realm}`);
+                const { p: pRej, getReads: getRejReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: realErr,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedRej = false;
+                    },
+                });
+                await assert.rejects(
+                    () =>
+                        awaitOwned(pRej, () => ownedRej, {
+                            fallbackNativePromise: true,
+                            settleSupersededNativePromise: true,
+                        }),
+                    (err) => err === realErr,
+                    `${realm}/await-settle-rej: preserved real rejection`
+                );
+                assert.equal(getRejReads(), 3, `${realm}/await-settle-rej: settled on read #3`);
+            }
+
+            // 4. awaitOwnedValue(): post-retry isOwned() throwing cleans up abandoned Promise and rejects with isOwned error.
+            {
+                let ownedCalls = 0;
+                const cleaned = [];
+                const stream = { id: `throw-stream-${realm}` };
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: stream,
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () =>
+                        awaitOwned(
+                            p,
+                            () => {
+                                ownedCalls++;
+                                if (ownedCalls === 4) throw new Error(`script-post-retry-boom-${realm}`);
+                                return true;
+                            },
+                            {
+                                fallbackNativePromise: true,
+                                onSupersededValue: (v) => cleaned.push(v),
+                            }
+                        ),
+                    new RegExp(`script-post-retry-boom-${realm}`)
+                );
+                await settle();
+                assert.equal(ownedCalls, 4, `${realm}/await-post-retry-throw: invoked post-retry isOwned`);
+                assert.deepEqual(cleaned, [stream], `${realm}/await-post-retry-throw: cleaned abandoned stream`);
+                assert.equal(getReads(), 3, `${realm}/await-post-retry-throw: attached cleanup on read #3`);
+
+                let rejOwnedCalls = 0;
+                const { p: pRej, getReads: getRejReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`await-own-throw-rej-${realm}`),
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () =>
+                        awaitOwned(
+                            pRej,
+                            () => {
+                                rejOwnedCalls++;
+                                if (rejOwnedCalls === 4) throw new Error(`script-post-retry-rej-boom-${realm}`);
+                                return true;
+                            },
+                            { fallbackNativePromise: true }
+                        ),
+                    new RegExp(`script-post-retry-rej-boom-${realm}`)
+                );
+                await settle();
+                assert.equal(getRejReads(), 3, `${realm}/await-post-retry-throw-rej: suppressed rejection on read #3`);
+            }
+
+            // 5. awaitOwnedValue() controls: still-owned 2-shot rejects with ctor-2; read #1 supersession skips post-retry isOwned().
+            {
+                const cleaned = [];
+                const stream = { id: `still-owned-${realm}` };
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: stream,
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () =>
+                        awaitOwned(p, () => true, {
+                            fallbackNativePromise: true,
+                            onSupersededValue: (v) => cleaned.push(v),
+                        }),
+                    /script-native-ctor-2/
+                );
+                await settle();
+                assert.deepEqual(cleaned, [stream], `${realm}/await-still-owned: cleaned abandoned stream`);
+                assert.equal(getReads(), 3, `${realm}/await-still-owned: cleaned up after ctor-2`);
+
+                let ownedR1 = true;
+                let ownedCallsR1 = 0;
+                const { p: pR1, getReads: getR1Reads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `r1-${realm}`,
+                    failCount: 1,
+                    onRead: (n) => {
+                        if (n === 1) ownedR1 = false;
+                    },
+                });
+                const resR1 = await awaitOwned(
+                    pR1,
+                    () => {
+                        ownedCallsR1++;
+                        return ownedR1;
+                    },
+                    { fallbackNativePromise: true }
+                );
+                assert.equal(resR1.superseded, true, `${realm}/await-r1-sup: marked superseded`);
+                assert.equal(ownedCallsR1, 3, `${realm}/await-r1-sup: skipped post-retry isOwned`);
+                assert.equal(getR1Reads(), 2, `${realm}/await-r1-sup: skipped retry and suppressed`);
+            }
+
+            // 6. attachOwnedRejectionHandler(): unmodified native Promise superseding on read #2 suppresses quietly without throwing ctor-2.
+            {
+                let owned = true;
+                let ownedCalls = 0;
+                const seen = [];
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`aorh-sup2-${realm}`),
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) owned = false;
+                    },
+                });
+                assert.doesNotThrow(() => {
+                    attachOwned(
+                        p,
+                        () => {
+                            ownedCalls++;
+                            return owned;
+                        },
+                        (err) => seen.push(err)
+                    );
+                }, `${realm}/aorh-sup2: did not throw ctor-2 after read #2 supersession`);
+                await settle();
+                assert.equal(ownedCalls, 4, `${realm}/aorh-sup2: pre-then, post-then, retry, post-retry`);
+                assert.equal(getReads(), 3, `${realm}/aorh-sup2: read #1/#2 threw, read #3 suppressed`);
+                assert.deepEqual(seen, [], `${realm}/aorh-sup2: onRejected not invoked`);
+            }
+
+            // 7. attachOwnedRejectionHandler(): post-retry isOwned() throwing suppresses rejection and throws isOwned error.
+            {
+                let ownedCalls = 0;
+                const seen = [];
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`aorh-throw2-${realm}`),
+                    failCount: 2,
+                });
+                assert.throws(
+                    () =>
+                        attachOwned(
+                            p,
+                            () => {
+                                ownedCalls++;
+                                if (ownedCalls === 4) throw new Error(`aorh-post-retry-boom-${realm}`);
+                                return true;
+                            },
+                            (err) => seen.push(err)
+                        ),
+                    new RegExp(`aorh-post-retry-boom-${realm}`)
+                );
+                await settle();
+                assert.equal(ownedCalls, 4, `${realm}/aorh-post-retry-throw: invoked post-retry isOwned`);
+                assert.equal(getReads(), 3, `${realm}/aorh-post-retry-throw: suppressed rejection on read #3`);
+                assert.deepEqual(seen, [], `${realm}/aorh-post-retry-throw: onRejected not invoked`);
+            }
+
+            // 8. attachOwnedRejectionHandler() controls: still-owned 2-shot throws ctor-2; read #1 supersession skips post-retry isOwned().
+            {
+                const seen = [];
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`aorh-still-owned-${realm}`),
+                    failCount: 2,
+                });
+                assert.throws(
+                    () => attachOwned(p, () => true, (err) => seen.push(err)),
+                    /script-native-ctor-2/
+                );
+                await settle();
+                assert.equal(getReads(), 3, `${realm}/aorh-still-owned: suppressed rejection before throwing ctor-2`);
+                assert.deepEqual(seen, [], `${realm}/aorh-still-owned: onRejected not invoked`);
+
+                let ownedR1 = true;
+                let ownedCallsR1 = 0;
+                const { p: pR1, getReads: getR1Reads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`aorh-r1-${realm}`),
+                    failCount: 1,
+                    onRead: (n) => {
+                        if (n === 1) ownedR1 = false;
+                    },
+                });
+                assert.doesNotThrow(() => {
+                    attachOwned(pR1, () => {
+                        ownedCallsR1++;
+                        return ownedR1;
+                    });
+                });
+                await settle();
+                assert.equal(ownedCallsR1, 3, `${realm}/aorh-r1-sup: skipped post-retry isOwned`);
+                assert.equal(getR1Reads(), 2, `${realm}/aorh-r1-sup: skipped retry and suppressed`);
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

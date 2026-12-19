@@ -84442,3 +84442,262 @@ test("LiveAudioInputManager.connectMicrophone() guards onprocessorerror, port.on
         env.mgr.disconnectMicrophone();
     }
 });
+
+test("awaitOwnedMediaValue() re-checks isOwned() after retry failure in the isNativeThen branch (924-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    const ctx = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "globalThis"]);
+
+    const makeNativeCtorPromise = (
+        PromiseCtor,
+        { fulfilled = false, value = "media-ok", error = null, failCount = 2, onRead = null } = {}
+    ) => {
+        const p = fulfilled
+            ? PromiseCtor.resolve(value)
+            : PromiseCtor.reject(error || new Error("media-native-reject"));
+        let reads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                reads++;
+                if (onRead) onRead(reads);
+                if (reads <= failCount) throw new Error(`media-native-ctor-${reads}`);
+                return PromiseCtor;
+            },
+        });
+        return { p, getReads: () => reads };
+    };
+
+    try {
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. Fulfilled unmodified native Promise superseding on read #2 -> settles superseded and cleans up late value.
+            {
+                let owned = true;
+                let ownedCalls = 0;
+                const cleaned = [];
+                const stream = { id: `stream-${realm}` };
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: stream,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedMediaValue(
+                    p,
+                    () => {
+                        ownedCalls++;
+                        return owned;
+                    },
+                    {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    }
+                );
+                await settle();
+                assert.equal(res.value, undefined, `${realm}/ful-sup: value is undefined`);
+                assert.deepEqual(cleaned, [stream], `${realm}/ful-sup: cleaned late resolved stream`);
+                assert.equal(getReads(), 3, `${realm}/ful-sup: read #1/#2 threw, read #3 attached cleanup`);
+                assert.equal(ownedCalls, 4, `${realm}/ful-sup: pre-then, post-then, retry, post-retry`);
+            }
+
+            // 2. Rejected unmodified native Promise superseding on read #2 -> suppresses rejection & settles superseded.
+            {
+                let owned = true;
+                const cleaned = [];
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`rej-${realm}`),
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedMediaValue(p, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                await settle();
+                assert.equal(res.value, undefined, `${realm}/rej-sup: value is undefined`);
+                assert.deepEqual(cleaned, [], `${realm}/rej-sup: did not call onSupersededValue on rejection`);
+                assert.equal(getReads(), 3, `${realm}/rej-sup: suppressed after retry failure`);
+            }
+
+            // 3. settleSupersededNativePromise: true preserves real native resolution and rejection after read #2 supersession.
+            {
+                let ownedFul = true;
+                const { p: pFul, getReads: getFulReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `keep-${realm}`,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedFul = false;
+                    },
+                });
+                const resFul = await ctx.awaitOwnedMediaValue(pFul, () => ownedFul, {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                });
+                assert.equal(resFul.value, `keep-${realm}`, `${realm}/settle-sup-ful: preserved native fulfillment`);
+                assert.equal(getFulReads(), 3, `${realm}/settle-sup-ful: settled on read #3`);
+
+                let ownedRej = true;
+                const realErr = new Error(`real-media-fail-${realm}`);
+                const { p: pRej, getReads: getRejReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: realErr,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedRej = false;
+                    },
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(pRej, () => ownedRej, {
+                            fallbackNativePromise: true,
+                            settleSupersededNativePromise: true,
+                        }),
+                    (err) => err === realErr,
+                    `${realm}/settle-sup-rej: preserved real rejection`
+                );
+                assert.equal(getRejReads(), 3, `${realm}/settle-sup-rej: settled on read #3`);
+            }
+
+            // 4. Post-retry isOwned() throwing after 2-shot .constructor failure cleans up abandoned Promise and rejects with isOwned error.
+            {
+                let ownedCalls = 0;
+                const cleaned = [];
+                const stream = { id: `throw-stream-${realm}` };
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: stream,
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(
+                            p,
+                            () => {
+                                ownedCalls++;
+                                if (ownedCalls === 4) throw new Error(`media-post-retry-boom-${realm}`);
+                                return true;
+                            },
+                            {
+                                fallbackNativePromise: true,
+                                onSupersededValue: (v) => cleaned.push(v),
+                            }
+                        ),
+                    new RegExp(`media-post-retry-boom-${realm}`)
+                );
+                await settle();
+                assert.equal(ownedCalls, 4, `${realm}/post-retry-throw-ful: invoked post-retry isOwned`);
+                assert.deepEqual(cleaned, [stream], `${realm}/post-retry-throw-ful: cleaned abandoned stream`);
+                assert.equal(getReads(), 3, `${realm}/post-retry-throw-ful: attached cleanup on read #3`);
+
+                let rejOwnedCalls = 0;
+                const { p: pRej, getReads: getRejReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`own-throw-rej-${realm}`),
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(
+                            pRej,
+                            () => {
+                                rejOwnedCalls++;
+                                if (rejOwnedCalls === 4) throw new Error(`media-post-retry-rej-boom-${realm}`);
+                                return true;
+                            },
+                            { fallbackNativePromise: true }
+                        ),
+                    new RegExp(`media-post-retry-rej-boom-${realm}`)
+                );
+                await settle();
+                assert.equal(getRejReads(), 3, `${realm}/post-retry-throw-rej: suppressed rejection on read #3`);
+            }
+
+            // 5. Control: still-owned 2-shot throwing .constructor still cleans up and rejects with ctor-2.
+            {
+                const cleaned = [];
+                const stream = { id: `still-owned-${realm}` };
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: stream,
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedMediaValue(p, () => true, {
+                            fallbackNativePromise: true,
+                            onSupersededValue: (v) => cleaned.push(v),
+                        }),
+                    /media-native-ctor-2/
+                );
+                await settle();
+                assert.deepEqual(cleaned, [stream], `${realm}/still-owned: cleaned abandoned stream`);
+                assert.equal(getReads(), 3, `${realm}/still-owned: cleaned up after ctor-2`);
+            }
+
+            // 6. Control: supersession on read #1 short-circuits without redundant post-retry isOwned().
+            {
+                let owned = true;
+                let ownedCalls = 0;
+                const cleaned = [];
+                const stream = { id: `r1-${realm}` };
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: stream,
+                    failCount: 1,
+                    onRead: (n) => {
+                        if (n === 1) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedMediaValue(
+                    p,
+                    () => {
+                        ownedCalls++;
+                        return owned;
+                    },
+                    {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    }
+                );
+                await settle();
+                assert.equal(res.value, undefined, `${realm}/r1-sup: settled superseded`);
+                assert.equal(ownedCalls, 3, `${realm}/r1-sup: skipped post-retry isOwned`);
+                assert.deepEqual(cleaned, [stream], `${realm}/r1-sup: cleaned late stream`);
+                assert.equal(getReads(), 2, `${realm}/r1-sup: skipped retry and attached cleanup`);
+            }
+        }
+
+        // 7. Non-Promise object borrowing Promise.prototype.then: post-retry supersession settles undefined
+        //    without passing the borrowed wrapper object to onSupersededValue (cleanupNonNative=false).
+        {
+            let ownedCalls = 0;
+            const cleaned = [];
+            const borrowed = { then: ctx.globalThis.Promise.prototype.then };
+            const res = await ctx.awaitOwnedMediaValue(
+                borrowed,
+                () => {
+                    ownedCalls++;
+                    return ownedCalls < 4;
+                },
+                { onSupersededValue: (v) => cleaned.push(v) }
+            );
+            assert.equal(res.value, undefined, "borrowed-then/sup: settled undefined");
+            assert.equal(ownedCalls, 4, "borrowed-then/sup: reached post-retry isOwned");
+            assert.deepEqual(cleaned, [], "borrowed-then/sup: did not treat borrowed thenable as plain media value");
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

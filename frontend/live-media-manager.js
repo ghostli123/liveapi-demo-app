@@ -916,6 +916,16 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             if (supersededDuringAttach) {
                 return settleSuperseded(current, false);
             }
+            let stillOwned;
+            try {
+                stillOwned = isOwned();
+            } catch (error) {
+                cleanupAbandonedNative(current);
+                return Promise.reject(error);
+            }
+            if (!stillOwned) {
+                return settleSuperseded(current, false);
+            }
             cleanupAbandonedNative(current);
             return Promise.reject(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
         }

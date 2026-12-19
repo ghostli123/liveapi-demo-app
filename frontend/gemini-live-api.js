@@ -1254,6 +1254,16 @@ function awaitOwnedApiValue(value, isOwned, options) {
             if (supersededDuringAttach) {
                 return settleSuperseded(current);
             }
+            let stillOwned;
+            try {
+                stillOwned = isOwned();
+            } catch (error) {
+                suppressApiNativePromiseRejection(current);
+                return Promise.reject(error);
+            }
+            if (!stillOwned) {
+                return settleSuperseded(current);
+            }
             suppressApiNativePromiseRejection(current);
             return Promise.reject(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
         }

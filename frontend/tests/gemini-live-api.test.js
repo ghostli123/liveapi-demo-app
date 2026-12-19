@@ -47586,3 +47586,236 @@ test("connect() and resume() short-circuit WeakMap lifecycle checks before readi
         assert.deepEqual(errors, []);
     }
 });
+
+test("awaitOwnedApiValue() re-checks isOwned() after retry failure in the isNativeThen branch (924-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    const ctx = loadScript("gemini-live-api.js", ["awaitOwnedApiValue", "globalThis"]);
+
+    const makeNativeCtorPromise = (
+        PromiseCtor,
+        { fulfilled = false, value = "api-ok", error = null, failCount = 2, onRead = null } = {}
+    ) => {
+        const p = fulfilled ? PromiseCtor.resolve(value) : PromiseCtor.reject(error || new Error("api-native-reject"));
+        let reads = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                reads++;
+                if (onRead) onRead(reads);
+                if (reads <= failCount) throw new Error(`api-native-ctor-${reads}`);
+                return PromiseCtor;
+            },
+        });
+        return { p, getReads: () => reads };
+    };
+
+    try {
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. Fulfilled unmodified native Promise superseding on read #2 -> settles superseded.
+            {
+                let owned = true;
+                let ownedCalls = 0;
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `val-${realm}`,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedApiValue(
+                    p,
+                    () => {
+                        ownedCalls++;
+                        return owned;
+                    },
+                    { fallbackNativePromise: true }
+                );
+                assert.equal(res.value, undefined, `${realm}/ful-sup: value is undefined`);
+                assert.equal(res.superseded, true, `${realm}/ful-sup: marked superseded`);
+                assert.equal(getReads(), 3, `${realm}/ful-sup: read #1/#2 threw, read #3 suppressed`);
+                assert.equal(ownedCalls, 4, `${realm}/ful-sup: pre-then, post-then, retry, post-retry`);
+            }
+
+            // 2. Rejected unmodified native Promise superseding on read #2 -> suppresses rejection & settles superseded.
+            {
+                let owned = true;
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`rej-${realm}`),
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedApiValue(p, () => owned, { fallbackNativePromise: true });
+                await settle();
+                assert.equal(res.value, undefined, `${realm}/rej-sup: value is undefined`);
+                assert.equal(res.superseded, true, `${realm}/rej-sup: marked superseded`);
+                assert.equal(getReads(), 3, `${realm}/rej-sup: suppressed after retry failure`);
+            }
+
+            // 3. settleSupersededNativePromise: true preserves real native resolution and rejection after read #2 supersession.
+            {
+                let ownedFul = true;
+                const { p: pFul, getReads: getFulReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `keep-${realm}`,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedFul = false;
+                    },
+                });
+                const resFul = await ctx.awaitOwnedApiValue(pFul, () => ownedFul, {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                });
+                assert.equal(resFul.value, `keep-${realm}`, `${realm}/settle-sup-ful: preserved native fulfillment`);
+                assert.equal(getFulReads(), 3, `${realm}/settle-sup-ful: settled on read #3`);
+
+                let ownedRej = true;
+                const realErr = new TypeError(`Failed to fetch ${realm}`);
+                const { p: pRej, getReads: getRejReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: realErr,
+                    failCount: 2,
+                    onRead: (n) => {
+                        if (n === 2) ownedRej = false;
+                    },
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedApiValue(pRej, () => ownedRej, {
+                            fallbackNativePromise: true,
+                            settleSupersededNativePromise: true,
+                        }),
+                    (err) => err === realErr,
+                    `${realm}/settle-sup-rej: preserved real network TypeError instead of ctor error`
+                );
+                assert.equal(getRejReads(), 3, `${realm}/settle-sup-rej: settled on read #3`);
+            }
+
+            // 4. Post-retry isOwned() throwing after 2-shot .constructor failure suppresses rejection and rejects with isOwned error.
+            {
+                let ownedCalls = 0;
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`own-throw-rej-${realm}`),
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.awaitOwnedApiValue(
+                            p,
+                            () => {
+                                ownedCalls++;
+                                if (ownedCalls === 4) throw new Error(`post-retry-isOwned-boom-${realm}`);
+                                return true;
+                            },
+                            { fallbackNativePromise: true }
+                        ),
+                    new RegExp(`post-retry-isOwned-boom-${realm}`)
+                );
+                await settle();
+                assert.equal(ownedCalls, 4, `${realm}/post-retry-throw: invoked post-retry isOwned`);
+                assert.equal(getReads(), 3, `${realm}/post-retry-throw: suppressed rejection on read #3`);
+            }
+
+            // 5. Control: still-owned 2-shot throwing .constructor still rejects with ctor error and suppresses rejection.
+            {
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    error: new Error(`still-owned-rej-${realm}`),
+                    failCount: 2,
+                });
+                await assert.rejects(
+                    () => ctx.awaitOwnedApiValue(p, () => true, { fallbackNativePromise: true }),
+                    /api-native-ctor-2/
+                );
+                await settle();
+                assert.equal(getReads(), 3, `${realm}/still-owned: suppressed rejection after ctor-2`);
+            }
+
+            // 6. Control: supersession on read #1 short-circuits via supersededDuringAttach without redundant post-retry isOwned().
+            {
+                let owned = true;
+                let ownedCalls = 0;
+                const { p, getReads } = makeNativeCtorPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `r1-${realm}`,
+                    failCount: 1,
+                    onRead: (n) => {
+                        if (n === 1) owned = false;
+                    },
+                });
+                const res = await ctx.awaitOwnedApiValue(
+                    p,
+                    () => {
+                        ownedCalls++;
+                        return owned;
+                    },
+                    { fallbackNativePromise: true }
+                );
+                assert.equal(res.superseded, true, `${realm}/r1-sup: marked superseded`);
+                assert.equal(ownedCalls, 3, `${realm}/r1-sup: did not re-call isOwned after supersededDuringAttach`);
+                assert.equal(getReads(), 2, `${realm}/r1-sup: skipped retry and suppressed`);
+            }
+        }
+
+        // 7. Downstream initBackendService(): pre-response network TypeError on fetch() Promise whose
+        //    2-shot .constructor aborts on read #2 preserves abortedInFlight:false and sends 0 disconnect POSTs.
+        {
+            const posts = [];
+            let fetchCalls = 0;
+            const ac = new AbortController();
+            const ctx2 = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                setTimeout,
+                clearTimeout,
+                AbortController,
+                fetch(url, init) {
+                    const body = JSON.parse(init.body);
+                    posts.push({ url, body });
+                    if (body.command === "connect") {
+                        fetchCalls++;
+                        const vmP = ctx2.globalThis.Promise;
+                        const { p } = makeNativeCtorPromise(vmP, {
+                            error: new ctx2.globalThis.TypeError("Failed to fetch"),
+                            failCount: 2,
+                            onRead: (n) => {
+                                if (n === 2) ac.abort(new Error("read2-abort"));
+                            },
+                        });
+                        return p;
+                    }
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        headers: { get: () => "application/json" },
+                        json: async () => ({ status: "ok" }),
+                    });
+                },
+            });
+            const api = new ctx2.GeminiLiveAPI();
+            await assert.rejects(
+                () => api.initBackendService("s-924-f3", () => true, ac.signal),
+                (err) => err && err.cancelled === true && err.cause && err.cause.abortedInFlight === false
+            );
+            await settle();
+            assert.equal(fetchCalls, 1, "connect fetch ran once");
+            assert.equal(
+                posts.filter((entry) => entry.body.command === "disconnect" && entry.body.session_id === "s-924-f3")
+                    .length,
+                0,
+                "no spurious disconnect POST after pre-response network TypeError"
+            );
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
