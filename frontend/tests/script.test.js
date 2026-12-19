@@ -71399,3 +71399,43 @@ test("awaitOwnedValue() keeps live streams alive when shadowed .then calls onFul
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("bufferToWave() caps numberOfChannels at 0x7fff to prevent 16-bit WAV blockAlign Uint16 overflow (912-F6)", async () => {
+    const { context } = loadApp();
+    let getChannelDataCalls = 0;
+
+    // 1. Channel counts > 0x7fff (32768..65536) must be rejected before calling getChannelData
+    //    so blockAlign (numOfChan * 2) never overflows Uint16 and wraps to 0.
+    for (const badChannels of [0x8000, 0xffff, 0x10000]) {
+        assert.throws(
+            () =>
+                context.bufferToWave({
+                    numberOfChannels: badChannels,
+                    length: 1,
+                    sampleRate: 1,
+                    getChannelData() {
+                        getChannelDataCalls++;
+                        return new Float32Array(1);
+                    },
+                }),
+            /it contains no audio\./,
+            `numberOfChannels=${badChannels}: rejected before blockAlign overflow`
+        );
+    }
+    assert.equal(getChannelDataCalls, 0, "getChannelData is never invoked for out-of-range channel counts");
+
+    // 2. Exact boundary numberOfChannels === 0x7fff (32767) writes valid Uint16 numChannels and blockAlign (65534).
+    const ch = new Float32Array([0.5]);
+    const wav = context.bufferToWave({
+        numberOfChannels: 0x7fff,
+        length: 1,
+        sampleRate: 1,
+        getChannelData: () => ch,
+    });
+    const view = new DataView(await wav.arrayBuffer());
+    assert.equal(view.getUint32(4, true), 36 + 0x7fff * 2, "boundary: RIFF chunk size");
+    assert.equal(view.getUint16(22, true), 0x7fff, "boundary: numChannels === 32767");
+    assert.equal(view.getUint32(28, true), 0x7fff * 2, "boundary: byteRate === 65534");
+    assert.equal(view.getUint16(32, true), 0xfffe, "boundary: blockAlign === 65534 (no Uint16 wrap)");
+    assert.equal(view.getUint32(40, true), 0x7fff * 2, "boundary: data chunk size");
+});

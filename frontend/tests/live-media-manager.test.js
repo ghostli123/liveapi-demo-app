@@ -80590,3 +80590,429 @@ test("LiveAudioOutputManager._initializeAudioContext() clears adopted audioConte
         assert.equal(ctxCloseCalls, 1, "audioContext closed once");
     }
 });
+
+test("MicLevelMeter.start() catch closes AudioContext via closedMicLevelContexts fallback and LiveAudioOutputManager prevents re-entrant double-teardown (912-F7)", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    // 1. 912-F7a: MicLevelMeter.start() catch closes createdContext and clears this.context when a
+    //    non-delegating stop() override does not close the AudioContext.
+    {
+        let ctxCreated = 0;
+        let ctxClosed = 0;
+        let stopCalls = 0;
+        const lmm = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    ctxCreated++;
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData() {
+                            throw new Error("analyser-boom");
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const meter = new lmm.MicLevelMeter(() => {});
+        meter.stop = () => {
+            stopCalls++;
+        };
+        assert.throws(() => meter.start({ id: "s1" }), /analyser-boom/, "entry check: start() threw in tick");
+        assert.equal(ctxCreated, 1, "entry check: AudioContext was created");
+        assert.equal(stopCalls, 2, "entry check: non-delegating stop() called on entry and catch");
+        assert.equal(ctxClosed, 1, "created AudioContext closed once via closedMicLevelContexts fallback");
+        assert.equal(meter.context, null, "meter.context cleared to null");
+    }
+
+    // 2. 912-F7a: MicLevelMeter.start() catch still closes createdContext once when this.context
+    //    throws inside prototype stop(), and does not double-close when prototype stop() closes it.
+    for (const mode of ["throwInStop", "defaultStopStaysRunning"]) {
+        let ctxClosed = 0;
+        const lmm = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData() {
+                            throw new Error(`tick-boom-${mode}`);
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    ctxClosed++;
+                    // Intentionally leave state === "running" to verify single close.
+                    return Promise.resolve();
+                }
+            },
+        });
+        const meter = new lmm.MicLevelMeter(() => {});
+        let storedContext = null;
+        let readCount = 0;
+        if (mode === "throwInStop") {
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get() {
+                    readCount++;
+                    // Read 1: entry stop(); Read 2: post-resume setup check; Read 3: runTick();
+                    // Read 4: inside catch prototype stop() -> throw!
+                    if (readCount === 4) {
+                        throw new Error("context-getter-boom-in-stop");
+                    }
+                    return storedContext;
+                },
+                set(v) {
+                    storedContext = v;
+                },
+            });
+        }
+        assert.throws(() => meter.start({ id: "s1" }), new RegExp(`tick-boom-${mode}`));
+        assert.equal(ctxClosed, 1, `${mode}: createdContext closed exactly once`);
+        assert.equal(mode === "throwInStop" ? storedContext : meter.context, null, `${mode}: context cleared`);
+    }
+
+    // 3. 912-F7a: Non-delegating stop() override that re-entrantly restarts meter preserves the
+    //    replacement context while still closing the orphaned first context once.
+    {
+        const created = [];
+        let failFirst = true;
+        let scheduled = 0;
+        const lmm = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            requestAnimationFrame() {
+                scheduled++;
+                return scheduled;
+            },
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.id = created.length + 1;
+                    this.state = "running";
+                    this.closeCalls = 0;
+                    created.push(this);
+                }
+                createAnalyser() {
+                    const shouldFail = failFirst;
+                    failFirst = false;
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData() {
+                            if (shouldFail) throw new Error("first-take-boom");
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const meter = new lmm.MicLevelMeter(() => {});
+        let stopIndex = 0;
+        let storedContext = null;
+        let secondStartDone = false;
+        let contextReadsAfterRestart = 0;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (secondStartDone) {
+                    contextReadsAfterRestart++;
+                }
+                return storedContext;
+            },
+            set(v) {
+                storedContext = v;
+            },
+        });
+        meter.stop = () => {
+            stopIndex++;
+            if (stopIndex === 2) {
+                meter.start({ id: "s2" });
+                secondStartDone = true;
+            }
+        };
+        assert.throws(() => meter.start({ id: "s1" }), /first-take-boom/);
+        assert.equal(created.length, 2, "entry check: both contexts created");
+        assert.equal(created[0].closeCalls, 1, "orphaned first context closed once");
+        assert.equal(created[1].closeCalls, 0, "replacement second context kept open");
+        assert.equal(storedContext, created[1], "meter.context preserved replacement context");
+        assert.equal(contextReadsAfterRestart, 0, "superseded catch skips clearOwnedMediaField context read");
+    }
+
+    // 4. 912-F7b: LiveAudioOutputManager.close() registers closeRecord before getter reads so
+    //    re-entrant close() inside audioContext, generation, or processorFailed() never double-tears down.
+    {
+        // 4a. Re-entrant close() inside this.audioContext getter disconnects workletNode once.
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"]);
+        const mgr = new lmm.LiveAudioOutputManager();
+        let disconnects = 0;
+        mgr.workletNode = {
+            onprocessorerror: () => {},
+            port: { postMessage() {} },
+            disconnect() {
+                disconnects++;
+            },
+        };
+        let first = true;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                if (first) {
+                    first = false;
+                    this.close();
+                }
+                return null;
+            },
+            set() {},
+        });
+        mgr.close();
+        assert.equal(first, false, "entry check: re-entrant close() ran inside audioContext getter");
+        assert.equal(disconnects, 1, "workletNode.disconnect() called once across re-entrant close()");
+    }
+
+    {
+        // 4b. Re-entrant close() inside this.generation getter with cachedAudioContext/cachedWorkletNode
+        //     disconnects cachedNode once and closes cachedCtx once (even if state stays 'running').
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"]);
+        const mgr = new lmm.LiveAudioOutputManager();
+        let disconnects = 0;
+        let ctxCloses = 0;
+        const cachedNode = {
+            onprocessorerror: () => {},
+            port: { postMessage() {} },
+            disconnect() {
+                disconnects++;
+            },
+        };
+        const cachedCtx = {
+            state: "running",
+            close() {
+                ctxCloses++;
+                return Promise.resolve();
+            },
+        };
+        mgr.workletNode = cachedNode;
+        mgr.audioContext = cachedCtx;
+        let gen = 0;
+        let reentered = false;
+        Object.defineProperty(mgr, "generation", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    this.close();
+                }
+                return gen;
+            },
+            set(v) {
+                gen = v;
+            },
+        });
+        mgr.close(cachedCtx, cachedNode);
+        assert.equal(reentered, true, "entry check: re-entrant close() ran inside generation getter");
+        assert.equal(disconnects, 1, "cachedNode disconnected once");
+        assert.equal(ctxCloses, 1, "cachedCtx closed once");
+    }
+
+    {
+        // 4c. Re-entrant processorFailed() inside this.audioContext getter during close()
+        //     disconnects workletNode once and closes audioContext once.
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"]);
+        const mgr = new lmm.LiveAudioOutputManager();
+        let disconnects = 0;
+        let ctxCloses = 0;
+        const node = {
+            onprocessorerror: () => {},
+            port: { postMessage() {} },
+            disconnect() {
+                disconnects++;
+            },
+        };
+        const ctx = {
+            state: "running",
+            close() {
+                ctxCloses++;
+                return Promise.resolve();
+            },
+        };
+        mgr.workletNode = node;
+        let reentered = false;
+        let storedCtx = ctx;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    this.processorFailed(node, { type: "processorerror" });
+                }
+                return storedCtx;
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        mgr.close();
+        assert.equal(reentered, true, "entry check: processorFailed() ran inside audioContext getter");
+        assert.equal(disconnects, 1, "workletNode disconnected once");
+        assert.equal(ctxCloses, 1, "audioContext closed once");
+    }
+
+    {
+        // 4d. Re-entrant close() inside this.audioContext = null setter closes audioContext once
+        //     because closeRecord.audioContext was updated immediately after reading this.audioContext.
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"]);
+        const mgr = new lmm.LiveAudioOutputManager();
+        let ctxCloses = 0;
+        const ctx = {
+            state: "running",
+            close() {
+                ctxCloses++;
+                // Intentionally leave state === "running" to verify single close.
+                return Promise.resolve();
+            },
+        };
+        let storedCtx = ctx;
+        let reentered = false;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get: () => storedCtx,
+            set(v) {
+                if (!reentered && v === null) {
+                    reentered = true;
+                    this.close(ctx);
+                }
+                storedCtx = v;
+            },
+        });
+        mgr.close();
+        assert.equal(reentered, true, "entry check: re-entrant close() ran inside audioContext setter");
+        assert.equal(ctxCloses, 1, "audioContext closed once across re-entrant close() in setter");
+    }
+
+    // 5. 912-F7b: LiveAudioOutputManager.processorFailed() invoked re-entrantly inside an active
+    //    outer close() checks isAudioOutputWorkletReleased() and isAudioOutputContextClosed().
+    for (const trigger of ["onprocessorerror", "contextClose"]) {
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"]);
+        const mgr = new lmm.LiveAudioOutputManager();
+        let disconnects = 0;
+        let ctxCloses = 0;
+        let crashed = false;
+        let storedNode = null;
+        let storedCtx = null;
+        const node = {
+            port: { postMessage() {} },
+            disconnect() {
+                disconnects++;
+            },
+        };
+        Object.defineProperty(node, "onprocessorerror", {
+            configurable: true,
+            get: () => null,
+            set() {
+                if (trigger === "onprocessorerror" && !crashed) {
+                    crashed = true;
+                    // Restore fields momentarily so processorFailed() matches workletNode & reads ctx.
+                    storedNode = node;
+                    storedCtx = ctx;
+                    mgr.processorFailed(node, { type: "processorerror" });
+                }
+            },
+        });
+        const ctx = {
+            state: "running",
+            close() {
+                ctxCloses++;
+                if (trigger === "contextClose" && !crashed) {
+                    crashed = true;
+                    storedNode = node;
+                    storedCtx = ctx;
+                    mgr.processorFailed(node, { type: "processorerror" });
+                }
+                return Promise.resolve();
+            },
+        };
+        storedNode = node;
+        storedCtx = ctx;
+        Object.defineProperty(mgr, "workletNode", {
+            configurable: true,
+            get: () => storedNode,
+            set(v) {
+                storedNode = v;
+            },
+        });
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get: () => storedCtx,
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        mgr.close();
+        assert.equal(crashed, true, `${trigger}: entry check processorFailed() ran inside outer close()`);
+        assert.equal(disconnects, 1, `${trigger}: workletNode disconnected once`);
+        assert.equal(ctxCloses, 1, `${trigger}: audioContext closed once`);
+    }
+
+    // 6. 912-F7b: LiveAudioOutputManager._initializeAudioContext() closeOnce()/releaseNodeOnce()
+    //    coordinate with active closeRecord/teardownRecord so re-entrant close() does not double-teardown.
+    {
+        let disconnects = 0;
+        let ctxCloses = 0;
+        let mgr;
+        let closedDuringRelease = false;
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                close() {
+                    ctxCloses++;
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                }
+                connect() {
+                    throw new Error("connect-boom");
+                }
+                disconnect() {
+                    disconnects++;
+                    if (!closedDuringRelease) {
+                        closedDuringRelease = true;
+                        mgr.close(mgr.audioContext, this);
+                    }
+                }
+            },
+        });
+        mgr = new lmm.LiveAudioOutputManager();
+        const { ready } = mgr._initializeAudioContext();
+        await assert.rejects(ready, /connect-boom/);
+        await settle();
+        assert.equal(closedDuringRelease, true, "entry check: close() ran inside releaseNodeOnce()");
+        assert.equal(disconnects, 1, "workletNode disconnected once across releaseNodeOnce + re-entrant close()");
+        assert.equal(ctxCloses, 1, "audioContext closed once across closeOnce + re-entrant close()");
+    }
+});

@@ -11568,7 +11568,7 @@ function bufferToWave(abuffer) {
     if (
         !Number.isInteger(numOfChan) ||
         numOfChan <= 0 ||
-        numOfChan > 0xffff ||
+        numOfChan > 0x7fff ||
         !Number.isSafeInteger(sampleCount) ||
         sampleCount <= 0 ||
         !Number.isFinite(sampleRate)

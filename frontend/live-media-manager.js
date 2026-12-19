@@ -2473,26 +2473,13 @@ class LiveAudioOutputManager {
             (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
             (audioOutputBackOffCounts.get(this) || 0) !== backOffCount ||
             (audioOutputReportCounts.get(this) || 0) !== reportCount;
-        bumpMediaGeneration(this, "generation", () => !isSuperseded());
+        const hasCachedAudioContext = arguments.length >= 1 && cachedAudioContext !== undefined;
         const hasCachedWorkletNode = arguments.length >= 2 && cachedWorkletNode !== undefined;
+        const hasCachedReady = arguments.length >= 3 && cachedReady !== undefined;
         /** @type {AudioWorkletNode | null} */
         let workletNode = hasCachedWorkletNode ? cachedWorkletNode || null : null;
-        if (!hasCachedWorkletNode && !isSuperseded()) {
-            const readWorklet = readTeardownField(() => this.workletNode);
-            if (!isSuperseded()) {
-                workletNode = readWorklet;
-            }
-        }
-        const hasCachedAudioContext = arguments.length >= 1 && cachedAudioContext !== undefined;
         /** @type {AudioContext | null} */
         let audioContext = hasCachedAudioContext ? cachedAudioContext || null : null;
-        if (!hasCachedAudioContext && !isSuperseded()) {
-            const readContext = readTeardownField(() => this.audioContext);
-            if (!isSuperseded()) {
-                audioContext = readContext;
-            }
-        }
-        const hasCachedReady = arguments.length >= 3 && cachedReady !== undefined;
         /** @type {Promise<AudioWorkletNode> | null} */
         let passedReady = hasCachedReady ? cachedReady || null : null;
         const closeRecord = {
@@ -2503,6 +2490,21 @@ class LiveAudioOutputManager {
         };
         registerAudioOutputInit(this, closeRecord);
         try {
+            bumpMediaGeneration(this, "generation", () => !isSuperseded());
+            if (!hasCachedWorkletNode && !isSuperseded()) {
+                const readWorklet = readTeardownField(() => this.workletNode);
+                if (!isSuperseded()) {
+                    workletNode = readWorklet;
+                    closeRecord.workletNode = workletNode;
+                }
+            }
+            if (!hasCachedAudioContext && !isSuperseded()) {
+                const readContext = readTeardownField(() => this.audioContext);
+                if (!isSuperseded()) {
+                    audioContext = readContext;
+                    closeRecord.audioContext = audioContext;
+                }
+            }
             if (!isSuperseded()) {
                 writeTeardownField(() => {
                     this.workletNode = null;
@@ -3199,15 +3201,17 @@ class LiveAudioOutputManager {
         registerAudioOutputInit(this, initRecord);
         let contextClosed = false;
         const closeOnce = () => {
-            if (contextClosed || initRecord.closed) return;
+            if (contextClosed || initRecord.closed || isAudioOutputContextClosed(this, audioContext)) return;
             contextClosed = true;
             initRecord.closed = true;
+            markAudioOutputContextClosed(this, audioContext);
             runAudioOutputCloseContext(this, audioContext, null, isInitOwnedForLog);
         };
         /** @param {AudioWorkletNode | null | undefined} node */
         const releaseNodeOnce = (node) => {
-            if (!node || initRecord.nodeReleased) return;
+            if (!node || initRecord.nodeReleased || isAudioOutputWorkletReleased(this, node)) return;
             initRecord.nodeReleased = true;
+            markAudioOutputWorkletReleased(this, node);
             releaseAudioWorkletNode(node, isInitOwnedForLog);
         };
         if (isSuperseded()) {
@@ -3690,13 +3694,13 @@ class LiveAudioOutputManager {
         };
         registerAudioOutputInit(this, teardownRecord);
         const disconnectOnce = () => {
-            if (!workletNode || teardownRecord.nodeReleased) return;
+            if (!workletNode || teardownRecord.nodeReleased || isAudioOutputWorkletReleased(this, workletNode)) return;
             teardownRecord.nodeReleased = true;
             markAudioOutputWorkletReleased(this, workletNode);
             disconnectAudioWorkletNode(workletNode, () => !isSuperseded());
         };
         const closeContextOnce = () => {
-            if (!audioContext || teardownRecord.closed) return;
+            if (!audioContext || teardownRecord.closed || isAudioOutputContextClosed(this, audioContext)) return;
             teardownRecord.closed = true;
             markAudioOutputContextClosed(this, audioContext);
             runAudioOutputCloseContext(this, audioContext, null, () => !isSuperseded());
@@ -6135,7 +6139,6 @@ class MicLevelMeter {
             };
             runTick();
         } catch (error) {
-            let contextOwnedByStop = false;
             let isCurrentGeneration = false;
             let generationReplaced = false;
             try {
@@ -6147,16 +6150,9 @@ class MicLevelMeter {
             }
             const stoppedSinceStart = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
             if (isCurrentGeneration && !stoppedSinceStart) {
-                try {
-                    contextOwnedByStop = Boolean(contextAssigned && createdContext && this.context === createdContext);
-                } catch {
-                    contextOwnedByStop = false;
-                }
-                if (!runMicLevelMeterStop(this, isStartCurrent)) {
-                    contextOwnedByStop = false;
-                }
+                runMicLevelMeterStop(this, isStartCurrent);
             }
-            if (createdContext && !contextOwnedByStop) {
+            if (createdContext && (!isWeakKey(createdContext) || !closedMicLevelContexts.has(createdContext))) {
                 if (contextAssigned && (micLevelMeterStartCounts.get(this) || 0) === startCount) {
                     const stopCountBeforeClear = micLevelMeterStopCounts.get(this) || 0;
                     clearOwnedMediaField(
