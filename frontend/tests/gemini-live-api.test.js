@@ -45543,3 +45543,41 @@ test("onReceiveMessage() and wrapped webSocket.send normalize bytesIn, bytesOut,
         }
     }
 });
+
+test("describeDuration() validates finite positive numbers without coercion or TypeError", () => {
+    const { describeDuration } = loadScript("gemini-live-api.js", ["describeDuration"], {
+        console: { log() {}, warn() {}, error() {} },
+    });
+    let valueOfCalls = 0;
+    const badInputs = [
+        NaN,
+        -5000,
+        -0,
+        0,
+        Infinity,
+        -Infinity,
+        Symbol("ms"),
+        1000n,
+        {
+            valueOf() {
+                valueOfCalls++;
+                return 60000;
+            },
+        },
+        null,
+        undefined,
+        "60000",
+    ];
+    for (const input of badInputs) {
+        assert.equal(describeDuration(input), "0 seconds", `invalid ms ${String(input)} formats as '0 seconds'`);
+    }
+    assert.equal(valueOfCalls, 0, "describeDuration(): hostile valueOf() never invoked");
+
+    // Control: valid positive durations format accurately.
+    assert.equal(describeDuration(400), "0 seconds");
+    assert.equal(describeDuration(1000), "1 second");
+    assert.equal(describeDuration(2000), "2 seconds");
+    assert.equal(describeDuration(60000), "1 minute");
+    assert.equal(describeDuration(90000), "90 seconds");
+    assert.equal(describeDuration(900000), "15 minutes");
+});

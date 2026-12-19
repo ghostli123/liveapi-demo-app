@@ -5947,10 +5947,13 @@ function isScrolledToBottom(container, isStillOwned) {
     try {
         const scrollHeight = container.scrollHeight;
         if (isStillOwned && !isStillOwned()) return false;
+        if (typeof scrollHeight !== "number" || !Number.isFinite(scrollHeight)) return false;
         const scrollTop = container.scrollTop;
         if (isStillOwned && !isStillOwned()) return false;
+        if (typeof scrollTop !== "number" || !Number.isFinite(scrollTop)) return false;
         const clientHeight = container.clientHeight;
         if (isStillOwned && !isStillOwned()) return false;
+        if (typeof clientHeight !== "number" || !Number.isFinite(clientHeight)) return false;
         return scrollHeight - scrollTop - clientHeight < 24;
     } catch (error) {
         if (isStillOwned && !isStillOwned()) return false;
@@ -6090,9 +6093,15 @@ function newSystemMessage(message) {
                     if (dataset && dataset.message === message) {
                         if (!isStillOwned()) return null;
                         if (chatAppendGeneration === chatAppendAtStart) {
-                            const rawCount = Number(dataset.count);
+                            const rawCountValue = /** @type {unknown} */ (dataset.count);
                             if (!isStillOwned()) return null;
                             if (chatAppendGeneration === chatAppendAtStart) {
+                                const rawCount =
+                                    typeof rawCountValue === "number"
+                                        ? rawCountValue
+                                        : typeof rawCountValue === "string" && rawCountValue.trim() !== ""
+                                          ? Number(rawCountValue)
+                                          : NaN;
                                 const prevCount =
                                     Number.isSafeInteger(rawCount) && rawCount >= 1 ? rawCount : 1;
                                 const nextCount = prevCount + 1;
@@ -11487,17 +11496,18 @@ function bufferToWave(abuffer) {
     const numOfChan = abuffer.numberOfChannels;
     const sampleCount = abuffer.length;
     const sampleRate = abuffer.sampleRate;
-    const headerSampleRate = Math.round(sampleRate);
     if (
         !Number.isInteger(numOfChan) ||
         numOfChan <= 0 ||
         numOfChan > 0xffff ||
         !Number.isSafeInteger(sampleCount) ||
         sampleCount <= 0 ||
-        !Number.isFinite(sampleRate) ||
-        headerSampleRate <= 0 ||
-        headerSampleRate > 0xffffffff
+        !Number.isFinite(sampleRate)
     ) {
+        throw new Error("it contains no audio.");
+    }
+    const headerSampleRate = Math.round(sampleRate);
+    if (headerSampleRate <= 0 || headerSampleRate > 0xffffffff) {
         throw new Error("it contains no audio.");
     }
     const byteRate = headerSampleRate * 2 * numOfChan;

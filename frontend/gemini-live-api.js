@@ -223,6 +223,9 @@ const COMMON_BAG_ENVIRONMENTS = new Set([
  * @returns {string}
  */
 function describeDuration(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) {
+        return "0 seconds";
+    }
     const seconds = Math.round(ms / 1000);
     const [count, unit] = seconds > 0 && seconds % 60 === 0 ? [seconds / 60, "minute"] : [seconds, "second"];
     return `${count} ${unit}${count === 1 ? "" : "s"}`;

@@ -69842,3 +69842,237 @@ test("startConnectionTimer() and setMaterialSelect() disarm captured callbacks w
         assert.equal(backingValue, "cam2");
     }
 });
+
+test("bufferToWave(), isScrolledToBottom(), and newSystemMessage() validate numeric values before coercion", async () => {
+    // 1. bufferToWave(): non-number, non-finite, and out-of-range sampleRate values throw
+    //    'it contains no audio.' instead of TypeError or invoking hostile valueOf().
+    {
+        const { context } = loadApp();
+        let valueOfCalls = 0;
+        const badSampleRates = [
+            Symbol("sr"),
+            24000n,
+            {
+                valueOf() {
+                    valueOfCalls++;
+                    return 24000;
+                },
+            },
+            "24000",
+            null,
+            undefined,
+            NaN,
+            Infinity,
+            -Infinity,
+            0,
+            0.4,
+            -24000,
+            4294967295.6,
+        ];
+        for (const badSampleRate of badSampleRates) {
+            let sampleRateReads = 0;
+            const abuffer = {
+                numberOfChannels: 1,
+                length: 4,
+                get sampleRate() {
+                    sampleRateReads++;
+                    return badSampleRate;
+                },
+                getChannelData() {
+                    return new Float32Array(4);
+                },
+            };
+            assert.throws(
+                () => context.bufferToWave(abuffer),
+                (err) => Boolean(err && err.name === "Error" && /it contains no audio\./.test(err.message)),
+                `bad sampleRate ${String(badSampleRate)}: rejects with 'it contains no audio.'`
+            );
+            assert.equal(sampleRateReads, 1, `bad sampleRate ${String(badSampleRate)}: read once`);
+        }
+        assert.equal(valueOfCalls, 0, "bufferToWave(): hostile sampleRate.valueOf() never invoked");
+
+        // Control: valid fractional sampleRate still rounds cleanly into the WAV header.
+        const wav = context.bufferToWave({
+            numberOfChannels: 1,
+            length: 2,
+            sampleRate: 24000.4,
+            getChannelData: () => new Float32Array([0, 0.5]),
+        });
+        const view = new DataView(await wav.arrayBuffer());
+        assert.equal(view.getUint32(24, true), 24000, "control: rounds finite positive sampleRate");
+    }
+
+    // 2. isScrolledToBottom(): rejects non-number/non-finite metrics without valueOf(), TypeError,
+    //    spurious error logs, or null-coercion false positives, and short-circuits on invalid reads.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        let valueOfCalls = 0;
+        const badValues = [
+            {
+                valueOf() {
+                    valueOfCalls++;
+                    return 0;
+                },
+            },
+            Symbol("metric"),
+            10n,
+            null,
+            undefined,
+            NaN,
+            Infinity,
+            -Infinity,
+            "100",
+        ];
+        for (const field of ["scrollHeight", "scrollTop", "clientHeight"]) {
+            for (const badVal of badValues) {
+                let targetReads = 0;
+                let scrollTopReads = 0;
+                let clientHeightReads = 0;
+                const container = {
+                    get scrollHeight() {
+                        if (field === "scrollHeight") {
+                            targetReads++;
+                            return badVal;
+                        }
+                        return 200;
+                    },
+                    get scrollTop() {
+                        scrollTopReads++;
+                        if (field === "scrollTop") {
+                            targetReads++;
+                            return badVal;
+                        }
+                        return 100;
+                    },
+                    get clientHeight() {
+                        clientHeightReads++;
+                        if (field === "clientHeight") {
+                            targetReads++;
+                            return badVal;
+                        }
+                        return 100;
+                    },
+                };
+                assert.equal(
+                    context.isScrolledToBottom(container),
+                    false,
+                    `isScrolledToBottom ${field}=${String(badVal)}: returns false`
+                );
+                assert.equal(targetReads, 1, `isScrolledToBottom ${field}=${String(badVal)}: entry getter ran`);
+                if (field === "scrollHeight") {
+                    assert.equal(scrollTopReads, 0, "short-circuits before scrollTop on invalid scrollHeight");
+                    assert.equal(clientHeightReads, 0, "short-circuits before clientHeight on invalid scrollHeight");
+                } else if (field === "scrollTop") {
+                    assert.equal(clientHeightReads, 0, "short-circuits before clientHeight on invalid scrollTop");
+                }
+            }
+        }
+        // All-null partial-DOM container must not coerce null - null - null === 0 < 24.
+        assert.equal(
+            context.isScrolledToBottom({ scrollHeight: null, scrollTop: null, clientHeight: null }),
+            false,
+            "all-null scroll metrics return false"
+        );
+        assert.equal(valueOfCalls, 0, "isScrolledToBottom(): hostile valueOf() never invoked");
+        assert.deepEqual(errors, [], "isScrolledToBottom(): no spurious TypeError error logs");
+
+        // Control: valid finite metrics still detect at-bottom vs scrolled-up.
+        assert.equal(
+            context.isScrolledToBottom({ scrollHeight: 200, scrollTop: 100, clientHeight: 80 }),
+            true,
+            "control: within 24px of bottom returns true"
+        );
+        assert.equal(
+            context.isScrolledToBottom({ scrollHeight: 200, scrollTop: 50, clientHeight: 80 }),
+            false,
+            "control: scrolled up returns false"
+        );
+    }
+
+    // 3. newSystemMessage(): non-string/non-number dataset.count falls back to count 1 -> 2
+    //    without throwing, duplicating lines, logging errors, or invoking hostile valueOf().
+    {
+        const errors = [];
+        const { context, document, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const chat = element("text-chat");
+        const children = [];
+        chat.appendChild = (node) => {
+            children.push(node);
+            chat.lastElementChild = node;
+        };
+        const origCreate = document.createElement;
+        document.createElement = (tag) => {
+            const el = origCreate(tag);
+            Object.defineProperty(el, "className", {
+                get() {
+                    return [...el.classList.names].join(" ");
+                },
+                set(value) {
+                    el.classList.names = new Set(String(value).split(/\s+/).filter(Boolean));
+                },
+            });
+            return el;
+        };
+
+        const first = context.newSystemMessage("Ping");
+        assert.equal(children.length, 1);
+
+        let valueOfCalls = 0;
+        const badCounts = [
+            Symbol("bad-count"),
+            2n,
+            {
+                valueOf() {
+                    valueOfCalls++;
+                    return 9;
+                },
+            },
+            null,
+            true,
+            "   ",
+        ];
+        for (const badCount of badCounts) {
+            let countReads = 0;
+            Object.defineProperty(first.dataset, "count", {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    countReads++;
+                    return badCount;
+                },
+                set(v) {
+                    Object.defineProperty(first.dataset, "count", {
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                        value: v,
+                    });
+                },
+            });
+            const collapsed = context.newSystemMessage("Ping");
+            assert.equal(countReads, 1, `bad dataset.count ${String(badCount)}: getter ran once`);
+            assert.equal(collapsed, first, `bad dataset.count ${String(badCount)}: collapsed into existing line`);
+            assert.equal(children.length, 1, `bad dataset.count ${String(badCount)}: did not append duplicate`);
+            assert.equal(first.dataset.count, "2");
+            assert.equal(first.textContent, "Ping (×2)");
+        }
+        assert.equal(valueOfCalls, 0, "newSystemMessage(): hostile dataset.count valueOf() never invoked");
+        assert.deepEqual(errors, [], "newSystemMessage(): no spurious error logs");
+
+        // Control: numeric and trimmed numeric-string dataset.count values increment normally.
+        first.dataset.count = 4;
+        assert.equal(context.newSystemMessage("Ping"), first);
+        assert.equal(first.dataset.count, "5");
+        assert.equal(first.textContent, "Ping (×5)");
+
+        first.dataset.count = " 7 ";
+        assert.equal(context.newSystemMessage("Ping"), first);
+        assert.equal(first.dataset.count, "8");
+        assert.equal(first.textContent, "Ping (×8)");
+    }
+});
