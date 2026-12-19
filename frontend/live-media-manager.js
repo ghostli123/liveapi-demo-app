@@ -4695,8 +4695,11 @@ class LiveAudioInputManager {
          * and releases any remaining local resources disconnectMicrophone()
          * could not see (e.g. throwing getters, silent setters, or override).
          * @param {boolean} isCurrentGeneration
+         * @param {{ onSuperseded?: (() => void) | null } | null} [options]
          */
-        const cleanupOnFailure = (isCurrentGeneration) => {
+        const cleanupOnFailure = (isCurrentGeneration, options = null) => {
+            const onSuperseded =
+                options && typeof options.onSuperseded === "function" ? options.onSuperseded : null;
             const disconnectBeforeCleanup = audioInputDisconnectCounts.get(this) || 0;
             const connectBeforeCleanup = audioInputConnectCounts.get(this) || 0;
             const cleanupLifecycleChanged = () =>
@@ -4711,9 +4714,12 @@ class LiveAudioInputManager {
             const ownsProcessor = Boolean(createdProcessor && procState === "match");
             const peerReplaced = ctxState === "replaced" || streamState === "replaced" || procState === "replaced";
             let ownedByDisconnect = false;
-            if (!cleanupLifecycleChanged() && (isCurrentGeneration || ownsAudioContext || ownsStream || ownsProcessor)) {
+            if (cleanupLifecycleChanged() || (isCurrentGeneration && isDataGenerationChanged())) {
+                if (onSuperseded) onSuperseded();
+            } else if (isCurrentGeneration || ownsAudioContext || ownsStream || ownsProcessor) {
                 ownedByDisconnect = runAudioInputMethod(this, "disconnectMicrophone", {
                     shouldRun: () => !cleanupLifecycleChanged(),
+                    onSuperseded,
                 });
             }
             const disconnectAfterOwnDisconnect = audioInputDisconnectCounts.get(this) || 0;
@@ -4960,14 +4966,51 @@ class LiveAudioInputManager {
             cleanupOnFailure(true);
             throw new Error("Audio context closed during initialization");
         }
+        const finishEndedTrack = () => {
+            const genBeforeEnded = readGeneration();
+            if (!genBeforeEnded.ok) {
+                if (isDisconnected()) {
+                    releaseIfStillOwned();
+                    return;
+                }
+                cleanupOnFailure(false);
+                throw genBeforeEnded.error;
+            }
+            if (!isSameMediaGeneration(generation, genBeforeEnded.value) || isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
+            let endedCleanupSuperseded = false;
+            cleanupOnFailure(true, {
+                onSuperseded: () => {
+                    endedCleanupSuperseded = true;
+                },
+            });
+            const endedDisconnectCount = audioInputDisconnectCounts.get(this) || 0;
+            const isEndedOwned = () =>
+                !endedCleanupSuperseded &&
+                endedDisconnectCount <= disconnectCount + 1 &&
+                (audioInputDisconnectCounts.get(this) || 0) === endedDisconnectCount &&
+                (audioInputConnectCounts.get(this) || 0) === connectCount;
+            invokeMediaCallbackIf(this, "onMicrophoneEnded", isEndedOwned);
+        };
         // A track that ended before we attach won't fire "ended"; tear down
         // before loading the worklet or starting the interval and report it
         // like a later unplug.
-        let endedBeforeAttach;
+        let endedBeforeAttach = false;
         try {
-            endedBeforeAttach = readStreamTracks(stream, "getAudioTracks").some(
-                (track) => readTrackReadyState(track) === "ended"
-            );
+            const initialTracks = readStreamTracks(stream, "getAudioTracks");
+            if (!isDisconnected() && !isDataGenerationChanged()) {
+                for (const track of initialTracks) {
+                    if (readTrackReadyState(track) === "ended") {
+                        endedBeforeAttach = true;
+                        break;
+                    }
+                    if (isDisconnected() || isDataGenerationChanged()) {
+                        break;
+                    }
+                }
+            }
         } catch (error) {
             if (isDisconnected()) {
                 releaseIfStillOwned();
@@ -4981,22 +5024,12 @@ class LiveAudioInputManager {
             cleanupOnFailure(gen.ok);
             throw error;
         }
-        if (isDisconnected()) {
+        if (isDisconnected() || isDataGenerationChanged()) {
             releaseIfStillOwned();
             return;
         }
         if (endedBeforeAttach) {
-            cleanupOnFailure(true);
-            const endedDisconnectCount = audioInputDisconnectCounts.get(this) || 0;
-            if ((audioInputConnectCounts.get(this) || 0) === connectCount) {
-                invokeMediaCallbackIf(
-                    this,
-                    "onMicrophoneEnded",
-                    () =>
-                        (audioInputDisconnectCounts.get(this) || 0) === endedDisconnectCount &&
-                        (audioInputConnectCounts.get(this) || 0) === connectCount
-                );
-            }
+            finishEndedTrack();
             return;
         }
         let addModulePromise;
@@ -5062,10 +5095,20 @@ class LiveAudioInputManager {
         // before the listener below existed; tear down before wiring the
         // processor/interval and report it like a later unplug.
         let audioTracks;
-        let endedDuringLoad;
+        let endedDuringLoad = false;
         try {
             audioTracks = readStreamTracks(stream, "getAudioTracks");
-            endedDuringLoad = audioTracks.some((track) => readTrackReadyState(track) === "ended");
+            if (!isDisconnected() && !isDataGenerationChanged()) {
+                for (const track of audioTracks) {
+                    if (readTrackReadyState(track) === "ended") {
+                        endedDuringLoad = true;
+                        break;
+                    }
+                    if (isDisconnected() || isDataGenerationChanged()) {
+                        break;
+                    }
+                }
+            }
         } catch (error) {
             if (isDisconnected()) {
                 releaseIfStillOwned();
@@ -5079,22 +5122,12 @@ class LiveAudioInputManager {
             cleanupOnFailure(gen.ok);
             throw error;
         }
-        if (isDisconnected()) {
+        if (isDisconnected() || isDataGenerationChanged()) {
             releaseIfStillOwned();
             return;
         }
         if (endedDuringLoad) {
-            cleanupOnFailure(true);
-            const endedDisconnectCount = audioInputDisconnectCounts.get(this) || 0;
-            if ((audioInputConnectCounts.get(this) || 0) === connectCount) {
-                invokeMediaCallbackIf(
-                    this,
-                    "onMicrophoneEnded",
-                    () =>
-                        (audioInputDisconnectCounts.get(this) || 0) === endedDisconnectCount &&
-                        (audioInputConnectCounts.get(this) || 0) === connectCount
-                );
-            }
+            finishEndedTrack();
             return;
         }
         try {
@@ -6891,10 +6924,13 @@ class LiveFrameSource {
                 }
             }
             onTrackEnded(videoTracks, (track) => {
+                const startCountAtEnded = frameSourceStartCounts.get(this) || 0;
                 const isTrackOwned = () =>
                     !isSupersededOrDetached() &&
+                    (frameSourceStartCounts.get(this) || 0) === startCountAtEnded &&
                     readTeardownField(() => this.stream) === stream &&
-                    !isSupersededOrDetached();
+                    !isSupersededOrDetached() &&
+                    (frameSourceStartCounts.get(this) || 0) === startCountAtEnded;
                 if (!isTrackOwned()) {
                     return; // Already replaced or stopped.
                 }
@@ -6904,8 +6940,10 @@ class LiveFrameSource {
                     isTrackOwned,
                     () =>
                         !isSupersededOrDetached() &&
+                        (frameSourceStartCounts.get(this) || 0) === startCountAtEnded &&
                         readOwnedFieldState(() => this.stream, stream) !== "replaced" &&
-                        !isSupersededOrDetached()
+                        !isSupersededOrDetached() &&
+                        (frameSourceStartCounts.get(this) || 0) === startCountAtEnded
                 );
                 if (!detached) {
                     return;
@@ -6915,10 +6953,16 @@ class LiveFrameSource {
                     this,
                     "onEnded",
                     () =>
+                        detachCountAfterEnded <= detachCount + 1 &&
                         (frameSourceAttachCounts.get(this) || 0) === attachCount &&
                         (frameSourceDetachCounts.get(this) || 0) === detachCountAfterEnded &&
                         (frameSourceStopCounts.get(this) || 0) === stopCount &&
-                        readOwnedFieldState(() => this.stream, stream) !== "replaced",
+                        (frameSourceStartCounts.get(this) || 0) === startCountAtEnded &&
+                        readOwnedFieldState(() => this.stream, stream) !== "replaced" &&
+                        (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                        (frameSourceDetachCounts.get(this) || 0) === detachCountAfterEnded &&
+                        (frameSourceStopCounts.get(this) || 0) === stopCount &&
+                        (frameSourceStartCounts.get(this) || 0) === startCountAtEnded,
                     track
                 );
             });

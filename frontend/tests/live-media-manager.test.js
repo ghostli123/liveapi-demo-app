@@ -82591,3 +82591,796 @@ test("LiveFrameSource._attach() aborts on re-entrant supersession across track r
         );
     }
 });
+
+test("LiveAudioInputManager endedBeforeAttach/endedDuringLoad and LiveFrameSource onTrackEnded guard generation bumps and re-entrant teardown", async () => {
+    const loadAudio = (globals = {}) =>
+        loadScript("live-media-manager.js", ["LiveAudioInputManager", "runAudioInputMethod"], {
+            console: { log() {}, warn() {}, error() {} },
+            setInterval: () => 1,
+            clearInterval() {},
+            ...globals,
+        });
+
+    const loadFrame = (globals = {}) =>
+        loadScript("live-media-manager.js", ["LiveFrameSource", "LiveVideoManager", "LiveScreenManager", "runFrameSourceDetach"], {
+            console: { log() {}, warn() {}, error() {} },
+            setInterval: () => 1,
+            clearInterval() {},
+            ...globals,
+        });
+
+    const makeAudioEnv = (phase, configure = () => {}) => {
+        let trackState = phase === "endedBeforeAttach" ? "ended" : "live";
+        let addModuleCalls = 0;
+        let readyStateReads = 0;
+        let secondTrackReads = 0;
+        let ctxClosed = 0;
+        let reqCount = 0;
+        const replacementTrack = {
+            kind: "audio",
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        const replacementStream = {
+            getAudioTracks: () => [replacementTrack],
+            getTracks: () => [replacementTrack],
+        };
+        const state = {
+            mgr: null,
+            phase,
+            get trackState() {
+                return trackState;
+            },
+            set trackState(v) {
+                trackState = v;
+            },
+            get addModuleCalls() {
+                return addModuleCalls;
+            },
+            get secondTrackReads() {
+                return secondTrackReads;
+            },
+            get ctxClosed() {
+                return ctxClosed;
+            },
+            replacementTrack,
+            replacementStream,
+            onReadyState: null,
+            onStop: null,
+            onClose: null,
+            includeSecondTrack: false,
+            secondTrackThrows: false,
+        };
+        const primaryTrack = {
+            kind: "audio",
+            stopped: 0,
+            get readyState() {
+                readyStateReads++;
+                if (state.onReadyState) {
+                    const out = state.onReadyState(readyStateReads);
+                    if (out !== undefined) return out;
+                }
+                return trackState;
+            },
+            stop() {
+                this.stopped++;
+                trackState = "ended";
+                if (state.onStop) state.onStop(this.stopped);
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        const secondTrack = {
+            kind: "audio",
+            stopped: 0,
+            get readyState() {
+                if (phase === "endedBeforeAttach" || addModuleCalls >= 1) {
+                    secondTrackReads++;
+                    if (state.secondTrackThrows) throw new Error("second track readyState should not be read");
+                    return "ended";
+                }
+                return "live";
+            },
+            stop() {
+                this.stopped++;
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        const primaryStream = {
+            getAudioTracks: () => (state.includeSecondTrack ? [primaryTrack, secondTrack] : [primaryTrack]),
+            getTracks: () => (state.includeSecondTrack ? [primaryTrack, secondTrack] : [primaryTrack]),
+        };
+        const loaded = loadAudio({
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = {
+                        addModule: async () => {
+                            addModuleCalls++;
+                            if (phase === "endedDuringLoad" && addModuleCalls === 1) {
+                                trackState = "ended";
+                            }
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    if (state.onClose) state.onClose(ctxClosed);
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null, postMessage() {} };
+                }
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        reqCount++;
+                        return reqCount === 1 ? primaryStream : replacementStream;
+                    },
+                },
+            },
+        });
+        const mgr = new loaded.LiveAudioInputManager();
+        state.mgr = mgr;
+        state.primaryTrack = primaryTrack;
+        state.secondTrack = secondTrack;
+        state.primaryStream = primaryStream;
+        state.LiveAudioInputManager = loaded.LiveAudioInputManager;
+        state.runAudioInputMethod = loaded.runAudioInputMethod;
+        configure(state);
+        return state;
+    };
+
+    // 1. LiveAudioInputManager.connectMicrophone() endedBeforeAttach & endedDuringLoad:
+    //    direct data generation bumps and accessor generation changes/throws during track reads.
+    for (const phase of ["endedBeforeAttach", "endedDuringLoad"]) {
+        const targetRead = phase === "endedBeforeAttach" ? 1 : 2;
+
+        // 1a. Direct data this.generation++ in track.readyState (returning "ended" or "live" before a throwing track 2).
+        for (const variant of ["ended", "liveShortCircuit"]) {
+            let endedCallbacks = 0;
+            let intervalMsReads = 0;
+            const env = makeAudioEnv(phase, (s) => {
+                if (variant === "liveShortCircuit") {
+                    s.includeSecondTrack = true;
+                    s.secondTrackThrows = true;
+                }
+                s.onReadyState = (readNum) => {
+                    if (readNum === targetRead) {
+                        s.mgr.generation++;
+                        return variant === "ended" ? "ended" : "live";
+                    }
+                    return undefined;
+                };
+            });
+            Object.defineProperty(env.mgr, "intervalMs", {
+                configurable: true,
+                get() {
+                    intervalMsReads++;
+                    return 1000;
+                },
+                set() {},
+            });
+            env.mgr.onMicrophoneEnded = () => endedCallbacks++;
+            await env.mgr.connectMicrophone();
+            assert.equal(endedCallbacks, 0, `${phase}/${variant}: onMicrophoneEnded suppressed`);
+            assert.equal(env.primaryTrack.stopped, 1, `${phase}/${variant}: track stopped`);
+            assert.equal(env.ctxClosed, 1, `${phase}/${variant}: audioContext closed`);
+            assert.equal(env.mgr.stream, null, `${phase}/${variant}: stream cleared`);
+            assert.equal(env.mgr.audioContext, null, `${phase}/${variant}: audioContext cleared`);
+            assert.equal(
+                env.addModuleCalls,
+                phase === "endedBeforeAttach" ? 0 : 1,
+                `${phase}/${variant}: did not advance past superseded track read`
+            );
+            assert.equal(intervalMsReads, 0, `${phase}/${variant}: aborted before wiring intervalMs`);
+            if (variant === "liveShortCircuit") {
+                assert.equal(env.secondTrackReads, 0, `${phase}/${variant}: stopped iterating tracks once superseded`);
+            }
+        }
+
+        // 1b. Accessor this.generation getter returning bumped generation, disconnecting, replacing, or throwing.
+        for (const genMode of [
+            "getterBumped",
+            "getterDisconnects",
+            "getterReplaces",
+            "getterDisconnectsAndThrows",
+            "getterThrowsWithoutDisconnect",
+        ]) {
+            let endedCallbacks = 0;
+            let flipped = false;
+            let genVal = 0;
+            let replacePromise = null;
+            let postEntryDisconnectCalls = 0;
+            let entryDone = false;
+            const env = makeAudioEnv(phase, (s) => {
+                s.onReadyState = (readNum) => {
+                    if (readNum === targetRead) {
+                        flipped = true;
+                        return "ended";
+                    }
+                    return undefined;
+                };
+            });
+            const origProtoDisconnect = env.LiveAudioInputManager.prototype.disconnectMicrophone;
+            env.mgr.disconnectMicrophone = function () {
+                if (entryDone) postEntryDisconnectCalls++;
+                else entryDone = true;
+                return origProtoDisconnect.call(this);
+            };
+            env.mgr.onMicrophoneEnded = () => endedCallbacks++;
+            Object.defineProperty(env.mgr, "generation", {
+                configurable: true,
+                get() {
+                    if (flipped) {
+                        flipped = false;
+                        if (genMode === "getterBumped") return genVal + 1;
+                        if (genMode === "getterDisconnects") {
+                            const prev = genVal;
+                            env.mgr.disconnectMicrophone();
+                            return prev;
+                        }
+                        if (genMode === "getterReplaces") {
+                            const prev = genVal;
+                            replacePromise = env.mgr.connectMicrophone();
+                            return prev;
+                        }
+                        if (genMode === "getterDisconnectsAndThrows") {
+                            env.mgr.disconnectMicrophone();
+                            throw new Error("gen boom after disconnect");
+                        }
+                        if (genMode === "getterThrowsWithoutDisconnect") {
+                            throw new Error("gen boom before ended");
+                        }
+                    }
+                    return genVal;
+                },
+                set(v) {
+                    genVal = v;
+                },
+            });
+            if (genMode === "getterThrowsWithoutDisconnect") {
+                await assert.rejects(() => env.mgr.connectMicrophone(), /gen boom before ended/);
+            } else {
+                await env.mgr.connectMicrophone();
+            }
+            if (replacePromise) await replacePromise;
+            assert.equal(endedCallbacks, 0, `${phase}/${genMode}: onMicrophoneEnded suppressed`);
+            assert.equal(env.primaryTrack.stopped, 1, `${phase}/${genMode}: primary track stopped`);
+            if (genMode === "getterDisconnects") {
+                assert.equal(postEntryDisconnectCalls, 1, `${phase}/${genMode}: did not re-run disconnectMicrophone`);
+            }
+            if (genMode === "getterReplaces") {
+                assert.equal(env.mgr.stream, env.replacementStream, `${phase}/${genMode}: replacement stream kept`);
+                assert.equal(env.replacementTrack.stopped, 0, `${phase}/${genMode}: replacement track live`);
+                env.mgr.disconnectMicrophone();
+            }
+        }
+    }
+
+    // 2. LiveAudioInputManager.connectMicrophone() endedBeforeAttach & endedDuringLoad:
+    //    re-entrant supersession during cleanupOnFailure(true) and onMicrophoneEnded getter.
+    const audioCleanupModes = [
+        "trackStopDisconnects",
+        "trackStopConnects",
+        "ctxCloseDisconnects",
+        "audioContextGetterDisconnects",
+        "streamGetterBumpsGeneration",
+        "disconnectGetterDelegates",
+        "disconnectGetterDelegatesAndThrows",
+        "doubleDelegatingDisconnect",
+        "nonDelegatingNestedSynthetic",
+        "nonDelegatingNestedSyntheticThrows",
+        "nonDelegatingTrackStopCallsProtoDisconnect",
+        "onMicrophoneEndedGetterDisconnects",
+    ];
+    for (const phase of ["endedBeforeAttach", "endedDuringLoad"]) {
+        for (const mode of audioCleanupModes) {
+            let endedCallbacks = 0;
+            let reentered = false;
+            let replacePromise = null;
+            const env = makeAudioEnv(phase, (s) => {
+                if (mode === "trackStopDisconnects") {
+                    s.onStop = () => {
+                        if (!reentered) {
+                            reentered = true;
+                            s.mgr.disconnectMicrophone();
+                        }
+                    };
+                } else if (mode === "trackStopConnects") {
+                    s.onStop = () => {
+                        if (!reentered) {
+                            reentered = true;
+                            replacePromise = s.mgr.connectMicrophone();
+                        }
+                    };
+                } else if (mode === "ctxCloseDisconnects") {
+                    s.onClose = () => {
+                        if (!reentered) {
+                            reentered = true;
+                            s.mgr.disconnectMicrophone();
+                        }
+                    };
+                } else if (mode === "nonDelegatingTrackStopCallsProtoDisconnect") {
+                    s.onStop = () => {
+                        if (!reentered) {
+                            reentered = true;
+                            s.LiveAudioInputManager.prototype.disconnectMicrophone.call(s.mgr);
+                        }
+                    };
+                }
+            });
+            const origProtoDisconnect = env.LiveAudioInputManager.prototype.disconnectMicrophone;
+            if (mode === "onMicrophoneEndedGetterDisconnects") {
+                Object.defineProperty(env.mgr, "onMicrophoneEnded", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            env.mgr.disconnectMicrophone();
+                        }
+                        return () => endedCallbacks++;
+                    },
+                });
+            } else {
+                env.mgr.onMicrophoneEnded = () => endedCallbacks++;
+            }
+
+            if (mode === "audioContextGetterDisconnects") {
+                let storedCtx = null;
+                let armed = false;
+                env.onReadyState = (readNum) => {
+                    if (readNum === (phase === "endedBeforeAttach" ? 1 : 2)) armed = true;
+                    return undefined;
+                };
+                Object.defineProperty(env.mgr, "audioContext", {
+                    configurable: true,
+                    get() {
+                        if (armed && !reentered) {
+                            reentered = true;
+                            env.mgr.disconnectMicrophone();
+                        }
+                        return storedCtx;
+                    },
+                    set(v) {
+                        storedCtx = v;
+                    },
+                });
+            } else if (mode === "streamGetterBumpsGeneration") {
+                let storedStream = null;
+                let armed = false;
+                env.onReadyState = (readNum) => {
+                    if (readNum === (phase === "endedBeforeAttach" ? 1 : 2)) armed = true;
+                    return undefined;
+                };
+                Object.defineProperty(env.mgr, "stream", {
+                    configurable: true,
+                    get() {
+                        if (armed && !reentered) {
+                            reentered = true;
+                            env.mgr.generation++;
+                        }
+                        return storedStream;
+                    },
+                    set(v) {
+                        storedStream = v;
+                    },
+                });
+            } else if (mode === "disconnectGetterDelegates" || mode === "disconnectGetterDelegatesAndThrows") {
+                let armed = false;
+                env.onReadyState = (readNum) => {
+                    if (readNum === (phase === "endedBeforeAttach" ? 1 : 2)) armed = true;
+                    return undefined;
+                };
+                Object.defineProperty(env.mgr, "disconnectMicrophone", {
+                    configurable: true,
+                    get() {
+                        if (armed && !reentered) {
+                            reentered = true;
+                            origProtoDisconnect.call(env.mgr);
+                            if (mode === "disconnectGetterDelegatesAndThrows") {
+                                throw new Error("disconnect getter boom after delegate");
+                            }
+                        }
+                        return origProtoDisconnect;
+                    },
+                });
+            } else if (mode === "doubleDelegatingDisconnect") {
+                let armed = false;
+                env.onReadyState = (readNum) => {
+                    if (readNum === (phase === "endedBeforeAttach" ? 1 : 2)) armed = true;
+                    return undefined;
+                };
+                env.mgr.disconnectMicrophone = function () {
+                    origProtoDisconnect.call(this);
+                    if (armed && !reentered) {
+                        reentered = true;
+                        origProtoDisconnect.call(this);
+                    }
+                };
+            } else if (mode === "nonDelegatingNestedSynthetic" || mode === "nonDelegatingNestedSyntheticThrows") {
+                let armed = false;
+                env.onReadyState = (readNum) => {
+                    if (readNum === (phase === "endedBeforeAttach" ? 1 : 2)) armed = true;
+                    return undefined;
+                };
+                env.mgr.disconnectMicrophone = function () {
+                    if (!armed) {
+                        origProtoDisconnect.call(this);
+                        return;
+                    }
+                    if (!reentered) {
+                        reentered = true;
+                        env.runAudioInputMethod(this, "disconnectMicrophone");
+                        if (mode === "nonDelegatingNestedSyntheticThrows") {
+                            throw new Error("boom after synthetic nested disconnect");
+                        }
+                    }
+                };
+            } else if (mode === "nonDelegatingTrackStopCallsProtoDisconnect") {
+                let armed = false;
+                env.onReadyState = (readNum) => {
+                    if (readNum === (phase === "endedBeforeAttach" ? 1 : 2)) armed = true;
+                    return undefined;
+                };
+                env.mgr.disconnectMicrophone = function () {
+                    if (!armed) origProtoDisconnect.call(this);
+                };
+            }
+
+            await env.mgr.connectMicrophone();
+            if (replacePromise) await replacePromise;
+            assert.equal(reentered, true, `${phase}/${mode}: superseding trigger ran`);
+            assert.equal(endedCallbacks, 0, `${phase}/${mode}: onMicrophoneEnded suppressed`);
+            assert.equal(env.primaryTrack.stopped, 1, `${phase}/${mode}: primary track stopped`);
+            if (mode === "trackStopConnects") {
+                assert.equal(env.mgr.stream, env.replacementStream, `${phase}/${mode}: replacement stream kept`);
+                assert.equal(env.replacementTrack.stopped, 0, `${phase}/${mode}: replacement track live`);
+                env.mgr.disconnectMicrophone();
+            }
+        }
+    }
+
+    // 3. LiveAudioInputManager.connectMicrophone() endedBeforeAttach & endedDuringLoad controls:
+    //    normal, single-delegating, non-delegating, throwing-fallback, non-function, and delegating-then-throw
+    //    disconnectMicrophone overrides still release resources and invoke onMicrophoneEnded once.
+    for (const phase of ["endedBeforeAttach", "endedDuringLoad"]) {
+        for (const control of [
+            "normal",
+            "single-delegating",
+            "non-delegating",
+            "throwing-fallback",
+            "non-function",
+            "delegating-then-throw",
+        ]) {
+            let endedCallbacks = 0;
+            let protoCalls = 0;
+            let armed = false;
+            const env = makeAudioEnv(phase, (s) => {
+                s.onReadyState = (readNum) => {
+                    if (readNum === (phase === "endedBeforeAttach" ? 1 : 2)) armed = true;
+                    return undefined;
+                };
+            });
+            const origProtoDisconnect = env.LiveAudioInputManager.prototype.disconnectMicrophone;
+            if (control === "single-delegating") {
+                env.mgr.disconnectMicrophone = function () {
+                    if (armed) protoCalls++;
+                    origProtoDisconnect.call(this);
+                };
+            } else if (control === "non-delegating") {
+                env.mgr.disconnectMicrophone = function () {
+                    if (!armed) origProtoDisconnect.call(this);
+                };
+            } else if (control === "throwing-fallback") {
+                env.mgr.disconnectMicrophone = function () {
+                    if (!armed) {
+                        origProtoDisconnect.call(this);
+                        return;
+                    }
+                    throw new Error("override boom");
+                };
+            } else if (control === "non-function") {
+                Object.defineProperty(env.mgr, "disconnectMicrophone", {
+                    configurable: true,
+                    get() {
+                        return armed ? null : origProtoDisconnect;
+                    },
+                });
+            } else if (control === "delegating-then-throw") {
+                env.mgr.disconnectMicrophone = function () {
+                    if (!armed) {
+                        origProtoDisconnect.call(this);
+                        return;
+                    }
+                    protoCalls++;
+                    origProtoDisconnect.call(this);
+                    throw new Error("post-delegate boom");
+                };
+            }
+            env.mgr.onMicrophoneEnded = () => endedCallbacks++;
+            await env.mgr.connectMicrophone();
+            assert.equal(endedCallbacks, 1, `${phase}/control/${control}: onMicrophoneEnded fires once`);
+            assert.equal(env.primaryTrack.stopped, 1, `${phase}/control/${control}: track stopped`);
+            assert.equal(env.ctxClosed, 1, `${phase}/control/${control}: context closed`);
+            if (control === "single-delegating" || control === "delegating-then-throw") {
+                assert.equal(protoCalls, 1, `${phase}/control/${control}: prototype ran once`);
+            }
+        }
+    }
+
+    // 4. LiveFrameSource._attach() onTrackEnded:
+    //    re-entrant _detach(), stopWebcam()/stopCapture(), _attach(replacement), startWebcam()/startCapture(),
+    //    nested synthetic detach, and side-effecting onEnded/stream getters suppress stale onEnded.
+    const frameEndedModes = [
+        "trackStopDetaches",
+        "previewSetterDetaches",
+        "doubleDelegatingDetach",
+        "trackStopStopsWebcam",
+        "trackStopAttachesReplacement",
+        "trackStopStartsWebcam",
+        "nonDelegatingNestedSynthetic",
+        "nonDelegatingNestedSyntheticThrows",
+        "onEndedGetterDetaches",
+        "onEndedGetterStartsWebcam",
+        "streamGetterDetachesDuringOnEndedCheck",
+        "streamGetterStartsWebcamDuringOnEndedCheck",
+    ];
+    for (const mode of frameEndedModes) {
+        let onEndedListener = null;
+        let endedCallbacks = 0;
+        let onEndedGetterReads = 0;
+        let streamReadsAfterStart = 0;
+        let measuringAfterStart = false;
+        let reentered = false;
+        const replacementTrack = {
+            kind: "video",
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        const replacementStream = {
+            getVideoTracks: () => [replacementTrack],
+            getTracks: () => [replacementTrack],
+        };
+        let getUserMediaResolve = null;
+        const { LiveFrameSource, LiveVideoManager, runFrameSourceDetach } = loadFrame({
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () =>
+                        new Promise((resolve) => {
+                            getUserMediaResolve = resolve;
+                        }),
+                },
+            },
+        });
+        const origProtoDetach = LiveFrameSource.prototype._detach;
+        let previewSrc = null;
+        const preview = {};
+        let mgr;
+        Object.defineProperty(preview, "srcObject", {
+            configurable: true,
+            get() {
+                return previewSrc;
+            },
+            set(v) {
+                previewSrc = v;
+                if (mode === "previewSetterDetaches" && v === null && !reentered) {
+                    reentered = true;
+                    mgr._detach();
+                }
+            },
+        });
+        mgr = new LiveVideoManager(preview, null);
+        let startPromise = null;
+        const track = {
+            kind: "video",
+            readyState: "live",
+            stopped: 0,
+            addEventListener(type, fn) {
+                if (type === "ended") onEndedListener = fn;
+            },
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+                if (!reentered) {
+                    if (mode === "trackStopDetaches") {
+                        reentered = true;
+                        mgr._detach();
+                    } else if (mode === "trackStopStopsWebcam") {
+                        reentered = true;
+                        mgr.stopWebcam();
+                    } else if (mode === "trackStopAttachesReplacement") {
+                        reentered = true;
+                        mgr._attach(replacementStream, false);
+                    } else if (mode === "trackStopStartsWebcam") {
+                        reentered = true;
+                        startPromise = mgr.startWebcam({ sendFrames: false });
+                        measuringAfterStart = true;
+                    }
+                }
+            },
+        };
+        const stream = {
+            getVideoTracks: () => [track],
+            getTracks: () => [track],
+        };
+        Object.defineProperty(mgr, "onEnded", {
+            configurable: true,
+            get() {
+                onEndedGetterReads++;
+                if ((mode === "onEndedGetterDetaches" || mode === "onEndedGetterStartsWebcam") && !reentered) {
+                    reentered = true;
+                    if (mode === "onEndedGetterDetaches") mgr._detach();
+                    else startPromise = mgr.startWebcam({ sendFrames: false });
+                }
+                return () => endedCallbacks++;
+            },
+        });
+
+        assert.equal(mgr._attach(stream, false), true, `frameEnded/${mode}: attach succeeds`);
+        assert.ok(onEndedListener, `frameEnded/${mode}: ended listener registered`);
+
+        if (mode === "doubleDelegatingDetach") {
+            mgr._detach = function () {
+                origProtoDetach.call(this);
+                if (!reentered) {
+                    reentered = true;
+                    origProtoDetach.call(this);
+                }
+            };
+        } else if (mode === "nonDelegatingNestedSynthetic" || mode === "nonDelegatingNestedSyntheticThrows") {
+            mgr._detach = function () {
+                if (!reentered) {
+                    reentered = true;
+                    runFrameSourceDetach(this, null, null);
+                    if (mode === "nonDelegatingNestedSyntheticThrows") {
+                        throw new Error("boom after synthetic nested detach");
+                    }
+                }
+            };
+        } else if (
+            mode === "streamGetterDetachesDuringOnEndedCheck" ||
+            mode === "streamGetterStartsWebcamDuringOnEndedCheck" ||
+            mode === "trackStopStartsWebcam"
+        ) {
+            let storedStream = mgr.stream;
+            let detachedOnce = false;
+            Object.defineProperty(mgr, "stream", {
+                configurable: true,
+                get() {
+                    if (detachedOnce) {
+                        if (mode === "trackStopStartsWebcam" && measuringAfterStart) {
+                            streamReadsAfterStart++;
+                        }
+                        if (!reentered) {
+                            if (mode === "streamGetterDetachesDuringOnEndedCheck") {
+                                reentered = true;
+                                origProtoDetach.call(mgr);
+                            } else if (mode === "streamGetterStartsWebcamDuringOnEndedCheck") {
+                                reentered = true;
+                                startPromise = mgr.startWebcam({ sendFrames: false });
+                            }
+                        }
+                    }
+                    return storedStream;
+                },
+                set(v) {
+                    storedStream = v;
+                    if (v === null) detachedOnce = true;
+                },
+            });
+        }
+
+        onEndedListener();
+        measuringAfterStart = false;
+        if (startPromise) {
+            mgr.stopWebcam();
+            if (getUserMediaResolve) getUserMediaResolve(replacementStream);
+            await startPromise;
+        }
+        assert.equal(reentered, true, `frameEnded/${mode}: superseding trigger ran`);
+        assert.equal(endedCallbacks, 0, `frameEnded/${mode}: onEnded suppressed`);
+        if (mode === "trackStopStartsWebcam") {
+            assert.equal(streamReadsAfterStart, 0, `frameEnded/${mode}: short-circuited before reading this.stream`);
+        }
+        if (
+            mode === "streamGetterDetachesDuringOnEndedCheck" ||
+            mode === "streamGetterStartsWebcamDuringOnEndedCheck"
+        ) {
+            assert.equal(onEndedGetterReads, 0, `frameEnded/${mode}: aborted before reading this.onEnded`);
+        }
+        if (mode === "trackStopAttachesReplacement") {
+            assert.equal(mgr.stream, replacementStream, `frameEnded/${mode}: replacement stream kept`);
+            assert.equal(replacementTrack.stopped, 0, `frameEnded/${mode}: replacement track live`);
+        }
+    }
+
+    // 5. LiveFrameSource._attach() onTrackEnded controls:
+    //    normal, single-delegating, non-delegating, throwing-fallback, non-function, and prior cancelled startCapture()
+    //    picker before track end all still invoke onEnded(track) once.
+    for (const control of [
+        "normal",
+        "single-delegating",
+        "non-delegating",
+        "throwing-fallback",
+        "non-function",
+        "prior-cancelled-startCapture",
+    ]) {
+        let onEndedListener = null;
+        const endedTracks = [];
+        let protoCalls = 0;
+        const { LiveFrameSource, LiveScreenManager } = loadFrame({
+            navigator: {
+                mediaDevices: {
+                    getDisplayMedia: () => Promise.reject(Object.assign(new Error("cancelled"), { name: "NotAllowedError" })),
+                },
+            },
+        });
+        const origProtoDetach = LiveFrameSource.prototype._detach;
+        const mgr = new LiveScreenManager({ srcObject: null }, null);
+        const track = {
+            kind: "video",
+            readyState: "live",
+            stopped: 0,
+            addEventListener(type, fn) {
+                if (type === "ended") onEndedListener = fn;
+            },
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+        };
+        const stream = {
+            getVideoTracks: () => [track],
+            getTracks: () => [track],
+        };
+        mgr.onEnded = (t) => endedTracks.push(t);
+        assert.equal(mgr._attach(stream, false), true, `frameControl/${control}: attach succeeds`);
+
+        if (control === "prior-cancelled-startCapture") {
+            await assert.rejects(() => mgr.startCapture({ sendFrames: false }), /cancelled/);
+            assert.equal(mgr.stream, stream, "cancelled picker preserves active stream");
+        } else if (control === "single-delegating") {
+            mgr._detach = function () {
+                protoCalls++;
+                origProtoDetach.call(this);
+            };
+        } else if (control === "non-delegating") {
+            mgr._detach = function () {
+                this.stream = null;
+            };
+        } else if (control === "throwing-fallback") {
+            mgr._detach = function () {
+                throw new Error("override boom");
+            };
+        } else if (control === "non-function") {
+            mgr._detach = null;
+        }
+
+        onEndedListener();
+        assert.deepEqual(endedTracks, [track], `frameControl/${control}: onEnded fires once with track`);
+        if (control === "single-delegating") {
+            assert.equal(protoCalls, 1, "frameControl/single-delegating: prototype ran once");
+        }
+    }
+});
