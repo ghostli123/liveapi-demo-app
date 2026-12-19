@@ -5005,12 +5005,14 @@ function startConnectionTimer() {
     }
     const generation = connectionTimerGeneration;
     const isCurrent = () => connectionTimerGeneration === generation;
+    let timerDisarmed = false;
+    const isTimerTickCurrent = () => !timerDisarmed && isCurrent();
     let startedAt = readPerformanceNow();
     if (!isCurrent()) return;
     const tick = () => {
-        if (!isCurrent()) return;
+        if (!isTimerTickCurrent()) return;
         const now = readPerformanceNow();
-        if (!isCurrent()) return;
+        if (!isTimerTickCurrent()) return;
         if (!Number.isFinite(startedAt) && Number.isFinite(now)) {
             startedAt = now;
         }
@@ -5020,7 +5022,7 @@ function startConnectionTimer() {
             AppUI,
             "connection-age",
             `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`,
-            isCurrent
+            isTimerTickCurrent
         );
     };
     tick();
@@ -5030,6 +5032,7 @@ function startConnectionTimer() {
     try {
         timer = setInterval(tick, 1000);
     } catch (error) {
+        timerDisarmed = true;
         if (isCurrent()) {
             errorScriptQuietly("Failed to start connection timer:", error);
             if (isCurrent()) {
@@ -5039,6 +5042,7 @@ function startConnectionTimer() {
         return;
     }
     if (!isCurrent()) {
+        timerDisarmed = true;
         clearConnectionTimerHandle(timer);
         return;
     }
@@ -8639,23 +8643,26 @@ function setMaterialSelect(allOptions, selectElement, isCallerOwned) {
         return;
     }
     if (!isStillOwned()) return;
+    let rafDisarmed = false;
+    const isRafStillOwned = () => !rafDisarmed && isStillOwned();
     try {
         const raf = globalThis.requestAnimationFrame;
         if (!isStillOwned()) return;
         if (typeof raf === "function") {
             raf.call(globalThis, () => {
-                if (!isStillOwned()) return;
+                if (!isRafStillOwned()) return;
                 try {
                     const currentValue = selectElement.value;
-                    if (!isStillOwned()) return;
+                    if (!isRafStillOwned()) return;
                     if (currentValue === selectedId) selectElement.value = selectedId;
                 } catch (error) {
-                    if (!isStillOwned()) return;
+                    if (!isRafStillOwned()) return;
                     errorScriptQuietly("Failed to sync select value:", error);
                 }
             });
         }
     } catch (error) {
+        rafDisarmed = true;
         if (!isStillOwned()) return;
         errorScriptQuietly("Failed to schedule select value sync:", error);
     }

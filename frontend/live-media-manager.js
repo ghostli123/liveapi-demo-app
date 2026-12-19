@@ -6968,10 +6968,17 @@ class LiveFrameSource {
             }
         };
         try {
-            const nextInterval = setInterval(() => {
-                if (!isIntervalOwned()) return;
-                invokeMediaCallbackIf(this, "newFrame", isIntervalOwned);
-            }, intervalMs);
+            /** @type {ReturnType<typeof setInterval>} */
+            let nextInterval;
+            try {
+                nextInterval = setInterval(() => {
+                    if (!isIntervalOwned()) return;
+                    invokeMediaCallbackIf(this, "newFrame", isIntervalOwned);
+                }, intervalMs);
+            } catch (error) {
+                intervalDisarmed = true;
+                throw error;
+            }
             if (!isOwned()) {
                 intervalDisarmed = true;
                 clearIntervalQuietly(nextInterval);
@@ -11249,93 +11256,103 @@ class G3RtcWebRtcManager {
                     }
                 };
                 try {
-                    const armedTimer = setTimeout(() => {
-                        const isTimerSuperseded = () =>
-                            connectTimerDisarmed ||
-                            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
-                            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
-                            (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
-                            (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount;
-                        connectTimerFired = true;
-                        if (isTimerSuperseded()) {
-                            return;
-                        }
-                        let hasCurrentPc = false;
-                        /** @type {RTCPeerConnection | null} */
-                        let cachedCurrentPc = null;
-                        if (connectTimerAttempted) {
-                            clearOwnedMediaField(
-                                this,
-                                "connectTimer",
-                                timer,
-                                () => {
-                                    try {
-                                        cachedCurrentPc = this.pc;
-                                        hasCurrentPc = true;
-                                        return !cachedCurrentPc || cachedCurrentPc === pc;
-                                    } catch {
-                                        return true;
-                                    }
-                                },
-                                () => !isTimerSuperseded()
-                            );
-                        }
-                        if (isTimerSuperseded()) {
-                            return;
-                        }
-                        let shouldFail;
-                        try {
-                            shouldFail =
-                                (!hasCurrentPc || cachedCurrentPc === pc) &&
-                                !this.hasConnected &&
-                                !isTimerSuperseded() &&
-                                readPeerConnectionState(pc) !== "connected" &&
-                                !isTimerSuperseded() &&
-                                (hasCurrentPc ? cachedCurrentPc : this.pc) === pc;
-                        } catch (err) {
-                            if (!isTimerSuperseded()) {
-                                warnMediaQuietly("[WebRTC] connect timeout check error:", err);
+                    /** @type {ReturnType<typeof setTimeout>} */
+                    let armedTimer;
+                    try {
+                        armedTimer = setTimeout(() => {
+                            const isTimerSuperseded = () =>
+                                connectTimerDisarmed ||
+                                (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+                                (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
+                                (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
+                                (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount;
+                            if (connectTimerDisarmed) {
+                                return;
                             }
-                            return;
-                        }
-                        if (!shouldFail || isTimerSuperseded()) {
-                            return;
-                        }
-                        /** @type {PropertyDescriptor | null} */
-                        let pcDescBeforeWarn = null;
-                        try {
-                            pcDescBeforeWarn = Object.getOwnPropertyDescriptor(this, "pc") || null;
-                        } catch {
-                            pcDescBeforeWarn = null;
-                        }
-                        warnMediaQuietly("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
-                        const isTimeoutStillOwned = () => {
+                            connectTimerFired = true;
                             if (isTimerSuperseded()) {
-                                return false;
+                                return;
                             }
+                            let hasCurrentPc = false;
+                            /** @type {RTCPeerConnection | null} */
+                            let cachedCurrentPc = null;
+                            if (connectTimerAttempted) {
+                                clearOwnedMediaField(
+                                    this,
+                                    "connectTimer",
+                                    timer,
+                                    () => {
+                                        try {
+                                            cachedCurrentPc = this.pc;
+                                            hasCurrentPc = true;
+                                            return !cachedCurrentPc || cachedCurrentPc === pc;
+                                        } catch {
+                                            return true;
+                                        }
+                                    },
+                                    () => !isTimerSuperseded()
+                                );
+                            }
+                            if (isTimerSuperseded()) {
+                                return;
+                            }
+                            let shouldFail;
                             try {
-                                const desc = Object.getOwnPropertyDescriptor(this, "pc");
-                                if (desc && "value" in desc) {
-                                    return desc.value === pc && !isTimerSuperseded();
+                                shouldFail =
+                                    (!hasCurrentPc || cachedCurrentPc === pc) &&
+                                    !this.hasConnected &&
+                                    !isTimerSuperseded() &&
+                                    readPeerConnectionState(pc) !== "connected" &&
+                                    !isTimerSuperseded() &&
+                                    (hasCurrentPc ? cachedCurrentPc : this.pc) === pc;
+                            } catch (err) {
+                                if (!isTimerSuperseded()) {
+                                    warnMediaQuietly("[WebRTC] connect timeout check error:", err);
                                 }
-                                if (
-                                    desc &&
-                                    pcDescBeforeWarn &&
-                                    typeof desc.get === "function" &&
-                                    desc.get === pcDescBeforeWarn.get
-                                ) {
-                                    return !isTimerSuperseded();
-                                }
-                            } catch {
-                                return false;
+                                return;
                             }
-                            return readTeardownField(() => this.pc) === pc && !isTimerSuperseded();
-                        };
-                        runWebRtcTeardownMethod(this, "_failConnection", {
-                            warnLabel: "[WebRTC] connect timeout failure handler error:",
-                            shouldRun: isTimeoutStillOwned,
-                        });
-                    }, WEBRTC_CONNECT_TIMEOUT_MS);
+                            if (!shouldFail || isTimerSuperseded()) {
+                                return;
+                            }
+                            /** @type {PropertyDescriptor | null} */
+                            let pcDescBeforeWarn = null;
+                            try {
+                                pcDescBeforeWarn = Object.getOwnPropertyDescriptor(this, "pc") || null;
+                            } catch {
+                                pcDescBeforeWarn = null;
+                            }
+                            warnMediaQuietly("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
+                            const isTimeoutStillOwned = () => {
+                                if (isTimerSuperseded()) {
+                                    return false;
+                                }
+                                try {
+                                    const desc = Object.getOwnPropertyDescriptor(this, "pc");
+                                    if (desc && "value" in desc) {
+                                        return desc.value === pc && !isTimerSuperseded();
+                                    }
+                                    if (
+                                        desc &&
+                                        pcDescBeforeWarn &&
+                                        typeof desc.get === "function" &&
+                                        desc.get === pcDescBeforeWarn.get
+                                    ) {
+                                        return !isTimerSuperseded();
+                                    }
+                                } catch {
+                                    return false;
+                                }
+                                return readTeardownField(() => this.pc) === pc && !isTimerSuperseded();
+                            };
+                            runWebRtcTeardownMethod(this, "_failConnection", {
+                                warnLabel: "[WebRTC] connect timeout failure handler error:",
+                                shouldRun: isTimeoutStillOwned,
+                            });
+                        }, WEBRTC_CONNECT_TIMEOUT_MS);
+                    } catch (error) {
+                        connectTimerDisarmed = true;
+                        throw error;
+                    }
                     if (!isStillOwned()) {
                         connectTimerDisarmed = true;
                         if (!connectTimerFired && !armRecord.clearedTimers.has(armedTimer)) {
@@ -12676,6 +12693,7 @@ class G3RtcWebRtcManager {
                     }
                 }, 2000);
             } catch (error) {
+                disarmed = true;
                 if (isOwned()) {
                     warnMediaQuietly("[WebRTC] Could not start stats polling:", error);
                 }

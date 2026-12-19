@@ -78897,3 +78897,355 @@ test("LiveAudioOutputManager.close() marks custom-getter this.ready superseded w
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveFrameSource.startSendingFrames(), G3RtcWebRtcManager.completeSession(), and startStatsPolling() disarm captured callbacks when setInterval()/setTimeout() throws", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. LiveFrameSource.startSendingFrames(): throwing setInterval after capturing callback
+        //    disarms callback so late invocations neither read nor invoke this.newFrame.
+        {
+            let setIntervalCalls = 0;
+            let captured = null;
+            let newFrameReads = 0;
+            let newFrameCalls = 0;
+            const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+                setInterval(cb) {
+                    setIntervalCalls++;
+                    captured = cb;
+                    throw new Error("frame-setInterval-boom");
+                },
+                clearInterval() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const src = new LiveFrameSource(null, null);
+            src.stream = /** @type {any} */ ({ getTracks: () => [] });
+            Object.defineProperty(src, "newFrame", {
+                configurable: true,
+                get() {
+                    newFrameReads++;
+                    return () => {
+                        newFrameCalls++;
+                    };
+                },
+            });
+            assert.throws(() => src.startSendingFrames(), /frame-setInterval-boom/);
+            assert.equal(setIntervalCalls, 1, "entry mock ran: setInterval called");
+            assert.equal(typeof captured, "function", "entry mock ran: callback captured");
+            assert.equal(src.interval, null, "interval stays null after throwing setInterval");
+            captured();
+            assert.equal(newFrameReads, 0, "disarmed frame callback did not read this.newFrame");
+            assert.equal(newFrameCalls, 0, "disarmed frame callback did not call newFrame()");
+        }
+
+        // 1b. LiveFrameSource.startSendingFrames(): control with timer ID 0 still invokes newFrame()
+        //     until _detach().
+        {
+            let captured = null;
+            let cleared = [];
+            let newFrameCalls = 0;
+            const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+                setInterval(cb) {
+                    captured = cb;
+                    return 0;
+                },
+                clearInterval(id) {
+                    cleared.push(id);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const src = new LiveFrameSource(null, null);
+            src.stream = /** @type {any} */ ({ getTracks: () => [] });
+            src.newFrame = () => {
+                newFrameCalls++;
+            };
+            src.startSendingFrames();
+            assert.equal(src.interval, 0, "control: timer ID 0 stored");
+            captured();
+            assert.equal(newFrameCalls, 1, "control: normal tick called newFrame()");
+            src._detach();
+            assert.deepEqual(cleared, [0], "control: _detach cleared timer ID 0");
+            captured();
+            assert.equal(newFrameCalls, 1, "control: tick after _detach is ignored");
+        }
+
+        // 2. G3RtcWebRtcManager.completeSession(): throwing setTimeout after capturing connectTimer
+        //    callback disarms callback BEFORE catch runs stopStatsPolling() and on later calls.
+        {
+            let setTimeoutCalls = 0;
+            let capturedTimeout = null;
+            let firedDuringStopStats = false;
+            let failCalls = 0;
+            let hasConnectedReads = 0;
+            const warnings = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout(fn) {
+                    setTimeoutCalls++;
+                    capturedTimeout = fn;
+                    throw new Error("connectTimer-setTimeout-boom");
+                },
+                clearTimeout() {},
+                setInterval() {
+                    return 1;
+                },
+                clearInterval() {},
+                document: { getElementById: () => ({ textContent: "" }) },
+                performance: { now: () => 1000 },
+                console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager();
+            rtc.onConnectionFailed = () => {
+                failCalls++;
+            };
+            Object.defineProperty(rtc, "hasConnected", {
+                configurable: true,
+                get() {
+                    hasConnectedReads++;
+                    return false;
+                },
+            });
+            rtc.stopStatsPolling = () => {
+                if (!firedDuringStopStats && typeof capturedTimeout === "function") {
+                    firedDuringStopStats = true;
+                    capturedTimeout();
+                }
+            };
+            rtc.pc = /** @type {any} */ ({
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+                close() {},
+                getStats: async () => [],
+            });
+
+            await assert.rejects(() => rtc.completeSession("v=0\r\n", null), /connectTimer-setTimeout-boom/);
+            assert.equal(setTimeoutCalls, 1, "entry mock ran: setTimeout called");
+            assert.equal(typeof capturedTimeout, "function", "entry mock ran: connectTimer callback captured");
+            assert.equal(firedDuringStopStats, true, "entry mock ran: fired synchronously inside stopStatsPolling()");
+            assert.equal(rtc.connectTimer, null, "connectTimer stays null after throwing setTimeout");
+            const hasConnectedReadsAfterReject = hasConnectedReads;
+            capturedTimeout();
+            assert.equal(
+                hasConnectedReads,
+                hasConnectedReadsAfterReject,
+                "disarmed connectTimer callback did not read this.hasConnected"
+            );
+            assert.equal(failCalls, 0, "disarmed connectTimer callback did not call onConnectionFailed");
+            assert.deepEqual(warnings, [], "disarmed connectTimer callback logged no timeout warning");
+        }
+
+        // 2b. G3RtcWebRtcManager.completeSession(): superseded setTimeout returning ID 0 or 7
+        //     with throwing/no-op clearTimeout stays disarmed; normal timer ID 0 control still fires.
+        for (const timerId of [0, 7]) {
+            let capturedTimeout = null;
+            let clearCalls = 0;
+            let failCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout(fn) {
+                    capturedTimeout = fn;
+                    rtc.pc = /** @type {any} */ ({ connectionState: "connecting", close() {} });
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    if (id === timerId) {
+                        clearCalls++;
+                        throw new Error("clearTimeout boom");
+                    }
+                },
+                setInterval() {
+                    return 1;
+                },
+                clearInterval() {},
+                document: { getElementById: () => ({ textContent: "" }) },
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager();
+            rtc._failConnection = () => {
+                failCalls++;
+            };
+            rtc.pc = /** @type {any} */ ({
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+                close() {},
+                getStats: async () => [],
+            });
+            await rtc.completeSession("v=0\r\n", null);
+            assert.equal(clearCalls, 1, `id=${timerId}: clearTimeout attempted on superseded arm`);
+            assert.equal(rtc.connectTimer, null, `id=${timerId}: connectTimer not stored`);
+            capturedTimeout();
+            assert.equal(failCalls, 0, `id=${timerId}: superseded connectTimer callback stayed disarmed`);
+        }
+        {
+            let capturedTimeout = null;
+            let failCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout(fn) {
+                    capturedTimeout = fn;
+                    return 0;
+                },
+                clearTimeout() {},
+                setInterval() {
+                    return 1;
+                },
+                clearInterval() {},
+                document: { getElementById: () => ({ textContent: "" }) },
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager();
+            rtc._failConnection = () => {
+                failCalls++;
+            };
+            rtc.pc = /** @type {any} */ ({
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+                close() {},
+                getStats: async () => [],
+            });
+            await rtc.completeSession("v=0\r\n", null);
+            assert.equal(rtc.connectTimer, 0, "control: timer ID 0 stored");
+            capturedTimeout();
+            assert.equal(failCalls, 1, "control: timeout fire calls _failConnection");
+            assert.equal(rtc.connectTimer, null, "control: timeout fire clears connectTimer");
+        }
+
+        // 3. G3RtcWebRtcManager.startStatsPolling(): throwing setInterval after capturing callback
+        //    disarms callback BEFORE warning log and on later ticks, while preserving the warning.
+        {
+            let setIntervalCalls = 0;
+            let capturedPoll = null;
+            let firedDuringWarn = false;
+            let getStatsCalls = 0;
+            let now = 1000;
+            const warnings = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval(fn) {
+                    setIntervalCalls++;
+                    capturedPoll = fn;
+                    throw new Error("stats-setInterval-boom");
+                },
+                clearInterval() {},
+                document: { getElementById: () => ({ textContent: "" }) },
+                performance: { now: () => now },
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warnings.push(args.join(" "));
+                        if (!firedDuringWarn && typeof capturedPoll === "function") {
+                            firedDuringWarn = true;
+                            now = 2000;
+                            void capturedPoll();
+                        }
+                    },
+                    error() {},
+                },
+            });
+            const rtc = new G3RtcWebRtcManager();
+            rtc.pc = /** @type {any} */ ({
+                getStats: async () => {
+                    getStatsCalls++;
+                    return [{ type: "inbound-rtp", bytesReceived: 2048, packetsLost: 0 }];
+                },
+                close() {},
+            });
+            rtc.startStatsPolling();
+            assert.equal(setIntervalCalls, 1, "entry mock ran: setInterval called");
+            assert.equal(typeof capturedPoll, "function", "entry mock ran: stats poll callback captured");
+            assert.equal(firedDuringWarn, true, "entry mock ran: fired synchronously inside console.warn");
+            assert.equal(rtc.statsInterval, null, "statsInterval stays null after throwing setInterval");
+            assert.equal(
+                warnings.filter((line) => line.includes("Could not start stats polling:")).length,
+                1,
+                "throwing setInterval still logs warning when owned"
+            );
+            now = 3000;
+            await capturedPoll();
+            assert.equal(getStatsCalls, 0, "disarmed stats callback never called pc.getStats()");
+            assert.equal(rtc.lastBytesReceived, 0, "disarmed stats callback never mutated lastBytesReceived");
+        }
+
+        // 3b. G3RtcWebRtcManager.startStatsPolling(): superseding before setInterval throws
+        //     suppresses stale warning and disarms callback; normal timer ID 0 control still polls.
+        for (const action of ["stop", "close", "swapPc"]) {
+            let capturedPoll = null;
+            let getStatsCalls = 0;
+            const warnings = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval(fn) {
+                    capturedPoll = fn;
+                    if (action === "stop") {
+                        rtc.stopStatsPolling();
+                    } else if (action === "close") {
+                        rtc.close();
+                    } else {
+                        rtc.pc = /** @type {any} */ ({
+                            getStats: async () => {
+                                getStatsCalls++;
+                                return [{ type: "inbound-rtp", bytesReceived: 4096, packetsLost: 0 }];
+                            },
+                            close() {},
+                        });
+                    }
+                    throw new Error(`stats-${action}-boom`);
+                },
+                clearInterval() {},
+                document: { getElementById: () => ({ textContent: "" }) },
+                performance: { now: () => 1000 },
+                console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager();
+            rtc.pc = /** @type {any} */ ({
+                getStats: async () => {
+                    getStatsCalls++;
+                    return [{ type: "inbound-rtp", bytesReceived: 2048, packetsLost: 0 }];
+                },
+                close() {},
+            });
+            rtc.startStatsPolling();
+            assert.equal(typeof capturedPoll, "function", `${action}: callback captured`);
+            assert.deepEqual(warnings, [], `${action}: superseded throwing setInterval suppressed stale warning`);
+            await capturedPoll();
+            assert.equal(getStatsCalls, 0, `${action}: superseded disarmed callback skipped getStats()`);
+        }
+        {
+            let capturedPoll = null;
+            let now = 1000;
+            const downEl = { textContent: "" };
+            const cleared = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval(fn) {
+                    capturedPoll = fn;
+                    return 0;
+                },
+                clearInterval(id) {
+                    cleared.push(id);
+                },
+                document: { getElementById: (id) => (id === "download-speed" ? downEl : { textContent: "" }) },
+                performance: { now: () => now },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager();
+            rtc.pc = /** @type {any} */ ({
+                getStats: async () => [{ type: "inbound-rtp", bytesReceived: 2048, packetsLost: 0 }],
+                close() {},
+            });
+            rtc.startStatsPolling();
+            assert.equal(rtc.statsInterval, 0, "control: stats timer ID 0 stored");
+            now = 2000;
+            await capturedPoll();
+            assert.equal(rtc.lastBytesReceived, 2048, "control: normal poll updated lastBytesReceived");
+            assert.equal(downEl.textContent, "2.00", "control: normal poll updated #download-speed");
+            rtc.stopStatsPolling();
+            assert.deepEqual(cleared, [0], "control: stopStatsPolling cleared timer ID 0");
+            now = 3000;
+            downEl.textContent = "kept";
+            await capturedPoll();
+            assert.equal(downEl.textContent, "kept", "control: poll after stopStatsPolling is ignored");
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandledRejection leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

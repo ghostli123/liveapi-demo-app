@@ -69574,3 +69574,271 @@ test("startCameraCapture() stops stale void (undefined-resolving) startWebcam() 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("startConnectionTimer() and setMaterialSelect() disarm captured callbacks when setInterval() or requestAnimationFrame() throws", () => {
+    // 1. startConnectionTimer(): throwing setInterval after capturing tick disarms tick
+    //    before error logging and on all subsequent invocations, while preserving the error log.
+    {
+        let now = 1000;
+        let nowReads = 0;
+        let capturedTick = null;
+        let setIntervalCalls = 0;
+        let firedDuringErrorLog = false;
+        const errors = [];
+        const { context, element } = loadApp({
+            performance: {
+                now: () => {
+                    nowReads++;
+                    return now;
+                },
+            },
+            setInterval(fn) {
+                setIntervalCalls++;
+                capturedTick = fn;
+                throw new Error("setInterval-boom");
+            },
+            clearInterval() {},
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args.join(" "));
+                    if (!firedDuringErrorLog && typeof capturedTick === "function") {
+                        firedDuringErrorLog = true;
+                        now = 31000;
+                        capturedTick();
+                    }
+                },
+            },
+        });
+        const ageEl = element("connection-age");
+        context.startConnectionTimer();
+        assert.equal(setIntervalCalls, 1, "entry mock ran: setInterval called");
+        assert.equal(typeof capturedTick, "function", "entry mock ran: tick captured");
+        assert.equal(firedDuringErrorLog, true, "entry mock ran: fired tick synchronously inside console.error");
+        assert.equal(ageEl.textContent, "0:00", "initial tick ran and console.error re-entrant tick stayed disarmed");
+        assert.equal(
+            errors.filter((line) => line.includes("Failed to start connection timer:")).length,
+            1,
+            "throwing setInterval still logs error when owned"
+        );
+
+        const readsAfterStart = nowReads;
+        now = 65000;
+        ageEl.textContent = "--";
+        capturedTick();
+        assert.equal(ageEl.textContent, "--", "late tick after throwing setInterval did not mutate #connection-age");
+        assert.equal(nowReads, readsAfterStart, "disarmed tick did not read performance.now()");
+    }
+
+    // 1b. startConnectionTimer(): setInterval superseding via stopConnectionTimer() or nested
+    //     startConnectionTimer() before throwing suppresses stale log and disarms old tick.
+    for (const action of ["stop", "restart"]) {
+        let now = 2000;
+        let callIdx = 0;
+        let oldTick = null;
+        let newTick = null;
+        const errors = [];
+        const { context, element } = loadApp({
+            performance: { now: () => now },
+            setInterval(fn) {
+                callIdx++;
+                if (callIdx === 1) {
+                    oldTick = fn;
+                    if (action === "stop") {
+                        context.stopConnectionTimer();
+                    } else {
+                        context.startConnectionTimer();
+                    }
+                    throw new Error(`superseded-${action}-boom`);
+                }
+                newTick = fn;
+                return 0;
+            },
+            clearInterval() {},
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const ageEl = element("connection-age");
+        context.startConnectionTimer();
+        assert.equal(typeof oldTick, "function", `${action}: old tick captured`);
+        assert.deepEqual(errors, [], `${action}: superseded throwing setInterval suppressed stale error log`);
+        now = 122000;
+        ageEl.textContent = "keep";
+        oldTick();
+        assert.equal(ageEl.textContent, "keep", `${action}: superseded old tick stayed disarmed`);
+        if (action === "restart") {
+            assert.equal(typeof newTick, "function", "restart: replacement tick armed with timer ID 0");
+            newTick();
+            assert.equal(ageEl.textContent, "2:00", "restart: replacement tick works normally");
+            context.stopConnectionTimer();
+            now = 242000;
+            newTick();
+            assert.equal(ageEl.textContent, "2:00", "restart: stopConnectionTimer() disarms replacement tick");
+        }
+    }
+
+    // 1c. startConnectionTimer(): superseded non-throwing setInterval returning timer ID 0 or 7
+    //     with throwing/no-op/sync-firing clearInterval still keeps the captured tick disarmed.
+    for (const timerId of [0, 7]) {
+        for (const clearMode of ["throw", "noop", "syncFire"]) {
+            let now = 5000;
+            let capturedTick = null;
+            let clearCalls = 0;
+            const { context, element } = loadApp({
+                performance: { now: () => now },
+                setInterval(fn) {
+                    capturedTick = fn;
+                    context.stopConnectionTimer();
+                    return timerId;
+                },
+                clearInterval(id) {
+                    if (id === timerId) {
+                        clearCalls++;
+                        if (clearMode === "throw") throw new Error("clearInterval boom");
+                        if (clearMode === "syncFire") {
+                            now = 95000;
+                            capturedTick();
+                        }
+                    }
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const ageEl = element("connection-age");
+            context.startConnectionTimer();
+            assert.equal(clearCalls, 1, `id=${timerId}/${clearMode}: clearInterval called`);
+            assert.equal(ageEl.textContent, "0:00", `id=${timerId}/${clearMode}: no stale write during rollback`);
+            now = 125000;
+            ageEl.textContent = "--";
+            capturedTick();
+            assert.equal(ageEl.textContent, "--", `id=${timerId}/${clearMode}: late tick stayed disarmed`);
+        }
+    }
+
+    // 2. setMaterialSelect() (906-F4): throwing requestAnimationFrame after capturing callback
+    //    disarms callback before logging and on later calls, while preserving the error log.
+    {
+        let rafCalls = 0;
+        let capturedRaf = null;
+        let firedDuringErrorLog = false;
+        const errors = [];
+        const { context } = loadApp({
+            requestAnimationFrame(cb) {
+                rafCalls++;
+                capturedRaf = cb;
+                throw new Error("raf-boom");
+            },
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args.join(" "));
+                    if (!firedDuringErrorLog && typeof capturedRaf === "function") {
+                        firedDuringErrorLog = true;
+                        capturedRaf();
+                    }
+                },
+            },
+        });
+        let valueReads = 0;
+        let valueWrites = 0;
+        let backingValue = "";
+        let throwOnLateRead = false;
+        const fakeSelect = {
+            get value() {
+                valueReads++;
+                if (throwOnLateRead) throw new Error("unexpected late value read");
+                return backingValue;
+            },
+            set value(v) {
+                valueWrites++;
+                backingValue = v;
+            },
+            replaceChildren() {},
+            appendChild() {},
+        };
+
+        context.setMaterialSelect([{ id: "cam1", name: "Cam 1" }], fakeSelect);
+        assert.equal(rafCalls, 1, "entry mock ran: requestAnimationFrame called");
+        assert.equal(typeof capturedRaf, "function", "entry mock ran: rAF callback captured");
+        assert.equal(firedDuringErrorLog, true, "entry mock ran: fired rAF synchronously inside console.error");
+        assert.equal(
+            errors.filter((line) => line.includes("Failed to schedule select value sync:")).length,
+            1,
+            "throwing requestAnimationFrame still logs error when owned"
+        );
+        const readsAfterCall = valueReads;
+        const writesAfterCall = valueWrites;
+        assert.equal(readsAfterCall, 1, "sync console.error fire did not read selectElement.value");
+        assert.equal(writesAfterCall, 1, "sync console.error fire did not rewrite selectElement.value");
+
+        throwOnLateRead = true;
+        capturedRaf();
+        assert.equal(valueReads, readsAfterCall, "late rAF fire did not read selectElement.value");
+        assert.equal(valueWrites, writesAfterCall, "late rAF fire did not write selectElement.value");
+    }
+
+    // 2b. setMaterialSelect(): superseded before requestAnimationFrame throws suppresses stale log
+    //     and disarms callback; normal rAF control still re-applies selectedId.
+    {
+        let owned = true;
+        let capturedRaf = null;
+        const errors = [];
+        const { context } = loadApp({
+            requestAnimationFrame(cb) {
+                capturedRaf = cb;
+                owned = false;
+                throw new Error("superseded-raf-boom");
+            },
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        let valueWrites = 0;
+        let backingValue = "";
+        const fakeSelect = {
+            get value() {
+                return backingValue;
+            },
+            set value(v) {
+                valueWrites++;
+                backingValue = v;
+            },
+            replaceChildren() {},
+            appendChild() {},
+        };
+        context.setMaterialSelect([{ id: "mic1", name: "Mic 1" }], fakeSelect, () => owned);
+        assert.equal(typeof capturedRaf, "function", "superseded rAF callback captured");
+        assert.deepEqual(errors, [], "superseded throwing requestAnimationFrame suppressed stale error log");
+        const writesAfterCall = valueWrites;
+        owned = true; // Even if external isOwned flipped back true, per-arm rafDisarmed stays true.
+        capturedRaf();
+        assert.equal(valueWrites, writesAfterCall, "per-arm rafDisarmed keeps callback disarmed");
+    }
+    {
+        const rafQueue = [];
+        const { context } = loadApp({
+            requestAnimationFrame(cb) {
+                rafQueue.push(cb);
+                return 0;
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let valueWrites = 0;
+        let backingValue = "";
+        const fakeSelect = {
+            get value() {
+                return backingValue;
+            },
+            set value(v) {
+                valueWrites++;
+                backingValue = v;
+            },
+            replaceChildren() {},
+            appendChild() {},
+        };
+        context.setMaterialSelect([{ id: "cam2", name: "Cam 2" }], fakeSelect);
+        assert.equal(rafQueue.length, 1, "control: rAF queued");
+        assert.equal(valueWrites, 1, "control: initial value write");
+        rafQueue[0]();
+        assert.equal(valueWrites, 2, "control: normal rAF re-applied selectedId");
+        assert.equal(backingValue, "cam2");
+    }
+});
