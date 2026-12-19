@@ -79249,3 +79249,207 @@ test("LiveFrameSource.startSendingFrames(), G3RtcWebRtcManager.completeSession()
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveVideoOutputManager.attachVideoListeners() waiting listener validates download-speed textContent before Number() coercion", () => {
+    const warnings = [];
+    let currentDownloadValue = "0";
+    let textReads = 0;
+    const downloadEl = {
+        get textContent() {
+            textReads++;
+            return currentDownloadValue;
+        },
+    };
+    const bitrateEl = { textContent: "--" };
+    let returnDownloadEl = true;
+    const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById(id) {
+                if (id === "download-speed") return returnDownloadEl ? downloadEl : null;
+                if (id === "recommended-video-bitrate") return bitrateEl;
+                return null;
+            },
+        },
+        console: { log() {}, warn: (...args) => warnings.push(args.join(" ")), error() {} },
+    });
+    const listeners = {};
+    const video = {
+        srcObject: null,
+        addEventListener(type, fn) {
+            listeners[type] = fn;
+        },
+    };
+    const mgr = new LiveVideoOutputManager();
+    mgr.attachVideoListeners(video);
+
+    // 1. Hostile coercing objects, boxed primitives, BigInt, Symbol, booleans, null, undefined never invoke valueOf/toString/toPrimitive or log warnings.
+    let valueOfCalls = 0;
+    let toStringCalls = 0;
+    let toPrimitiveCalls = 0;
+    const hostileCases = [
+        [
+            "valueOf object",
+            {
+                valueOf() {
+                    valueOfCalls++;
+                    return 100;
+                },
+            },
+        ],
+        [
+            "toPrimitive object",
+            {
+                [Symbol.toPrimitive]() {
+                    toPrimitiveCalls++;
+                    return 100;
+                },
+            },
+        ],
+        [
+            "toString object",
+            {
+                toString() {
+                    toStringCalls++;
+                    return "100";
+                },
+            },
+        ],
+        ["array [100]", [100]],
+        ["boxed Number", new Number(100)],
+        ["boxed String", new String("100")],
+        ["Symbol", Symbol("bad-speed")],
+        ["BigInt", 100n],
+        ["boolean true", true],
+        ["boolean false", false],
+        ["null", null],
+        ["undefined", undefined],
+    ];
+    for (const [label, badValue] of hostileCases) {
+        textReads = 0;
+        warnings.length = 0;
+        bitrateEl.textContent = "--";
+        currentDownloadValue = badValue;
+        assert.doesNotThrow(() => listeners.waiting(), `${label}: does not throw`);
+        assert.equal(textReads, 1, `${label}: reads textContent once`);
+        assert.equal(bitrateEl.textContent, "0.00", `${label}: falls back to 0.00`);
+        assert.deepEqual(warnings, [], `${label}: no spurious warning`);
+    }
+    assert.equal(valueOfCalls, 0, "valueOf() never invoked");
+    assert.equal(toStringCalls, 0, "toString() never invoked");
+    assert.equal(toPrimitiveCalls, 0, "Symbol.toPrimitive never invoked");
+
+    // 2. Finite numeric values and non-blank numeric strings parse normally (single read); blank/non-finite/non-positive clamp to 0.00.
+    const parsedCases = [
+        ["numeric 100", 100, "409600.00"],
+        ["numeric 12.5", 12.5, "51200.00"],
+        ["string '10'", "10", "40960.00"],
+        ["trimmed string ' 12.5 '", " 12.5 ", "51200.00"],
+        ["blank string '   '", "   ", "0.00"],
+        ["empty string ''", "", "0.00"],
+        ["numeric NaN", NaN, "0.00"],
+        ["numeric Infinity", Infinity, "0.00"],
+        ["numeric -Infinity", -Infinity, "0.00"],
+        ["numeric -5", -5, "0.00"],
+        ["numeric 0", 0, "0.00"],
+        ["numeric overflow 1e308", 1e308, "0.00"],
+        ["string 'abc'", "abc", "0.00"],
+        ["string 'Infinity'", "Infinity", "0.00"],
+    ];
+    for (const [label, value, expected] of parsedCases) {
+        textReads = 0;
+        warnings.length = 0;
+        bitrateEl.textContent = "--";
+        currentDownloadValue = value;
+        listeners.waiting();
+        assert.equal(textReads, 1, `${label}: reads textContent once`);
+        assert.equal(bitrateEl.textContent, expected, `${label}: expected bitrate`);
+        assert.deepEqual(warnings, [], `${label}: no warning`);
+    }
+
+    // 3. Missing #download-speed element still writes 0.00 with no warnings.
+    returnDownloadEl = false;
+    warnings.length = 0;
+    bitrateEl.textContent = "--";
+    listeners.waiting();
+    assert.equal(bitrateEl.textContent, "0.00", "missing download-speed writes 0.00");
+    assert.deepEqual(warnings, [], "missing download-speed logs no warning");
+
+    // 4. Re-entrant supersession inside textContent getter (returning hostile object or valid value, or throwing inside console.warn) aborts without overwriting bitrate.
+    for (const mode of ["resetPlayer", "playbackFailed", "srcObject", "warnSupersede"]) {
+        const subWarnings = [];
+        let reentered = false;
+        let subValueOfCalls = 0;
+        let bitrateLookupsAfterSupersede = 0;
+        const subBitrateEl = { textContent: "keep" };
+        let subMgr;
+        const subVideo = {
+            srcObject: null,
+            addEventListener(type, fn) {
+                subHandlers[type] = fn;
+            },
+        };
+        const subHandlers = {};
+        const subDownloadEl = {
+            get textContent() {
+                if (mode === "warnSupersede") {
+                    throw new Error("getter boom");
+                }
+                if (!reentered) {
+                    reentered = true;
+                    if (mode === "resetPlayer") subMgr.resetPlayer();
+                    else if (mode === "playbackFailed") subMgr.playbackFailed = true;
+                    else if (mode === "srcObject") subVideo.srcObject = { id: "webrtc-stream" };
+                    subBitrateEl.textContent = "preserved";
+                    bitrateLookupsAfterSupersede = 0;
+                }
+                return {
+                    valueOf() {
+                        subValueOfCalls++;
+                        return 100;
+                    },
+                };
+            },
+        };
+        const subCtx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById(id) {
+                    if (id === "download-speed") return subDownloadEl;
+                    if (id === "recommended-video-bitrate") {
+                        bitrateLookupsAfterSupersede++;
+                        return subBitrateEl;
+                    }
+                    return null;
+                },
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    subWarnings.push(args.join(" "));
+                    if (mode === "warnSupersede" && !reentered) {
+                        reentered = true;
+                        subMgr.resetPlayer();
+                        subBitrateEl.textContent = "preserved-after-warn";
+                        bitrateLookupsAfterSupersede = 0;
+                    }
+                },
+                error() {},
+            },
+        });
+        subMgr = new subCtx.LiveVideoOutputManager();
+        subMgr.attachVideoListeners(subVideo);
+        subHandlers.waiting();
+        assert.equal(reentered, true, `${mode}: reentered`);
+        assert.equal(subValueOfCalls, 0, `${mode}: valueOf never invoked`);
+        assert.equal(
+            bitrateLookupsAfterSupersede,
+            0,
+            `${mode}: superseded handler skips #recommended-video-bitrate lookup`
+        );
+        assert.equal(
+            subBitrateEl.textContent,
+            mode === "warnSupersede" ? "preserved-after-warn" : "preserved",
+            `${mode}: newer bitrate preserved`
+        );
+        assert.equal(subWarnings.length, mode === "warnSupersede" ? 1 : 0, `${mode}: warning count`);
+    }
+});

@@ -8785,15 +8785,22 @@ class LiveVideoOutputManager {
                 const downloadSpeedElement = getDocumentElementById('download-speed', isWaitingActive);
                 if (!isWaitingActive()) return;
                 if (downloadSpeedElement) {
+                    /** @type {unknown} */
+                    let rawDownloadSpeed;
                     try {
-                        rawDownloadKBps = Number(downloadSpeedElement.textContent);
+                        rawDownloadSpeed = downloadSpeedElement.textContent;
                     } catch (e) {
                         if (isWaitingActive()) {
                             warnMediaQuietly("waiting download-speed read warning:", e);
                         }
                     }
+                    if (!isWaitingActive()) return;
+                    if (typeof rawDownloadSpeed === "number") {
+                        rawDownloadKBps = rawDownloadSpeed;
+                    } else if (typeof rawDownloadSpeed === "string" && rawDownloadSpeed.trim() !== "") {
+                        rawDownloadKBps = Number(rawDownloadSpeed);
+                    }
                 }
-                if (!isWaitingActive()) return;
                 const downloadKBps =
                     Number.isFinite(rawDownloadKBps) && rawDownloadKBps > 0 ? rawDownloadKBps : 0;
                 const rawBitrate = downloadKBps * 1024 * 8 * 0.5;
