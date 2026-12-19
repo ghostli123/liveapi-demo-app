@@ -70552,3 +70552,626 @@ test("connectBtnClick() snapshots resumeAttempt so stale connect failures and re
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("handleRecordClick() preserves spontaneous recorder.onstop after isRecording and rolls back post-recordStatus supersession (912-F3)", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+    const fakeAudioTrack = () => ({
+        readyState: "live",
+        stop() {
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+    });
+    class FakeFileReader {
+        readAsDataURL() {
+            this.result = "data:audio/wav;base64,UklGRg==";
+            if (this.onload) this.onload();
+        }
+    }
+    const makeOfflineCtx = (durationS, failDecode = false) =>
+        class {
+            constructor(_c, l, sr) {
+                this.length = l;
+                this.sampleRate = sr;
+                this.destination = {};
+            }
+            decodeAudioData() {
+                if (failDecode) return Promise.reject(new Error("bad audio"));
+                const frames = Math.max(1, Math.round(24000 * durationS));
+                return Promise.resolve({
+                    duration: durationS,
+                    numberOfChannels: 1,
+                    length: frames,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(frames),
+                });
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            async startRendering() {
+                const frames = Math.max(1, Math.round(24000 * durationS));
+                return {
+                    numberOfChannels: 1,
+                    length: frames,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(frames),
+                };
+            }
+        };
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1a. Spontaneous recorder.onstop during setButtonWithIcon() across decode failure,
+        //     short (<10s) mic-ended take, and valid (>=10s) take must not cancel onstop or lock #recordButton.
+        for (const mode of ["decodeFail", "shortTake", "validTake"]) {
+            let onstopEntered = 0;
+            let resolveArrayBuffer = null;
+            let activeRecorder = null;
+            let clearCalls = 0;
+            const track = fakeAudioTrack();
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({
+                            getTracks: () => [track],
+                            getAudioTracks: () => [track],
+                        }),
+                    },
+                },
+                Blob: class {
+                    arrayBuffer() {
+                        return new Promise((res) => {
+                            resolveArrayBuffer = res;
+                        });
+                    }
+                },
+                OfflineAudioContext: makeOfflineCtx(mode === "shortTake" ? 4 : 12, mode === "decodeFail"),
+                FileReader: FakeFileReader,
+                MediaRecorder: class {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.mimeType = "audio/webm";
+                        this.state = "inactive";
+                        activeRecorder = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                    }
+                },
+                setTimeout: () => 11,
+                clearTimeout: () => {
+                    clearCalls++;
+                },
+            });
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = `Spontaneous_${mode}`;
+            const recordBtn = element("recordButton");
+            const origReplaceChildren = recordBtn.replaceChildren.bind(recordBtn);
+            let triggered = false;
+            recordBtn.replaceChildren = (...nodes) => {
+                origReplaceChildren(...nodes);
+                if (!triggered && activeRecorder && typeof activeRecorder.onstop === "function") {
+                    triggered = true;
+                    onstopEntered++;
+                    activeRecorder.onstop();
+                }
+            };
+
+            await context.handleRecordClick();
+            assert.equal(onstopEntered, 1, `${mode}: entry check onstop fired`);
+            assert.equal(typeof resolveArrayBuffer, "function", `${mode}: onstop awaited arrayBuffer`);
+            assert.equal(recordBtn.disabled, true, `${mode}: Processing disables button while decoding`);
+            assert.equal(element("processingSpinner").hidden, false, `${mode}: spinner shown while decoding`);
+            assert.equal(element("recordStatus").textContent, "Processing recorded sample...", `${mode}: status not clobbered`);
+
+            resolveArrayBuffer(new ArrayBuffer(16));
+            await settle();
+            await settle();
+
+            assert.equal(track.readyState, "ended", `${mode}: mic track ended`);
+            assert.equal(clearCalls, 1, `${mode}: limitTimer cleared`);
+            assert.equal(context.AppState.isRecording, false, `${mode}: isRecording false`);
+            assert.equal(dialogs.length, 1, `${mode}: completion/error dialog shown`);
+            if (mode === "validTake") {
+                assert.equal(context.BrandedVoices.size, 1, "validTake: voice registered");
+                assert.equal(element("brandedVoiceModal").style.display, "none", "validTake: modal closed");
+                assert.match(dialogs[0], /New branded voice "Spontaneous_validTake"/);
+            } else {
+                assert.equal(recordBtn.disabled, false, `${mode}: #recordButton unlocked`);
+                assert.equal(element("processingSpinner").hidden, true, `${mode}: #processingSpinner hidden`);
+                assert.equal(element("recordStatus").textContent, "", `${mode}: #recordStatus cleared`);
+                assert.match(
+                    dialogs[0],
+                    mode === "shortTake" ? /at least 10 seconds/ : /Could not process the recording:/
+                );
+            }
+        }
+
+        // 1b. Spontaneous recorder.onstop during setAppState("isRecording", true), isTakeStillRecording(),
+        //     isRecordingUiOwned(), and setOwnedText("recordStatus") is preserved (including onstop-before-store
+        //     and externally-true isRecording during recorder.start()).
+        for (const site of [
+            "isRecordingStoreThenOnstop",
+            "isRecordingOnstopThenStore",
+            "isTakeStillRecordingGetter",
+            "isRecordingUiOwnedGetter",
+            "recordStatusSetter",
+            "startWithExternalIsRecording",
+        ]) {
+            let onstopEntered = 0;
+            let resolveArrayBuffer = null;
+            let activeRecorder = null;
+            const track = fakeAudioTrack();
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({
+                            getTracks: () => [track],
+                            getAudioTracks: () => [track],
+                        }),
+                    },
+                },
+                Blob: class {
+                    arrayBuffer() {
+                        return new Promise((res) => {
+                            resolveArrayBuffer = res;
+                        });
+                    }
+                },
+                OfflineAudioContext: makeOfflineCtx(12, true),
+                FileReader: FakeFileReader,
+                MediaRecorder: class {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.mimeType = "audio/webm";
+                        this.state = "inactive";
+                        activeRecorder = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                        if (site === "startWithExternalIsRecording") {
+                            context.AppState.isRecording = true;
+                            onstopEntered++;
+                            this.onstop?.();
+                        }
+                    }
+                    stop() {
+                        this.state = "inactive";
+                    }
+                },
+                setTimeout: () => 12,
+                clearTimeout() {},
+            });
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = `Site_${site}`;
+
+            if (
+                site === "isRecordingStoreThenOnstop" ||
+                site === "isRecordingOnstopThenStore" ||
+                site === "isTakeStillRecordingGetter" ||
+                site === "isRecordingUiOwnedGetter"
+            ) {
+                let isRec = false;
+                let recGetsAfterTrue = 0;
+                let afterSetButton = false;
+                if (site === "isRecordingUiOwnedGetter") {
+                    const origSetButton = context.AppUI.setButtonWithIcon.bind(context.AppUI);
+                    context.AppUI.setButtonWithIcon = (...args) => {
+                        const res = origSetButton(...args);
+                        if (args[0] === "recordButton" && args[1] === "stop") {
+                            afterSetButton = true;
+                        }
+                        return res;
+                    };
+                }
+                Object.defineProperty(context.AppState, "isRecording", {
+                    configurable: true,
+                    get() {
+                        if (isRec) {
+                            recGetsAfterTrue++;
+                            if (
+                                (site === "isTakeStillRecordingGetter" && recGetsAfterTrue === 1) ||
+                                (site === "isRecordingUiOwnedGetter" && afterSetButton)
+                            ) {
+                                if (onstopEntered === 0 && activeRecorder && typeof activeRecorder.onstop === "function") {
+                                    onstopEntered++;
+                                    activeRecorder.onstop();
+                                }
+                            }
+                        }
+                        return isRec;
+                    },
+                    set(v) {
+                        if (site === "isRecordingOnstopThenStore" && v === true && onstopEntered === 0) {
+                            onstopEntered++;
+                            activeRecorder.onstop();
+                            isRec = v;
+                            return;
+                        }
+                        isRec = v;
+                        if (site === "isRecordingStoreThenOnstop" && v === true && onstopEntered === 0) {
+                            onstopEntered++;
+                            activeRecorder.onstop();
+                        }
+                    },
+                });
+            } else if (site === "recordStatusSetter") {
+                const statusEl = element("recordStatus");
+                let text = "";
+                Object.defineProperty(statusEl, "textContent", {
+                    configurable: true,
+                    get: () => text,
+                    set(v) {
+                        text = v;
+                        if (onstopEntered === 0 && String(v).startsWith("Recording...")) {
+                            onstopEntered++;
+                            activeRecorder.onstop();
+                        }
+                    },
+                });
+            }
+
+            await context.handleRecordClick();
+            assert.equal(onstopEntered, 1, `${site}: entry check onstop fired`);
+            assert.equal(typeof resolveArrayBuffer, "function", `${site}: onstop reached arrayBuffer`);
+            assert.equal(context.AppState.isRecording, false, `${site}: isRecording cleared`);
+
+            resolveArrayBuffer(new ArrayBuffer(16));
+            await settle();
+            await settle();
+
+            assert.equal(element("recordButton").disabled, false, `${site}: #recordButton unlocked`);
+            assert.equal(element("processingSpinner").hidden, true, `${site}: #processingSpinner hidden`);
+            assert.equal(dialogs.length, 1, `${site}: onstop catch dialog shown`);
+            assert.match(dialogs[0], /Could not process the recording:/);
+        }
+
+        // 1c. Late limitTimer firing after spontaneous onstop (e.g. no-op clearTimeout) does not cancel onstop.
+        {
+            let timerFn = null;
+            let resolveArrayBuffer = null;
+            let activeRecorder = null;
+            const track = fakeAudioTrack();
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+                    },
+                },
+                Blob: class {
+                    arrayBuffer() {
+                        return new Promise((res) => {
+                            resolveArrayBuffer = res;
+                        });
+                    }
+                },
+                OfflineAudioContext: makeOfflineCtx(12, true),
+                FileReader: FakeFileReader,
+                MediaRecorder: class {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.mimeType = "audio/webm";
+                        this.state = "inactive";
+                        activeRecorder = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                    }
+                },
+                setTimeout: (fn) => {
+                    timerFn = fn;
+                    return 33;
+                },
+                clearTimeout() {},
+            });
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = "LateTimerAfterOnstop";
+            const recordBtn = element("recordButton");
+            const origReplaceChildren = recordBtn.replaceChildren.bind(recordBtn);
+            let triggered = false;
+            recordBtn.replaceChildren = (...nodes) => {
+                origReplaceChildren(...nodes);
+                if (!triggered && activeRecorder && typeof activeRecorder.onstop === "function") {
+                    triggered = true;
+                    activeRecorder.onstop();
+                    timerFn();
+                }
+            };
+            await context.handleRecordClick();
+            resolveArrayBuffer(new ArrayBuffer(16));
+            await settle();
+            await settle();
+            assert.equal(recordBtn.disabled, false, "late timer after onstop must not lock #recordButton");
+            assert.equal(element("processingSpinner").hidden, true, "late timer after onstop hides spinner");
+            assert.equal(dialogs.length, 1, "onstop completed despite late timer firing");
+        }
+
+        // 1d. Spontaneous onstop followed by genuine supersession (modal hidden) still cancels onstop.
+        {
+            let resolveArrayBuffer = null;
+            let activeRecorder = null;
+            const track = fakeAudioTrack();
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+                    },
+                },
+                Blob: class {
+                    arrayBuffer() {
+                        return new Promise((res) => {
+                            resolveArrayBuffer = res;
+                        });
+                    }
+                },
+                OfflineAudioContext: makeOfflineCtx(12, false),
+                FileReader: FakeFileReader,
+                MediaRecorder: class {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.mimeType = "audio/webm";
+                        this.state = "inactive";
+                        activeRecorder = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                    }
+                },
+                setTimeout: () => 34,
+                clearTimeout() {},
+            });
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = "OnstopThenHidden";
+            const recordBtn = element("recordButton");
+            const origReplaceChildren = recordBtn.replaceChildren.bind(recordBtn);
+            let triggered = false;
+            recordBtn.replaceChildren = (...nodes) => {
+                origReplaceChildren(...nodes);
+                if (!triggered && activeRecorder && typeof activeRecorder.onstop === "function") {
+                    triggered = true;
+                    activeRecorder.onstop();
+                    element("brandedVoiceModal").style.display = "none";
+                }
+            };
+            await context.handleRecordClick();
+            resolveArrayBuffer(new ArrayBuffer(16));
+            await settle();
+            await settle();
+            assert.equal(context.BrandedVoices.size, 0, "superseded onstop did not register voice");
+            assert.deepEqual(dialogs, [], "superseded onstop showed no dialog");
+        }
+
+        // 1e. Direct cleanupTake() (without onstop or stopRecording) inside #recordStatus still aborts and clears isRecording.
+        {
+            let clearCalls = 0;
+            const track = fakeAudioTrack();
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+                    },
+                },
+                MediaRecorder: class {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.state = "inactive";
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                    }
+                },
+                setTimeout: () => 44,
+                clearTimeout: () => {
+                    clearCalls++;
+                },
+            });
+            context.openModal();
+            element("newVoiceName").value = "DirectCleanupVoice";
+            const statusEl = element("recordStatus");
+            let text = "";
+            let cleanedInSetter = 0;
+            Object.defineProperty(statusEl, "textContent", {
+                configurable: true,
+                get: () => text,
+                set(v) {
+                    text = v;
+                    if (cleanedInSetter === 0 && String(v).startsWith("Recording...")) {
+                        cleanedInSetter++;
+                        context.AppState.cleanupRecording();
+                    }
+                },
+            });
+            await context.handleRecordClick();
+            assert.equal(cleanedInSetter, 1);
+            assert.equal(track.readyState, "ended");
+            assert.equal(clearCalls, 1);
+            assert.equal(context.AppState.isRecording, false);
+            assert.equal(context.AppState.mediaRecorder, null);
+        }
+
+        // 2. Post-#recordStatus and post-isRecordingUiOwned supersession rolls back recorder, track,
+        //    limitTimer, AppState.isRecording, and owned recording fields (912-F3b).
+        for (const mode of ["hideModalInStatus", "bumpAttemptInStatus", "hideModalInUiOwned", "limitTimerInStatus"]) {
+            let startCalls = 0;
+            let stopCalls = 0;
+            let clearCalls = 0;
+            let timerFn = null;
+            const track = fakeAudioTrack();
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+                    },
+                },
+                MediaRecorder: class {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.state = "inactive";
+                    }
+                    start() {
+                        startCalls++;
+                        this.state = "recording";
+                    }
+                    stop() {
+                        stopCalls++;
+                        this.state = "inactive";
+                    }
+                },
+                setTimeout: (fn) => {
+                    timerFn = fn;
+                    return 55;
+                },
+                clearTimeout: () => {
+                    clearCalls++;
+                },
+            });
+            const modal = element("brandedVoiceModal");
+            context.openModal();
+            element("newVoiceName").value = `Rollback_${mode}`;
+            let triggered = 0;
+
+            if (mode === "hideModalInUiOwned") {
+                let afterSetButton = false;
+                let displayReadsAfterButton = 0;
+                const origSetButton = context.AppUI.setButtonWithIcon.bind(context.AppUI);
+                context.AppUI.setButtonWithIcon = (...args) => {
+                    const res = origSetButton(...args);
+                    if (args[0] === "recordButton" && args[1] === "stop") {
+                        afterSetButton = true;
+                    }
+                    return res;
+                };
+                let displayVal = modal.style.display;
+                Object.defineProperty(modal.style, "display", {
+                    configurable: true,
+                    get() {
+                        if (afterSetButton) {
+                            displayReadsAfterButton++;
+                            // 1st read is postStartStatus() right after setButtonWithIcon();
+                            // 2nd read is inside if (!isRecordingUiOwned()).
+                            if (displayReadsAfterButton === 2 && triggered === 0) {
+                                triggered++;
+                                displayVal = "none";
+                            }
+                        }
+                        return displayVal;
+                    },
+                    set(v) {
+                        displayVal = v;
+                    },
+                });
+            } else {
+                const statusEl = element("recordStatus");
+                let text = "";
+                Object.defineProperty(statusEl, "textContent", {
+                    configurable: true,
+                    get: () => text,
+                    set(v) {
+                        text = v;
+                        if (triggered === 0 && String(v).startsWith("Recording...")) {
+                            triggered++;
+                            if (mode === "hideModalInStatus") {
+                                modal.style.display = "none";
+                            } else if (mode === "bumpAttemptInStatus") {
+                                context.AppState.recordingAttempt += 1;
+                            } else if (mode === "limitTimerInStatus") {
+                                context.AppState.isRecording = false;
+                                timerFn();
+                                context.AppState.isRecording = true;
+                            }
+                        }
+                    },
+                });
+            }
+
+            await context.handleRecordClick();
+            assert.equal(startCalls, 1, `${mode}: recorder started`);
+            assert.equal(triggered, 1, `${mode}: supersession triggered`);
+            assert.equal(stopCalls, 1, `${mode}: recorder stopped on rollback`);
+            assert.equal(track.readyState, "ended", `${mode}: mic track stopped`);
+            assert.equal(context.AppState.isRecording, false, `${mode}: isRecording cleared`);
+            assert.equal(context.AppState.mediaRecorder, null, `${mode}: mediaRecorder cleared`);
+            assert.equal(context.AppState.cleanupRecording, null, `${mode}: cleanupRecording cleared`);
+            assert.equal(context.AppState.cancelRecording, null, `${mode}: cancelRecording cleared`);
+            if (mode === "limitTimerInStatus") {
+                assert.equal(element("recordStatus").textContent, "", "limitTimerInStatus: UI reset");
+                assert.equal(element("recordButton").disabled, false, "limitTimerInStatus: button unlocked");
+            } else {
+                assert.equal(clearCalls, 1, `${mode}: limitTimer cleared`);
+            }
+        }
+
+        // 3. Control: normal recording followed by stopRecording() still saves voice cleanly.
+        {
+            let activeRecorder = null;
+            const track = fakeAudioTrack();
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+                    },
+                },
+                Blob: class {
+                    arrayBuffer() {
+                        return Promise.resolve(new ArrayBuffer(16));
+                    }
+                },
+                OfflineAudioContext: makeOfflineCtx(12, false),
+                FileReader: FakeFileReader,
+                MediaRecorder: class {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.mimeType = "audio/webm";
+                        this.state = "inactive";
+                        activeRecorder = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                        queueMicrotask(() => this.onstop?.());
+                    }
+                },
+                setTimeout: () => 66,
+                clearTimeout() {},
+            });
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = "ControlVoice";
+            await context.handleRecordClick();
+            assert.equal(context.AppState.isRecording, true);
+            assert.ok(activeRecorder);
+            context.stopRecording();
+            await settle();
+            await settle();
+            assert.equal(context.AppState.isRecording, false);
+            assert.equal(context.BrandedVoices.size, 1);
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /New branded voice "ControlVoice"/);
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

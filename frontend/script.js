@@ -10473,6 +10473,7 @@ async function handleRecordClick() {
         /** @type {number | null} */
         let limitTimer = null;
         let limitTimerFired = false;
+        let limitTimerSuperseded = false;
         /** @type {((isCallerOwned?: () => boolean) => void) | null} */
         let cancelTake = null;
         /** @type {(() => void) | null} */
@@ -10487,6 +10488,8 @@ async function handleRecordClick() {
         let cancelRecordingAttempted = false;
         let cancelled = false;
         let cleanedUp = false;
+        let onstopHandled = false;
+        let onstopShownProcessing = false;
         let recorderStarted = false;
         const modalWasOpen = isModalOpen();
         const isCurrentTake = () => takeToken !== 0 && recordingTakeToken === takeToken;
@@ -10509,7 +10512,7 @@ async function handleRecordClick() {
         let abandonCountAtStart = recordingAbandonCount;
         const isTakeScalarSuperseded = () =>
             cancelled ||
-            limitTimerFired ||
+            limitTimerSuperseded ||
             recordingAbandonCount !== abandonCountAtStart ||
             (takeToken !== 0 && !isCurrentTake());
         const isTakeSuperseded = () =>
@@ -10659,6 +10662,9 @@ async function handleRecordClick() {
             const armedLimitTimer = setTimeout(() => {
                 limitTimerFired = true;
                 limitTimer = null;
+                if (!onstopHandled) {
+                    limitTimerSuperseded = true;
+                }
                 if (!isLimitOwned()) {
                     return;
                 }
@@ -10765,7 +10771,6 @@ async function handleRecordClick() {
                 return;
             }
 
-            let onstopHandled = false;
             const isChunkOwned = () => !onstopHandled && isLimitOwned() && !onstopHandled;
             recorder.ondataavailable = (event) => {
                 if (!isChunkOwned()) return;
@@ -10810,7 +10815,10 @@ async function handleRecordClick() {
                     chunks.length = 0;
                     return;
                 }
-                if (micEnded) showRecordingProcessing();
+                if (micEnded) {
+                    onstopShownProcessing = true;
+                    showRecordingProcessing();
+                }
                 if (abandoned()) {
                     chunks.length = 0;
                     return;
@@ -10964,8 +10972,19 @@ async function handleRecordClick() {
                 }
             };
 
-            if (isTakeSuperseded() || cleanedUp) {
-                abortSupersededTake();
+            /** @returns {"continue" | "return" | "abort"} */
+            const preStartStatus = () => {
+                const wasProcessingOnstop = onstopShownProcessing;
+                if (isTakeSuperseded()) return "abort";
+                if (onstopShownProcessing) {
+                    if (!wasProcessingOnstop && isTakeSuperseded()) return "abort";
+                    return "return";
+                }
+                return cleanedUp ? "abort" : "continue";
+            };
+            const statusAfterOnstopAssign = preStartStatus();
+            if (statusAfterOnstopAssign !== "continue") {
+                if (statusAfterOnstopAssign === "abort") abortSupersededTake();
                 return;
             }
             const stopCountAtStart = recordingStopCount;
@@ -10977,9 +10996,49 @@ async function handleRecordClick() {
                 if (AppStateFallback.isRecording.active) return Boolean(AppStateFallback.isRecording.value);
                 return !stateRead.ok || Boolean(stateRead.value);
             };
+            /**
+             * @param {boolean} preserveAnyOnstop
+             * @returns {"continue" | "return" | "abort"}
+             */
+            const postStartStatus = (preserveAnyOnstop = true) => {
+                if (recordingStopCount !== stopCountAtStart) return "return";
+                const isPreservedOnstop = () => (preserveAnyOnstop ? onstopHandled : onstopShownProcessing);
+                const wasPreservedOnstop = isPreservedOnstop();
+                if (isTakeSuperseded()) {
+                    return recordingStopCount !== stopCountAtStart ? "return" : "abort";
+                }
+                if (recordingStopCount !== stopCountAtStart) return "return";
+                if (isPreservedOnstop()) {
+                    if (!wasPreservedOnstop && isTakeSuperseded()) {
+                        return recordingStopCount !== stopCountAtStart ? "return" : "abort";
+                    }
+                    return "return";
+                }
+                return cleanedUp ? "abort" : "continue";
+            };
             const startRecorder = recorder.start;
-            if (recordingStopCount !== stopCountAtStart && cleanedUp) return;
-            if (isTakeSuperseded() || cleanedUp || recordingStopCount !== stopCountAtStart) {
+            if (recordingStopCount !== stopCountAtStart) {
+                if (!cleanedUp) abortSupersededTake();
+                return;
+            }
+            const wasProcessingBeforeStart = onstopShownProcessing;
+            if (isTakeSuperseded()) {
+                if (recordingStopCount !== stopCountAtStart && cleanedUp) return;
+                abortSupersededTake();
+                return;
+            }
+            if (recordingStopCount !== stopCountAtStart) {
+                if (!cleanedUp) abortSupersededTake();
+                return;
+            }
+            if (onstopShownProcessing) {
+                if (!wasProcessingBeforeStart && isTakeSuperseded()) {
+                    if (recordingStopCount !== stopCountAtStart && cleanedUp) return;
+                    abortSupersededTake();
+                }
+                return;
+            }
+            if (cleanedUp) {
                 abortSupersededTake();
                 return;
             }
@@ -10988,28 +11047,28 @@ async function handleRecordClick() {
             }
             startRecorder.call(recorder);
             recorderStarted = true;
-            if (recordingStopCount !== stopCountAtStart) return;
-            if (isTakeSuperseded() || cleanedUp) {
-                abortSupersededTake();
+            const statusAfterStart = postStartStatus(false);
+            if (statusAfterStart !== "continue") {
+                if (statusAfterStart === "abort") abortSupersededTake();
                 return;
             }
             const startedAt = readPerformanceNow();
-            if (recordingStopCount !== stopCountAtStart) return;
-            if (isTakeSuperseded() || cleanedUp) {
-                abortSupersededTake();
+            const statusAfterNow = postStartStatus(false);
+            if (statusAfterNow !== "continue") {
+                if (statusAfterNow === "abort") abortSupersededTake();
                 return;
             }
             setAppState("recordingStartTime", startedAt);
-            if (recordingStopCount !== stopCountAtStart) return;
-            if (isTakeSuperseded() || cleanedUp) {
-                abortSupersededTake();
+            const statusAfterStartTime = postStartStatus(false);
+            if (statusAfterStartTime !== "continue") {
+                if (statusAfterStartTime === "abort") abortSupersededTake();
                 return;
             }
             /** @param {number} [expectedUiGen] */
             const abortLiveTakeAfterIsRecordingSet = (expectedUiGen = 0) => {
                 const shouldResetUi =
                     expectedUiGen !== 0 &&
-                    limitTimerFired &&
+                    limitTimerSuperseded &&
                     !reachedLimit &&
                     isCurrentTake() &&
                     recordButtonUiGeneration === expectedUiGen &&
@@ -11033,18 +11092,28 @@ async function handleRecordClick() {
                 }
             };
             setAppState("isRecording", true);
-            if (recordingStopCount !== stopCountAtStart) return;
-            if (isTakeSuperseded() || cleanedUp) {
-                abortLiveTakeAfterIsRecordingSet();
+            const statusAfterIsRecording = postStartStatus();
+            if (statusAfterIsRecording !== "continue") {
+                if (statusAfterIsRecording === "abort") {
+                    abortLiveTakeAfterIsRecordingSet();
+                } else if (
+                    onstopHandled &&
+                    recordingStopCount === stopCountAtStart &&
+                    isCurrentTake() &&
+                    readAppStateWithFallback("isRecording", false)
+                ) {
+                    writeAppStateWithFallback(
+                        "isRecording",
+                        false,
+                        "clear isRecording",
+                        () => isCurrentTake() && recordingStopCount === stopCountAtStart
+                    );
+                }
                 return;
             }
             if (!isTakeStillRecording()) {
-                if (recordingStopCount === stopCountAtStart && (isTakeSuperseded() || cleanedUp)) {
-                    if (limitTimerFired && !reachedLimit) {
-                        abortLiveTakeAfterIsRecordingSet();
-                    } else {
-                        abortSupersededTake();
-                    }
+                if (postStartStatus() === "abort") {
+                    abortLiveTakeAfterIsRecordingSet();
                 }
                 return;
             }
@@ -11062,18 +11131,14 @@ async function handleRecordClick() {
                 isTakeStillRecording() &&
                 hasRecordingUiScalars();
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording", isRecordingUiOwned);
-            if (recordingStopCount !== stopCountAtStart) return;
-            if (isTakeSuperseded() || cleanedUp) {
-                abortLiveTakeAfterIsRecordingSet(recordingUiGen);
+            const statusAfterButton = postStartStatus();
+            if (statusAfterButton !== "continue") {
+                if (statusAfterButton === "abort") abortLiveTakeAfterIsRecordingSet(recordingUiGen);
                 return;
             }
             if (!isRecordingUiOwned()) {
-                if (recordingStopCount === stopCountAtStart && (isTakeSuperseded() || cleanedUp)) {
-                    if (limitTimerFired && !reachedLimit) {
-                        abortLiveTakeAfterIsRecordingSet(recordingUiGen);
-                    } else {
-                        abortSupersededTake();
-                    }
+                if (postStartStatus() === "abort") {
+                    abortLiveTakeAfterIsRecordingSet(recordingUiGen);
                 }
                 return;
             }
@@ -11083,7 +11148,7 @@ async function handleRecordClick() {
                 `Recording... (Please speak for at least 10 seconds; it stops at ${formatMinutes(MAX_VOICE_SAMPLE_S)})`,
                 isRecordingUiOwned
             );
-            if (recordingStopCount === stopCountAtStart && limitTimerFired && !reachedLimit) {
+            if (postStartStatus() === "abort") {
                 abortLiveTakeAfterIsRecordingSet(recordingUiGen);
                 return;
             }
