@@ -45581,3 +45581,364 @@ test("describeDuration() validates finite positive numbers without coercion or T
     assert.equal(describeDuration(90000), "90 seconds");
     assert.equal(describeDuration(900000), "15 minutes");
 });
+
+test("startIdleTimer() and updateBandwidthUsage() validate finite numbers before relational comparisons", () => {
+    // 1. startIdleTimer() entry rejects Symbol, BigInt, hostile valueOf/toPrimitive, and non-finite/non-positive values
+    //    without throwing or invoking coercion hooks.
+    {
+        const timers = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms });
+                return timers.length;
+            },
+            clearTimeout() {},
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let valueOfCalls = 0;
+        let toPrimitiveCalls = 0;
+        const badTimeouts = [
+            ["Symbol", Symbol("idle")],
+            ["BigInt", 5000n],
+            [
+                "valueOf",
+                {
+                    valueOf() {
+                        valueOfCalls++;
+                        return 5000;
+                    },
+                },
+            ],
+            [
+                "toPrimitive",
+                {
+                    [Symbol.toPrimitive]() {
+                        toPrimitiveCalls++;
+                        return 5000;
+                    },
+                },
+            ],
+            ["string", "5000"],
+            ["boolean", true],
+            ["null", null],
+            ["undefined", undefined],
+            ["NaN", NaN],
+            ["Infinity", Infinity],
+            ["-Infinity", -Infinity],
+            ["0", 0],
+            ["-0", -0],
+            ["negative", -5000],
+        ];
+        for (const [label, bad] of badTimeouts) {
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            api.idleTimeoutMs = bad;
+            assert.doesNotThrow(() => api.startIdleTimer(), `entry bad idleTimeoutMs ${label}`);
+            assert.equal(api.idleTimer, null, `entry bad idleTimeoutMs ${label} does not arm timer`);
+        }
+        assert.equal(timers.length, 0, "entry: no timers scheduled for invalid idleTimeoutMs");
+        assert.equal(valueOfCalls, 0, "entry: valueOf() never invoked");
+        assert.equal(toPrimitiveCalls, 0, "entry: Symbol.toPrimitive never invoked");
+
+        // Control: valid positive finite idleTimeoutMs arms timer normally.
+        const goodApi = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+        goodApi.idleTimeoutMs = 5000;
+        goodApi.startIdleTimer();
+        assert.equal(timers.length, 1, "entry control: timer armed");
+        assert.equal(goodApi.idleTimer, 1, "entry control: idleTimer stored");
+    }
+
+    // 2. startIdleTimer() check() stops quietly on invalid currentIdleTimeoutMs without throwing,
+    //    error teardown, console.error, or coercion.
+    {
+        let valueOfCalls = 0;
+        let toPrimitiveCalls = 0;
+        const badTimeouts = [
+            ["Symbol", Symbol("idle-check")],
+            ["BigInt", 5000n],
+            [
+                "valueOf",
+                {
+                    valueOf() {
+                        valueOfCalls++;
+                        return 5000;
+                    },
+                },
+            ],
+            [
+                "toPrimitive",
+                {
+                    [Symbol.toPrimitive]() {
+                        toPrimitiveCalls++;
+                        return 5000;
+                    },
+                },
+            ],
+            ["string", "5000"],
+            ["boolean", true],
+            ["null", null],
+            ["undefined", undefined],
+            ["NaN", NaN],
+            ["Infinity", Infinity],
+            ["-Infinity", -Infinity],
+            ["0", 0],
+            ["-0", -0],
+            ["negative", -5000],
+        ];
+        for (const [label, bad] of badTimeouts) {
+            const timers = [];
+            const consoleErrors = [];
+            const errs = [];
+            const idleTimeouts = [];
+            let disconnects = 0;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn, ms) => {
+                    timers.push({ fn, ms });
+                    return timers.length;
+                },
+                clearTimeout() {},
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error: (...args) => consoleErrors.push(args) },
+            });
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            api.onErrorMessage = (m) => errs.push(m);
+            api.onIdleTimeout = (m) => idleTimeouts.push(m);
+            const origDisconnect = api.disconnect.bind(api);
+            api.disconnect = () => {
+                disconnects++;
+                return origDisconnect();
+            };
+            api.idleTimeoutMs = 5000;
+            api.startIdleTimer();
+            assert.equal(timers.length, 1, `check(${label}): initial timer armed`);
+            api.idleTimeoutMs = bad;
+            assert.doesNotThrow(() => timers[0].fn(), `check(${label}): tick does not throw`);
+            assert.equal(errs.length, 0, `check(${label}): no error teardown`);
+            assert.equal(consoleErrors.length, 0, `check(${label}): no console.error`);
+            assert.equal(idleTimeouts.length, 0, `check(${label}): no idle timeout`);
+            assert.equal(disconnects, 0, `check(${label}): disconnect not called`);
+            assert.equal(timers.length, 1, `check(${label}): no follow-up timer armed`);
+            assert.equal(api.idleTimer, null, `check(${label}): idleTimer cleared`);
+        }
+        assert.equal(valueOfCalls, 0, "check(): valueOf() never invoked");
+        assert.equal(toPrimitiveCalls, 0, "check(): Symbol.toPrimitive never invoked");
+
+        // Control: valid idleTimeoutMs re-arms while time remains and fires onIdleTimeout when elapsed.
+        let now = 1000;
+        const timers = [];
+        const idleTimeouts = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms });
+                return timers.length;
+            },
+            clearTimeout() {},
+            performance: { now: () => now },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+        api.onIdleTimeout = (m) => idleTimeouts.push(m);
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        assert.equal(timers.length, 1);
+        now = 3000;
+        timers[0].fn();
+        assert.equal(timers.length, 2, "check() control: re-armed while left > 0");
+        assert.equal(timers[1].ms, 3000);
+        assert.equal(idleTimeouts.length, 0);
+        now = 6000;
+        timers[1].fn();
+        assert.equal(idleTimeouts.length, 1, "check() control: fired onIdleTimeout once elapsed");
+    }
+
+    // 3. updateBandwidthUsage() validates Proxy history.length before > 60 without invoking valueOf/toPrimitive
+    //    or reading/invoking shift, heals corrupted Proxies with a single length read, and respects supersession.
+    {
+        let valueOfCalls = 0;
+        let toPrimitiveCalls = 0;
+        const badLengths = [
+            {
+                label: "hostile valueOf calling stopUpdateBandwidthUsage",
+                makeValue: (api) => ({
+                    valueOf() {
+                        valueOfCalls++;
+                        api.stopUpdateBandwidthUsage();
+                        return 61;
+                    },
+                }),
+            },
+            {
+                label: "hostile Symbol.toPrimitive",
+                makeValue: (api) => ({
+                    [Symbol.toPrimitive]() {
+                        toPrimitiveCalls++;
+                        api.stopUpdateBandwidthUsage();
+                        return 61;
+                    },
+                }),
+            },
+            { label: "Symbol", makeValue: () => Symbol("len") },
+            { label: "BigInt", makeValue: () => 61n },
+            { label: "numeric string", makeValue: () => "61" },
+            { label: "NaN", makeValue: () => NaN },
+            { label: "Infinity", makeValue: () => Infinity },
+            { label: "-Infinity", makeValue: () => -Infinity },
+            { label: "negative", makeValue: () => -1 },
+            { label: "null", makeValue: () => null },
+            { label: "undefined", makeValue: () => undefined },
+        ];
+        for (const { label, makeValue } of badLengths) {
+            let tick = null;
+            const dom = {
+                "upload-speed": { textContent: "" },
+                "download-speed": { textContent: "" },
+            };
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 7;
+                },
+                clearInterval() {},
+                document: { getElementById: (id) => dom[id] || null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            let lengthReads = 0;
+            let shiftReads = 0;
+            let shiftCalls = 0;
+            const backing = [];
+            const proxy = new Proxy(backing, {
+                get(target, prop, receiver) {
+                    if (prop === "push") {
+                        return (v) => target.push(v);
+                    }
+                    if (prop === "length") {
+                        lengthReads++;
+                        return makeValue(api);
+                    }
+                    if (prop === "shift") {
+                        shiftReads++;
+                        return () => {
+                            shiftCalls++;
+                            return target.shift();
+                        };
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            api.history = proxy;
+            api.bytesOut = 4096;
+            api.bytesIn = 2048;
+            api.updateBandwidthUsage();
+            assert.equal(typeof tick, "function", `${label}: interval scheduled`);
+            assert.doesNotThrow(() => tick(), `${label}: tick does not throw`);
+            assert.equal(lengthReads, 1, `${label}: Proxy length read exactly once`);
+            assert.equal(shiftReads, 0, `${label}: Proxy shift getter never read`);
+            assert.equal(shiftCalls, 0, `${label}: Proxy shift never called`);
+            assert.equal(Array.isArray(api.history), true, `${label}: history healed to Array`);
+            assert.notEqual(api.history, proxy, `${label}: corrupted Proxy replaced`);
+            assert.equal(api.history.length, 1, `${label}: healed history has 1 entry`);
+            assert.equal(api.history[0].uploadKbps, 2, `${label}: stats preserved`);
+            assert.equal(dom["upload-speed"].textContent, "2.00", `${label}: upload DOM updated`);
+            assert.equal(dom["download-speed"].textContent, "1.00", `${label}: download DOM updated`);
+            assert.equal(api.bytesOut, 0, `${label}: bytesOut reset`);
+            assert.equal(api.bytesIn, 0, `${label}: bytesIn reset`);
+            assert.equal(api.intervalId, 7, `${label}: interval stays active`);
+        }
+        assert.equal(valueOfCalls, 0, "updateBandwidthUsage(): valueOf() never invoked");
+        assert.equal(toPrimitiveCalls, 0, "updateBandwidthUsage(): Symbol.toPrimitive never invoked");
+
+        // 3b. Proxy length getter calling stopUpdateBandwidthUsage() aborts tick before shift, healing, or DOM writes.
+        {
+            let tick = null;
+            const dom = {
+                "upload-speed": { textContent: "keep" },
+                "download-speed": { textContent: "keep" },
+            };
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 9;
+                },
+                clearInterval() {},
+                document: { getElementById: (id) => dom[id] || null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            let shiftReads = 0;
+            let lenValueOf = 0;
+            const proxy = new Proxy([], {
+                get(target, prop, receiver) {
+                    if (prop === "push") return (v) => target.push(v);
+                    if (prop === "length") {
+                        api.stopUpdateBandwidthUsage();
+                        return {
+                            valueOf() {
+                                lenValueOf++;
+                                return 61;
+                            },
+                        };
+                    }
+                    if (prop === "shift") {
+                        shiftReads++;
+                        return () => target.shift();
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            api.history = proxy;
+            api.bytesOut = 4096;
+            api.bytesIn = 2048;
+            api.updateBandwidthUsage();
+            tick();
+            assert.equal(lenValueOf, 0, "superseded length getter: valueOf never invoked");
+            assert.equal(shiftReads, 0, "superseded length getter: shift never read");
+            assert.equal(api.history.length, 0, "superseded length getter: stop reset history");
+            assert.equal(dom["upload-speed"].textContent, "0.00", "superseded length getter: stop cleared DOM");
+        }
+
+        // 3c. Controls: valid numeric Proxy lengths (<= 60 and > 60) keep Proxy and only shift when > 60.
+        {
+            let tick = null;
+            const dom = {
+                "upload-speed": { textContent: "" },
+                "download-speed": { textContent: "" },
+            };
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 11;
+                },
+                clearInterval() {},
+                document: { getElementById: (id) => dom[id] || null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            let shiftCalls = 0;
+            const backing = Array.from({ length: 60 }, (_, i) => ({
+                uploadKbps: i,
+                downloadKbps: i,
+                totalKbps: i * 2,
+            }));
+            const proxy = new Proxy(backing, {
+                get(target, prop, receiver) {
+                    if (prop === "shift") {
+                        return () => {
+                            shiftCalls++;
+                            return target.shift();
+                        };
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            api.history = proxy;
+            api.bytesOut = 2048;
+            api.bytesIn = 1024;
+            api.updateBandwidthUsage();
+            tick();
+            assert.equal(shiftCalls, 1, "control > 60: shift called once");
+            assert.equal(api.history, proxy, "control > 60: Proxy kept");
+            assert.equal(backing.length, 60, "control > 60: trimmed to 60");
+        }
+    }
+});

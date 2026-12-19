@@ -5779,7 +5779,9 @@ class GeminiLiveAPI {
         }
         const idleTimeoutMs = this.idleTimeoutMs;
         if (isSyncSuperseded()) return;
-        if (!(idleTimeoutMs > 0) || !Number.isFinite(idleTimeoutMs)) return;
+        if (typeof idleTimeoutMs !== "number" || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+            return;
+        }
         // Browsers run a timeout longer than 2^31-1 ms (~24.8 days) at once,
         // so a longer --idle_timeout_s would make check() spin; it re-arms.
         /** @type {ReturnType<typeof setTimeout> | null} */
@@ -5964,7 +5966,13 @@ class GeminiLiveAPI {
                 if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                     return;
                 }
-                if (!(currentIdleTimeoutMs > 0) || !Number.isFinite(currentIdleTimeoutMs)) return;
+                if (
+                    typeof currentIdleTimeoutMs !== "number" ||
+                    !Number.isFinite(currentIdleTimeoutMs) ||
+                    currentIdleTimeoutMs <= 0
+                ) {
+                    return;
+                }
                 const currentLastActivityAt = this.lastActivityAt;
                 if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                     return;
@@ -7227,6 +7235,7 @@ class GeminiLiveAPI {
                     const historyIsArray = isSafeArray(rawHistory);
                     if (isIntervalSuperseded()) return;
                     let historyUpdated = false;
+                    let historyLengthInvalid = false;
                     let pushed = false;
                     if (historyIsArray) {
                         try {
@@ -7240,6 +7249,14 @@ class GeminiLiveAPI {
                             if (isIntervalSuperseded()) return;
                             const historyLength = rawHistory.length;
                             if (isIntervalSuperseded()) return;
+                            if (
+                                typeof historyLength !== "number" ||
+                                !Number.isFinite(historyLength) ||
+                                historyLength < 0
+                            ) {
+                                historyLengthInvalid = true;
+                                throw new TypeError("history.length is not a finite non-negative number");
+                            }
                             if (historyLength > 60) {
                                 const shiftHistory = rawHistory.shift;
                                 if (isIntervalSuperseded()) return;
@@ -7250,12 +7267,12 @@ class GeminiLiveAPI {
                             }
                             historyUpdated = true;
                         } catch {
-                            // Frozen array or Proxy with throwing push/shift/length; replace below.
+                            // Frozen array or Proxy with throwing/invalid push/shift/length; replace below.
                         }
                     }
                     if (isIntervalSuperseded()) return;
                     if (!historyUpdated) {
-                        const nextHistory = historyIsArray ? safeArrayItems(rawHistory) : [];
+                        const nextHistory = historyIsArray && !historyLengthInvalid ? safeArrayItems(rawHistory) : [];
                         if (isIntervalSuperseded()) return;
                         if (!pushed || nextHistory[nextHistory.length - 1] !== stats) {
                             nextHistory.push(stats);
