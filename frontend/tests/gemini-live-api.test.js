@@ -47819,3 +47819,227 @@ test("awaitOwnedApiValue() re-checks isOwned() after retry failure in the isNati
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("sendPostRequest() disarms captured setTimeout() callback when setTimeout() throws, fetchJson() rejects, or caller aborts post-arm", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+
+    try {
+        // 1. Throwing setTimeout() disarms captured callback before catch reads signal.aborted.
+        {
+            let capturedCb = null;
+            let abortCalls = 0;
+            let firedInAborted = false;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error() {} },
+                AbortController: class {
+                    constructor() {
+                        this.signal = {
+                            aborted: false,
+                            reason: undefined,
+                            addEventListener() {},
+                            removeEventListener() {},
+                        };
+                    }
+                    abort() {
+                        abortCalls++;
+                        this.signal.aborted = true;
+                    }
+                },
+                setTimeout(cb) {
+                    capturedCb = cb;
+                    throw new Error("post-setTimeout-boom-1");
+                },
+                clearTimeout() {},
+            });
+            const api = new GeminiLiveAPI();
+            const sig = {
+                addEventListener() {},
+                removeEventListener() {},
+                get aborted() {
+                    if (capturedCb && !firedInAborted) {
+                        firedInAborted = true;
+                        capturedCb();
+                    }
+                    return false;
+                },
+            };
+            await assert.rejects(
+                () => api.sendPostRequest("/api/control", {}, { signal: sig, timeoutMs: 5000 }),
+                /post-setTimeout-boom-1/
+            );
+            assert.equal(firedInAborted, true, "1: fired captured callback during catch signal.aborted read");
+            assert.equal(abortCalls, 0, "1: disarmed callback did not call controller.abort()");
+            capturedCb();
+            assert.equal(abortCalls, 0, "1: late callback stays disarmed");
+        }
+
+        // 2. Armed setTimeout() (ID 0 and positive ID): when fetchJson() rejects, outer catch disarms
+        //    the pending timer before signal.aborted runs, and finally still clears the unfired timer.
+        for (const timerId of [0, 19]) {
+            let capturedCb = null;
+            let abortCalls = 0;
+            let firedInCatchAborted = false;
+            let inCatch = false;
+            const cleared = [];
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error() {} },
+                AbortController: class {
+                    constructor() {
+                        this.signal = {
+                            aborted: false,
+                            reason: undefined,
+                            addEventListener() {},
+                            removeEventListener() {},
+                        };
+                    }
+                    abort() {
+                        abortCalls++;
+                        this.signal.aborted = true;
+                    }
+                },
+                setTimeout(cb) {
+                    capturedCb = cb;
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                },
+            });
+            const api = new GeminiLiveAPI();
+            api.fetchJson = () => {
+                inCatch = true;
+                throw new Error("fetch-boom-2");
+            };
+            const sig = {
+                addEventListener() {},
+                removeEventListener() {},
+                get aborted() {
+                    if (inCatch && capturedCb && !firedInCatchAborted) {
+                        firedInCatchAborted = true;
+                        capturedCb();
+                    }
+                    return false;
+                },
+            };
+            await assert.rejects(
+                () => api.sendPostRequest("/api/control", {}, { signal: sig, timeoutMs: 5000 }),
+                (err) => err instanceof Error && err.message === "fetch-boom-2" && err.timeout !== true
+            );
+            assert.equal(firedInCatchAborted, true, `2/${timerId}: fired callback during catch signal.aborted`);
+            assert.equal(abortCalls, 0, `2/${timerId}: disarmed callback did not call controller.abort()`);
+            assert.deepEqual(cleared, [timerId], `2/${timerId}: finally cleared unfired timer`);
+        }
+
+        // 3. Caller signal aborts immediately after setTimeout() returns (ID 0 and positive ID):
+        //    clearTimeout() synchronously firing the captured callback cannot trigger timeout abort.
+        for (const timerId of [0, 20]) {
+            let capturedCb = null;
+            let abortCalls = 0;
+            let firedInClear = false;
+            const cleared = [];
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error() {} },
+                AbortController: class {
+                    constructor() {
+                        this.signal = {
+                            aborted: false,
+                            reason: undefined,
+                            addEventListener() {},
+                            removeEventListener() {},
+                        };
+                    }
+                    abort(reason) {
+                        abortCalls++;
+                        this.signal.aborted = true;
+                        this.signal.reason = reason;
+                    }
+                },
+                setTimeout(cb) {
+                    capturedCb = cb;
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                    if (!firedInClear && capturedCb) {
+                        firedInClear = true;
+                        capturedCb();
+                    }
+                },
+            });
+            const api = new GeminiLiveAPI();
+            let abortedChecks = 0;
+            const sig = {
+                reason: "caller-post-arm",
+                addEventListener() {},
+                removeEventListener() {},
+                get aborted() {
+                    abortedChecks++;
+                    // Reads 1..2 pre-setTimeout -> false; read 3 post-setTimeout -> true.
+                    return abortedChecks >= 3;
+                },
+            };
+            await assert.rejects(
+                () => api.sendPostRequest("/api/control", {}, { signal: sig, timeoutMs: 5000 }),
+                (err) => err === "caller-post-arm" && err.timeout !== true
+            );
+            assert.equal(firedInClear, true, `3/${timerId}: clearTimeout fired captured callback`);
+            assert.equal(abortCalls, 1, `3/${timerId}: controller.abort() called once for caller abort only`);
+            assert.deepEqual(cleared, [timerId], `3/${timerId}: cleared armed timer once`);
+        }
+
+        // 4. Control: normal timeout (including ID 0) still aborts controller and rejects with timeout error.
+        for (const timerId of [0, 21]) {
+            let capturedCb = null;
+            let abortCalls = 0;
+            const cleared = [];
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error() {} },
+                AbortController: class {
+                    constructor() {
+                        this.signal = {
+                            aborted: false,
+                            reason: undefined,
+                            addEventListener() {},
+                            removeEventListener() {},
+                        };
+                    }
+                    abort() {
+                        abortCalls++;
+                        this.signal.aborted = true;
+                    }
+                },
+                setTimeout(cb) {
+                    capturedCb = cb;
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                },
+            });
+            const api = new GeminiLiveAPI();
+            let rejectFetch;
+            api.fetchJson = () =>
+                new Promise((_resolve, reject) => {
+                    rejectFetch = reject;
+                });
+            const pending = api.sendPostRequest("/api/control", {}, { timeoutMs: 5000 });
+            assert.equal(typeof capturedCb, "function", `4/${timerId}: captured timeout callback`);
+            capturedCb();
+            rejectFetch(new Error("aborted"));
+            await assert.rejects(
+                () => pending,
+                (err) => err && err.timeout === true && /within 5 s/.test(err.message)
+            );
+            assert.equal(abortCalls, 1, `4/${timerId}: normal timeout aborted controller once`);
+            assert.deepEqual(cleared, [], `4/${timerId}: fired timeout did not call clearTimeout`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

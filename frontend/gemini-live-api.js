@@ -8460,6 +8460,7 @@ class GeminiLiveAPI {
             let abortError = undefined;
             /** @type {ReturnType<typeof setTimeout> | null} */
             let timer = null;
+            let timerDisarmed = false;
             const clearTimer = () => {
                 const activeTimer = timer;
                 timer = null;
@@ -8513,23 +8514,31 @@ class GeminiLiveAPI {
                 }
                 if (hasTimeout && !callerAborted) {
                     let timerFired = false;
-                    const armedTimer = setTimeout(() => {
-                        if (settled) return;
-                        timerFired = true;
-                        timer = null;
-                        if (!callerAborted && !timedOut) {
-                            timedOut = true;
-                            try {
-                                controller.abort();
-                            } catch {
-                                // Best effort; avoid an uncaught timer callback throw.
+                    /** @type {ReturnType<typeof setTimeout>} */
+                    let armedTimer;
+                    try {
+                        armedTimer = setTimeout(() => {
+                            if (timerDisarmed || settled) return;
+                            timerFired = true;
+                            timer = null;
+                            if (!callerAborted && !timedOut) {
+                                timedOut = true;
+                                try {
+                                    controller.abort();
+                                } catch {
+                                    // Best effort; avoid an uncaught timer callback throw.
+                                }
                             }
-                        }
-                    }, effectiveTimeoutMs);
+                        }, effectiveTimeoutMs);
+                    } catch (error) {
+                        timerDisarmed = true;
+                        throw error;
+                    }
                     if (!callerAborted && isSignalAborted(signal)) {
                         forwardAbort();
                     }
                     if (callerAborted) {
+                        timerDisarmed = true;
                         if (!timerFired) {
                             timer = armedTimer;
                             clearTimer();
@@ -8602,6 +8611,7 @@ class GeminiLiveAPI {
                 }
                 return /** @type {Object} */ (ownedResult.value);
             } catch (error) {
+                timerDisarmed = true;
                 if (timedOut) {
                     throw makeTimeoutError();
                 }
@@ -8631,6 +8641,7 @@ class GeminiLiveAPI {
                 throw error;
             } finally {
                 settled = true;
+                timerDisarmed = true;
                 clearTimer();
                 removeAbortListener();
             }

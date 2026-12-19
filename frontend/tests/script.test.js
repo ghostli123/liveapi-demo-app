@@ -71763,3 +71763,249 @@ test("awaitOwnedValue() and attachOwnedRejectionHandler() re-check isOwned() aft
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("simulateFunctionResponse() disarms captured setTimeout() callback when setTimeout() throws or sendPostRequest() fails", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+
+    try {
+        const makeGlobals = (overrides) => ({
+            console: { log() {}, warn() {}, error() {} },
+            clearTimeout() {},
+            window: { addEventListener() {}, location: { protocol: "https:", host: "localhost" } },
+            document: { getElementById: () => null, querySelectorAll: () => [] },
+            GeminiLiveAPI: class {},
+            LiveAudioOutputManager: class {},
+            LiveAudioInputManager: class {},
+            LiveVideoManager: class {},
+            LiveScreenManager: class {},
+            LiveVideoOutputManager: class {},
+            MicLevelMeter: class {},
+            G3RtcWebRtcManager: class {},
+            ...overrides,
+        });
+
+        // 1. Throwing setTimeout() disarms captured callback before catch console.error can fire it.
+        {
+            let capturedCb = null;
+            let abortCalls = 0;
+            let firedInError = false;
+            const controller = {
+                signal: { aborted: false, reason: undefined },
+                abort(reason) {
+                    abortCalls++;
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                },
+            };
+            const { simulateFunctionResponse, AppState } = loadScript(
+                "script.js",
+                ["simulateFunctionResponse", "AppState"],
+                makeGlobals({
+                    console: {
+                        log() {},
+                        warn() {},
+                        error() {
+                            if (!firedInError && capturedCb) {
+                                firedInError = true;
+                                capturedCb();
+                            }
+                        },
+                    },
+                    setTimeout(cb) {
+                        capturedCb = cb;
+                        throw new Error("sim-setTimeout-boom-1");
+                    },
+                })
+            );
+            const ws = {};
+            AppState.geminiLiveApi = {
+                frUrl: "/api/post_endpoint",
+                webSocket: ws,
+                sessionId: "sess-1",
+                sendPostRequest: async () => ({}),
+            };
+            const out = await simulateFunctionResponse(
+                { id: "c1", name: "getWeather", args: {} },
+                "sess-1",
+                ws,
+                { controller, cancelled: false }
+            );
+            assert.equal(firedInError, true, "1: fired captured callback during catch console.error");
+            assert.equal(abortCalls, 0, "1: disarmed callback did not abort controller");
+            assert.equal(out.error, "sim-setTimeout-boom-1", "1: preserved real setTimeout error");
+            capturedCb();
+            assert.equal(abortCalls, 0, "1: late callback stays disarmed");
+        }
+
+        // 2. Throwing setTimeout() when controller.signal was undefined on read #1 disarms captured callback
+        //    before catch re-reads controller.signal, preventing a fake 30 s timeout overwrite.
+        {
+            let abortCalls = 0;
+            let capturedCb = null;
+            let firedInSignal = false;
+            let signalReads = 0;
+            const sig = { aborted: false, reason: undefined };
+            const controller = {
+                get signal() {
+                    signalReads++;
+                    if (signalReads === 1) return undefined;
+                    if (!firedInSignal && capturedCb) {
+                        firedInSignal = true;
+                        capturedCb();
+                    }
+                    return sig;
+                },
+                abort(reason) {
+                    abortCalls++;
+                    sig.aborted = true;
+                    sig.reason = reason;
+                },
+            };
+            const { simulateFunctionResponse, AppState } = loadScript(
+                "script.js",
+                ["simulateFunctionResponse", "AppState"],
+                makeGlobals({
+                    setTimeout(cb) {
+                        capturedCb = cb;
+                        throw new Error("sim-setTimeout-boom-2");
+                    },
+                })
+            );
+            const ws = {};
+            AppState.geminiLiveApi = {
+                frUrl: "/api/post_endpoint",
+                webSocket: ws,
+                sessionId: "sess-2",
+                sendPostRequest: async () => ({}),
+            };
+            const out = await simulateFunctionResponse(
+                { id: "c2", name: "getWeather", args: {} },
+                "sess-2",
+                ws,
+                { controller, cancelled: false }
+            );
+            assert.equal(firedInSignal, true, "2: fired captured callback during catch controller.signal read");
+            assert.equal(abortCalls, 0, "2: disarmed callback did not abort controller");
+            assert.equal(out.error, "sim-setTimeout-boom-2", "2: real setTimeout error not overwritten with 30 s timeout");
+        }
+
+        // 3. Armed setTimeout() (ID 0 and positive ID): when sendPostRequest() rejects, outer catch disarms
+        //    the pending timer before console.error runs, and finally still clears the unfired timer.
+        for (const timerId of [0, 11]) {
+            let capturedCb = null;
+            let abortCalls = 0;
+            let firedInError = false;
+            const cleared = [];
+            const controller = {
+                signal: { aborted: false, reason: undefined },
+                abort(reason) {
+                    abortCalls++;
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                },
+            };
+            const { simulateFunctionResponse, AppState } = loadScript(
+                "script.js",
+                ["simulateFunctionResponse", "AppState"],
+                makeGlobals({
+                    console: {
+                        log() {},
+                        warn() {},
+                        error() {
+                            if (!firedInError && capturedCb) {
+                                firedInError = true;
+                                capturedCb();
+                            }
+                        },
+                    },
+                    setTimeout(cb) {
+                        capturedCb = cb;
+                        return timerId;
+                    },
+                    clearTimeout(id) {
+                        cleared.push(id);
+                    },
+                })
+            );
+            const ws = {};
+            AppState.geminiLiveApi = {
+                frUrl: "/api/post_endpoint",
+                webSocket: ws,
+                sessionId: "sess-3",
+                sendPostRequest: async () => {
+                    throw new Error("backend-502");
+                },
+            };
+            const out = await simulateFunctionResponse(
+                { id: "c3", name: "getWeather", args: {} },
+                "sess-3",
+                ws,
+                { controller, cancelled: false }
+            );
+            assert.equal(firedInError, true, `3/${timerId}: fired captured callback during catch console.error`);
+            assert.equal(abortCalls, 0, `3/${timerId}: disarmed callback did not abort controller during catch`);
+            assert.equal(out.error, "backend-502", `3/${timerId}: preserved sendPostRequest error`);
+            assert.deepEqual(cleared, [timerId], `3/${timerId}: finally cleared unfired timer`);
+        }
+
+        // 4. Control: normal timeout (including ID 0) still aborts controller with "timeout" and reports 30 s error.
+        for (const timerId of [0, 12]) {
+            let capturedCb = null;
+            let abortReason = null;
+            const cleared = [];
+            const controller = {
+                signal: { aborted: false, reason: undefined },
+                abort(reason) {
+                    abortReason = reason;
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                },
+            };
+            const { simulateFunctionResponse, AppState } = loadScript(
+                "script.js",
+                ["simulateFunctionResponse", "AppState"],
+                makeGlobals({
+                    setTimeout(cb) {
+                        capturedCb = cb;
+                        return timerId;
+                    },
+                    clearTimeout(id) {
+                        cleared.push(id);
+                    },
+                })
+            );
+            const ws = {};
+            let rejectPost;
+            AppState.geminiLiveApi = {
+                frUrl: "/api/post_endpoint",
+                webSocket: ws,
+                sessionId: "sess-4",
+                sendPostRequest: () =>
+                    new Promise((_resolve, reject) => {
+                        rejectPost = reject;
+                    }),
+            };
+            const pending = simulateFunctionResponse(
+                { id: "c4", name: "getWeather", args: {} },
+                "sess-4",
+                ws,
+                { controller, cancelled: false }
+            );
+            assert.equal(typeof capturedCb, "function", `4/${timerId}: captured timeout callback`);
+            capturedCb();
+            rejectPost(new Error("aborted"));
+            const out = await pending;
+            assert.equal(abortReason, "timeout", `4/${timerId}: normal timeout aborted controller with "timeout"`);
+            assert.match(out.error, /didn't answer within 30 s/, `4/${timerId}: reported 30 s timeout message`);
+            assert.deepEqual(cleared, [], `4/${timerId}: fired timeout did not call clearTimeout`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

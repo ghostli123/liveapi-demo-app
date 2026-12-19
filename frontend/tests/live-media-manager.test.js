@@ -84701,3 +84701,289 @@ test("awaitOwnedMediaValue() re-checks isOwned() after retry failure in the isNa
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioInputManager.connectMicrophone() and G3RtcWebRtcManager.waitForIceGathering() disarm captured timer callbacks when setInterval/setTimeout throws", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+
+    try {
+        const makeMicGlobals = (onSetInterval, cleared = []) => ({
+            setInterval: onSetInterval,
+            clearInterval(id) {
+                cleared.push(id);
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [
+                            { readyState: "live", stop() {}, addEventListener() {}, removeEventListener() {} },
+                        ],
+                        getAudioTracks: () => [
+                            { readyState: "live", stop() {}, addEventListener() {}, removeEventListener() {} },
+                        ],
+                    }),
+                },
+            },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                close() {
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null };
+                }
+                disconnect() {}
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 1a. LiveAudioInputManager.connectMicrophone(): throwing setInterval() with unreadable generation/fields
+        //     in catch keeps the captured callback disarmed on late fire without reading generation or calling recordChunk().
+        {
+            let captured = null;
+            let recordCalls = 0;
+            let throwInCatch = false;
+            let genReads = 0;
+            const { LiveAudioInputManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioInputManager"],
+                makeMicGlobals((cb) => {
+                    captured = cb;
+                    throwInCatch = true;
+                    throw new Error("mic-setInterval-boom-1a");
+                })
+            );
+            const mic = new LiveAudioInputManager();
+            let genVal = 0;
+            Object.defineProperty(mic, "generation", {
+                configurable: true,
+                get() {
+                    genReads++;
+                    if (throwInCatch) throw new Error("gen-unreadable");
+                    return genVal;
+                },
+                set(v) {
+                    genVal = v;
+                },
+            });
+            for (const key of ["audioContext", "stream", "processor"]) {
+                let v = null;
+                Object.defineProperty(mic, key, {
+                    configurable: true,
+                    get() {
+                        if (throwInCatch) throw new Error(`${key}-unreadable`);
+                        return v;
+                    },
+                    set(next) {
+                        v = next;
+                    },
+                });
+            }
+            mic.recordChunk = () => {
+                recordCalls++;
+            };
+            await assert.rejects(() => mic.connectMicrophone(), /mic-setInterval-boom-1a/);
+            assert.equal(typeof captured, "function", "1a: setInterval captured callback");
+            throwInCatch = false;
+            const readsBeforeLate = genReads;
+            captured();
+            assert.equal(recordCalls, 0, "1a: disarmed callback did not call recordChunk()");
+            assert.equal(genReads, readsBeforeLate, "1a: disarmed callback did not re-read generation");
+        }
+
+        // 1b. LiveAudioInputManager.connectMicrophone(): throwing setInterval() disarms callback before
+        //     cleanupOnFailure() calls a custom disconnectMicrophone() override that fires it synchronously.
+        {
+            let captured = null;
+            let recordCalls = 0;
+            let disconnectFired = false;
+            const { LiveAudioInputManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioInputManager"],
+                makeMicGlobals((cb) => {
+                    captured = cb;
+                    throw new Error("mic-setInterval-boom-1b");
+                })
+            );
+            const mic = new LiveAudioInputManager();
+            mic.recordChunk = () => {
+                recordCalls++;
+            };
+            mic.disconnectMicrophone = () => {
+                if (!disconnectFired && typeof captured === "function") {
+                    disconnectFired = true;
+                    captured();
+                }
+            };
+            await assert.rejects(() => mic.connectMicrophone(), /mic-setInterval-boom-1b/);
+            assert.equal(disconnectFired, true, "1b: disconnectMicrophone override fired captured callback");
+            assert.equal(recordCalls, 0, "1b: disarmed callback did not call recordChunk()");
+            captured();
+            assert.equal(recordCalls, 0, "1b: late callback stays disarmed");
+        }
+
+        // 1c. Control: normal LiveAudioInputManager.connectMicrophone() (including interval ID 0) still ticks recordChunk().
+        for (const timerId of [0, 17]) {
+            let captured = null;
+            let recordCalls = 0;
+            const cleared = [];
+            const { LiveAudioInputManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioInputManager"],
+                makeMicGlobals((cb) => {
+                    captured = cb;
+                    return timerId;
+                }, cleared)
+            );
+            const mic = new LiveAudioInputManager();
+            mic.recordChunk = () => {
+                recordCalls++;
+            };
+            await mic.connectMicrophone();
+            assert.equal(typeof captured, "function", `1c/${timerId}: captured callback`);
+            captured();
+            assert.equal(recordCalls, 1, `1c/${timerId}: normal interval ticks recordChunk()`);
+            mic.disconnectMicrophone();
+            assert.deepEqual(cleared, [timerId], `1c/${timerId}: disconnect clears interval`);
+            captured();
+            assert.equal(recordCalls, 1, `1c/${timerId}: post-disconnect tick is ignored`);
+        }
+
+        // 2a. G3RtcWebRtcManager.waitForIceGathering(): throwing setTimeout() disarms captured callback
+        //     before catch calls console.warn(), preventing premature finish() during warnMediaQuietly().
+        {
+            let capturedCb = null;
+            let firedInWarn = false;
+            let removeCallsDuringWarn = -1;
+            let removeCalls = 0;
+            const warnings = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warnings.push(args.join(" "));
+                        if (!firedInWarn && capturedCb) {
+                            firedInWarn = true;
+                            capturedCb();
+                            removeCallsDuringWarn = removeCalls;
+                        }
+                    },
+                    error() {},
+                },
+                setTimeout(cb) {
+                    capturedCb = cb;
+                    throw new Error("ice-setTimeout-boom-2a");
+                },
+                clearTimeout() {},
+            });
+            const mgr = new G3RtcWebRtcManager({});
+            const pc = {
+                iceGatheringState: "gathering",
+                addEventListener() {},
+                removeEventListener() {
+                    removeCalls++;
+                },
+            };
+            mgr.pc = pc;
+            await mgr.waitForIceGathering(pc, 2000);
+            assert.equal(firedInWarn, true, "2a: fired captured callback during catch console.warn");
+            assert.equal(removeCallsDuringWarn, 0, "2a: disarmed callback did not invoke finish() during warn");
+            assert.equal(removeCalls, 1, "2a: finish() ran once after warnMediaQuietly()");
+            assert.equal(warnings.length, 1, "2a: logged scheduling warning");
+            capturedCb();
+            assert.equal(removeCalls, 1, "2a: late callback stays disarmed");
+        }
+
+        // 2b. G3RtcWebRtcManager.waitForIceGathering(): throwing setTimeout() disarms captured callback
+        //     before catch's isClosedOrCompleted() reads pc.iceGatheringState, so firing there cannot suppress the warning.
+        {
+            let capturedCb = null;
+            let firedInState = false;
+            let removeCallsDuringState = -1;
+            let removeCalls = 0;
+            const warnings = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warnings.push(args.join(" "));
+                    },
+                    error() {},
+                },
+                setTimeout(cb) {
+                    capturedCb = cb;
+                    throw new Error("ice-setTimeout-boom-2b");
+                },
+                clearTimeout() {},
+            });
+            const mgr = new G3RtcWebRtcManager({});
+            const pc = {
+                get iceGatheringState() {
+                    if (capturedCb && !firedInState) {
+                        firedInState = true;
+                        capturedCb();
+                        removeCallsDuringState = removeCalls;
+                    }
+                    return "gathering";
+                },
+                addEventListener() {},
+                removeEventListener() {
+                    removeCalls++;
+                },
+            };
+            mgr.pc = pc;
+            await mgr.waitForIceGathering(pc, 2000);
+            assert.equal(firedInState, true, "2b: fired captured callback during catch iceGatheringState read");
+            assert.equal(removeCallsDuringState, 0, "2b: disarmed callback did not run finish() during state read");
+            assert.equal(removeCalls, 1, "2b: finish() ran once after warning");
+            assert.equal(warnings.length, 1, "2b: scheduling warning preserved");
+        }
+
+        // 2c. Control: normal waitForIceGathering() timeout (including timer ID 0) still resolves and removes listener once.
+        for (const timerId of [0, 23]) {
+            let capturedCb = null;
+            let removeCalls = 0;
+            const cleared = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout(cb) {
+                    capturedCb = cb;
+                    return timerId;
+                },
+                clearTimeout(id) {
+                    cleared.push(id);
+                },
+            });
+            const mgr = new G3RtcWebRtcManager({});
+            const pc = {
+                iceGatheringState: "gathering",
+                addEventListener() {},
+                removeEventListener() {
+                    removeCalls++;
+                },
+            };
+            mgr.pc = pc;
+            const waitPromise = mgr.waitForIceGathering(pc, 2000);
+            assert.equal(typeof capturedCb, "function", `2c/${timerId}: captured timeout callback`);
+            capturedCb();
+            await waitPromise;
+            assert.equal(removeCalls, 1, `2c/${timerId}: timeout resolved and removed listener once`);
+            assert.deepEqual(cleared, [], `2c/${timerId}: fired timeout did not call clearTimeout`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

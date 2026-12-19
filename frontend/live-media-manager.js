@@ -5397,10 +5397,17 @@ class LiveAudioInputManager {
                 }
             };
 
-            const interval = setInterval(() => {
-                if (!isIntervalOwned()) return;
-                invokeMediaCallbackIf(this, "recordChunk", isIntervalOwned);
-            }, intervalMs);
+            /** @type {ReturnType<typeof setInterval>} */
+            let interval;
+            try {
+                interval = setInterval(() => {
+                    if (!isIntervalOwned()) return;
+                    invokeMediaCallbackIf(this, "recordChunk", isIntervalOwned);
+                }, intervalMs);
+            } catch (error) {
+                intervalDisarmed = true;
+                throw error;
+            }
 
             const genAfterSetInterval = readGeneration();
             if (!genAfterSetInterval.ok) {
@@ -11031,6 +11038,7 @@ class G3RtcWebRtcManager {
             /** @type {ReturnType<typeof setTimeout> | null} */
             let timer = null;
             let timerFired = false;
+            let timerDisarmed = false;
             /** @type {Set<() => void> | null} */
             let registeredSendersDropped = null;
             const isClosedOrCompleted = () => {
@@ -11120,6 +11128,7 @@ class G3RtcWebRtcManager {
             }
             try {
                 const armedTimer = setTimeout(() => {
+                    if (timerDisarmed) return;
                     timerFired = true;
                     timer = null;
                     finish();
@@ -11128,6 +11137,7 @@ class G3RtcWebRtcManager {
                     timer = armedTimer;
                 }
             } catch (error) {
+                timerDisarmed = true;
                 if (!isClosedOrCompleted()) {
                     warnMediaQuietly("[WebRTC] Error scheduling ICE gathering timeout:", error);
                 }
@@ -11135,6 +11145,7 @@ class G3RtcWebRtcManager {
                 return;
             }
             if (settled) {
+                timerDisarmed = true;
                 const activeTimer = timer;
                 timer = null;
                 if (!timerFired && activeTimer !== null && activeTimer !== undefined) {

@@ -5414,6 +5414,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     /** @type {number | null} */
     let timer = null;
     let timerFired = false;
+    let timerDisarmed = false;
     let settled = false;
     let signal;
     let postPromise;
@@ -5465,28 +5466,36 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         if (checkAbortedOrCancelled(signal)) {
             return null;
         }
-        const armedTimer = setTimeout(() => {
-            timerFired = true;
-            timer = null;
-            if (settled || readCancelState(signal).cancelled) {
-                return;
-            }
-            abortedWithTimeout = true;
-            try {
-                const abort = controller.abort;
-                if (settled || readCancelState(signal).cancelled || typeof abort !== "function") {
+        /** @type {number} */
+        let armedTimer;
+        try {
+            armedTimer = setTimeout(() => {
+                if (timerDisarmed || settled) return;
+                timerFired = true;
+                timer = null;
+                if (readCancelState(signal).cancelled) {
                     return;
                 }
-                abort.call(controller, "timeout");
-            } catch (error) {
-                if (!settled && !readCancelState(signal).cancelled) {
-                    const funcName = formatFunctionCallName(readProp(funcCall, "name"));
-                    if (!settled && !readCancelState(signal).cancelled) {
-                        errorScriptQuietly(`Failed to abort timed-out function call "${funcName}":`, error);
+                abortedWithTimeout = true;
+                try {
+                    const abort = controller.abort;
+                    if (timerDisarmed || settled || readCancelState(signal).cancelled || typeof abort !== "function") {
+                        return;
+                    }
+                    abort.call(controller, "timeout");
+                } catch (error) {
+                    if (!timerDisarmed && !settled && !readCancelState(signal).cancelled) {
+                        const funcName = formatFunctionCallName(readProp(funcCall, "name"));
+                        if (!timerDisarmed && !settled && !readCancelState(signal).cancelled) {
+                            errorScriptQuietly(`Failed to abort timed-out function call "${funcName}":`, error);
+                        }
                     }
                 }
-            }
-        }, FUNCTION_RESPONSE_TIMEOUT_MS);
+            }, FUNCTION_RESPONSE_TIMEOUT_MS);
+        } catch (error) {
+            timerDisarmed = true;
+            throw error;
+        }
         if (!timerFired) {
             timer = armedTimer;
         }
@@ -5533,6 +5542,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         }
         return { result };
     } catch (error) {
+        timerDisarmed = true;
         suppressScriptNativePromiseRejection(postPromise);
         const activeSignal = signal ?? readProp(controller, "signal");
         const { cancelled, reason } = readCancelState(activeSignal);
@@ -5597,6 +5607,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         return { error: message };
     } finally {
         settled = true;
+        timerDisarmed = true;
         if (!timerFired && timer !== null && timer !== undefined) {
             try {
                 clearTimeout(timer);
