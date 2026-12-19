@@ -4516,10 +4516,12 @@ class LiveAudioInputManager {
         audioInputUpdateIntervalCounts.set(this, updateCount);
         const connectCountBefore = audioInputConnectCounts.get(this) || 0;
         const disconnectCountBefore = audioInputDisconnectCounts.get(this) || 0;
+        const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         const isBeforeCallOwned = () =>
             (audioInputUpdateIntervalCounts.get(this) || 0) === updateCount &&
             (audioInputConnectCounts.get(this) || 0) === connectCountBefore &&
-            (audioInputDisconnectCounts.get(this) || 0) === disconnectCountBefore;
+            (audioInputDisconnectCounts.get(this) || 0) === disconnectCountBefore &&
+            !isDataGenerationChanged();
         this.intervalMs = parseIntervalMs(interval, AUDIO_INTERVAL_MS);
         if (!isBeforeCallOwned()) return;
         const connectMicrophone = this.connectMicrophone;
@@ -4529,11 +4531,15 @@ class LiveAudioInputManager {
         const expectedDisconnectCount = delegatedToConnect
             ? audioInputDisconnectCounts.get(this) || 0
             : disconnectCountBefore;
+        const isPostCallGenerationChanged = delegatedToConnect
+            ? createOwnDataChangeChecker(this, "generation")
+            : isDataGenerationChanged;
         const isUpdateOwned = () =>
             (audioInputUpdateIntervalCounts.get(this) || 0) === updateCount &&
             (audioInputConnectCounts.get(this) || 0) ===
                 (delegatedToConnect ? connectCountBefore + 1 : connectCountBefore) &&
-            (audioInputDisconnectCounts.get(this) || 0) === expectedDisconnectCount;
+            (audioInputDisconnectCounts.get(this) || 0) === expectedDisconnectCount &&
+            !isPostCallGenerationChanged();
         await awaitOwnedMediaValue(pending, isUpdateOwned, { fallbackNativePromise: true });
     }
 
@@ -4576,6 +4582,7 @@ class LiveAudioInputManager {
         };
         const isDataGenerationChanged = () =>
             isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
+        const isConnectSuperseded = () => isDisconnected() || isDataGenerationChanged();
         const isGenerationOwned = () => {
             if (isDisconnected()) return false;
             let currentGeneration;
@@ -4587,7 +4594,7 @@ class LiveAudioInputManager {
             return isSameMediaGeneration(generation, currentGeneration) && !isDisconnected();
         };
         const AudioContextCtor = getAudioContextConstructor();
-        if (isDisconnected()) return;
+        if (isConnectSuperseded()) return;
         if (!AudioContextCtor) {
             throw new Error("AudioContext is not supported in this browser");
         }
@@ -4845,7 +4852,7 @@ class LiveAudioInputManager {
         // permission prompt is open closes it right away. Re-check ownership
         // first: a re-entrant connectMicrophone()/disconnectMicrophone() inside
         // AudioContext construction may already own this.audioContext.
-        if (isDisconnected()) {
+        if (isConnectSuperseded()) {
             releaseLocalResources(audioContext, null, {
                 clearAudioContextField: false,
                 clearStreamField: false,
@@ -4884,7 +4891,7 @@ class LiveAudioInputManager {
             if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) return;
             throw error;
         }
-        if (isDisconnected()) {
+        if (isConnectSuperseded()) {
             releasePreStreamResources(null);
             return;
         }
@@ -4899,7 +4906,7 @@ class LiveAudioInputManager {
         let streamPromise;
         try {
             const deviceId = this.deviceId;
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releasePreStreamResources(null);
                 return;
             }
@@ -4907,17 +4914,17 @@ class LiveAudioInputManager {
                 constraints.audio.deviceId = { exact: deviceId };
             }
             const nav = navigator;
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releasePreStreamResources(null);
                 return;
             }
             const mediaDevices = nav.mediaDevices;
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releasePreStreamResources(null);
                 return;
             }
             const getUserMedia = mediaDevices.getUserMedia;
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releasePreStreamResources(null);
                 return;
             }
@@ -5016,11 +5023,12 @@ class LiveAudioInputManager {
             releaseIfStillOwned();
             return;
         }
-        if (readAudioContextState(audioContext) === "closed") {
-            if (isDisconnected()) {
-                releaseIfStillOwned();
-                return;
-            }
+        const stateAfterStream = readAudioContextState(audioContext);
+        if (isConnectSuperseded()) {
+            releaseIfStillOwned();
+            return;
+        }
+        if (stateAfterStream === "closed") {
             cleanupOnFailure(true);
             throw new Error("Audio context closed during initialization");
         }
@@ -5045,11 +5053,13 @@ class LiveAudioInputManager {
                 },
             });
             const endedDisconnectCount = audioInputDisconnectCounts.get(this) || 0;
+            const isEndedDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
             const isEndedOwned = () =>
                 !endedCleanupSuperseded &&
                 endedDisconnectCount <= disconnectCount + 1 &&
                 (audioInputDisconnectCounts.get(this) || 0) === endedDisconnectCount &&
-                (audioInputConnectCounts.get(this) || 0) === connectCount;
+                (audioInputConnectCounts.get(this) || 0) === connectCount &&
+                !isEndedDataGenerationChanged();
             invokeMediaCallbackIf(this, "onMicrophoneEnded", isEndedOwned);
         };
         // A track that ended before we attach won't fire "ended"; tear down
@@ -5093,12 +5103,12 @@ class LiveAudioInputManager {
         let addModulePromise;
         try {
             const audioWorklet = audioContext.audioWorklet;
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
             const addModule = audioWorklet.addModule;
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -5141,11 +5151,12 @@ class LiveAudioInputManager {
             releaseIfStillOwned();
             return;
         }
-        if (readAudioContextState(audioContext) === "closed") {
-            if (isDisconnected()) {
-                releaseIfStillOwned();
-                return;
-            }
+        const stateAfterModule = readAudioContextState(audioContext);
+        if (isConnectSuperseded()) {
+            releaseIfStillOwned();
+            return;
+        }
+        if (stateAfterModule === "closed") {
             cleanupOnFailure(true);
             throw new Error("Audio context closed during initialization");
         }
@@ -5190,7 +5201,7 @@ class LiveAudioInputManager {
         }
         try {
             const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -5201,12 +5212,12 @@ class LiveAudioInputManager {
             }
             const maxBufferedSamples = (2 * intervalMs * MIC_SAMPLE_RATE) / 1000;
             const createMediaStreamSource = audioContext.createMediaStreamSource;
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
             const source = createMediaStreamSource.call(audioContext, stream);
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -5215,7 +5226,7 @@ class LiveAudioInputManager {
             // channel 0, so a stereo mic whose left channel is silent would send
             // silence under the default channelCountMode ("max").
             const AudioWorkletNodeCtor = getAudioWorkletNodeConstructor();
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }

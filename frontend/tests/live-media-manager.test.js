@@ -88404,3 +88404,617 @@ test("runAudioOutputMethodIf() and LiveAudioOutputManager guard audioOutputBackO
         assert.equal(mgr2.crashReported, true, "4c: crashReported set");
     }
 });
+
+test("LiveAudioInputManager.connectMicrophone() and updateAudioInterval() guard own-data this.generation mutations", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const mutateGeneration = (mgr, kind) => {
+            if (kind === "bump") {
+                mgr.generation += 1;
+            } else if (kind === "delete") {
+                delete mgr.generation;
+            } else if (kind === "setter-only") {
+                Object.defineProperty(mgr, "generation", { configurable: true, set() {} });
+            }
+        };
+
+        // 1. connectMicrophone() pre-prompt, mid-load, and pre-processor stages.
+        const connectStages = [
+            "audioContextGetter",
+            "audioContextCtor",
+            "audioContextSetter",
+            "deviceIdGetter",
+            "navigatorGetter",
+            "mediaDevicesGetter",
+            "getUserMediaGetter",
+            "stateAfterStreamClosed",
+            "stateAfterStreamRunning",
+            "audioWorkletGetter",
+            "addModuleGetter",
+            "stateAfterModuleClosed",
+            "stateAfterModuleRunning",
+            "intervalMsGetter",
+            "createSourceGetter",
+            "createSourceCall",
+            "workletNodeGetter",
+        ];
+        for (const stage of connectStages) {
+            const mutationKinds =
+                stage === "audioContextCtor" || stage === "deviceIdGetter" || stage === "addModuleGetter"
+                    ? ["bump", "delete", "setter-only"]
+                    : ["bump"];
+            for (const kind of mutationKinds) {
+                let stageFired = 0;
+                let ctxCreated = 0;
+                let ctxClosed = 0;
+                let gumCalls = 0;
+                let trackStopped = 0;
+                let getAudioTracksCalls = 0;
+                let addModuleCalls = 0;
+                let intervalSetterCalls = 0;
+                let createSourceCalls = 0;
+                let workletNodeCreated = 0;
+                let intervalArmed = 0;
+                /** @type {any} */
+                let mgr;
+
+                const track = {
+                    kind: "audio",
+                    readyState: "live",
+                    stop() {
+                        trackStopped++;
+                    },
+                    addEventListener() {},
+                };
+                const stream = {
+                    getAudioTracks() {
+                        getAudioTracksCalls++;
+                        return [track];
+                    },
+                    getTracks() {
+                        return [track];
+                    },
+                };
+
+                class FakeAudioContext {
+                    constructor() {
+                        ctxCreated++;
+                        if (stage === "audioContextCtor") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                        }
+                        this._stateReads = 0;
+                    }
+                    get state() {
+                        this._stateReads++;
+                        if (this._stateReads === 1 && stage === "stateAfterStreamClosed") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                            return "closed";
+                        }
+                        if (this._stateReads === 1 && stage === "stateAfterStreamRunning") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                            return "running";
+                        }
+                        if (this._stateReads === 2 && stage === "stateAfterModuleClosed") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                            return "closed";
+                        }
+                        if (this._stateReads === 2 && stage === "stateAfterModuleRunning") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                            return "running";
+                        }
+                        return "running";
+                    }
+                    get audioWorklet() {
+                        if (stage === "audioWorkletGetter") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                        }
+                        return {
+                            get addModule() {
+                                if (stage === "addModuleGetter") {
+                                    stageFired++;
+                                    mutateGeneration(mgr, kind);
+                                }
+                                return () => {
+                                    addModuleCalls++;
+                                    return Promise.resolve();
+                                };
+                            },
+                        };
+                    }
+                    get createMediaStreamSource() {
+                        if (stage === "createSourceGetter") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                        }
+                        return () => {
+                            createSourceCalls++;
+                            if (stage === "createSourceCall") {
+                                stageFired++;
+                                mutateGeneration(mgr, kind);
+                            }
+                            return { connect() {} };
+                        };
+                    }
+                    close() {
+                        ctxClosed++;
+                        return Promise.resolve();
+                    }
+                }
+
+                class FakeAudioWorkletNode {
+                    constructor() {
+                        workletNodeCreated++;
+                        this.port = { onmessage: null };
+                        this.onprocessorerror = null;
+                    }
+                    disconnect() {}
+                }
+
+                const navObj = {
+                    get mediaDevices() {
+                        if (stage === "mediaDevicesGetter") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                        }
+                        return {
+                            get getUserMedia() {
+                                if (stage === "getUserMediaGetter") {
+                                    stageFired++;
+                                    mutateGeneration(mgr, kind);
+                                }
+                                return () => {
+                                    gumCalls++;
+                                    return Promise.resolve(stream);
+                                };
+                            },
+                        };
+                    },
+                };
+
+                const ctx = loadScript("live-media-manager.js", ["LiveAudioInputManager", "globalThis"], {
+                    console: { log() {}, warn() {}, error() {} },
+                    setInterval: () => {
+                        intervalArmed++;
+                        return 1;
+                    },
+                    clearInterval: () => {},
+                });
+                Object.defineProperty(ctx.globalThis, "AudioContext", {
+                    configurable: true,
+                    get() {
+                        if (stage === "audioContextGetter") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                        }
+                        return FakeAudioContext;
+                    },
+                });
+                Object.defineProperty(ctx.globalThis, "AudioWorkletNode", {
+                    configurable: true,
+                    get() {
+                        if (stage === "workletNodeGetter") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                        }
+                        return FakeAudioWorkletNode;
+                    },
+                });
+                Object.defineProperty(ctx.globalThis, "navigator", {
+                    configurable: true,
+                    get() {
+                        if (stage === "navigatorGetter") {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                        }
+                        return navObj;
+                    },
+                });
+
+                mgr = new ctx.LiveAudioInputManager();
+                if (stage === "audioContextSetter") {
+                    let storedCtx = null;
+                    Object.defineProperty(mgr, "audioContext", {
+                        configurable: true,
+                        get() {
+                            return storedCtx;
+                        },
+                        set(v) {
+                            storedCtx = v;
+                            if (v && stageFired === 0) {
+                                stageFired++;
+                                mutateGeneration(mgr, kind);
+                            }
+                        },
+                    });
+                }
+                if (stage === "deviceIdGetter") {
+                    Object.defineProperty(mgr, "deviceId", {
+                        configurable: true,
+                        get() {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                            return "mic-1";
+                        },
+                    });
+                }
+                if (stage === "intervalMsGetter") {
+                    let storedInterval = 1000;
+                    Object.defineProperty(mgr, "intervalMs", {
+                        configurable: true,
+                        get() {
+                            stageFired++;
+                            mutateGeneration(mgr, kind);
+                            return storedInterval;
+                        },
+                        set(v) {
+                            intervalSetterCalls++;
+                            storedInterval = v;
+                        },
+                    });
+                }
+
+                await assert.doesNotReject(() => mgr.connectMicrophone(), `${stage}/${kind} resolves quietly`);
+                assert.equal(stageFired, 1, `${stage}/${kind}: trigger fired`);
+                assert.equal(intervalArmed, 0, `${stage}/${kind}: interval not armed`);
+
+                if (stage === "audioContextGetter") {
+                    assert.equal(ctxCreated, 0, `${stage}/${kind}: AudioContext not constructed`);
+                    assert.equal(gumCalls, 0, `${stage}/${kind}: getUserMedia not called`);
+                } else if (
+                    stage === "audioContextCtor" ||
+                    stage === "audioContextSetter" ||
+                    stage === "deviceIdGetter" ||
+                    stage === "navigatorGetter" ||
+                    stage === "mediaDevicesGetter" ||
+                    stage === "getUserMediaGetter"
+                ) {
+                    assert.equal(ctxCreated, 1, `${stage}/${kind}: pre-prompt AudioContext created`);
+                    assert.equal(ctxClosed, 1, `${stage}/${kind}: pre-prompt AudioContext closed`);
+                    assert.equal(gumCalls, 0, `${stage}/${kind}: getUserMedia skipped`);
+                    assert.equal(mgr.audioContext, null, `${stage}/${kind}: audioContext cleared`);
+                } else if (
+                    stage === "stateAfterStreamClosed" ||
+                    stage === "stateAfterStreamRunning" ||
+                    stage === "audioWorkletGetter" ||
+                    stage === "addModuleGetter"
+                ) {
+                    assert.equal(gumCalls, 1, `${stage}/${kind}: getUserMedia ran`);
+                    assert.equal(addModuleCalls, 0, `${stage}/${kind}: addModule skipped`);
+                    if (stage === "stateAfterStreamClosed" || stage === "stateAfterStreamRunning") {
+                        assert.equal(getAudioTracksCalls, 0, `${stage}/${kind}: getAudioTracks skipped`);
+                    }
+                    assert.equal(ctxClosed, 1, `${stage}/${kind}: AudioContext closed`);
+                    assert.equal(trackStopped, 1, `${stage}/${kind}: stream track stopped`);
+                    assert.equal(mgr.audioContext, null, `${stage}/${kind}: audioContext cleared`);
+                    assert.equal(mgr.stream, null, `${stage}/${kind}: stream cleared`);
+                } else if (
+                    stage === "stateAfterModuleClosed" ||
+                    stage === "stateAfterModuleRunning" ||
+                    stage === "intervalMsGetter" ||
+                    stage === "createSourceGetter"
+                ) {
+                    assert.equal(addModuleCalls, 1, `${stage}/${kind}: addModule ran`);
+                    assert.equal(createSourceCalls, 0, `${stage}/${kind}: createMediaStreamSource skipped`);
+                    if (stage === "stateAfterModuleClosed" || stage === "stateAfterModuleRunning") {
+                        assert.equal(getAudioTracksCalls, 1, `${stage}/${kind}: second getAudioTracks skipped`);
+                    }
+                    if (stage === "intervalMsGetter") {
+                        assert.equal(intervalSetterCalls, 0, `${stage}/${kind}: intervalMs setter skipped`);
+                    }
+                    assert.equal(ctxClosed, 1, `${stage}/${kind}: AudioContext closed`);
+                    assert.equal(trackStopped, 1, `${stage}/${kind}: stream track stopped`);
+                } else {
+                    assert.equal(createSourceCalls, 1, `${stage}/${kind}: createMediaStreamSource ran`);
+                    assert.equal(workletNodeCreated, 0, `${stage}/${kind}: AudioWorkletNode not constructed`);
+                    assert.equal(ctxClosed, 1, `${stage}/${kind}: AudioContext closed`);
+                    assert.equal(trackStopped, 1, `${stage}/${kind}: stream track stopped`);
+                }
+            }
+        }
+
+        // 1b. finishEndedTrack() suppresses onMicrophoneEnded when its getter mutates own-data generation.
+        {
+            let getterRan = 0;
+            let endedCalls = 0;
+            let ctxClosed = 0;
+            let trackStopped = 0;
+            const endedTrack = {
+                kind: "audio",
+                readyState: "ended",
+                stop() {
+                    trackStopped++;
+                },
+                addEventListener() {},
+            };
+            const endedStream = {
+                getAudioTracks: () => [endedTrack],
+                getTracks: () => [endedTrack],
+            };
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    ctxClosed++;
+                    return Promise.resolve();
+                }
+            }
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: FakeAudioContext,
+                navigator: { mediaDevices: { getUserMedia: () => Promise.resolve(endedStream) } },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "onMicrophoneEnded", {
+                configurable: true,
+                get() {
+                    getterRan++;
+                    mgr.generation += 1;
+                    return () => {
+                        endedCalls++;
+                    };
+                },
+            });
+            await assert.doesNotReject(() => mgr.connectMicrophone());
+            assert.equal(getterRan, 1, "1b: onMicrophoneEnded getter ran");
+            assert.equal(endedCalls, 0, "1b: stale onMicrophoneEnded suppressed after generation++");
+            assert.equal(ctxClosed, 1, "1b: AudioContext closed");
+            assert.equal(trackStopped, 1, "1b: track stopped");
+        }
+
+        // 1c. Positive control: normal connectMicrophone() still wires everything cleanly.
+        {
+            let ctxCreated = 0;
+            let gumCalls = 0;
+            let addModuleCalls = 0;
+            let workletCreated = 0;
+            let connected = 0;
+            let intervalArmed = 0;
+            const track = { kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+            const stream = { getAudioTracks: () => [track], getTracks: () => [track] };
+            class FakeAudioContext {
+                constructor() {
+                    ctxCreated++;
+                    this.state = "running";
+                    this.audioWorklet = {
+                        addModule: () => {
+                            addModuleCalls++;
+                            return Promise.resolve();
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return {
+                        connect() {
+                            connected++;
+                        },
+                    };
+                }
+                close() {
+                    return Promise.resolve();
+                }
+            }
+            class FakeAudioWorkletNode {
+                constructor() {
+                    workletCreated++;
+                    this.port = { onmessage: null };
+                    this.onprocessorerror = null;
+                }
+                disconnect() {}
+            }
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: FakeAudioContext,
+                AudioWorkletNode: FakeAudioWorkletNode,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => {
+                            gumCalls++;
+                            return Promise.resolve(stream);
+                        },
+                    },
+                },
+                setInterval: () => {
+                    intervalArmed++;
+                    return 42;
+                },
+                clearInterval: () => {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            await mgr.connectMicrophone();
+            assert.equal(ctxCreated, 1);
+            assert.equal(gumCalls, 1);
+            assert.equal(addModuleCalls, 1);
+            assert.equal(workletCreated, 1);
+            assert.equal(connected, 1);
+            assert.equal(intervalArmed, 1);
+            assert.equal(mgr.interval, 42);
+            mgr.disconnectMicrophone();
+        }
+
+        // 2. updateAudioInterval() own-data this.generation mutations.
+        for (const kind of ["bump", "delete", "setter-only"]) {
+            // 2a. Inside this.intervalMs setter -> skips connectMicrophone getter & call.
+            {
+                let setterRan = 0;
+                let getterReads = 0;
+                let connectCalls = 0;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const mgr = new LiveAudioInputManager();
+                let stored = 1000;
+                Object.defineProperty(mgr, "intervalMs", {
+                    configurable: true,
+                    get() {
+                        return stored;
+                    },
+                    set(v) {
+                        setterRan++;
+                        stored = v;
+                        mutateGeneration(mgr, kind);
+                    },
+                });
+                Object.defineProperty(mgr, "connectMicrophone", {
+                    configurable: true,
+                    get() {
+                        getterReads++;
+                        return () => {
+                            connectCalls++;
+                            return Promise.resolve();
+                        };
+                    },
+                });
+                await assert.doesNotReject(() => mgr.updateAudioInterval(500));
+                assert.equal(setterRan, 1, `2a/${kind}: setter ran`);
+                assert.equal(getterReads, 0, `2a/${kind}: connectMicrophone getter skipped`);
+                assert.equal(connectCalls, 0, `2a/${kind}: connectMicrophone not called`);
+            }
+
+            // 2b. Inside this.connectMicrophone getter -> skips calling connectMicrophone.
+            {
+                let getterReads = 0;
+                let connectCalls = 0;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const mgr = new LiveAudioInputManager();
+                Object.defineProperty(mgr, "connectMicrophone", {
+                    configurable: true,
+                    get() {
+                        getterReads++;
+                        mutateGeneration(mgr, kind);
+                        return () => {
+                            connectCalls++;
+                            return Promise.resolve();
+                        };
+                    },
+                });
+                await assert.doesNotReject(() => mgr.updateAudioInterval(500));
+                assert.equal(getterReads, 1, `2b/${kind}: connectMicrophone getter ran`);
+                assert.equal(connectCalls, 0, `2b/${kind}: connectMicrophone not called`);
+            }
+
+            // 2c. Inside non-delegating connectMicrophone override -> skips custom thenable .then read & call.
+            {
+                let connectCalls = 0;
+                let thenReads = 0;
+                let thenCalls = 0;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const mgr = new LiveAudioInputManager();
+                mgr.connectMicrophone = () => {
+                    connectCalls++;
+                    mutateGeneration(mgr, kind);
+                    return {
+                        get then() {
+                            thenReads++;
+                            return (res) => {
+                                thenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                };
+                await assert.doesNotReject(() => mgr.updateAudioInterval(500));
+                assert.equal(connectCalls, 1, `2c/${kind}: override ran`);
+                assert.equal(thenReads, 0, `2c/${kind}: custom thenable .then not read`);
+                assert.equal(thenCalls, 0, `2c/${kind}: custom thenable .then not called`);
+            }
+
+            // 2d. Inside non-delegating override's custom thenable .then getter -> skips calling then.
+            {
+                let connectCalls = 0;
+                let thenReads = 0;
+                let thenCalls = 0;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const mgr = new LiveAudioInputManager();
+                mgr.connectMicrophone = () => {
+                    connectCalls++;
+                    return {
+                        get then() {
+                            thenReads++;
+                            mutateGeneration(mgr, kind);
+                            return (res) => {
+                                thenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                };
+                await assert.doesNotReject(() => mgr.updateAudioInterval(500));
+                assert.equal(connectCalls, 1, `2d/${kind}: override ran`);
+                assert.equal(thenReads, 1, `2d/${kind}: .then read once`);
+                assert.equal(thenCalls, 0, `2d/${kind}: .then not invoked`);
+            }
+
+            // 2e. Inside delegating override's custom thenable .then getter -> skips calling then.
+            {
+                let connectCalls = 0;
+                let thenReads = 0;
+                let thenCalls = 0;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const mgr = new LiveAudioInputManager();
+                mgr.connectMicrophone = () => {
+                    connectCalls++;
+                    LiveAudioInputManager.prototype.connectMicrophone.call(mgr).catch(() => {});
+                    return {
+                        get then() {
+                            thenReads++;
+                            mutateGeneration(mgr, kind);
+                            return (res) => {
+                                thenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                };
+                await assert.doesNotReject(() => mgr.updateAudioInterval(500));
+                assert.equal(connectCalls, 1, `2e/${kind}: delegating override ran`);
+                assert.equal(thenReads, 1, `2e/${kind}: .then read once`);
+                assert.equal(thenCalls, 0, `2e/${kind}: .then not invoked`);
+            }
+        }
+
+        // 2f. Superseded non-delegating override returning a rejected native Promise suppresses unhandledRejection.
+        {
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            mgr.connectMicrophone = () => {
+                mgr.generation += 1;
+                return Promise.reject(new Error("superseded-override-reject"));
+            };
+            await assert.doesNotReject(() => mgr.updateAudioInterval(500));
+            await new Promise((r) => setImmediate(r));
+        }
+
+        // 2g. Positive control: normal updateAudioInterval() delegates to real connectMicrophone() and rejects on failure.
+        {
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            await assert.rejects(() => mgr.updateAudioInterval(250), /AudioContext is not supported/);
+            assert.equal(mgr.intervalMs, 250);
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandled rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
