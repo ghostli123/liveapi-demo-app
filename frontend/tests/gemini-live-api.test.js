@@ -48335,3 +48335,273 @@ test("initBackendService() error.timeouts, fetchJson() response.status, and upda
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("GeminiLiveAPI.onReceiveMessage() snapshots message.type and setS2ST()/setTranscript() log local normalized values", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    try {
+        // 1a. onReceiveResponse mutating message.type to Symbol and throwing still logs original event type
+        //     and still runs onConnectionStarted() for SETUP COMPLETE.
+        {
+            const errors = [];
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            });
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            let startedCalls = 0;
+            api.onConnectionStarted = () => {
+                startedCalls++;
+            };
+            api.onReceiveResponse = (message) => {
+                message.type = Symbol("bad");
+                throw new Error("handler boom");
+            };
+            api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+            assert.equal(startedCalls, 1, "1a: onConnectionStarted() still ran for SETUP COMPLETE");
+            assert.equal(errors.length, 1, "1a: errorApiQuietly() logged once");
+            assert.equal(errors[0][0], "Error handling SETUP COMPLETE event:");
+        }
+
+        // 1b. onReceiveResponse mutating/deleting message.type on normal return still runs onConnectionStarted().
+        for (const mode of ["rename", "delete"]) {
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            let startedCalls = 0;
+            api.onConnectionStarted = () => {
+                startedCalls++;
+            };
+            api.onReceiveResponse = (message) => {
+                if (mode === "rename") {
+                    message.type = "OTHER";
+                } else {
+                    delete message.type;
+                }
+            };
+            api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+            assert.equal(startedCalls, 1, `1b/${mode}: onConnectionStarted() still ran`);
+        }
+
+        // 1c. Async rejection from onReceiveResponse after mutating message.type to Symbol logs original type.
+        {
+            const errors = [];
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            });
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            let startedCalls = 0;
+            api.onConnectionStarted = () => {
+                startedCalls++;
+            };
+            api.onReceiveResponse = (message) => {
+                message.type = Symbol("async-bad");
+                return Promise.reject(new Error("async handler boom"));
+            };
+            api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+            await settle();
+            assert.equal(startedCalls, 1, "1c: onConnectionStarted() still ran");
+            assert.equal(errors.length, 1, "1c: async rejection logged once");
+            assert.equal(errors[0][0], "Error handling SETUP COMPLETE event:");
+        }
+
+        // 1d. Non-string / Symbol / null-proto / hostile-toString / blank message.type from custom parseAll
+        //     formats as "unknown" without throwing or calling toString(), and reads type exactly once.
+        {
+            const errors = [];
+            const { GeminiLiveAPI, GeminiLiveResponseMessage } = loadScript(
+                "gemini-live-api.js",
+                ["GeminiLiveAPI", "GeminiLiveResponseMessage"],
+                { console: { log() {}, warn() {}, error: (...args) => errors.push(args) } }
+            );
+            const origParseAll = GeminiLiveResponseMessage.parseAll;
+            try {
+                let toStringCalls = 0;
+                const badTypes = [
+                    Symbol("custom"),
+                    Object.create(null),
+                    {
+                        toString() {
+                            toStringCalls++;
+                            return "HOSTILE";
+                        },
+                    },
+                    "   ",
+                    null,
+                    undefined,
+                    123,
+                ];
+                for (const rawType of badTypes) {
+                    const before = errors.length;
+                    let typeReads = 0;
+                    const msg = { data: "" };
+                    Object.defineProperty(msg, "type", {
+                        configurable: true,
+                        enumerable: true,
+                        get() {
+                            typeReads++;
+                            return rawType;
+                        },
+                    });
+                    GeminiLiveResponseMessage.parseAll = () => [msg];
+                    const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+                    api.onReceiveResponse = () => {
+                        throw new Error("boom");
+                    };
+                    api.onReceiveMessage({ data: "{}" });
+                    assert.equal(typeReads, 1, "1d: message.type read exactly once");
+                    assert.equal(errors.length, before + 1, "1d: error logged once");
+                    assert.equal(errors[errors.length - 1][0], "Error handling unknown event:");
+                }
+                assert.equal(toStringCalls, 0, "1d: hostile toString() never invoked");
+
+                // 1e. Single read on SETUP COMPLETE + superseding message.type getter aborts cleanly.
+                let setupTypeReads = 0;
+                const setupMsg = { data: "" };
+                Object.defineProperty(setupMsg, "type", {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        setupTypeReads++;
+                        return "SETUP COMPLETE";
+                    },
+                });
+                GeminiLiveResponseMessage.parseAll = () => [setupMsg];
+                const apiSingle = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+                let startedSingle = 0;
+                apiSingle.onConnectionStarted = () => {
+                    startedSingle++;
+                };
+                apiSingle.onReceiveMessage({ data: "{}" });
+                assert.equal(setupTypeReads, 1, "1e: SETUP COMPLETE message.type read exactly once");
+                assert.equal(startedSingle, 1, "1e: SETUP COMPLETE started connection");
+
+                const apiSupersede = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+                let respCalls = 0;
+                let startedSup = 0;
+                apiSupersede.onReceiveResponse = () => {
+                    respCalls++;
+                };
+                apiSupersede.onConnectionStarted = () => {
+                    startedSup++;
+                };
+                const supMsg = { data: "" };
+                Object.defineProperty(supMsg, "type", {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        apiSupersede.disconnect();
+                        return "SETUP COMPLETE";
+                    },
+                });
+                GeminiLiveResponseMessage.parseAll = () => [supMsg];
+                apiSupersede.onReceiveMessage({ data: "{}" });
+                assert.equal(respCalls, 0, "1e: superseded type getter skips onReceiveResponse()");
+                assert.equal(startedSup, 0, "1e: superseded type getter skips onConnectionStarted()");
+
+                const apiResumptionSup = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+                apiResumptionSup.latestResumptionHandle = "keep-handle";
+                const supResumptionMsg = { data: "stale-handle" };
+                Object.defineProperty(supResumptionMsg, "type", {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        apiResumptionSup.disconnect();
+                        return "RESUMPTION";
+                    },
+                });
+                GeminiLiveResponseMessage.parseAll = () => [supResumptionMsg];
+                apiResumptionSup.onReceiveMessage({ data: "{}" });
+                assert.equal(
+                    apiResumptionSup.latestResumptionHandle,
+                    "keep-handle",
+                    "1e: superseded RESUMPTION type getter does not overwrite latestResumptionHandle"
+                );
+            } finally {
+                GeminiLiveResponseMessage.parseAll = origParseAll;
+            }
+        }
+
+        // 2. setS2ST() and setTranscript(): log local normalized values with 0 post-write property re-reads.
+        {
+            const logs = [];
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log: (...args) => logs.push(args), warn() {}, error() {} },
+            });
+            const api = new GeminiLiveAPI("ws://127.0.0.1/ws", "/api/control", "/api/post");
+            const written = {};
+            const reads = { enableS2ST: 0, s2stTargetLanguage: 0, enableInputTranscript: 0, enableOutputTranscript: 0 };
+
+            Object.defineProperty(api, "enableS2ST", {
+                configurable: true,
+                set(v) {
+                    written.enableS2ST = v;
+                },
+                get() {
+                    reads.enableS2ST++;
+                    return Symbol("enableS2ST");
+                },
+            });
+            Object.defineProperty(api, "s2stTargetLanguage", {
+                configurable: true,
+                set(v) {
+                    written.s2stTargetLanguage = v;
+                },
+                get() {
+                    reads.s2stTargetLanguage++;
+                    return Symbol("s2stTargetLanguage");
+                },
+            });
+            Object.defineProperty(api, "enableInputTranscript", {
+                configurable: true,
+                set(v) {
+                    written.enableInputTranscript = v;
+                },
+                get() {
+                    reads.enableInputTranscript++;
+                    throw new Error("unexpected enableInputTranscript read");
+                },
+            });
+            Object.defineProperty(api, "enableOutputTranscript", {
+                configurable: true,
+                set(v) {
+                    written.enableOutputTranscript = v;
+                },
+                get() {
+                    reads.enableOutputTranscript++;
+                    throw new Error("unexpected enableOutputTranscript read");
+                },
+            });
+
+            logs.length = 0;
+            assert.doesNotThrow(() => api.setS2ST(1, "  fr-FR  "));
+            assert.equal(written.enableS2ST, true, "2a: normalized enableS2ST written");
+            assert.equal(written.s2stTargetLanguage, "fr-FR", "2a: normalized s2stTargetLanguage written");
+            assert.equal(reads.enableS2ST, 0, "2a: enableS2ST not re-read after write");
+            assert.equal(reads.s2stTargetLanguage, 0, "2a: s2stTargetLanguage not re-read after write");
+            assert.deepEqual(logs, [["Setting S2ST to: true, Target Language: fr-FR"]]);
+
+            logs.length = 0;
+            assert.doesNotThrow(() => api.setS2ST(0, Symbol("lang")));
+            assert.equal(written.enableS2ST, false, "2b: falsy enableS2ST normalized to false");
+            assert.equal(written.s2stTargetLanguage, "", "2b: Symbol language normalized to empty string");
+            assert.deepEqual(logs, [["Setting S2ST to: false, Target Language: "]]);
+
+            logs.length = 0;
+            assert.doesNotThrow(() => api.setTranscript(1, 0));
+            assert.equal(written.enableInputTranscript, true, "2c: normalized enableInputTranscript written");
+            assert.equal(written.enableOutputTranscript, false, "2c: normalized enableOutputTranscript written");
+            assert.equal(reads.enableInputTranscript, 0, "2c: enableInputTranscript not re-read after write");
+            assert.equal(reads.enableOutputTranscript, 0, "2c: enableOutputTranscript not re-read after write");
+            assert.deepEqual(logs, [["input transcript: ", true, "output transcript: ", false]]);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

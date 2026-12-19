@@ -85817,3 +85817,264 @@ test("runWebRtcTeardownMethod() onSuperseded aborts superseded entry teardowns a
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveVideoOutputManager.initMediaSource() formats codec safely with shouldRun on markUnplayable() and processQueue() formats mediaSource.readyState safely (930-F2)", () => {
+    const makeVideoEl = () => ({
+        src: "",
+        srcObject: null,
+        style: {},
+        removeAttribute() {},
+        load() {},
+        pause() {},
+    });
+
+    // 1. initMediaSource(): hostile/non-string codec never throws or invokes toString() and still calls markUnplayable().
+    for (const hasMediaSource of [true, false]) {
+        const hostileCases = [
+            { name: "Symbol", make: () => Symbol("bad-codec") },
+            { name: "null-proto", make: () => Object.create(null) },
+            {
+                name: "hostile-toString",
+                make: (state, mgr) => ({
+                    toString() {
+                        state.toStringCalls++;
+                        mgr.resetPlayer();
+                        return "video/mp4";
+                    },
+                }),
+            },
+            { name: "blank-string", make: () => "   " },
+            { name: "null", make: () => null },
+            { name: "undefined", make: () => undefined },
+            { name: "number", make: () => 42 },
+        ];
+        for (const c of hostileCases) {
+            const videoEl = makeVideoEl();
+            const globals = {
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                console: { log() {}, warn() {}, error() {} },
+            };
+            if (hasMediaSource) {
+                globals.MediaSource = class {
+                    static isTypeSupported() {
+                        return false;
+                    }
+                };
+            }
+            const { LiveVideoOutputManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoOutputManager"],
+                globals
+            );
+            const mgr = new LiveVideoOutputManager();
+            const state = { toStringCalls: 0 };
+            const codecVal = c.make(state, mgr);
+            let codecReads = 0;
+            Object.defineProperty(mgr, "codec", {
+                configurable: true,
+                get() {
+                    codecReads++;
+                    return codecVal;
+                },
+            });
+            assert.doesNotThrow(
+                () => mgr.initMediaSource(),
+                `1/${hasMediaSource ? "ms" : "no-ms"}/${c.name}: initMediaSource does not throw`
+            );
+            assert.equal(codecReads, 1, `1/${hasMediaSource ? "ms" : "no-ms"}/${c.name}: codec read once`);
+            assert.equal(state.toStringCalls, 0, `1/${hasMediaSource ? "ms" : "no-ms"}/${c.name}: toString not invoked`);
+            assert.equal(
+                mgr.unplayableDetail,
+                "Media Source Extensions can't play unknown",
+                `1/${hasMediaSource ? "ms" : "no-ms"}/${c.name}: markUnplayable recorded safe fallback detail`
+            );
+        }
+
+        // Control: ordinary codec string preserves exact detail message.
+        const videoEl = makeVideoEl();
+        const globals = {
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        };
+        if (hasMediaSource) {
+            globals.MediaSource = class {
+                static isTypeSupported() {
+                    return false;
+                }
+            };
+        }
+        const { LiveVideoOutputManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoOutputManager"],
+            globals
+        );
+        const mgr = new LiveVideoOutputManager();
+        mgr.codec = 'video/mp4; codecs="avc1.42c020"';
+        mgr.initMediaSource();
+        assert.equal(
+            mgr.unplayableDetail,
+            'Media Source Extensions can\'t play video/mp4; codecs="avc1.42c020"',
+            `1/${hasMediaSource ? "ms" : "no-ms"}/control: exact codec preserved`
+        );
+    }
+
+    // 2. initMediaSource(): shouldRun: () => !isStreamSuperseded() stops markUnplayable() and fallback
+    //    when isTypeSupported coercion or this.markUnplayable getter/override supersedes the stream.
+    for (const trigger of ["isTypeSupported-toString-reset", "getter-reset-fn", "getter-reset-throw", "getter-fail-fn", "getter-mark-fn", "override-reset-throw"]) {
+        const videoEl = makeVideoEl();
+        let toStringCalls = 0;
+        let markSpyCalls = 0;
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            MediaSource: class {
+                static isTypeSupported(value) {
+                    if (trigger === "isTypeSupported-toString-reset") {
+                        String(value);
+                    }
+                    return false;
+                }
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        if (trigger === "isTypeSupported-toString-reset") {
+            mgr.codec = {
+                toString() {
+                    toStringCalls++;
+                    mgr.resetPlayer();
+                    return "video/mp4";
+                },
+            };
+            mgr.markUnplayable = () => {
+                markSpyCalls++;
+            };
+        } else if (trigger.startsWith("getter-")) {
+            Object.defineProperty(mgr, "markUnplayable", {
+                configurable: true,
+                get() {
+                    if (trigger === "getter-reset-fn" || trigger === "getter-reset-throw") {
+                        mgr.resetPlayer();
+                    } else if (trigger === "getter-fail-fn") {
+                        mgr.failPlayback("prior fail", null);
+                    } else if (trigger === "getter-mark-fn") {
+                        LiveVideoOutputManager.prototype.markUnplayable.call(mgr, "prior unplayable");
+                    }
+                    if (trigger === "getter-reset-throw") {
+                        throw new Error("getter boom after reset");
+                    }
+                    return () => {
+                        markSpyCalls++;
+                    };
+                },
+            });
+        } else if (trigger === "override-reset-throw") {
+            mgr.markUnplayable = () => {
+                markSpyCalls++;
+                mgr.resetPlayer();
+                throw new Error("override boom after reset");
+            };
+        }
+
+        mgr.initMediaSource();
+        if (trigger === "isTypeSupported-toString-reset") {
+            assert.equal(toStringCalls, 1, `2/${trigger}: WebIDL-like coercion ran`);
+            assert.equal(markSpyCalls, 0, `2/${trigger}: markUnplayable skipped after reset`);
+            assert.equal(mgr.unplayableDetail, null, `2/${trigger}: unplayableDetail stayed null`);
+        } else if (trigger === "override-reset-throw") {
+            assert.equal(markSpyCalls, 1, `2/${trigger}: override ran once`);
+            assert.equal(mgr.unplayableDetail, null, `2/${trigger}: prototype fallback skipped after reset`);
+        } else if (trigger === "getter-mark-fn") {
+            assert.equal(markSpyCalls, 0, `2/${trigger}: spy skipped after prior markUnplayable`);
+            assert.equal(mgr.unplayableDetail, "prior unplayable", `2/${trigger}: prior detail preserved`);
+        } else {
+            assert.equal(markSpyCalls, 0, `2/${trigger}: spy skipped after supersession`);
+            assert.equal(mgr.unplayableDetail, null, `2/${trigger}: prototype fallback skipped`);
+        }
+    }
+
+    // 2-control: non-superseding throwing markUnplayable override still runs prototype fallback.
+    {
+        const videoEl = makeVideoEl();
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            MediaSource: class {
+                static isTypeSupported() {
+                    return false;
+                }
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        mgr.codec = "video/mp4";
+        mgr.markUnplayable = () => {
+            throw new Error("override boom");
+        };
+        mgr.initMediaSource();
+        assert.equal(mgr.unplayableDetail, "Media Source Extensions can't play video/mp4");
+    }
+
+    // 3. processQueue(): hostile/non-string mediaSource.readyState formats safely without throwing into catch
+    //    or invoking hostile toString(), while valid states and failPlayback supersession behave cleanly.
+    {
+        const { LiveVideoOutputManager, VIDEO_STOPPED_MESSAGE } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoOutputManager", "VIDEO_STOPPED_MESSAGE"],
+            { console: { log() {}, warn() {}, error() {} } }
+        );
+        const stateCases = [
+            { name: "Symbol", make: () => Symbol("ended"), expected: "MediaSource is unknown" },
+            { name: "null-proto", make: () => Object.create(null), expected: "MediaSource is unknown" },
+            {
+                name: "hostile-toString",
+                make: (state) => ({
+                    toString() {
+                        state.toStringCalls++;
+                        return "ended";
+                    },
+                }),
+                expected: "MediaSource is unknown",
+            },
+            { name: "blank", make: () => "  ", expected: "MediaSource is unknown" },
+            { name: "null", make: () => null, expected: "MediaSource is unknown" },
+            { name: "number", make: () => 2, expected: "MediaSource is unknown" },
+            { name: "ended", make: () => "ended", expected: "MediaSource is ended" },
+            { name: "closed", make: () => "closed", expected: "MediaSource is closed" },
+        ];
+        for (const c of stateCases) {
+            const mgr = new LiveVideoOutputManager();
+            mgr.initialized = true;
+            mgr.sourceBuffer = { updating: false };
+            const state = { toStringCalls: 0 };
+            mgr.mediaSource = { readyState: c.make(state) };
+            const calls = [];
+            mgr.failPlayback = (detail, userMsg) => calls.push({ detail, userMsg });
+            mgr.processQueue();
+            assert.equal(state.toStringCalls, 0, `3/${c.name}: toString not invoked`);
+            assert.equal(calls.length, 1, `3/${c.name}: failPlayback called once`);
+            assert.equal(calls[0].detail, c.expected, `3/${c.name}: exact detail message`);
+            assert.equal(calls[0].userMsg, VIDEO_STOPPED_MESSAGE, `3/${c.name}: VIDEO_STOPPED_MESSAGE passed`);
+        }
+
+        // 3b. failPlayback getter superseding via resetPlayer() skips spy and prototype fallback.
+        for (const throwInGetter of [false, true]) {
+            const mgr = new LiveVideoOutputManager();
+            mgr.initialized = true;
+            mgr.sourceBuffer = { updating: false };
+            mgr.mediaSource = { readyState: "ended" };
+            let spyCalls = 0;
+            Object.defineProperty(mgr, "failPlayback", {
+                configurable: true,
+                get() {
+                    mgr.resetPlayer();
+                    if (throwInGetter) throw new Error("failPlayback getter boom");
+                    return () => {
+                        spyCalls++;
+                    };
+                },
+            });
+            mgr.processQueue();
+            assert.equal(spyCalls, 0, `3b/throw=${throwInGetter}: failPlayback spy skipped after reset`);
+            assert.equal(mgr.playbackFailed, false, `3b/throw=${throwInGetter}: prototype fallback skipped`);
+        }
+    }
+});

@@ -2802,13 +2802,15 @@ class GeminiLiveAPI {
      * @param {boolean} output - Whether to enable output transcripts.
      */
     setTranscript(input, output) {
-        this.enableInputTranscript = Boolean(input);
-        this.enableOutputTranscript = Boolean(output);
+        const enableInput = Boolean(input);
+        const enableOutput = Boolean(output);
+        this.enableInputTranscript = enableInput;
+        this.enableOutputTranscript = enableOutput;
         logApiQuietly(
             "input transcript: ",
-            this.enableInputTranscript,
+            enableInput,
             "output transcript: ",
-            this.enableOutputTranscript
+            enableOutput
         );
     }
 
@@ -2931,10 +2933,12 @@ class GeminiLiveAPI {
      * @param {string} language - Target translation language code.
      */
     setS2ST(enable, language) {
-        this.enableS2ST = Boolean(enable);
-        this.s2stTargetLanguage = normalizeTrimmedString(language);
+        const enabled = Boolean(enable);
+        const targetLanguage = normalizeTrimmedString(language);
+        this.enableS2ST = enabled;
+        this.s2stTargetLanguage = targetLanguage;
         logApiQuietly(
-            `Setting S2ST to: ${this.enableS2ST}, Target Language: ${this.s2stTargetLanguage}`
+            `Setting S2ST to: ${enabled}, Target Language: ${targetLanguage}`
         );
     }
 
@@ -6415,7 +6419,11 @@ class GeminiLiveAPI {
         };
         for (const message of events) {
             if (!isCurrent()) return;
-            if (message.type === "SETUP COMPLETE") {
+            const messageType = message.type;
+            const messageTypeLabel =
+                typeof messageType === "string" && messageType.trim() ? messageType.trim() : "unknown";
+            if (!isCurrent()) return;
+            if (messageType === "SETUP COMPLETE") {
                 const clearSetupBefore = getApiCounter(setupTimerClearCounts, this);
                 const armSetupBefore = getApiCounter(setupTimerArmCounts, this);
                 runGeminiTeardownMethodIf(
@@ -6472,7 +6480,7 @@ class GeminiLiveAPI {
                     );
                     if (!ok || !isCurrent()) return; // The session has ended; drop the rest.
                 }
-            } else if (message.type === "RESUMPTION") {
+            } else if (messageType === "RESUMPTION") {
                 try {
                     this.latestResumptionHandle = message.data;
                 } catch {
@@ -6480,9 +6488,9 @@ class GeminiLiveAPI {
                 }
                 if (!isCurrent()) return;
             } else if (
-                ACTIVITY_EVENTS.has(message.type) ||
-                (TRANSCRIPTION_EVENTS.has(message.type) && Boolean(message.data)) ||
-                (message.type === "VOICE_ACTIVITY" && VOICE_ACTIVITY_EVENTS.has(message.data))
+                ACTIVITY_EVENTS.has(messageType) ||
+                (TRANSCRIPTION_EVENTS.has(messageType) && Boolean(message.data)) ||
+                (messageType === "VOICE_ACTIVITY" && VOICE_ACTIVITY_EVENTS.has(message.data))
             ) {
                 const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
                 const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
@@ -6509,7 +6517,7 @@ class GeminiLiveAPI {
                     if (!isCurrent()) return;
                 }
             }
-            if (message.type === "SETUP COMPLETE" && message.answerSdp) {
+            if (messageType === "SETUP COMPLETE" && message.answerSdp) {
                 let isWebRtcManagerStillOwned = isCurrent;
                 const ok = runWithErrorHandler(
                     () => {
@@ -6585,12 +6593,12 @@ class GeminiLiveAPI {
                 },
                 (error) => {
                     if (!isCurrent()) return;
-                    errorApiQuietly(`Error handling ${message.type} event:`, error);
+                    errorApiQuietly(`Error handling ${messageTypeLabel} event:`, error);
                 },
                 isCurrent
             );
             if (!isCurrent()) return;
-            if (message.type === "SETUP COMPLETE") {
+            if (messageType === "SETUP COMPLETE") {
                 // Only now does the server accept input. This runs even if
                 // the handler above failed, or the UI would stay "connecting".
                 const ok = runWithErrorHandler(

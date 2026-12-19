@@ -7832,6 +7832,22 @@ function formatMediaError(error) {
 }
 
 /**
+ * Safely formats a MIME/state label for diagnostics without invoking hostile
+ * `toString()` / `valueOf()` coercions or throwing on `Symbol` /
+ * `Object.create(null)`.
+ * @param {unknown} value
+ * @param {string} [fallback="unknown"]
+ * @returns {string}
+ */
+function formatMediaLabel(value, fallback = "unknown") {
+    if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (trimmed) return trimmed;
+    }
+    return fallback;
+}
+
+/**
  * Safely reads `error.name` as a string, returning `""` on null, primitives, or throwing getters.
  * @param {unknown} error
  * @returns {string}
@@ -8686,7 +8702,8 @@ class LiveVideoOutputManager {
         if (isStreamSuperseded()) return;
         if (!MediaSourceClass || !codecSupported) {
             runVideoOutputMethod(this, "markUnplayable", {
-                args: [`Media Source Extensions can't play ${codec}`],
+                args: [`Media Source Extensions can't play ${formatMediaLabel(codec)}`],
+                shouldRun: () => !isStreamSuperseded(),
             });
             return;
         }
@@ -9535,10 +9552,10 @@ class LiveVideoOutputManager {
             const readyState = mediaSource.readyState;
             if (isSuperseded()) return;
             if (readyState !== "open") {
-                const detail = `MediaSource is ${readyState}`;
-                if (isSuperseded()) return;
+                const detail = `MediaSource is ${formatMediaLabel(readyState)}`;
                 runVideoOutputMethod(this, "failPlayback", {
                     args: [detail, VIDEO_STOPPED_MESSAGE],
+                    shouldRun: () => !isSuperseded(),
                 });
                 return;
             }
@@ -9575,6 +9592,7 @@ class LiveVideoOutputManager {
             if (isSuperseded()) return;
             runVideoOutputMethod(this, "failPlayback", {
                 args: [detail, VIDEO_STOPPED_MESSAGE],
+                shouldRun: () => !isSuperseded(),
             });
         }
     }
