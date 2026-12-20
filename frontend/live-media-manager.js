@@ -10645,6 +10645,7 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         : null;
     const beforeCount = counterMap ? counterMap.get(manager) || 0 : 0;
     const beforeSyntheticCount = syntheticCounterMap ? syntheticCounterMap.get(manager) || 0 : 0;
+    const beforeFullCloseCount = methodName === "close" ? g3RtcFullCloseCounts.get(manager) || 0 : 0;
     const delegatedToPrototype = () =>
         counterMap !== null &&
         (counterMap.get(manager) || 0) - beforeCount >
@@ -10669,11 +10670,25 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
             if (typeof onSuperseded === "function") onSuperseded();
             return false;
         }
+        const bumpFullClose =
+            methodName === "close" &&
+            (g3RtcFullCloseCounts.get(manager) || 0) === beforeFullCloseCount &&
+            !readBooleanOption(args[0], "keepLocalMedia", false);
+        if (delegatedToPrototype()) {
+            return true;
+        }
+        if (shouldRun && !shouldRun()) {
+            if (typeof onSuperseded === "function") onSuperseded();
+            return false;
+        }
         if (counterMap && (counterMap.get(manager) || 0) === beforeCount) {
             counterMap.set(manager, beforeCount + 1);
             if (syntheticCounterMap) {
                 syntheticCounterMap.set(manager, (syntheticCounterMap.get(manager) || 0) + 1);
             }
+        }
+        if (bumpFullClose && (g3RtcFullCloseCounts.get(manager) || 0) === beforeFullCloseCount) {
+            g3RtcFullCloseCounts.set(manager, beforeFullCloseCount + 1);
         }
         return true;
     } catch (error) {
@@ -12281,7 +12296,7 @@ class G3RtcWebRtcManager {
                 if (superseded) return;
                 throw error;
             }
-            if (isStopped() || isSupersededByNewerStart()) {
+            if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
                 releaseIfStillOwned();
                 stopStreamOnce();
                 return;
@@ -12299,7 +12314,7 @@ class G3RtcWebRtcManager {
                     closeCountBeforeSender = g3RtcCloseCounts.get(this) || 0;
                     initiateCountBeforeSender = g3RtcInitiateCounts.get(this) || 0;
                     audioSender = this.audioSender;
-                    if (isStopped() || isSupersededByNewerStart()) {
+                    if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
                         releaseIfStillOwned();
                         stopStreamOnce();
                         return;
@@ -12415,8 +12430,8 @@ class G3RtcWebRtcManager {
                     } catch (error) {
                         const superseded = isStopped() || isSupersededByNewerStart();
                         clearOwnedAudioSender();
+                        stopStreamOnce();
                         if (superseded) {
-                            stopStreamOnce();
                             return;
                         }
                         throw error;
@@ -12427,9 +12442,7 @@ class G3RtcWebRtcManager {
                         !isSameMediaGeneration(generation, postReplaceGeneration)
                     ) {
                         clearOwnedAudioSender();
-                        if (isStopped() || isSupersededByNewerStart()) {
-                            stopStreamOnce();
-                        }
+                        stopStreamOnce();
                         return;
                     }
                 }
@@ -12872,7 +12885,7 @@ class G3RtcWebRtcManager {
             }
             return clearOwnedMediaField(this, "videoTrack", track, null, () => !isSupersededByNewerAttach());
         };
-        if (isDetached() || isSupersededByNewerAttach()) {
+        if (isDetached() || isSupersededByNewerAttach() || isDataVideoGenerationChanged()) {
             releaseIfStillOwned();
             return;
         }
@@ -12902,7 +12915,7 @@ class G3RtcWebRtcManager {
             if (superseded) return;
             throw error;
         }
-        if (isDetached() || isSupersededByNewerAttach()) {
+        if (isDetached() || isSupersededByNewerAttach() || isDataVideoGenerationChanged()) {
             releaseIfStillOwned();
             return;
         }
@@ -12924,7 +12937,7 @@ class G3RtcWebRtcManager {
                 videoSenderDescBefore = null;
             }
             videoSender = this.videoSender;
-            if (isDetached() || isSupersededByNewerAttach()) {
+            if (isDetached() || isSupersededByNewerAttach() || isDataVideoGenerationChanged()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -13064,16 +13077,24 @@ class G3RtcWebRtcManager {
                 }
                 return readTeardownField(() => this.videoSender) === videoSender;
             };
-            if (!isDetached() && isVideoSenderStillOwned() && isVideoSenderUnchanged()) {
+            if (
+                !isDetached() &&
+                !isDataVideoGenerationChanged() &&
+                isVideoSenderStillOwned() &&
+                isVideoSenderUnchanged() &&
+                !isDataVideoGenerationChanged()
+            ) {
                 await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
                     this,
                     videoSender,
                     WEBRTC_MAX_VIDEO_FRAMERATE,
                     () =>
                         isDetached() ||
+                        isDataVideoGenerationChanged() ||
                         !isVideoSenderStillOwned() ||
                         !isVideoSenderUnchanged() ||
                         isDetached() ||
+                        isDataVideoGenerationChanged() ||
                         !isVideoSenderStillOwned()
                 );
             }
