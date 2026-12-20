@@ -74954,3 +74954,280 @@ test("stopAudioInput(), micBtnClick(), newMicSelected(), startMicLevelMeter(), a
         assert.equal(transformValue, "scaleY(0.500)", `5/${mode}/pos: transform value updated`);
     }
 });
+
+test("stopRecording() treats synchronous onstop as owned even when recorder.stop() throws afterwards (942-F5)", async () => {
+    // 1. Active and inactive recorders whose stop() fires handleRecordClick()'s onstop synchronously
+    //    and then throws preserve recordingAttempt, enter Processing..., suppress spurious stop-error
+    //    modals/logs, and complete async branded-voice decode.
+    for (const initialState of ["recording", "inactive"]) {
+        const errors = [];
+        let now = 1000;
+        let recRef = null;
+        let stopThrew = 0;
+        let arrayBufferCalls = 0;
+        let resolveArrayBuffer = null;
+        class DeferredBlob {
+            constructor(parts, opts) {
+                this.parts = parts;
+                this.type = (opts && opts.type) || "audio/webm";
+                this.bytes = new Uint8Array(64);
+                this.size = 64;
+            }
+            arrayBuffer() {
+                arrayBufferCalls++;
+                return new Promise((resolve) => {
+                    resolveArrayBuffer = () => resolve(new ArrayBuffer(64));
+                });
+            }
+        }
+        class ThrowAfterSyncOnstopRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                this.ondataavailable = null;
+                this.onstop = null;
+                recRef = this;
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+                if (typeof this.onstop === "function") this.onstop();
+                stopThrew++;
+                throw new Error("post-onstop driver glitch");
+            }
+        }
+        const activeTimers = new Map();
+        let nextTimer = 1;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+            MediaRecorder: ThrowAfterSyncOnstopRecorder,
+            OfflineAudioContext: fakeOfflineAudioContext(12),
+            FileReader: FakeFileReader,
+            Blob: DeferredBlob,
+            performance: { now: () => now },
+            setTimeout: (fn) => {
+                const id = nextTimer++;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimers.delete(id);
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop() { this.readyState = "ended"; } }],
+                    }),
+                },
+            },
+        });
+        const dialogs = recordDialogs(context);
+        const voices = [];
+        element("voice-dropdown").appendChild = (option) => voices.push(option.textContent);
+
+        context.openModal();
+        element("newVoiceName").value = `ThrowAfterOnstop-${initialState}`;
+        await context.handleRecordClick();
+        assert.ok(recRef, `1/${initialState}: recorder created`);
+        recRef.ondataavailable({ data: { size: 64 } });
+        now += 15000;
+        recRef.state = initialState;
+        const attemptBeforeStop = context.AppState.recordingAttempt;
+
+        context.stopRecording();
+        await settle();
+
+        assert.equal(stopThrew, 1, `1/${initialState}: stop() fired onstop then threw`);
+        assert.equal(arrayBufferCalls, 1, `1/${initialState}: onstop entered arrayBuffer()`);
+        assert.equal(
+            context.AppState.recordingAttempt,
+            attemptBeforeStop,
+            `1/${initialState}: recordingAttempt preserved for in-flight decode`
+        );
+        assert.equal(element("recordButton").disabled, true, `1/${initialState}: #recordButton shows Processing...`);
+        assert.equal(element("processingSpinner").hidden, false, `1/${initialState}: spinner visible`);
+        assert.deepEqual(dialogs, [], `1/${initialState}: no spurious stop-error dialog`);
+        assert.deepEqual(errors, [], `1/${initialState}: no spurious stop-error log`);
+
+        assert.ok(resolveArrayBuffer, `1/${initialState}: arrayBuffer deferred ready`);
+        resolveArrayBuffer();
+        await settle();
+        await settle();
+
+        assert.deepEqual(
+            voices,
+            [`ThrowAfterOnstop-${initialState}`],
+            `1/${initialState}: branded voice decode completed after stop() threw`
+        );
+        assert.equal(activeTimers.size, 0, `1/${initialState}: limitTimer cleared`);
+    }
+
+    // 2. When synchronous onstop updates the UI before stop() throws (e.g. a synchronous arrayBuffer
+    //    error that resets #recordButton and opens its own modal), stopRecording() leaves that UI and
+    //    modal intact instead of switching back to Processing... or showing a stop-error modal.
+    {
+        const errors = [];
+        let now = 1000;
+        let recRef = null;
+        let stopThrew = 0;
+        let arrayBufferThrew = 0;
+        class SyncThrowBlob {
+            constructor() {
+                this.size = 64;
+            }
+            arrayBuffer() {
+                arrayBufferThrew++;
+                throw new Error("sync blob decode failure");
+            }
+        }
+        class SyncUiBumpThenThrowRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                this.ondataavailable = null;
+                this.onstop = null;
+                recRef = this;
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+                if (typeof this.onstop === "function") this.onstop();
+                stopThrew++;
+                throw new Error("post-onstop error");
+            }
+        }
+        const activeTimers = new Map();
+        let nextTimer = 1;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+            MediaRecorder: SyncUiBumpThenThrowRecorder,
+            Blob: SyncThrowBlob,
+            performance: { now: () => now },
+            setTimeout: (fn) => {
+                const id = nextTimer++;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimers.delete(id);
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop() { this.readyState = "ended"; } }],
+                    }),
+                },
+            },
+        });
+        const dialogs = recordDialogs(context);
+
+        context.openModal();
+        element("newVoiceName").value = "UiBumpVoice";
+        await context.handleRecordClick();
+        recRef.ondataavailable({ data: { size: 64 } });
+        now += 15000;
+
+        context.stopRecording();
+        await settle();
+
+        assert.equal(stopThrew, 1, "2: stop() threw after sync onstop");
+        assert.equal(arrayBufferThrew, 1, "2: onstop threw synchronously inside arrayBuffer()");
+        assert.equal(element("recordButton").disabled, false, "2: onstop's resetRecordButton() UI preserved");
+        assert.equal(element("processingSpinner").hidden, true, "2: spinner stayed hidden");
+        assert.equal(dialogs.length, 1, "2: only onstop's own modal shown (no duplicate stop-error modal)");
+        assert.doesNotMatch(dialogs[0], /Could not stop recording/, "2: no spurious stop-error modal");
+        assert.ok(
+            !errors.some((line) => line.includes("Could not stop the reference voice recording:")),
+            "2: no spurious stop-error log"
+        );
+    }
+
+    // 3. Control case: when recorder.stop() throws WITHOUT firing handleRecordClick()'s onstop
+    //    (including invoking a different recorder's onstop), stopRecording() still bumps
+    //    recordingAttempt, cleans up the take, resets #recordButton, and shows the stop-error modal.
+    {
+        const errors = [];
+        let now = 1000;
+        let recRef = null;
+        let trackStops = 0;
+        let stopThrew = 0;
+        class ThrowWithoutOnstopRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                this.ondataavailable = null;
+                this.onstop = null;
+                recRef = this;
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+                stopThrew++;
+                throw new Error("real stop failure");
+            }
+        }
+        const activeTimers = new Map();
+        let nextTimer = 1;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+            MediaRecorder: ThrowWithoutOnstopRecorder,
+            Blob,
+            performance: { now: () => now },
+            setTimeout: (fn) => {
+                const id = nextTimer++;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimers.delete(id);
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [
+                            {
+                                kind: "audio",
+                                readyState: "live",
+                                stop() {
+                                    trackStops++;
+                                    this.readyState = "ended";
+                                },
+                            },
+                        ],
+                    }),
+                },
+            },
+        });
+        const dialogs = recordDialogs(context);
+
+        context.openModal();
+        element("newVoiceName").value = "ControlFailVoice";
+        await context.handleRecordClick();
+        assert.ok(recRef, "3: recorder created");
+        const attemptBeforeStop = context.AppState.recordingAttempt;
+
+        context.stopRecording();
+        await settle();
+
+        assert.equal(stopThrew, 1, "3: stop() threw without firing onstop");
+        assert.notEqual(context.AppState.recordingAttempt, attemptBeforeStop, "3: recordingAttempt bumped");
+        assert.equal(trackStops, 1, "3: microphone track stopped by fallback cleanup");
+        assert.equal(context.AppState.mediaRecorder, null, "3: mediaRecorder cleared");
+        assert.equal(element("recordButton").disabled, false, "3: #recordButton reset");
+        assert.equal(dialogs.length, 1, "3: stop-error modal shown");
+        assert.match(dialogs[0], /Could not stop recording: real stop failure/, "3: stop-error modal message");
+        assert.ok(
+            errors.some((line) => line.includes("Could not stop the reference voice recording:")),
+            "3: stop-error logged"
+        );
+    }
+});

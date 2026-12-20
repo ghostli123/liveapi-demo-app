@@ -48739,3 +48739,295 @@ test("formatApiLabel(), _setBandwidthText(), and invokeApiCallbackIf() guard Sym
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("GeminiLiveAPI.onReceiveMessage() snapshots message.answerSdp once with throw and supersession guards (942-F6)", async () => {
+    const settle = () => new Promise((r) => setImmediate(r));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. One-shot truthy answerSdp getter: read once, skips WS fallback, and passes the
+        //    snapshotted SDP to webRtcManager.completeSession() (never re-reading "" on reads #2/#3).
+        {
+            const { GeminiLiveAPI, GeminiLiveResponseMessage } = loadScript("gemini-live-api.js", [
+                "GeminiLiveAPI",
+                "GeminiLiveResponseMessage",
+            ]);
+            const api = new GeminiLiveAPI("ws://localhost:8080/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = "webrtc";
+            const fakeWs = { readyState: 1, close() {} };
+            api.webSocket = fakeWs;
+            let fallbackCalls = 0;
+            const completedSdps = [];
+            const received = [];
+            let startedCalls = 0;
+            api.fallBackToWebSocketMedia = () => {
+                fallbackCalls++;
+            };
+            api.webRtcManager = {
+                completeSession(sdp) {
+                    completedSdps.push(sdp);
+                    return Promise.resolve();
+                },
+            };
+            api.onReceiveResponse = (msg) => received.push(msg.type);
+            api.onConnectionStarted = () => {
+                startedCalls++;
+            };
+            let reads = 0;
+            const oneShotTruthy = {
+                type: "SETUP COMPLETE",
+                get answerSdp() {
+                    reads++;
+                    return reads === 1 ? "v=0\r\nm=audio 9\r\n" : "";
+                },
+            };
+            GeminiLiveResponseMessage.parseAll = () => [oneShotTruthy];
+
+            api.onReceiveMessage({ data: "{}" }, fakeWs);
+            await settle();
+
+            assert.equal(reads, 1, "1: answerSdp read exactly once");
+            assert.equal(fallbackCalls, 0, "1: WS fallback skipped for truthy answerSdp");
+            assert.deepEqual(completedSdps, ["v=0\r\nm=audio 9\r\n"], "1: completeSession received snapshotted SDP");
+            assert.deepEqual(received, ["SETUP COMPLETE"], "1: onReceiveResponse delivered");
+            assert.equal(startedCalls, 1, "1: onConnectionStarted delivered");
+        }
+
+        // 2. One-shot falsy answerSdp getter: read once, triggers WS fallback, and skips completeSession()
+        //    even if a second read would have returned a truthy SDP.
+        {
+            const { GeminiLiveAPI, GeminiLiveResponseMessage } = loadScript("gemini-live-api.js", [
+                "GeminiLiveAPI",
+                "GeminiLiveResponseMessage",
+            ]);
+            const api = new GeminiLiveAPI("ws://localhost:8080/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = "webrtc";
+            const fakeWs = { readyState: 1, close() {} };
+            api.webSocket = fakeWs;
+            let fallbackCalls = 0;
+            let completeCalls = 0;
+            const received = [];
+            let startedCalls = 0;
+            api.fallBackToWebSocketMedia = () => {
+                fallbackCalls++;
+            };
+            api.webRtcManager = {
+                completeSession() {
+                    completeCalls++;
+                    return Promise.resolve();
+                },
+            };
+            api.onReceiveResponse = (msg) => received.push(msg.type);
+            api.onConnectionStarted = () => {
+                startedCalls++;
+            };
+            let reads = 0;
+            const oneShotFalsy = {
+                type: "SETUP COMPLETE",
+                get answerSdp() {
+                    reads++;
+                    return reads === 1 ? "" : "v=0\r\n";
+                },
+            };
+            GeminiLiveResponseMessage.parseAll = () => [oneShotFalsy];
+
+            api.onReceiveMessage({ data: "{}" }, fakeWs);
+            await settle();
+
+            assert.equal(reads, 1, "2: answerSdp read exactly once");
+            assert.equal(fallbackCalls, 1, "2: WS fallback ran once");
+            assert.equal(completeCalls, 0, "2: completeSession skipped for falsy answerSdp");
+            assert.deepEqual(received, ["SETUP COMPLETE"], "2: onReceiveResponse delivered");
+            assert.equal(startedCalls, 1, "2: onConnectionStarted delivered");
+        }
+
+        // 3. Throwing message.answerSdp getter is caught, logs error, tears down session, reports error,
+        //    and skips fallback, completeSession, callbacks, and trailing events (both webrtc and websocket).
+        for (const mode of ["webrtc", "websocket"]) {
+            const errors = [];
+            const { GeminiLiveAPI, GeminiLiveResponseMessage } = loadScript(
+                "gemini-live-api.js",
+                ["GeminiLiveAPI", "GeminiLiveResponseMessage"],
+                {
+                    console: {
+                        log() {},
+                        warn() {},
+                        error: (...args) => errors.push(args.map(String).join(" ")),
+                    },
+                }
+            );
+            const api = new GeminiLiveAPI("ws://localhost:8080/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = mode;
+            let wsClosed = 0;
+            const fakeWs = {
+                readyState: 1,
+                close() {
+                    wsClosed++;
+                },
+            };
+            api.webSocket = fakeWs;
+            let fallbackCalls = 0;
+            let completeCalls = 0;
+            let rtcCloses = 0;
+            const errorMessages = [];
+            const received = [];
+            let startedCalls = 0;
+            api.fallBackToWebSocketMedia = () => {
+                fallbackCalls++;
+            };
+            api.webRtcManager = {
+                completeSession() {
+                    completeCalls++;
+                },
+                close() {
+                    rtcCloses++;
+                },
+            };
+            api.onErrorMessage = (msg) => errorMessages.push(msg);
+            api.onReceiveResponse = (msg) => received.push(msg.type);
+            api.onConnectionStarted = () => {
+                startedCalls++;
+            };
+            let reads = 0;
+            GeminiLiveResponseMessage.parseAll = () => [
+                {
+                    type: "SETUP COMPLETE",
+                    get answerSdp() {
+                        reads++;
+                        throw new Error("answerSdp getter boom");
+                    },
+                },
+                { type: "TEXT", data: "trailing" },
+            ];
+
+            assert.doesNotThrow(
+                () => api.onReceiveMessage({ data: "{}" }, fakeWs),
+                `3/${mode}: throwing answerSdp getter does not escape onReceiveMessage`
+            );
+            assert.equal(reads, 1, `3/${mode}: answerSdp read once`);
+            assert.equal(wsClosed, 1, `3/${mode}: session WebSocket closed`);
+            assert.equal(rtcCloses, 1, `3/${mode}: WebRTC manager closed`);
+            assert.equal(fallbackCalls, 0, `3/${mode}: WS fallback skipped`);
+            assert.equal(completeCalls, 0, `3/${mode}: completeSession skipped`);
+            assert.deepEqual(received, [], `3/${mode}: onReceiveResponse & trailing events skipped`);
+            assert.equal(startedCalls, 0, `3/${mode}: onConnectionStarted skipped`);
+            assert.equal(errorMessages.length, 1, `3/${mode}: onErrorMessage called once`);
+            assert.match(
+                errorMessages[0],
+                /WebRTC answer negotiation failed: answerSdp getter boom/,
+                `3/${mode}: error message formatted`
+            );
+            assert.ok(
+                errors.some((line) => line.includes("[WebRTC] Failed to read answerSdp:")),
+                `3/${mode}: error logged`
+            );
+        }
+
+        // 4. Re-entrant disconnect() inside message.answerSdp getter (returning truthy, returning falsy,
+        //    or throwing) aborts quietly without fallback, completeSession, callbacks, or stale error logs.
+        for (const outcome of ["truthy", "falsy", "throw"]) {
+            const errors = [];
+            const { GeminiLiveAPI, GeminiLiveResponseMessage } = loadScript(
+                "gemini-live-api.js",
+                ["GeminiLiveAPI", "GeminiLiveResponseMessage"],
+                {
+                    console: {
+                        log() {},
+                        warn() {},
+                        error: (...args) => errors.push(args.map(String).join(" ")),
+                    },
+                }
+            );
+            const api = new GeminiLiveAPI("ws://localhost:8080/ws", "/api/control", "/api/post_endpoint");
+            let transportModeReads = 0;
+            Object.defineProperty(api, "transportMode", {
+                configurable: true,
+                get() {
+                    transportModeReads++;
+                    return "webrtc";
+                },
+            });
+            const fakeWs = { readyState: 1, close() {} };
+            api.webSocket = fakeWs;
+            let fallbackCalls = 0;
+            let completeCalls = 0;
+            const errorMessages = [];
+            const received = [];
+            let startedCalls = 0;
+            api.fallBackToWebSocketMedia = () => {
+                fallbackCalls++;
+            };
+            api.webRtcManager = {
+                completeSession() {
+                    completeCalls++;
+                },
+                close() {},
+            };
+            api.onErrorMessage = (msg) => errorMessages.push(msg);
+            api.onReceiveResponse = (msg) => received.push(msg.type);
+            api.onConnectionStarted = () => {
+                startedCalls++;
+            };
+            let reads = 0;
+            GeminiLiveResponseMessage.parseAll = () => [
+                {
+                    type: "SETUP COMPLETE",
+                    get answerSdp() {
+                        reads++;
+                        api.disconnect();
+                        transportModeReads = 0;
+                        if (outcome === "throw") throw new Error("stale answerSdp boom");
+                        return outcome === "truthy" ? "v=0\r\n" : "";
+                    },
+                },
+                { type: "TEXT", data: "trailing" },
+            ];
+
+            assert.doesNotThrow(
+                () => api.onReceiveMessage({ data: "{}" }, fakeWs),
+                `4/${outcome}: does not throw`
+            );
+            assert.equal(reads, 1, `4/${outcome}: getter ran once`);
+            assert.equal(transportModeReads, 0, `4/${outcome}: transportMode not read after disconnect`);
+            assert.equal(fallbackCalls, 0, `4/${outcome}: fallback skipped after disconnect`);
+            assert.equal(completeCalls, 0, `4/${outcome}: completeSession skipped after disconnect`);
+            assert.deepEqual(received, [], `4/${outcome}: callbacks skipped after disconnect`);
+            assert.equal(startedCalls, 0, `4/${outcome}: onConnectionStarted skipped after disconnect`);
+            assert.deepEqual(errorMessages, [], `4/${outcome}: stale onErrorMessage suppressed`);
+            assert.deepEqual(errors, [], `4/${outcome}: stale console.error suppressed`);
+        }
+
+        // 5. Non-SETUP COMPLETE events do not read message.answerSdp.
+        {
+            const { GeminiLiveAPI, GeminiLiveResponseMessage } = loadScript("gemini-live-api.js", [
+                "GeminiLiveAPI",
+                "GeminiLiveResponseMessage",
+            ]);
+            const api = new GeminiLiveAPI("ws://localhost:8080/ws", "/api/control", "/api/post_endpoint");
+            const fakeWs = { readyState: 1, close() {} };
+            api.webSocket = fakeWs;
+            let reads = 0;
+            const received = [];
+            api.onReceiveResponse = (msg) => received.push(msg.type);
+            GeminiLiveResponseMessage.parseAll = () => [
+                {
+                    type: "TEXT",
+                    data: "hello",
+                    get answerSdp() {
+                        reads++;
+                        return "v=0\r\n";
+                    },
+                },
+            ];
+            api.onReceiveMessage({ data: "{}" }, fakeWs);
+            assert.equal(reads, 0, "5: TEXT event did not read answerSdp");
+            assert.deepEqual(received, ["TEXT"], "5: TEXT event delivered");
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

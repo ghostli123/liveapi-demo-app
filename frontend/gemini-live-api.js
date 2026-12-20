@@ -6438,6 +6438,8 @@ class GeminiLiveAPI {
             const messageType = message.type;
             const messageTypeLabel = formatApiLabel(messageType);
             if (!isCurrent()) return;
+            /** @type {any} */
+            let answerSdp;
             if (messageType === "SETUP COMPLETE") {
                 const clearSetupBefore = getApiCounter(setupTimerClearCounts, this);
                 const armSetupBefore = getApiCounter(setupTimerArmCounts, this);
@@ -6463,7 +6465,20 @@ class GeminiLiveAPI {
                     return;
                 }
                 if (!isCurrent()) return;
-                if (!message.answerSdp) {
+                try {
+                    answerSdp = /** @type {any} */ (message).answerSdp;
+                } catch (error) {
+                    if (!isCurrent()) return;
+                    errorApiQuietly("[WebRTC] Failed to read answerSdp:", error);
+                    if (!isCurrent()) return;
+                    runGeminiErrorTeardownAndReport(
+                        this,
+                        () => `WebRTC answer negotiation failed: ${formatErrorReason(error)}`
+                    );
+                    return;
+                }
+                if (!isCurrent()) return;
+                if (!answerSdp) {
                     // Like onConnectionStarted below: a throw or rejection here
                     // would skip it and leave the UI "connecting" with the timer cleared.
                     const closeCountBefore = getWebRtcCloseCount(this);
@@ -6532,7 +6547,7 @@ class GeminiLiveAPI {
                     if (!isCurrent()) return;
                 }
             }
-            if (messageType === "SETUP COMPLETE" && message.answerSdp) {
+            if (messageType === "SETUP COMPLETE" && answerSdp) {
                 let isWebRtcManagerStillOwned = isCurrent;
                 const ok = runWithErrorHandler(
                     () => {
@@ -6579,7 +6594,7 @@ class GeminiLiveAPI {
                             "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
                         );
                         if (!isWebRtcManagerStillOwned()) return undefined;
-                        return completeSession.call(webRtcManager, message.answerSdp);
+                        return completeSession.call(webRtcManager, answerSdp);
                     },
                     (err) => {
                         if (!isWebRtcManagerStillOwned()) return;

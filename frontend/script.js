@@ -11545,10 +11545,10 @@ function stopRecording() {
                     if (recorderObj) {
                         stoppingRecorders.delete(recorderObj);
                     }
+                    onstopRanDuringStop = Boolean(
+                        recorderObj && (recorderOnstopCounts.get(recorderObj) || 0) !== onstopCountBeforeStop
+                    );
                 }
-                onstopRanDuringStop = Boolean(
-                    recorderObj && (recorderOnstopCounts.get(recorderObj) || 0) !== onstopCountBeforeStop
-                );
                 if (wasInactive) {
                     // Per MediaRecorder spec, stop() on an inactive recorder returns
                     // without throwing or firing onstop; fall through to cleanup and
@@ -11579,7 +11579,7 @@ function stopRecording() {
         }
         return !checkSameTake();
     };
-    if (stopped || (inactiveStopped && onstopRanDuringStop)) {
+    if (stopped || onstopRanDuringStop) {
         if (isRecorderReplacedOrSuperseded(isSameTake) || recordButtonUiGeneration !== uiGenBeforeStop) return;
         showRecordingProcessing(true);
         return;
