@@ -91374,3 +91374,335 @@ test("runWebRtcTeardownMethod() bumps g3RtcFullCloseCounts for non-delegating fu
         assert.equal(track.stopCalls, 0, "5c: track stayed live");
     }
 });
+
+test("catch-block diagnostic formatting guards Symbol, null-proto, and hostile labels across live-media-manager.js", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHostileCases = () => {
+        let coercions = 0;
+        const hostileObj = {
+            toString() {
+                coercions++;
+                throw new Error("hostile toString");
+            },
+            valueOf() {
+                coercions++;
+                throw new Error("hostile valueOf");
+            },
+            [Symbol.toPrimitive]() {
+                coercions++;
+                throw new Error("hostile toPrimitive");
+            },
+        };
+        return {
+            getCoercions: () => coercions,
+            cases: [
+                { name: "Symbol", value: Symbol("bad-label"), expected: "unknown" },
+                { name: "null-proto", value: Object.create(null), expected: "unknown" },
+                { name: "hostile-obj", value: hostileObj, expected: "unknown" },
+                { name: "blank", value: "   ", expected: "unknown" },
+                { name: "normal", value: "  mic  ", expected: "mic" },
+            ],
+        };
+    };
+
+    try {
+        // 1. readStreamTracksSafe() & readStreamTracks(): hostile label / methodName never throw out of catch or coerce.
+        {
+            const warns = [];
+            const { readStreamTracks, readStreamTracksSafe } = loadScript(
+                "live-media-manager.js",
+                ["readStreamTracks", "readStreamTracksSafe"],
+                {
+                    console: {
+                        log() {},
+                        warn: (...args) => warns.push(args.map((a) => String(a)).join(" ")),
+                        error() {},
+                    },
+                }
+            );
+            const { cases, getCoercions } = makeHostileCases();
+            for (const c of cases) {
+                warns.length = 0;
+                const badStream = {
+                    getAudioTracks() {
+                        throw new Error("tracks boom");
+                    },
+                };
+                const result = readStreamTracksSafe(badStream, "getAudioTracks", c.value);
+                assert.deepEqual([...result], [], `readStreamTracksSafe/${c.name}: returns empty array`);
+                assert.equal(warns.length, 1, `readStreamTracksSafe/${c.name}: logs one warning`);
+                assert.ok(
+                    warns[0].includes(`Ignoring unreadable ${c.expected} stream tracks:`),
+                    `readStreamTracksSafe/${c.name}: formatted warning (${warns[0]})`
+                );
+            }
+            assert.throws(
+                () => readStreamTracks(null, Symbol("bad-method")),
+                /Invalid media stream for unknown\(\)/,
+                "readStreamTracks(null, Symbol): formats methodName safely"
+            );
+            assert.throws(
+                () => readStreamTracks({}, Symbol("bad-method")),
+                /Media stream is missing unknown\(\)/,
+                "readStreamTracks({}, Symbol): formats missing methodName safely"
+            );
+            assert.equal(getCoercions(), 0, "readStreamTracksSafe: hostile label never coerced");
+        }
+
+        // 2. stopStreamTracks(): all 5 catch blocks format label safely without throwing or coercing.
+        {
+            const errors = [];
+            const { stopStreamTracks } = loadScript("live-media-manager.js", ["stopStreamTracks"], {
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => errors.push(args.map((a) => String(a)).join(" ")),
+                },
+            });
+            const scenarios = [
+                {
+                    name: "getTracks-throw",
+                    expectedPrefix: (lbl) => `Error reading ${lbl} stream tracks:`,
+                    stream: {
+                        getTracks() {
+                            throw new Error("getTracks boom");
+                        },
+                    },
+                },
+                {
+                    name: "iterator-throw",
+                    expectedPrefix: (lbl) => `Error iterating ${lbl} stream tracks:`,
+                    stream: {
+                        getTracks: () => ({
+                            [Symbol.iterator]() {
+                                throw new Error("iter boom");
+                            },
+                        }),
+                    },
+                },
+                {
+                    name: "next-getter-throw",
+                    expectedPrefix: (lbl) => `Error iterating ${lbl} stream tracks:`,
+                    stream: {
+                        getTracks: () => ({
+                            [Symbol.iterator]: () => ({
+                                get next() {
+                                    throw new Error("next getter boom");
+                                },
+                            }),
+                        }),
+                    },
+                },
+                {
+                    name: "next-call-throw",
+                    expectedPrefix: (lbl) => `Error iterating ${lbl} stream tracks:`,
+                    stream: {
+                        getTracks: () => ({
+                            [Symbol.iterator]: () => ({
+                                next() {
+                                    throw new Error("next call boom");
+                                },
+                            }),
+                        }),
+                    },
+                },
+                {
+                    name: "track-stop-throw",
+                    expectedPrefix: (lbl) => `Error stopping ${lbl} track:`,
+                    stream: {
+                        getTracks: () => [
+                            {
+                                stop() {
+                                    throw new Error("stop boom");
+                                },
+                            },
+                        ],
+                    },
+                },
+            ];
+            const { cases, getCoercions } = makeHostileCases();
+            for (const sc of scenarios) {
+                for (const c of cases) {
+                    errors.length = 0;
+                    assert.doesNotThrow(
+                        () => stopStreamTracks(sc.stream, c.value),
+                        `stopStreamTracks/${sc.name}/${c.name}: does not throw`
+                    );
+                    assert.equal(errors.length, 1, `stopStreamTracks/${sc.name}/${c.name}: logged once`);
+                    assert.ok(
+                        errors[0].includes(sc.expectedPrefix(c.expected)),
+                        `stopStreamTracks/${sc.name}/${c.name}: formatted error (${errors[0]})`
+                    );
+                }
+            }
+            assert.equal(getCoercions(), 0, "stopStreamTracks: hostile label never coerced");
+        }
+
+        // 3. getDocumentElementById(): hostile id never throws out of catch or coerces.
+        {
+            const warns = [];
+            const { getDocumentElementById } = loadScript("live-media-manager.js", ["getDocumentElementById"], {
+                console: {
+                    log() {},
+                    warn: (...args) => warns.push(args.map((a) => String(a)).join(" ")),
+                    error() {},
+                },
+                document: {
+                    getElementById() {
+                        throw new Error("lookup boom");
+                    },
+                },
+            });
+            const { cases, getCoercions } = makeHostileCases();
+            for (const c of cases) {
+                warns.length = 0;
+                const el = getDocumentElementById(c.value);
+                assert.equal(el, null, `getDocumentElementById/${c.name}: returns null`);
+                assert.equal(warns.length, 1, `getDocumentElementById/${c.name}: logged once`);
+                assert.ok(
+                    warns[0].includes(`Error looking up #${c.expected}:`),
+                    `getDocumentElementById/${c.name}: formatted warning (${warns[0]})`
+                );
+            }
+            assert.equal(getCoercions(), 0, "getDocumentElementById: hostile id never coerced");
+        }
+
+        // 4. clearMatchingVideoSrc(): all 4 catch blocks format logPrefix safely without throwing or coercing.
+        {
+            const warns = [];
+            const { clearMatchingVideoSrc } = loadScript("live-media-manager.js", ["clearMatchingVideoSrc"], {
+                console: {
+                    log() {},
+                    warn: (...args) => warns.push(args.map((a) => String(a)).join(" ")),
+                    error() {},
+                },
+            });
+            const { cases, getCoercions } = makeHostileCases();
+            for (const c of cases) {
+                warns.length = 0;
+                const throwingVideo = {
+                    getAttribute() {
+                        throw new Error("src check boom");
+                    },
+                    pause() {
+                        throw new Error("pause boom");
+                    },
+                    removeAttribute() {
+                        throw new Error("removeAttribute boom");
+                    },
+                    load() {
+                        throw new Error("load boom");
+                    },
+                };
+                assert.doesNotThrow(
+                    () => clearMatchingVideoSrc(throwingVideo, "blob:v", true, c.value),
+                    `clearMatchingVideoSrc/${c.name}: does not throw`
+                );
+                assert.equal(warns.length, 4, `clearMatchingVideoSrc/${c.name}: logged all 4 warnings`);
+                assert.ok(warns[0].includes(`${c.expected} video src check warning:`), `src check/${c.name}`);
+                assert.ok(warns[1].includes(`${c.expected} video pause warning:`), `pause/${c.name}`);
+                assert.ok(
+                    warns[2].includes(`${c.expected} video removeAttribute warning:`),
+                    `removeAttribute/${c.name}`
+                );
+                assert.ok(warns[3].includes(`${c.expected} video load warning:`), `load/${c.name}`);
+            }
+            assert.equal(getCoercions(), 0, "clearMatchingVideoSrc: hostile logPrefix never coerced");
+        }
+
+        // 5. G3RtcWebRtcManager._setElementText(): both lookup-throw and textContent/override-throw paths format id safely.
+        {
+            const warns = [];
+            const throwingEl = {
+                set textContent(_v) {
+                    throw new Error("textContent boom");
+                },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: {
+                    log() {},
+                    warn: (...args) => warns.push(args.map((a) => String(a)).join(" ")),
+                    error() {},
+                },
+                document: {
+                    getElementById: () => throwingEl,
+                },
+            });
+            const { cases, getCoercions } = makeHostileCases();
+            for (const c of cases) {
+                warns.length = 0;
+                assert.doesNotThrow(
+                    () => G3RtcWebRtcManager._setElementText(c.value, "connected"),
+                    `_setElementText/textContent/${c.name}: does not throw`
+                );
+                assert.equal(warns.length, 1, `_setElementText/textContent/${c.name}: logged once`);
+                assert.ok(
+                    warns[0].includes(`[WebRTC] Error updating #${c.expected}:`),
+                    `_setElementText/textContent/${c.name}: formatted warning (${warns[0]})`
+                );
+            }
+            // Also verify direct _getElementById throw enters _setElementText catch directly.
+            const origGet = G3RtcWebRtcManager._getElementById;
+            G3RtcWebRtcManager._getElementById = () => {
+                throw new Error("override lookup boom");
+            };
+            try {
+                warns.length = 0;
+                assert.doesNotThrow(() => G3RtcWebRtcManager._setElementText(Symbol("rtc-id"), "connected"));
+                assert.equal(warns.length, 1);
+                assert.ok(warns[0].includes("[WebRTC] Error updating #unknown:"));
+            } finally {
+                G3RtcWebRtcManager._getElementById = origGet;
+            }
+            assert.equal(getCoercions(), 0, "_setElementText: hostile id never coerced");
+        }
+
+        // 6. invokeMediaCallbackIf(): Symbol propertyName with sync throw, async rejection, and throwing getter.
+        {
+            const errors = [];
+            const { invokeMediaCallbackIf } = loadScript("live-media-manager.js", ["invokeMediaCallbackIf"], {
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => errors.push(args.map((a) => String(a)).join(" ")),
+                },
+            });
+            const symSync = Symbol("cb-sync");
+            const symAsync = Symbol("cb-async");
+            const symGetter = Symbol("cb-getter");
+            const receiver = {
+                [symSync]() {
+                    throw new Error("sym sync boom");
+                },
+                [symAsync]() {
+                    return Promise.reject(new Error("sym async boom"));
+                },
+                get [symGetter]() {
+                    throw new Error("sym getter boom");
+                },
+                onError() {
+                    throw new Error("named sync boom");
+                },
+            };
+            assert.doesNotThrow(() => invokeMediaCallbackIf(receiver, symSync, () => true));
+            assert.doesNotThrow(() => invokeMediaCallbackIf(receiver, symAsync, () => true));
+            assert.doesNotThrow(() => invokeMediaCallbackIf(receiver, symGetter, () => true));
+            assert.doesNotThrow(() => invokeMediaCallbackIf(receiver, "onError", () => true));
+            await settle();
+            assert.equal(errors.length, 4, "invokeMediaCallbackIf: logged all 4 errors");
+            assert.ok(errors[0].includes("Error in unknown callback:"), "symSync formatted");
+            assert.ok(errors[1].includes("Error in unknown callback:"), "symGetter formatted");
+            assert.ok(errors[2].includes("Error in onError callback:"), "named callback preserved");
+            assert.ok(errors[3].includes("Error in unknown callback:"), "symAsync formatted");
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

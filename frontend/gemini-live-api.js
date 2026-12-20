@@ -499,6 +499,22 @@ function formatHttpStatus(status) {
 }
 
 /**
+ * Safely formats a diagnostic label or element ID without invoking user-defined
+ * `toString()` / `valueOf()` coercions or throwing on `Symbol` or
+ * `Object.create(null)`.
+ * @param {unknown} value
+ * @param {string} [fallback="unknown"]
+ * @returns {string}
+ */
+function formatApiLabel(value, fallback = "unknown") {
+    if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (trimmed) return trimmed;
+    }
+    return fallback;
+}
+
+/**
  * Extracts a non-empty human-readable reason from a caught error or rejection
  * value (mirrors `errorReason()` in `script.js`).
  * @param {*} error
@@ -1500,7 +1516,7 @@ function invokeApiCallbackIf(receiver, propertyName, canInvoke, ...args) {
             if (!invoked && typeof canInvoke === "function" && !canInvoke()) {
                 return;
             }
-            errorApiQuietly(`Error in ${propertyName} callback:`, error);
+            errorApiQuietly(`Error in ${formatApiLabel(propertyName)} callback:`, error);
         },
         canInvoke
     );
@@ -6420,8 +6436,7 @@ class GeminiLiveAPI {
         for (const message of events) {
             if (!isCurrent()) return;
             const messageType = message.type;
-            const messageTypeLabel =
-                typeof messageType === "string" && messageType.trim() ? messageType.trim() : "unknown";
+            const messageTypeLabel = formatApiLabel(messageType);
             if (!isCurrent()) return;
             if (messageType === "SETUP COMPLETE") {
                 const clearSetupBefore = getApiCounter(setupTimerClearCounts, this);
@@ -7325,7 +7340,7 @@ class GeminiLiveAPI {
             ) {
                 return;
             }
-            warnApiQuietly(`Could not update #${id}:`, error);
+            warnApiQuietly(`Could not update #${formatApiLabel(id)}:`, error);
         } finally {
             if (activeBandwidthTextById.get(id) === gen) {
                 activeBandwidthTextById.delete(id);

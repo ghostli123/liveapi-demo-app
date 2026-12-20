@@ -48605,3 +48605,137 @@ test("GeminiLiveAPI.onReceiveMessage() snapshots message.type and setS2ST()/setT
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("formatApiLabel(), _setBandwidthText(), and invokeApiCallbackIf() guard Symbol, null-proto, and hostile labels", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHostileCases = () => {
+        let coercions = 0;
+        const hostileObj = {
+            toString() {
+                coercions++;
+                throw new Error("hostile toString");
+            },
+            valueOf() {
+                coercions++;
+                throw new Error("hostile valueOf");
+            },
+            [Symbol.toPrimitive]() {
+                coercions++;
+                throw new Error("hostile toPrimitive");
+            },
+        };
+        return {
+            getCoercions: () => coercions,
+            cases: [
+                { name: "Symbol", value: Symbol("bad-bw-id"), expected: "unknown" },
+                { name: "null-proto", value: Object.create(null), expected: "unknown" },
+                { name: "hostile-obj", value: hostileObj, expected: "unknown" },
+                { name: "blank", value: "   ", expected: "unknown" },
+                { name: "null", value: null, expected: "unknown" },
+                { name: "number", value: 42, expected: "unknown" },
+                { name: "normal", value: "  download-speed  ", expected: "download-speed" },
+            ],
+        };
+    };
+
+    try {
+        // 1. formatApiLabel() formats strings and falls back safely without coercing objects or Symbols.
+        {
+            const { formatApiLabel } = loadScript("gemini-live-api.js", ["formatApiLabel"]);
+            const { cases, getCoercions } = makeHostileCases();
+            for (const c of cases) {
+                assert.equal(formatApiLabel(c.value), c.expected, `formatApiLabel/${c.name}`);
+            }
+            assert.equal(formatApiLabel(Symbol("custom"), "fallback"), "fallback", "formatApiLabel custom fallback");
+            assert.equal(getCoercions(), 0, "formatApiLabel: hostile object never coerced");
+        }
+
+        // 2. _setBandwidthText(): both lookup-throw and textContent-throw format id safely without throwing or coercing.
+        for (const mode of ["getElementById-throw", "textContent-throw"]) {
+            const warns = [];
+            const throwingEl = {
+                set textContent(_v) {
+                    throw new Error("textContent boom");
+                },
+            };
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: {
+                    log() {},
+                    warn: (...args) => warns.push(args.map((a) => String(a)).join(" ")),
+                    error() {},
+                },
+                document: {
+                    getElementById() {
+                        if (mode === "getElementById-throw") {
+                            throw new Error("bw lookup boom");
+                        }
+                        return throwingEl;
+                    },
+                },
+            });
+            const api = new GeminiLiveAPI("ws://localhost:8080/ws", "/api/control", "/api/post_endpoint");
+            const { cases, getCoercions } = makeHostileCases();
+            for (const c of cases) {
+                warns.length = 0;
+                assert.doesNotThrow(
+                    () => api._setBandwidthText(c.value, "0 KB/s"),
+                    `_setBandwidthText/${mode}/${c.name}: does not throw`
+                );
+                assert.equal(warns.length, 1, `_setBandwidthText/${mode}/${c.name}: logged once`);
+                assert.ok(
+                    warns[0].includes(`Could not update #${c.expected}:`),
+                    `_setBandwidthText/${mode}/${c.name}: formatted warning (${warns[0]})`
+                );
+            }
+            assert.equal(getCoercions(), 0, `_setBandwidthText/${mode}: hostile id never coerced`);
+        }
+
+        // 3. invokeApiCallbackIf(): Symbol propertyName with sync throw, async rejection, and throwing getter.
+        {
+            const errors = [];
+            const { invokeApiCallbackIf } = loadScript("gemini-live-api.js", ["invokeApiCallbackIf"], {
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => errors.push(args.map((a) => String(a)).join(" ")),
+                },
+            });
+            const symSync = Symbol("api-cb-sync");
+            const symAsync = Symbol("api-cb-async");
+            const symGetter = Symbol("api-cb-getter");
+            const receiver = {
+                [symSync]() {
+                    throw new Error("sym sync boom");
+                },
+                [symAsync]() {
+                    return Promise.reject(new Error("sym async boom"));
+                },
+                get [symGetter]() {
+                    throw new Error("sym getter boom");
+                },
+                onErrorMessage() {
+                    throw new Error("named sync boom");
+                },
+            };
+            assert.doesNotThrow(() => invokeApiCallbackIf(receiver, symSync, () => true));
+            assert.doesNotThrow(() => invokeApiCallbackIf(receiver, symAsync, () => true));
+            assert.doesNotThrow(() => invokeApiCallbackIf(receiver, symGetter, () => true));
+            assert.doesNotThrow(() => invokeApiCallbackIf(receiver, "onErrorMessage", () => true));
+            await settle();
+            assert.equal(errors.length, 4, "invokeApiCallbackIf: logged all 4 errors");
+            assert.ok(errors[0].includes("Error in unknown callback:"), "symSync formatted");
+            assert.ok(errors[1].includes("Error in unknown callback:"), "symGetter formatted");
+            assert.ok(errors[2].includes("Error in onErrorMessage callback:"), "named callback preserved");
+            assert.ok(errors[3].includes("Error in unknown callback:"), "symAsync formatted");
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

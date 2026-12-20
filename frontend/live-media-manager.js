@@ -4079,23 +4079,23 @@ function readTrackReadyState(track) {
  */
 function readStreamTracks(stream, methodName) {
     if (!stream || (typeof stream !== "object" && typeof stream !== "function")) {
-        throw new TypeError(`Invalid media stream for ${methodName}()`);
+        throw new TypeError(`Invalid media stream for ${formatMediaLabel(methodName)}()`);
     }
     const getTracks = stream[methodName];
     if (typeof getTracks !== "function") {
-        throw new TypeError(`Media stream is missing ${methodName}()`);
+        throw new TypeError(`Media stream is missing ${formatMediaLabel(methodName)}()`);
     }
     /** @type {unknown} */
     const rawTracks = getTracks.call(stream);
     if (!rawTracks || typeof rawTracks !== "object") {
-        throw new TypeError(`${methodName}() did not return a track list`);
+        throw new TypeError(`${formatMediaLabel(methodName)}() did not return a track list`);
     }
     /** @type {MediaStreamTrack[]} */
     const tracks = [];
     if (isArrayValue(rawTracks)) {
         const length = readArrayLength(rawTracks);
         if (length === null) {
-            throw new TypeError(`${methodName}() returned an unreadable track array`);
+            throw new TypeError(`${formatMediaLabel(methodName)}() returned an unreadable track array`);
         }
         for (let i = 0; i < length; i++) {
             const track = rawTracks[i];
@@ -4107,20 +4107,20 @@ function readStreamTracks(stream, methodName) {
     }
     const getIterator = /** @type {any} */ (rawTracks)[Symbol.iterator];
     if (typeof getIterator !== "function") {
-        throw new TypeError(`${methodName}() did not return an iterable track list`);
+        throw new TypeError(`${formatMediaLabel(methodName)}() did not return an iterable track list`);
     }
     const iterator = getIterator.call(rawTracks);
     if (!iterator || typeof iterator !== "object") {
-        throw new TypeError(`${methodName}() returned an invalid track iterator`);
+        throw new TypeError(`${formatMediaLabel(methodName)}() returned an invalid track iterator`);
     }
     const next = iterator.next;
     if (typeof next !== "function") {
-        throw new TypeError(`${methodName}() returned an invalid track iterator`);
+        throw new TypeError(`${formatMediaLabel(methodName)}() returned an invalid track iterator`);
     }
     while (true) {
         const step = next.call(iterator);
         if (!step || typeof step !== "object") {
-            throw new TypeError(`${methodName}() returned an invalid track iterator result`);
+            throw new TypeError(`${formatMediaLabel(methodName)}() returned an invalid track iterator result`);
         }
         if (step.done) break;
         const track = step.value;
@@ -4147,7 +4147,7 @@ function readStreamTracksSafe(stream, methodName, label, isStillOwned = null) {
         return readStreamTracks(stream, methodName);
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            warnMediaQuietly(`Ignoring unreadable ${label} stream tracks:`, error);
+            warnMediaQuietly(`Ignoring unreadable ${formatMediaLabel(label)} stream tracks:`, error);
         }
         return [];
     }
@@ -4224,7 +4224,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
         tracks = getTracks.call(stream);
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            errorMediaQuietly(`Error reading ${label} stream tracks:`, error);
+            errorMediaQuietly(`Error reading ${formatMediaLabel(label)} stream tracks:`, error);
         }
         return;
     }
@@ -4236,7 +4236,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
         iterator = getIterator.call(tracks);
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            errorMediaQuietly(`Error iterating ${label} stream tracks:`, error);
+            errorMediaQuietly(`Error iterating ${formatMediaLabel(label)} stream tracks:`, error);
         }
         return;
     }
@@ -4247,7 +4247,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
         if (typeof next !== "function") return;
     } catch (error) {
         if (isOwnedForLog(isStillOwned)) {
-            errorMediaQuietly(`Error iterating ${label} stream tracks:`, error);
+            errorMediaQuietly(`Error iterating ${formatMediaLabel(label)} stream tracks:`, error);
         }
         return;
     }
@@ -4259,7 +4259,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
             track = step.value;
         } catch (error) {
             if (isOwnedForLog(isStillOwned)) {
-                errorMediaQuietly(`Error iterating ${label} stream tracks:`, error);
+                errorMediaQuietly(`Error iterating ${formatMediaLabel(label)} stream tracks:`, error);
             }
             return;
         }
@@ -4271,7 +4271,7 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
             }
         } catch (error) {
             if (isOwnedForLog(isStillOwned)) {
-                errorMediaQuietly(`Error stopping ${label} track:`, error);
+                errorMediaQuietly(`Error stopping ${formatMediaLabel(label)} track:`, error);
             }
         }
     }
@@ -8119,7 +8119,7 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
     const logOnce = (error) => {
         if (handled) return;
         handled = true;
-        errorMediaQuietly(`Error in ${propertyName} callback:`, error);
+        errorMediaQuietly(`Error in ${formatMediaLabel(propertyName)} callback:`, error);
     };
     let invoked = false;
     let result;
@@ -8292,7 +8292,7 @@ function getDocumentElementById(id, isStillOwned = null) {
         return getById.call(doc, id) ?? null;
     } catch (e) {
         if (isOwnedForLog(isStillOwned)) {
-            warnMediaQuietly(`Error looking up #${id}:`, e);
+            warnMediaQuietly(`Error looking up #${formatMediaLabel(id)}:`, e);
         }
         return null;
     }
@@ -8360,7 +8360,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
                 : video.src === objectUrl;
     } catch (e) {
         if (shouldClear && !shouldClear()) return;
-        warnMediaQuietly(`${logPrefix} video src check warning:`, e);
+        warnMediaQuietly(`${formatMediaLabel(logPrefix)} video src check warning:`, e);
     }
     if (!hasMatchingSrc || (shouldClear && !shouldClear())) return;
     try {
@@ -8369,7 +8369,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
         if (typeof pause === "function") pause.call(video);
     } catch (e) {
         if (shouldClear && !shouldClear()) return;
-        warnMediaQuietly(`${logPrefix} video pause warning:`, e);
+        warnMediaQuietly(`${formatMediaLabel(logPrefix)} video pause warning:`, e);
     }
     if (shouldClear && !shouldClear()) return;
     try {
@@ -8379,7 +8379,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
         if (typeof removeAttribute === "function") removeAttribute.call(video, "src");
     } catch (e) {
         if (shouldClear && !shouldClear()) return;
-        warnMediaQuietly(`${logPrefix} video removeAttribute warning:`, e);
+        warnMediaQuietly(`${formatMediaLabel(logPrefix)} video removeAttribute warning:`, e);
     }
     if (shouldClear && !shouldClear()) return;
     try {
@@ -8388,7 +8388,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
         if (typeof load === "function") load.call(video);
     } catch (e) {
         if (shouldClear && !shouldClear()) return;
-        warnMediaQuietly(`${logPrefix} video load warning:`, e);
+        warnMediaQuietly(`${formatMediaLabel(logPrefix)} video load warning:`, e);
     }
 }
 
@@ -13824,7 +13824,7 @@ class G3RtcWebRtcManager {
                 }
             }
             if (logError) {
-                warnMediaQuietly(`[WebRTC] Error updating #${id}:`, error);
+                warnMediaQuietly(`[WebRTC] Error updating #${formatMediaLabel(id)}:`, error);
             }
         }
     }
