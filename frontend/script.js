@@ -6722,13 +6722,23 @@ async function startAudioInput() {
         if (isStale()) return false;
         const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         if (isStale()) return false;
+        const resumeAtRtc = resumeAttempt;
+        const isSameRtcNotStale = () =>
+            resumeAttempt === resumeAtRtc && !isStale() && resumeAttempt === resumeAtRtc;
         const webRtcManager = webRtcManagerIfActive(initialApi);
-        if (isStale()) return false;
+        if (!isSameRtcNotStale()) return false;
         /** @type {LiveAudioInputManager | null} */
         let audioInput = null;
         if (webRtcManager) {
-            const startMicrophone = webRtcManager.startMicrophone;
-            if (isStale()) return false;
+            /** @type {unknown} */
+            let startMicrophone;
+            try {
+                startMicrophone = webRtcManager.startMicrophone;
+            } catch (err) {
+                if (resumeAttempt !== resumeAtRtc) return false;
+                throw err;
+            }
+            if (!isSameRtcNotStale()) return false;
             if (typeof startMicrophone !== "function") {
                 throw new Error("Microphone input is not available");
             }

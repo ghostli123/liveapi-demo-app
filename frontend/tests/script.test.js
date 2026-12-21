@@ -77174,3 +77174,369 @@ test("remaining five bumpAttempt() callers enforce scalar ownership predicates",
         assert.ok(errors[1].includes("bump recordingAttempt"), "5 control: second log names bump recordingAttempt");
     }
 });
+
+test("startAudioInput() snapshots resumeAttempt around webRtcManagerIfActive() and webRtcManager.startMicrophone (966-F1)", async () => {
+    const setupResumableRtcSession = (errors = [], modals = []) => {
+        const app = loadSession({
+            console: {
+                error: (...args) => errors.push(args.join(" ")),
+                warn: () => {},
+                log: () => {},
+            },
+        });
+        const { context, element, api } = app;
+        api.transportMode = "webrtc";
+        api.isSetupComplete = true;
+        api.disableDetection = false;
+        api.latestResumptionHandle = "resume-handle-966f1";
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        return { ...app, getResumeCalls: () => resumeCalls };
+    };
+
+    // 1. Re-entrant handleSessionResumptionReconnect() inside webRtcManagerIfActive(initialApi):
+    //    both api.transportMode and api.webRtcManager getters (returning or throwing) must bail out
+    //    without falling into WebSocket LiveAudioInputManager, calling startMicrophone(), or logging.
+    for (const site of ["transportModeReturn", "transportModeThrow", "webRtcManagerReturn", "webRtcManagerThrow"]) {
+        const errors = [];
+        const modals = [];
+        const { context, element, api, getResumeCalls } = setupResumableRtcSession(errors, modals);
+        let triggerCount = 0;
+        let startMicCalls = 0;
+        let wsManagerReads = 0;
+        let wsUpdateCalls = 0;
+        let meterStartCalls = 0;
+
+        const rtcMgr = {
+            micStream: { id: "rtc-mic-1" },
+            startMicrophone() {
+                startMicCalls++;
+                return Promise.resolve();
+            },
+            stopMicrophone() {},
+        };
+
+        if (site === "transportModeReturn" || site === "transportModeThrow") {
+            Object.defineProperty(api, "transportMode", {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "transportModeThrow") {
+                            throw new Error("stale transportMode boom");
+                        }
+                    }
+                    return "webrtc";
+                },
+            });
+            api.webRtcManager = rtcMgr;
+        } else {
+            Object.defineProperty(api, "webRtcManager", {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "webRtcManagerThrow") {
+                            throw new Error("stale webRtcManager boom");
+                        }
+                    }
+                    return rtcMgr;
+                },
+            });
+        }
+
+        const wsMgr = {
+            processor: null,
+            deviceId: null,
+            stream: { id: "ws-mic-1" },
+            updateAudioInterval() {
+                wsUpdateCalls++;
+                return Promise.resolve();
+            },
+            disconnectMicrophone() {},
+        };
+        Object.defineProperty(context.AppState, "liveAudioInputManager", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                wsManagerReads++;
+                return wsMgr;
+            },
+            set() {},
+        });
+        context.AppState.micLevelMeter = {
+            start() {
+                meterStartCalls++;
+            },
+            stop() {},
+        };
+
+        let micAttemptVal = context.AppState.micAttempt;
+        let micAttemptReadsAfterTrigger = 0;
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                if (triggerCount > 0) micAttemptReadsAfterTrigger++;
+                return micAttemptVal;
+            },
+            set(v) {
+                micAttemptVal = v;
+            },
+        });
+
+        const started = await context.startAudioInput();
+        assert.equal(triggerCount, 1, `1 (${site}): entry trigger ran`);
+        assert.equal(getResumeCalls(), 1, `1 (${site}): handleSessionResumptionReconnect() ran`);
+        assert.equal(started, false, `1 (${site}): startAudioInput() returned false`);
+        assert.equal(wsManagerReads, 0, `1 (${site}): did not fall through to AppState.liveAudioInputManager`);
+        assert.equal(wsUpdateCalls, 0, `1 (${site}): did not call WebSocket updateAudioInterval()`);
+        assert.equal(startMicCalls, 0, `1 (${site}): did not call startMicrophone()`);
+        assert.equal(meterStartCalls, 0, `1 (${site}): did not start micLevelMeter`);
+        assert.equal(micAttemptReadsAfterTrigger, 0, `1 (${site}): short-circuited before reading AppState.micAttempt`);
+        assert.equal(element("micBtn").hidden, false, `1 (${site}): #micBtn remained visible`);
+        assert.deepEqual(modals, [], `1 (${site}): no stale error modal`);
+        assert.deepEqual(errors, [], `1 (${site}): no stale error logs`);
+    }
+
+    // 2. Re-entrant handleSessionResumptionReconnect() inside webRtcManager.startMicrophone getter:
+    //    returning a function, returning non-function, or throwing must bail out without invoking
+    //    startMicrophone(), tearing down the mic, showing a stale modal, or logging errors.
+    for (const mode of ["returnFn", "returnNull", "throwErr"]) {
+        const errors = [];
+        const modals = [];
+        const { context, element, api, getResumeCalls } = setupResumableRtcSession(errors, modals);
+        let getterCalls = 0;
+        let startMicCalls = 0;
+        let stopMicCalls = 0;
+        let meterStartCalls = 0;
+        api.webRtcManager = {
+            micStream: { id: "rtc-mic-2" },
+            get startMicrophone() {
+                getterCalls++;
+                if (getterCalls === 1) {
+                    void context.handleSessionResumptionReconnect();
+                    if (mode === "throwErr") {
+                        throw new Error("stale startMicrophone getter boom");
+                    }
+                }
+                if (mode === "returnNull") return null;
+                return () => {
+                    startMicCalls++;
+                    return Promise.resolve();
+                };
+            },
+            stopMicrophone() {
+                stopMicCalls++;
+            },
+        };
+        context.AppState.micLevelMeter = {
+            start() {
+                meterStartCalls++;
+            },
+            stop() {},
+        };
+
+        const started = await context.startAudioInput();
+        assert.equal(getterCalls, 1, `2 (${mode}): startMicrophone getter ran`);
+        assert.equal(getResumeCalls(), 1, `2 (${mode}): handleSessionResumptionReconnect() ran`);
+        assert.equal(started, false, `2 (${mode}): startAudioInput() returned false`);
+        assert.equal(startMicCalls, 0, `2 (${mode}): did not invoke pre-resume startMicrophone()`);
+        assert.equal(stopMicCalls, 0, `2 (${mode}): did not tear down resumed mic`);
+        assert.equal(meterStartCalls, 0, `2 (${mode}): did not start micLevelMeter`);
+        assert.equal(element("micBtn").hidden, false, `2 (${mode}): #micBtn stayed visible`);
+        assert.deepEqual(modals, [], `2 (${mode}): no stale error modal`);
+        assert.deepEqual(errors, [], `2 (${mode}): no stale error logs`);
+    }
+
+    // 3. Re-entrant handleSessionResumptionReconnect() inside AppState.micAttempt getter during
+    //    isStale() right after webRtcManagerIfActive() or webRtcManager.startMicrophone getter:
+    //    trailing resumeAttempt check in isSameRtcNotStale() must still bail out.
+    for (const stage of ["postWebRtcCheck", "postStartMicGetter"]) {
+        const errors = [];
+        const modals = [];
+        const { context, api, getResumeCalls } = setupResumableRtcSession(errors, modals);
+        let stageReached = false;
+        let triggered = false;
+        let startMicCalls = 0;
+        let wsUpdateCalls = 0;
+
+        if (stage === "postWebRtcCheck") {
+            api.transportMode = "websocket";
+            Object.defineProperty(api, "transportMode", {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    stageReached = true;
+                    return "websocket";
+                },
+            });
+            context.AppState.liveAudioInputManager = {
+                processor: null,
+                deviceId: null,
+                stream: null,
+                updateAudioInterval() {
+                    wsUpdateCalls++;
+                    return Promise.resolve();
+                },
+                disconnectMicrophone() {},
+            };
+        } else {
+            api.webRtcManager = {
+                micStream: null,
+                get startMicrophone() {
+                    stageReached = true;
+                    return () => {
+                        startMicCalls++;
+                        return Promise.resolve();
+                    };
+                },
+                stopMicrophone() {},
+            };
+        }
+
+        let micAttemptVal = context.AppState.micAttempt;
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                if (stageReached && !triggered) {
+                    triggered = true;
+                    void context.handleSessionResumptionReconnect();
+                }
+                return micAttemptVal;
+            },
+            set(v) {
+                micAttemptVal = v;
+            },
+        });
+
+        const started = await context.startAudioInput();
+        assert.equal(stageReached, true, `3 (${stage}): stage reached`);
+        assert.equal(triggered, true, `3 (${stage}): micAttempt getter triggered resumption`);
+        assert.equal(getResumeCalls(), 1, `3 (${stage}): resumption ran`);
+        assert.equal(started, false, `3 (${stage}): startAudioInput() returned false`);
+        assert.equal(wsUpdateCalls, 0, `3 (${stage}): WebSocket updateAudioInterval() skipped`);
+        assert.equal(startMicCalls, 0, `3 (${stage}): WebRTC startMicrophone() skipped`);
+        assert.deepEqual(modals, [], `3 (${stage}): no modal`);
+        assert.deepEqual(errors, [], `3 (${stage}): no error logs`);
+    }
+
+    // 4. Positive controls (no resumption during WebRTC check/getter):
+    //    4a. Normal WebRTC startAudioInput() succeeds.
+    {
+        const errors = [];
+        const modals = [];
+        const { context, element, api } = setupResumableRtcSession(errors, modals);
+        element("audioSource").value = "mic-dev-4a";
+        const seenDeviceIds = [];
+        let meterStream = null;
+        const rtcStream = { id: "rtc-stream-4a" };
+        api.webRtcManager = {
+            micStream: rtcStream,
+            startMicrophone(devId) {
+                seenDeviceIds.push(devId);
+                return Promise.resolve();
+            },
+            stopMicrophone() {},
+        };
+        context.AppState.micLevelMeter = {
+            start(stream) {
+                meterStream = stream;
+            },
+            stop() {},
+        };
+
+        const started = await context.startAudioInput();
+        assert.equal(started, true, "4a: normal WebRTC startAudioInput() returned true");
+        assert.deepEqual(seenDeviceIds, ["mic-dev-4a"], "4a: deviceId forwarded to startMicrophone()");
+        assert.equal(meterStream, rtcStream, "4a: micLevelMeter started with WebRTC stream");
+        assert.deepEqual(modals, [], "4a: no modal");
+        assert.deepEqual(errors, [], "4a: no errors");
+    }
+
+    //    4b. Pre-check resumption inside audioSource.value getter (before resumeAtRtc is snapshotted)
+    //        still starts the resumed WebRTC mic cleanly.
+    {
+        const errors = [];
+        const modals = [];
+        const { context, element, api, getResumeCalls } = setupResumableRtcSession(errors, modals);
+        let valueReads = 0;
+        let preCheckTriggered = 0;
+        const seenDeviceIds = [];
+        Object.defineProperty(element("audioSource"), "value", {
+            configurable: true,
+            get() {
+                valueReads++;
+                if (valueReads === 1) {
+                    preCheckTriggered++;
+                    void context.handleSessionResumptionReconnect();
+                }
+                return "mic-dev-4b";
+            },
+            set() {},
+        });
+        let startMicCalls = 0;
+        api.webRtcManager = {
+            micStream: { id: "rtc-stream-4b" },
+            startMicrophone(devId) {
+                startMicCalls++;
+                seenDeviceIds.push(devId);
+                return Promise.resolve();
+            },
+            stopMicrophone() {},
+        };
+        context.AppState.micLevelMeter = { start() {}, stop() {} };
+
+        const started = await context.startAudioInput();
+        assert.equal(preCheckTriggered, 1, "4b: audioSource.value getter triggered pre-check resumption");
+        assert.equal(getResumeCalls(), 1, "4b: pre-check resumption ran");
+        assert.equal(startMicCalls, 1, "4b: startMicrophone() still ran on resumed session");
+        assert.deepEqual(seenDeviceIds, ["mic-dev-4b"], "4b: deviceId forwarded on resumed session");
+        assert.equal(started, true, "4b: startAudioInput() returned true");
+        assert.deepEqual(modals, [], "4b: no modal");
+        assert.deepEqual(errors, [], "4b: no errors");
+    }
+
+    //    4c. Real (non-resumed) startMicrophone getter throw or non-function still logs, tears down
+    //        the mic, hides #micBtn, and shows the error modal.
+    for (const mode of ["throwErr", "nonFunction"]) {
+        const errors = [];
+        const modals = [];
+        const { context, element, api } = setupResumableRtcSession(errors, modals);
+        let stopMicCalls = 0;
+        api.webRtcManager = {
+            micStream: null,
+            get startMicrophone() {
+                if (mode === "throwErr") {
+                    throw new Error("real startMicrophone getter boom");
+                }
+                return "not-a-fn";
+            },
+            stopMicrophone() {
+                stopMicCalls++;
+            },
+        };
+
+        const started = await context.startAudioInput();
+        assert.equal(started, false, `4c (${mode}): startAudioInput() returned false`);
+        assert.equal(stopMicCalls, 1, `4c (${mode}): real failure tore down mic`);
+        assert.equal(element("micBtn").hidden, true, `4c (${mode}): #micBtn hidden on real failure`);
+        assert.equal(element("micOffBtn").hidden, false, `4c (${mode}): #micOffBtn shown on real failure`);
+        assert.equal(errors.length, 1, `4c (${mode}): real failure logged`);
+        assert.ok(errors[0].includes("Failed to start microphone:"), `4c (${mode}): logged start failure`);
+        assert.equal(modals.length, 1, `4c (${mode}): error modal shown`);
+        assert.ok(modals[0].includes("Could not start the microphone:"), `4c (${mode}): modal text matches`);
+    }
+});
