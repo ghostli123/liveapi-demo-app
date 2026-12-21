@@ -82006,11 +82006,23 @@ test("MicLevelMeter.start() and LiveAudioInputManager.connectMicrophone() abort 
 
             await mgr.connectMicrophone();
             assert.equal(triggered, true, `connectMicrophone/${mode}: entry hook ran`);
-            assert.equal(
-                genReadsAfterSupersede,
-                0,
-                `connectMicrophone/${mode}: outer connect did not read this.generation after supersession`
-            );
+            if (mode === "nested-synthetic-disconnect-throw") {
+                // Falling back to prototype.disconnectMicrophone after a nested synthetic bump + throw
+                // calls bumpMediaGeneration() once (1 read, gen === 1); outer connect still aborts
+                // without reading this.generation a second time.
+                assert.equal(
+                    genReadsAfterSupersede,
+                    1,
+                    `connectMicrophone/${mode}: only prototype.disconnectMicrophone fallback read this.generation`
+                );
+                assert.equal(gen, 1, `connectMicrophone/${mode}: prototype.disconnectMicrophone fallback bumped generation`);
+            } else {
+                assert.equal(
+                    genReadsAfterSupersede,
+                    0,
+                    `connectMicrophone/${mode}: outer connect did not read this.generation after supersession`
+                );
+            }
             outerEntryDone = false;
             while (pendingGums.length > 0) {
                 pendingGums.shift()();
@@ -91923,6 +91935,885 @@ test("LiveAudioOutputManager resume() and _initializeAudioContext() ignore neste
             assert.equal(closeCtxCalls, 0, `${entryKind}: prototype.close fallback skipped after backOff`);
             assert.equal(ao.failed, freshBackedOff, `${entryKind}: fresh backOff failed preserved`);
             assert.equal(ao.retryAt, 2000, `${entryKind}: fresh backOff retryAt preserved`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveAudioInputManager, MicLevelMeter, LiveFrameSource, and LiveVideoOutputManager ignore nested synthetic teardown bumps in shouldRun fallback predicates", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+        // 1. LiveAudioInputManager.connectMicrophone() entry disconnectMicrophone and cleanupOnFailure().
+        for (const mode of ["override-throw", "getter-throw", "pre-existing-real-and-synthetic", "real-delegate-throw", "nested-connect-throw"]) {
+            let gumCalls = 0;
+            let ctxCount = 0;
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager", "runAudioInputMethod"], {
+                AudioContext: class {
+                    constructor() {
+                        this.id = ++ctxCount;
+                        this.state = "running";
+                        this.closed = 0;
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage() {} };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            gumCalls++;
+                            return {
+                                getTracks: () => [
+                                    { kind: "audio", readyState: "live", stop() {}, addEventListener() {}, removeEventListener() {} },
+                                ],
+                                getAudioTracks: () => [
+                                    { kind: "audio", readyState: "live", stop() {}, addEventListener() {}, removeEventListener() {} },
+                                ],
+                            };
+                        },
+                    },
+                },
+                setInterval: () => 1,
+                clearInterval() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const origProto = lmm.LiveAudioInputManager.prototype.disconnectMicrophone;
+            let protoCalls = 0;
+            lmm.LiveAudioInputManager.prototype.disconnectMicrophone = function (...args) {
+                protoCalls++;
+                return origProto.apply(this, args);
+            };
+            const ai = new lmm.LiveAudioInputManager();
+            if (mode === "pre-existing-real-and-synthetic") {
+                ai.disconnectMicrophone();
+                ai.disconnectMicrophone = () => {};
+                lmm.runAudioInputMethod(ai, "disconnectMicrophone");
+                delete ai.disconnectMicrophone;
+                protoCalls = 0;
+            }
+            const priorCtx = { closed: 0, state: "running", close() { this.closed++; this.state = "closed"; return Promise.resolve(); } };
+            ai.audioContext = priorCtx;
+            let innerConnect = null;
+            let fired = false;
+            if (mode === "getter-throw") {
+                let reads = 0;
+                Object.defineProperty(ai, "disconnectMicrophone", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === 1) {
+                            lmm.runAudioInputMethod(ai, "disconnectMicrophone");
+                            throw new Error("disconnect getter boom");
+                        }
+                        return () => {};
+                    },
+                });
+            } else {
+                ai.disconnectMicrophone = function () {
+                    if (!fired) {
+                        fired = true;
+                        lmm.runAudioInputMethod(this, "disconnectMicrophone");
+                        if (mode === "real-delegate-throw") {
+                            lmm.LiveAudioInputManager.prototype.disconnectMicrophone.call(this);
+                        } else if (mode === "nested-connect-throw") {
+                            delete this.disconnectMicrophone;
+                            innerConnect = this.connectMicrophone();
+                        }
+                        throw new Error(`disconnect boom (${mode})`);
+                    }
+                };
+            }
+            await ai.connectMicrophone();
+            if (innerConnect) await innerConnect;
+            if (mode === "nested-connect-throw") {
+                // Inner connect ran its own entry disconnect (1); outer throwing override did NOT run a second fallback.
+                assert.equal(protoCalls, 1, `LiveAudioInputManager entry/${mode}: outer fallback suppressed`);
+                assert.equal(gumCalls, 1, `LiveAudioInputManager entry/${mode}: inner connect succeeded`);
+                origProto.call(ai);
+            } else if (mode === "real-delegate-throw") {
+                assert.equal(protoCalls, 1, `LiveAudioInputManager entry/${mode}: real delegation not double-run`);
+                assert.equal(gumCalls, 0, `LiveAudioInputManager entry/${mode}: outer connect aborted`);
+            } else {
+                assert.equal(protoCalls, 1, `LiveAudioInputManager entry/${mode}: prototype.disconnectMicrophone fallback ran`);
+                assert.equal(priorCtx.closed, 1, `LiveAudioInputManager entry/${mode}: prior AudioContext closed`);
+                assert.equal(gumCalls, 0, `LiveAudioInputManager entry/${mode}: outer connect aborted after extra disconnect`);
+            }
+        }
+
+        // 1b. LiveAudioInputManager.connectMicrophone() cleanupOnFailure() disconnectMicrophone fallback.
+        for (const mode of ["override-throw", "getter-throw", "real-delegate-throw"]) {
+            const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager", "runAudioInputMethod"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                        this.audioWorklet = {
+                            addModule: async () => {
+                                throw new Error("worklet failed");
+                            },
+                        };
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => ({
+                            getTracks: () => [
+                                { kind: "audio", readyState: "live", stop() {}, addEventListener() {}, removeEventListener() {} },
+                            ],
+                            getAudioTracks: () => [
+                                { kind: "audio", readyState: "live", stop() {}, addEventListener() {}, removeEventListener() {} },
+                            ],
+                        }),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const origProto = lmm.LiveAudioInputManager.prototype.disconnectMicrophone;
+            let protoCalls = 0;
+            lmm.LiveAudioInputManager.prototype.disconnectMicrophone = function (...args) {
+                protoCalls++;
+                return origProto.apply(this, args);
+            };
+            const ai = new lmm.LiveAudioInputManager();
+            let entryDone = false;
+            let fired = false;
+            if (mode === "getter-throw") {
+                let failureReads = 0;
+                Object.defineProperty(ai, "disconnectMicrophone", {
+                    configurable: true,
+                    get() {
+                        if (!entryDone) {
+                            entryDone = true;
+                            return origProto;
+                        }
+                        failureReads++;
+                        if (failureReads === 1) {
+                            lmm.runAudioInputMethod(ai, "disconnectMicrophone");
+                            throw new Error("cleanup getter boom");
+                        }
+                        return () => {};
+                    },
+                });
+            } else {
+                ai.disconnectMicrophone = function () {
+                    if (!entryDone) {
+                        entryDone = true;
+                        return origProto.call(this);
+                    }
+                    if (!fired) {
+                        fired = true;
+                        lmm.runAudioInputMethod(this, "disconnectMicrophone");
+                        if (mode === "real-delegate-throw") {
+                            lmm.LiveAudioInputManager.prototype.disconnectMicrophone.call(this);
+                        }
+                        throw new Error("cleanup override boom");
+                    }
+                };
+            }
+            await assert.rejects(() => ai.connectMicrophone(), /worklet failed/);
+            // Entry called raw origProto directly (0); cleanupOnFailure ran prototype.disconnectMicrophone once (1).
+            assert.equal(protoCalls, 1, `LiveAudioInputManager cleanupOnFailure/${mode}: prototype.disconnectMicrophone ran once`);
+        }
+
+        // 2. MicLevelMeter.start() entry stop(), runTick() closed-context stop(), onFrame() catch stop(),
+        //    frame-arm closed-context stop(), and start() catch stop().
+        for (const site of ["entry-override", "entry-getter", "entry-pre-existing", "entry-real-delegate", "entry-nested-start", "runTick-closed", "frameArm-closed", "onFrame-catch", "start-catch"]) {
+            const rafCallbacks = [];
+            let ctxState = "running";
+            let closeCtxCalls = 0;
+            let failAnalyser = false;
+            const lmm = loadScript("live-media-manager.js", ["MicLevelMeter", "runMicLevelMeterStop"], {
+                AudioContext: class {
+                    constructor() {
+                        this.closed = 0;
+                    }
+                    get state() {
+                        return ctxState;
+                    }
+                    createAnalyser() {
+                        if (failAnalyser) throw new Error("analyser boom");
+                        return {
+                            fftSize: 16,
+                            getFloatTimeDomainData() {
+                                if (site === "runTick-closed") ctxState = "closed";
+                                if (site === "onFrame-catch" && rafCallbacks.length > 0) {
+                                    throw new Error("tick boom");
+                                }
+                            },
+                        };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        this.closed++;
+                        closeCtxCalls++;
+                        ctxState = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                requestAnimationFrame: (cb) => {
+                    rafCallbacks.push(cb);
+                    if (site === "frameArm-closed") ctxState = "closed";
+                    return rafCallbacks.length;
+                },
+                cancelAnimationFrame() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const origProto = lmm.MicLevelMeter.prototype.stop;
+            let protoCalls = 0;
+            lmm.MicLevelMeter.prototype.stop = function (...args) {
+                protoCalls++;
+                return origProto.apply(this, args);
+            };
+            const meter = new lmm.MicLevelMeter(() => {});
+            if (site === "entry-pre-existing") {
+                meter.stop();
+                meter.stop = () => {};
+                lmm.runMicLevelMeterStop(meter);
+                delete meter.stop;
+                protoCalls = 0;
+            }
+            const priorCtx = { close() { closeCtxCalls++; return Promise.resolve(); } };
+            meter.context = priorCtx;
+            let armed = site.startsWith("entry-");
+            let fired = false;
+            if (site === "entry-getter") {
+                let reads = 0;
+                Object.defineProperty(meter, "stop", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === 1) {
+                            lmm.runMicLevelMeterStop(meter);
+                            throw new Error("stop getter boom");
+                        }
+                        return () => {};
+                    },
+                });
+            } else {
+                meter.stop = function () {
+                    if (!armed) {
+                        armed = true;
+                        return lmm.MicLevelMeter.prototype.stop.call(this);
+                    }
+                    if (!fired) {
+                        fired = true;
+                        lmm.runMicLevelMeterStop(this);
+                        if (site === "entry-real-delegate") {
+                            lmm.MicLevelMeter.prototype.stop.call(this);
+                        } else if (site === "entry-nested-start") {
+                            delete this.stop;
+                            this.start({ id: "inner" });
+                        }
+                        throw new Error(`stop boom (${site})`);
+                    }
+                };
+            }
+            if (site === "start-catch") {
+                failAnalyser = true;
+                assert.throws(() => meter.start({ id: "s1" }), /analyser boom/);
+                assert.equal(protoCalls, 2, `MicLevelMeter/${site}: prototype.stop fallback ran in start catch`);
+            } else if (site === "onFrame-catch") {
+                meter.start({ id: "s1" });
+                assert.equal(rafCallbacks.length, 1, `MicLevelMeter/${site}: rAF scheduled`);
+                rafCallbacks[0]();
+                assert.equal(protoCalls, 2, `MicLevelMeter/${site}: prototype.stop fallback ran in onFrame catch`);
+            } else if (site === "runTick-closed" || site === "frameArm-closed") {
+                meter.start({ id: "s1" });
+                assert.equal(protoCalls, 2, `MicLevelMeter/${site}: prototype.stop fallback ran`);
+            } else if (site === "entry-nested-start") {
+                meter.start({ id: "s1" });
+                assert.equal(protoCalls, 1, `MicLevelMeter/${site}: outer fallback suppressed after nested start`);
+                origProto.call(meter);
+            } else {
+                meter.start({ id: "s1" });
+                assert.equal(protoCalls, 1, `MicLevelMeter/${site}: prototype.stop ran once`);
+                assert.equal(closeCtxCalls, 1, `MicLevelMeter/${site}: prior context closed`);
+                assert.equal(rafCallbacks.length, 0, `MicLevelMeter/${site}: outer start aborted`);
+            }
+        }
+
+        // 3. LiveVideoManager.stopWebcam(), LiveScreenManager.stopCapture(), LiveFrameSource._attach()
+        //    (endedTrack, onTrackEnded, empty streamStateAfterAttach, catch), and runFrameSourceAttach() catch.
+        for (const site of [
+            "stopWebcam-override",
+            "stopWebcam-getter",
+            "stopWebcam-getter-normal",
+            "stopWebcam-real-delegate",
+            "stopCapture-override",
+            "endedTrack",
+            "onTrackEnded",
+            "emptyAfterAttach",
+            "attachCatch",
+            "runAttachCatch",
+        ]) {
+            const lmm = loadScript(
+                "live-media-manager.js",
+                ["LiveFrameSource", "LiveVideoManager", "LiveScreenManager", "runFrameSourceDetach", "runFrameSourceAttach"],
+                { console: { log() {}, warn() {}, error() {} } }
+            );
+            const origProto = lmm.LiveFrameSource.prototype._detach;
+            let protoCalls = 0;
+            lmm.LiveFrameSource.prototype._detach = function (...args) {
+                protoCalls++;
+                return origProto.apply(this, args);
+            };
+            const mgr =
+                site === "stopCapture-override"
+                    ? new lmm.LiveScreenManager(null, null)
+                    : new lmm.LiveVideoManager(null, null);
+            let fired = false;
+            let staleReturnedCalled = 0;
+            const installHostileDetach = () => {
+                if (site === "stopWebcam-getter" || site === "stopWebcam-getter-normal") {
+                    let reads = 0;
+                    Object.defineProperty(mgr, "_detach", {
+                        configurable: true,
+                        get() {
+                            reads++;
+                            if (reads === 1) {
+                                lmm.runFrameSourceDetach(mgr);
+                                if (site === "stopWebcam-getter") throw new Error("detach getter boom");
+                                return () => {
+                                    staleReturnedCalled++;
+                                };
+                            }
+                            return () => {};
+                        },
+                    });
+                } else {
+                    mgr._detach = function () {
+                        if (!fired) {
+                            fired = true;
+                            lmm.runFrameSourceDetach(this);
+                            if (site === "stopWebcam-real-delegate") {
+                                lmm.LiveFrameSource.prototype._detach.call(this);
+                            }
+                            throw new Error(`detach boom (${site})`);
+                        }
+                    };
+                }
+            };
+            const makeStream = (readyState = "live") => {
+                const listeners = {};
+                const track = {
+                    kind: "video",
+                    readyState,
+                    stopped: 0,
+                    stop() {
+                        this.stopped++;
+                        this.readyState = "ended";
+                    },
+                    addEventListener(type, fn) {
+                        listeners[type] = fn;
+                    },
+                    removeEventListener() {},
+                    fireEnded() {
+                        this.readyState = "ended";
+                        if (listeners.ended) listeners.ended();
+                    },
+                };
+                return { track, stream: { getTracks: () => [track], getVideoTracks: () => [track] } };
+            };
+
+            if (site.startsWith("stopWebcam")) {
+                installHostileDetach();
+                mgr.stopWebcam();
+                if (site === "stopWebcam-getter-normal") {
+                    assert.equal(protoCalls, 0, `LiveFrameSource/${site}: normal getter return superseded without fallback`);
+                    assert.equal(staleReturnedCalled, 0, `LiveFrameSource/${site}: stale returned detach not called`);
+                } else {
+                    assert.equal(protoCalls, 1, `LiveFrameSource/${site}: prototype._detach ran once`);
+                }
+            } else if (site === "stopCapture-override") {
+                installHostileDetach();
+                mgr.stopCapture();
+                assert.equal(protoCalls, 1, `LiveFrameSource/${site}: prototype._detach fallback ran`);
+            } else if (site === "endedTrack") {
+                installHostileDetach();
+                const { stream } = makeStream("ended");
+                assert.equal(mgr._attach(stream, false), false);
+                assert.equal(protoCalls, 1, `LiveFrameSource/${site}: prototype._detach fallback ran`);
+            } else if (site === "onTrackEnded") {
+                const { track, stream } = makeStream("live");
+                assert.equal(mgr._attach(stream, false), true);
+                installHostileDetach();
+                track.fireEnded();
+                assert.equal(protoCalls, 1, `LiveFrameSource/${site}: prototype._detach fallback ran`);
+            } else if (site === "emptyAfterAttach") {
+                Object.defineProperty(mgr, "stream", {
+                    configurable: true,
+                    get() {
+                        return null;
+                    },
+                    set() {},
+                });
+                installHostileDetach();
+                const { stream } = makeStream("live");
+                assert.equal(mgr._attach(stream, false), false);
+                assert.equal(protoCalls, 1, `LiveFrameSource/${site}: prototype._detach fallback ran`);
+            } else if (site === "attachCatch") {
+                mgr.previewVideoElement = {
+                    set srcObject(_) {
+                        throw new Error("preview boom");
+                    },
+                };
+                installHostileDetach();
+                const { stream } = makeStream("live");
+                assert.throws(() => mgr._attach(stream, false), /preview boom/);
+                assert.equal(protoCalls, 1, `LiveFrameSource/${site}: prototype._detach fallback ran`);
+            } else if (site === "runAttachCatch") {
+                const { stream } = makeStream("live");
+                mgr._attach = function (s) {
+                    this.stream = s;
+                    throw new Error("override attach boom");
+                };
+                installHostileDetach();
+                assert.throws(() => lmm.runFrameSourceAttach(mgr, stream, false, "video"), /override attach boom/);
+                assert.equal(protoCalls, 1, `LiveFrameSource/${site}: prototype._detach fallback ran`);
+            }
+        }
+
+        // 4. LiveVideoOutputManager.processQueue() failPlayback fallback (non-open readyState and catch).
+        for (const site of ["non-open-override", "non-open-getter", "catch-override", "real-delegate", "reset-supersedes"]) {
+            const lmm = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "runVideoOutputMethod"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const origProto = lmm.LiveVideoOutputManager.prototype.failPlayback;
+            let protoCalls = 0;
+            lmm.LiveVideoOutputManager.prototype.failPlayback = function (...args) {
+                protoCalls++;
+                return origProto.apply(this, args);
+            };
+            const vo = new lmm.LiveVideoOutputManager();
+            vo.initialized = true;
+            vo.sourceBuffer = { updating: false };
+            vo.mediaSource =
+                site === "catch-override"
+                    ? {
+                          get readyState() {
+                              throw new Error("readyState boom");
+                          },
+                      }
+                    : { readyState: "ended" };
+            let fired = false;
+            if (site === "non-open-getter") {
+                let reads = 0;
+                Object.defineProperty(vo, "failPlayback", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === 1) {
+                            lmm.runVideoOutputMethod(vo, "failPlayback", { args: ["inner", null] });
+                            throw new Error("failPlayback getter boom");
+                        }
+                        return () => {};
+                    },
+                });
+            } else {
+                vo.failPlayback = function (...args) {
+                    if (!fired) {
+                        fired = true;
+                        lmm.runVideoOutputMethod(this, "failPlayback", { args: ["inner", null] });
+                        if (site === "real-delegate") {
+                            lmm.LiveVideoOutputManager.prototype.failPlayback.apply(this, args);
+                        } else if (site === "reset-supersedes") {
+                            this.resetPlayer();
+                        }
+                        throw new Error(`failPlayback boom (${site})`);
+                    }
+                };
+            }
+            vo.processQueue();
+            if (site === "reset-supersedes") {
+                assert.equal(protoCalls, 0, `LiveVideoOutputManager/${site}: resetPlayer suppressed fallback`);
+                assert.equal(vo.playbackFailed, false, `LiveVideoOutputManager/${site}: playbackFailed stayed false`);
+            } else {
+                assert.equal(protoCalls, 1, `LiveVideoOutputManager/${site}: prototype.failPlayback ran once`);
+                assert.equal(vo.playbackFailed, true, `LiveVideoOutputManager/${site}: playbackFailed set`);
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("G3RtcWebRtcManager ignores nested synthetic teardown bumps in shouldRun fallback predicates", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeCtx = (extraGlobals = {}) =>
+        loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "runWebRtcTeardownMethod"], {
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            randomId: () => "id-1",
+            MediaStream: class {
+                addTrack() {}
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            ...extraGlobals,
+        });
+
+    try {
+        // 1. Entry teardowns: initiateSession() close, startMicrophone() stopMicrophone, startStatsPolling() stopStatsPolling.
+        for (const entry of [
+            { method: "initiateSession", teardown: "close", innerArgs: [{ keepLocalMedia: true }] },
+            { method: "startMicrophone", teardown: "stopMicrophone", innerArgs: [] },
+            { method: "startStatsPolling", teardown: "stopStatsPolling", innerArgs: [] },
+        ]) {
+            for (const mode of ["override-throw", "getter-throw", "getter-normal", "pre-existing", "real-delegate-throw"]) {
+                let pcCtorCalls = 0;
+                let gumCalls = 0;
+                let intervalCalls = 0;
+                const ctx = makeCtx({
+                    setInterval: () => {
+                        intervalCalls++;
+                        return intervalCalls;
+                    },
+                    RTCPeerConnection: class {
+                        constructor() {
+                            pcCtorCalls++;
+                        }
+                        addTransceiver() {
+                            return { sender: { replaceTrack: async () => {} } };
+                        }
+                        createDataChannel() {
+                            return { close() {} };
+                        }
+                        createOffer() {
+                            return Promise.resolve({ sdp: "v=0" });
+                        }
+                        setLocalDescription() {
+                            return Promise.resolve();
+                        }
+                        close() {}
+                    },
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: async () => {
+                                gumCalls++;
+                                return {
+                                    getTracks: () => [],
+                                    getAudioTracks: () => [],
+                                };
+                            },
+                        },
+                    },
+                });
+                const origProto = ctx.G3RtcWebRtcManager.prototype[entry.teardown];
+                let protoCalls = 0;
+                ctx.G3RtcWebRtcManager.prototype[entry.teardown] = function (...args) {
+                    protoCalls++;
+                    return origProto.apply(this, args);
+                };
+                const mgr = new ctx.G3RtcWebRtcManager(null);
+                if (mode === "pre-existing") {
+                    origProto.apply(mgr, entry.innerArgs);
+                    mgr[entry.teardown] = () => {};
+                    ctx.runWebRtcTeardownMethod(mgr, entry.teardown, { args: entry.innerArgs });
+                    delete mgr[entry.teardown];
+                    protoCalls = 0;
+                }
+                let fired = false;
+                let staleReturnedCalled = 0;
+                if (mode === "getter-throw" || mode === "getter-normal") {
+                    let reads = 0;
+                    Object.defineProperty(mgr, entry.teardown, {
+                        configurable: true,
+                        get() {
+                            reads++;
+                            if (reads === 1) {
+                                ctx.runWebRtcTeardownMethod(mgr, entry.teardown, { args: entry.innerArgs });
+                                if (mode === "getter-throw") throw new Error(`${entry.teardown} getter boom`);
+                                return () => {
+                                    staleReturnedCalled++;
+                                };
+                            }
+                            return () => {};
+                        },
+                    });
+                } else {
+                    mgr[entry.teardown] = function (...args) {
+                        if (!fired) {
+                            fired = true;
+                            ctx.runWebRtcTeardownMethod(this, entry.teardown, { args: entry.innerArgs });
+                            if (mode === "real-delegate-throw") {
+                                ctx.G3RtcWebRtcManager.prototype[entry.teardown].apply(this, args);
+                            }
+                            throw new Error(`${entry.teardown} boom (${mode})`);
+                        }
+                    };
+                }
+                if (entry.method === "initiateSession") {
+                    await assert.rejects(() => mgr.initiateSession(), /closed/);
+                    assert.equal(pcCtorCalls, 0, `${entry.method}/${mode}: outer initiateSession aborted`);
+                } else if (entry.method === "startMicrophone") {
+                    await mgr.startMicrophone();
+                    assert.equal(gumCalls, 0, `${entry.method}/${mode}: outer startMicrophone aborted`);
+                } else {
+                    mgr.startStatsPolling();
+                    assert.equal(intervalCalls, 0, `${entry.method}/${mode}: outer startStatsPolling aborted`);
+                }
+                if (mode === "getter-normal") {
+                    assert.equal(protoCalls, 0, `${entry.method}/${mode}: normal getter return superseded without fallback`);
+                    assert.equal(staleReturnedCalled, 0, `${entry.method}/${mode}: stale returned function not called`);
+                } else {
+                    assert.equal(protoCalls, 1, `${entry.method}/${mode}: prototype.${entry.teardown} ran once`);
+                }
+            }
+        }
+
+        // 2. G3RtcWebRtcManager.close() sub-teardowns: stopStatsPolling, clearConnectTimer, stopMicrophone, detachVideoStream.
+        for (const sub of ["stopStatsPolling", "clearConnectTimer", "stopMicrophone", "detachVideoStream"]) {
+            for (const mode of ["override-throw", "getter-throw", "real-delegate-throw", "reentrant-close-throw"]) {
+                const ctx = makeCtx();
+                const origProto = ctx.G3RtcWebRtcManager.prototype[sub];
+                let protoCalls = 0;
+                ctx.G3RtcWebRtcManager.prototype[sub] = function (...args) {
+                    protoCalls++;
+                    return origProto.apply(this, args);
+                };
+                const mgr = new ctx.G3RtcWebRtcManager(null);
+                let fired = false;
+                if (mode === "getter-throw") {
+                    let reads = 0;
+                    Object.defineProperty(mgr, sub, {
+                        configurable: true,
+                        get() {
+                            reads++;
+                            if (reads === 1) {
+                                ctx.runWebRtcTeardownMethod(mgr, sub);
+                                throw new Error(`${sub} getter boom`);
+                            }
+                            return () => {};
+                        },
+                    });
+                } else {
+                    mgr[sub] = function (...args) {
+                        if (!fired) {
+                            fired = true;
+                            ctx.runWebRtcTeardownMethod(this, sub);
+                            if (mode === "real-delegate-throw") {
+                                ctx.G3RtcWebRtcManager.prototype[sub].apply(this, args);
+                            } else if (mode === "reentrant-close-throw") {
+                                delete this[sub];
+                                this.close({ keepLocalMedia: true });
+                            }
+                            throw new Error(`${sub} boom (${mode})`);
+                        }
+                    };
+                }
+                mgr.close();
+                if (mode === "reentrant-close-throw") {
+                    const innerRunsSub = sub === "stopStatsPolling" || sub === "clearConnectTimer";
+                    assert.equal(
+                        protoCalls,
+                        innerRunsSub ? 1 : 0,
+                        `close/${sub}/${mode}: outer fallback suppressed after re-entrant close`
+                    );
+                } else {
+                    assert.equal(protoCalls, 1, `close/${sub}/${mode}: prototype.${sub} ran once`);
+                }
+            }
+        }
+
+        // 3. initiateSession() onconnectionstatechange clearConnectTimer (failed & connected) and catch close.
+        for (const state of ["failed", "connected"]) {
+            let capturedPc = null;
+            const ctx = makeCtx({
+                RTCPeerConnection: class {
+                    constructor() {
+                        this.connectionState = "new";
+                        this.iceGatheringState = "complete";
+                        this.localDescription = { sdp: "v=0\r\n" };
+                        capturedPc = this;
+                    }
+                    addTransceiver(kind) {
+                        return { mid: "0", sender: { replaceTrack: async () => {} }, receiver: { track: { kind } } };
+                    }
+                    createDataChannel() {
+                        return { close() {} };
+                    }
+                    createOffer() {
+                        return Promise.resolve({ sdp: "v=0" });
+                    }
+                    setLocalDescription() {
+                        return Promise.resolve();
+                    }
+                    addEventListener() {}
+                    removeEventListener() {}
+                    close() {}
+                },
+            });
+            const origClear = ctx.G3RtcWebRtcManager.prototype.clearConnectTimer;
+            let clearCalls = 0;
+            ctx.G3RtcWebRtcManager.prototype.clearConnectTimer = function (...args) {
+                clearCalls++;
+                return origClear.apply(this, args);
+            };
+            const mgr = new ctx.G3RtcWebRtcManager(null);
+            await mgr.initiateSession();
+            clearCalls = 0;
+            let fired = false;
+            mgr.clearConnectTimer = function () {
+                if (!fired) {
+                    fired = true;
+                    ctx.runWebRtcTeardownMethod(this, "clearConnectTimer");
+                    throw new Error("clearConnectTimer boom");
+                }
+            };
+            capturedPc.connectionState = state;
+            capturedPc.onconnectionstatechange();
+            assert.equal(clearCalls, 1, `onconnectionstatechange(${state}): prototype.clearConnectTimer fallback ran`);
+            delete mgr.clearConnectTimer;
+            mgr.close();
+        }
+
+        // 3b. initiateSession() catch close fallback after nested synthetic close bump.
+        {
+            const ctx = makeCtx({
+                RTCPeerConnection: class {
+                    addTransceiver() {
+                        return { sender: { replaceTrack: async () => {} } };
+                    }
+                    createDataChannel() {
+                        throw new Error("dc boom");
+                    }
+                    close() {}
+                },
+            });
+            const origClose = ctx.G3RtcWebRtcManager.prototype.close;
+            let closeCalls = 0;
+            ctx.G3RtcWebRtcManager.prototype.close = function (...args) {
+                closeCalls++;
+                return origClose.apply(this, args);
+            };
+            const mgr = new ctx.G3RtcWebRtcManager(null);
+            let entryDone = false;
+            let fired = false;
+            mgr.close = function (...args) {
+                if (!entryDone) {
+                    entryDone = true;
+                    return ctx.G3RtcWebRtcManager.prototype.close.apply(this, args);
+                }
+                if (!fired) {
+                    fired = true;
+                    ctx.runWebRtcTeardownMethod(this, "close", { args: [{ keepLocalMedia: true }] });
+                    throw new Error("catch close boom");
+                }
+            };
+            await assert.rejects(() => mgr.initiateSession(), /dc boom/);
+            // 1 entry close + 1 catch close prototype fallback.
+            assert.equal(closeCalls, 2, "initiateSession catch: prototype.close fallback ran");
+        }
+
+        // 4. completeSession() stopOwnedStatsPolling, clearOwnedConnectTimer, and canRunStopOwnedStats.
+        for (const site of ["failed-stopStats", "connected-clearTimer", "rollback-stopStats"]) {
+            let capturedPc = null;
+            const ctx = makeCtx({
+                RTCPeerConnection: class {
+                    constructor() {
+                        this.connectionState = site === "failed-stopStats" ? "failed" : "connecting";
+                        this.iceGatheringState = "complete";
+                        this.localDescription = { sdp: "v=0\r\n" };
+                        capturedPc = this;
+                    }
+                    addTransceiver(kind) {
+                        return { mid: "0", sender: { replaceTrack: async () => {} }, receiver: { track: { kind } } };
+                    }
+                    createDataChannel() {
+                        return { close() {} };
+                    }
+                    createOffer() {
+                        return Promise.resolve({ sdp: "v=0" });
+                    }
+                    setLocalDescription() {
+                        return Promise.resolve();
+                    }
+                    setRemoteDescription() {
+                        return Promise.resolve();
+                    }
+                    addEventListener() {}
+                    removeEventListener() {}
+                    close() {}
+                },
+                RTCSessionDescription: class {
+                    constructor(init) {
+                        Object.assign(this, init);
+                    }
+                },
+            });
+            const mgr = new ctx.G3RtcWebRtcManager(null);
+            await mgr.initiateSession();
+            const target = site === "connected-clearTimer" ? "clearConnectTimer" : "stopStatsPolling";
+            const origProto = ctx.G3RtcWebRtcManager.prototype[target];
+            let protoCalls = 0;
+            ctx.G3RtcWebRtcManager.prototype[target] = function (...args) {
+                protoCalls++;
+                return origProto.apply(this, args);
+            };
+            let fired = false;
+            const armHostile = () => {
+                mgr[target] = function () {
+                    if (!fired) {
+                        fired = true;
+                        ctx.runWebRtcTeardownMethod(this, target);
+                        throw new Error(`${target} boom (${site})`);
+                    }
+                };
+            };
+            if (site === "rollback-stopStats") {
+                mgr.startStatsPolling = function () {
+                    armHostile();
+                };
+                Object.defineProperty(mgr, "hasConnected", {
+                    configurable: true,
+                    get() {
+                        throw new Error("hasConnected boom");
+                    },
+                });
+                await assert.rejects(() => mgr.completeSession("v=0\r\n"), /hasConnected boom/);
+                assert.equal(protoCalls, 1, `completeSession/${site}: prototype.stopStatsPolling fallback ran`);
+            } else {
+                armHostile();
+                await mgr.completeSession("v=0\r\n");
+                assert.equal(protoCalls, 1, `completeSession/${site}: prototype.${target} fallback ran`);
+            }
+            delete mgr[target];
+            if (capturedPc) mgr.close();
         }
 
         await settle();

@@ -4388,6 +4388,19 @@ const audioInputDisconnectCounts = new WeakMap();
 const audioInputSyntheticDisconnectCounts = new WeakMap();
 
 /**
+ * Returns the count of non-synthetic disconnectMicrophone bumps on a
+ * LiveAudioInputManager so `runAudioInputMethod(manager, "disconnectMicrophone", ...)`
+ * predicates still fall back to `LiveAudioInputManager.prototype.disconnectMicrophone`
+ * after an inner synthetic disconnect bump while skipping fallback when a real
+ * disconnect ran.
+ * @param {object} manager
+ * @returns {number}
+ */
+function readAudioInputRealDisconnectCount(manager) {
+    return (audioInputDisconnectCounts.get(manager) || 0) - (audioInputSyntheticDisconnectCounts.get(manager) || 0);
+}
+
+/**
  * Counts connectMicrophone() entries per LiveAudioInputManager so stale
  * connect/ended paths detect a replacement connectMicrophone() even if
  * `disconnectMicrophone` is overridden or `this.generation` is non-writable.
@@ -4498,7 +4511,7 @@ function runAudioInputMethod(manager, methodName, options = {}) {
         if (delegatedToPrototype()) {
             return true;
         }
-        if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
+        if ((shouldRun ? lifecycleChanged() : otherLifecycleChanged()) || (shouldRun && !shouldRun())) {
             if (typeof onSuperseded === "function") onSuperseded();
             return false;
         }
@@ -4662,13 +4675,14 @@ class LiveAudioInputManager {
         const connectCount = (audioInputConnectCounts.get(this) || 0) + 1;
         audioInputConnectCounts.set(this, connectCount);
         const disconnectCountBeforeEntry = audioInputDisconnectCounts.get(this) || 0;
+        const realDisconnectCountBeforeEntry = readAudioInputRealDisconnectCount(this);
         let entryDisconnectSuperseded = false;
         // Release any active mic/interval and bump generation to abandon a
         // connect still in flight.
         runAudioInputMethod(this, "disconnectMicrophone", {
             shouldRun: () =>
                 (audioInputConnectCounts.get(this) || 0) === connectCount &&
-                (audioInputDisconnectCounts.get(this) || 0) === disconnectCountBeforeEntry,
+                readAudioInputRealDisconnectCount(this) === realDisconnectCountBeforeEntry,
             onSuperseded: () => {
                 entryDisconnectSuperseded = true;
             },
@@ -4881,10 +4895,14 @@ class LiveAudioInputManager {
             const onSuperseded =
                 options && typeof options.onSuperseded === "function" ? options.onSuperseded : null;
             const disconnectBeforeCleanup = audioInputDisconnectCounts.get(this) || 0;
+            const realDisconnectBeforeCleanup = readAudioInputRealDisconnectCount(this);
             const connectBeforeCleanup = audioInputConnectCounts.get(this) || 0;
             const cleanupLifecycleChanged = () =>
                 (audioInputDisconnectCounts.get(this) || 0) !== disconnectBeforeCleanup ||
                 (audioInputConnectCounts.get(this) || 0) !== connectBeforeCleanup;
+            const canRunCleanupDisconnect = () =>
+                readAudioInputRealDisconnectCount(this) === realDisconnectBeforeCleanup &&
+                (audioInputConnectCounts.get(this) || 0) === connectBeforeCleanup;
             const disconnectedBefore = disconnectBeforeCleanup !== disconnectCount;
             const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
             const streamState = stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
@@ -4898,7 +4916,7 @@ class LiveAudioInputManager {
                 if (onSuperseded) onSuperseded();
             } else if (isCurrentGeneration || ownsAudioContext || ownsStream || ownsProcessor) {
                 ownedByDisconnect = runAudioInputMethod(this, "disconnectMicrophone", {
-                    shouldRun: () => !cleanupLifecycleChanged(),
+                    shouldRun: canRunCleanupDisconnect,
                     onSuperseded,
                 });
             }
@@ -5959,6 +5977,18 @@ const micLevelMeterStopCounts = new WeakMap();
 const micLevelMeterSyntheticStopCounts = new WeakMap();
 
 /**
+ * Returns the count of non-synthetic stop bumps on a MicLevelMeter so
+ * `runMicLevelMeterStop(meter, ...)` predicates still fall back to
+ * `MicLevelMeter.prototype.stop` after an inner synthetic stop bump while
+ * skipping fallback when a real stop ran.
+ * @param {object} meter
+ * @returns {number}
+ */
+function readMicLevelMeterRealStopCount(meter) {
+    return (micLevelMeterStopCounts.get(meter) || 0) - (micLevelMeterSyntheticStopCounts.get(meter) || 0);
+}
+
+/**
  * Counts start() entries per MicLevelMeter so stop() can detect re-entrant
  * start() calls across frame cancellation, context teardown, and _emitLevel(0).
  * @type {WeakMap<object, number>}
@@ -6042,7 +6072,7 @@ function runMicLevelMeterStop(meter, shouldRun = null, options = null) {
         if (delegatedToPrototype()) {
             return true;
         }
-        if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
+        if ((shouldRun ? lifecycleChanged() : otherLifecycleChanged()) || (shouldRun && !shouldRun())) {
             if (onSuperseded) onSuperseded();
             return false;
         }
@@ -6104,6 +6134,7 @@ class MicLevelMeter {
         const startCount = (micLevelMeterStartCounts.get(this) || 0) + 1;
         micLevelMeterStartCounts.set(this, startCount);
         const stopCountBeforeClaim = micLevelMeterStopCounts.get(this) || 0;
+        const realStopCountBeforeClaim = readMicLevelMeterRealStopCount(this);
         const isClaimCurrent = () =>
             (micLevelMeterStartCounts.get(this) || 0) === startCount &&
             (micLevelMeterStopCounts.get(this) || 0) === stopCountBeforeClaim;
@@ -6114,17 +6145,26 @@ class MicLevelMeter {
         const generationHadOwnData = hasOwnDataProperty(this, "generation");
         const isDataGenerationChanged = () =>
             isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
+        const canRunEntryStop = () =>
+            (micLevelMeterStartCounts.get(this) || 0) === startCount &&
+            readMicLevelMeterRealStopCount(this) === realStopCountBeforeClaim &&
+            !isDataGenerationChanged();
         let entryStopSuperseded = false;
-        runMicLevelMeterStop(this, () => isClaimCurrent() && !isDataGenerationChanged(), {
+        runMicLevelMeterStop(this, canRunEntryStop, {
             onSuperseded: () => {
                 entryStopSuperseded = true;
             },
         });
         const startStopCount = micLevelMeterStopCounts.get(this) || 0;
+        const startRealStopCount = readMicLevelMeterRealStopCount(this);
         const isLifecycleCurrent = () =>
             (micLevelMeterStartCounts.get(this) || 0) === startCount &&
             (micLevelMeterStopCounts.get(this) || 0) === startStopCount;
         const isStartCurrent = () => isLifecycleCurrent() && !isDataGenerationChanged();
+        const canRunStartStop = () =>
+            (micLevelMeterStartCounts.get(this) || 0) === startCount &&
+            readMicLevelMeterRealStopCount(this) === startRealStopCount &&
+            !isDataGenerationChanged();
         if (
             entryStopSuperseded ||
             startStopCount > stopCountBeforeClaim + 1 ||
@@ -6228,7 +6268,7 @@ class MicLevelMeter {
             const runTick = () => {
                 if (abortIfNotCurrent() || this.context !== context || abortIfNotCurrent()) return;
                 if (readAudioContextState(context) === "closed") {
-                    runMicLevelMeterStop(this, isStartCurrent);
+                    runMicLevelMeterStop(this, canRunStartStop);
                     return;
                 }
                 if (abortIfNotCurrent()) return;
@@ -6237,7 +6277,7 @@ class MicLevelMeter {
                 getFloatTimeDomainData.call(analyser, samples);
                 if (abortIfNotCurrent()) return;
                 if (readAudioContextState(context) === "closed") {
-                    runMicLevelMeterStop(this, isStartCurrent);
+                    runMicLevelMeterStop(this, canRunStartStop);
                     return;
                 }
                 if (abortIfNotCurrent()) return;
@@ -6270,7 +6310,7 @@ class MicLevelMeter {
                 if (this.context === context) {
                     if (abortIfNotCurrent()) return;
                     if (readAudioContextState(context) === "closed") {
-                        runMicLevelMeterStop(this, isStartCurrent);
+                        runMicLevelMeterStop(this, canRunStartStop);
                     } else if (!abortIfNotCurrent()) {
                         const armCount = (micLevelMeterFrameArmCounts.get(this) || 0) + 1;
                         micLevelMeterFrameArmCounts.set(this, armCount);
@@ -6279,6 +6319,10 @@ class MicLevelMeter {
                         const isFrameArmOwned = () =>
                             !frameFired &&
                             isStartCurrent() &&
+                            (micLevelMeterFrameArmCounts.get(this) || 0) === armCount;
+                        const canRunFrameArmStop = () =>
+                            !frameFired &&
+                            canRunStartStop() &&
                             (micLevelMeterFrameArmCounts.get(this) || 0) === armCount;
                         /** @type {{ meter: MicLevelMeter, cancelledFrames: Set<unknown> }} */
                         const armRecord = { meter: this, cancelledFrames: new Set() };
@@ -6356,7 +6400,7 @@ class MicLevelMeter {
                                     readAudioContextState(context) === "closed" &&
                                     isFrameArmOwned()
                                 ) {
-                                    runMicLevelMeterStop(this, isFrameArmOwned);
+                                    runMicLevelMeterStop(this, canRunFrameArmStop);
                                 } else if (isLifecycleCurrent() && isDataGenerationChanged()) {
                                     abortIfNotCurrent();
                                 }
@@ -6389,7 +6433,7 @@ class MicLevelMeter {
                                     readAudioContextState(context) === "closed" &&
                                     isFrameArmOwned()
                                 ) {
-                                    runMicLevelMeterStop(this, isFrameArmOwned);
+                                    runMicLevelMeterStop(this, canRunFrameArmStop);
                                 } else if (isLifecycleCurrent() && isDataGenerationChanged()) {
                                     abortIfNotCurrent();
                                 }
@@ -6428,7 +6472,7 @@ class MicLevelMeter {
                         }
                         return;
                     }
-                    runMicLevelMeterStop(this, isStartCurrent);
+                    runMicLevelMeterStop(this, canRunStartStop);
                     if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
                         if (isWeakKey(context)) closedMicLevelContexts.add(context);
                         closeAudioContext(context);
@@ -6445,7 +6489,7 @@ class MicLevelMeter {
                     if (isFrameContextCurrent()) {
                         errorMediaQuietly("Error in MicLevelMeter tick:", error);
                         if (isFrameContextCurrent()) {
-                            runMicLevelMeterStop(this, isStartCurrent);
+                            runMicLevelMeterStop(this, canRunStartStop);
                             if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
                                 if (isWeakKey(context)) closedMicLevelContexts.add(context);
                                 closeAudioContext(context);
@@ -6475,7 +6519,7 @@ class MicLevelMeter {
             }
             const stoppedSinceStart = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
             if (isCurrentGeneration && !stoppedSinceStart) {
-                runMicLevelMeterStop(this, isStartCurrent);
+                runMicLevelMeterStop(this, canRunStartStop);
             }
             if (createdContext && (!isWeakKey(createdContext) || !closedMicLevelContexts.has(createdContext))) {
                 if (contextAssigned && (micLevelMeterStartCounts.get(this) || 0) === startCount) {
@@ -6639,6 +6683,18 @@ const frameSourceDetachCounts = new WeakMap();
 const frameSourceSyntheticDetachCounts = new WeakMap();
 
 /**
+ * Returns the count of non-synthetic _detach bumps on a LiveFrameSource so
+ * `runFrameSourceDetach(source, ...)` predicates still fall back to
+ * `LiveFrameSource.prototype._detach` after an inner synthetic detach bump
+ * while skipping fallback when a real detach ran.
+ * @param {object} source
+ * @returns {number}
+ */
+function readFrameSourceRealDetachCount(source) {
+    return (frameSourceDetachCounts.get(source) || 0) - (frameSourceSyntheticDetachCounts.get(source) || 0);
+}
+
+/**
  * Counts _attach() runs per LiveFrameSource so an outer _attach() or
  * startSendingFrames() detects synchronous replacement by a newer _attach().
  * @type {WeakMap<object, number>}
@@ -6734,6 +6790,7 @@ function clearPreviewSrcObject(previewVideoElement, stream, clearOnReadError = f
 function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = null) {
     const beforeAttachCount = frameSourceAttachCounts.get(source) || 0;
     const beforeDetachCount = frameSourceDetachCounts.get(source) || 0;
+    const beforeRealDetachCount = readFrameSourceRealDetachCount(source);
     const beforeStopCount = frameSourceStopCounts.get(source) || 0;
     const beforeStartCount = frameSourceStartCounts.get(source) || 0;
     const isSuperseded = () =>
@@ -6820,7 +6877,9 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
                     (frameSourceStartCounts.get(source) || 0) === beforeStartCount;
                 const canStillCleanup = () =>
                     sameStreamOwner() && (frameSourceDetachCounts.get(source) || 0) === beforeDetachCount;
-                const detached = runFrameSourceDetach(source, outcome, canStillCleanup);
+                const canRunDetach = () =>
+                    sameStreamOwner() && readFrameSourceRealDetachCount(source) === beforeRealDetachCount;
+                const detached = runFrameSourceDetach(source, outcome, canRunDetach);
                 if (!detached && canStillCleanup()) {
                     const timerArmBeforeInterval = frameSourceTimerArmCounts.get(source) || 0;
                     const interval = readTeardownField(() => /** @type {unknown} */ (source.interval));
@@ -6923,7 +6982,10 @@ function runFrameSourceDetach(
     try {
         try {
             const method = /** @type {any} */ (source)._detach;
-            if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+            if (
+                delegatedToPrototype() ||
+                (shouldRun && ((frameSourceDetachCounts.get(source) || 0) !== beforeDetachCount || !shouldRun()))
+            ) {
                 if (onSuperseded) onSuperseded();
                 return false;
             }
@@ -6935,7 +6997,10 @@ function runFrameSourceDetach(
             if (delegatedToPrototype()) {
                 return true;
             }
-            if (postCallShouldRun && !postCallShouldRun()) {
+            if (
+                postCallShouldRun &&
+                ((frameSourceDetachCounts.get(source) || 0) !== beforeDetachCount || !postCallShouldRun())
+            ) {
                 if (onSuperseded) onSuperseded();
                 return false;
             }
@@ -7013,6 +7078,7 @@ class LiveFrameSource {
     _attach(stream, sendFrames) {
         const initialAttachCount = frameSourceAttachCounts.get(this) || 0;
         const initialDetachCount = frameSourceDetachCounts.get(this) || 0;
+        const initialRealDetachCount = readFrameSourceRealDetachCount(this);
         const initialStopCount = frameSourceStopCounts.get(this) || 0;
         const initialStartCount = frameSourceStartCounts.get(this) || 0;
         const isSupersededBeforeAttach = () =>
@@ -7057,7 +7123,7 @@ class LiveFrameSource {
                 null,
                 () =>
                     !isSupersededBeforeEnded() &&
-                    (frameSourceDetachCounts.get(this) || 0) === initialDetachCount,
+                    readFrameSourceRealDetachCount(this) === initialRealDetachCount,
                 undefined,
                 {
                     onSuperseded: () => {
@@ -7078,9 +7144,14 @@ class LiveFrameSource {
         const attachCount = initialAttachCount + 1;
         frameSourceAttachCounts.set(this, attachCount);
         const detachCount = initialDetachCount;
+        const realDetachCount = initialRealDetachCount;
         const stopCount = initialStopCount;
         const isSupersededOrDetached = () =>
             (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
+            (frameSourceStopCounts.get(this) || 0) !== stopCount;
+        const isSupersededByNonSyntheticDetach = () =>
+            readFrameSourceRealDetachCount(this) !== realDetachCount ||
             (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
             (frameSourceStopCounts.get(this) || 0) !== stopCount;
         /** @type {{ source: LiveFrameSource, stoppedStreams: Set<unknown>, clearedPreviews: Map<unknown, Set<unknown>> }} */
@@ -7171,15 +7242,21 @@ class LiveFrameSource {
                 if (!isTrackOwned()) {
                     return; // Already replaced or stopped.
                 }
+                const canRunTrackDetach = () =>
+                    !isSupersededByNonSyntheticDetach() &&
+                    (frameSourceStartCounts.get(this) || 0) === startCountAtEnded &&
+                    readTeardownField(() => this.stream) === stream &&
+                    !isSupersededByNonSyntheticDetach() &&
+                    (frameSourceStartCounts.get(this) || 0) === startCountAtEnded;
                 const detached = runFrameSourceDetach(
                     this,
                     null,
-                    isTrackOwned,
+                    canRunTrackDetach,
                     () =>
-                        !isSupersededOrDetached() &&
+                        !isSupersededByNonSyntheticDetach() &&
                         (frameSourceStartCounts.get(this) || 0) === startCountAtEnded &&
                         readOwnedFieldState(() => this.stream, stream) !== "replaced" &&
-                        !isSupersededOrDetached() &&
+                        !isSupersededByNonSyntheticDetach() &&
                         (frameSourceStartCounts.get(this) || 0) === startCountAtEnded
                 );
                 if (!detached) {
@@ -7213,7 +7290,7 @@ class LiveFrameSource {
                 return false;
             }
             if (streamStateAfterAttach === "empty") {
-                runFrameSourceDetach(this, null, () => !isSupersededOrDetached());
+                runFrameSourceDetach(this, null, () => !isSupersededByNonSyntheticDetach());
                 cleanupSuperseded();
                 return false;
             }
@@ -7227,10 +7304,15 @@ class LiveFrameSource {
                 return false;
             }
             const detachCountInCatch = frameSourceDetachCounts.get(this) || 0;
+            const realDetachCountInCatch = readFrameSourceRealDetachCount(this);
             const stopCountInCatch = frameSourceStopCounts.get(this) || 0;
             const isCatchDetachOwned = () =>
                 (frameSourceAttachCounts.get(this) || 0) === attachCount &&
                 (frameSourceDetachCounts.get(this) || 0) === detachCountInCatch &&
+                (frameSourceStopCounts.get(this) || 0) === stopCountInCatch;
+            const canRunCatchDetach = () =>
+                (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                readFrameSourceRealDetachCount(this) === realDetachCountInCatch &&
                 (frameSourceStopCounts.get(this) || 0) === stopCountInCatch;
             let currentStream;
             let streamReadable = true;
@@ -7249,7 +7331,7 @@ class LiveFrameSource {
             const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
             let stoppedByDetach = false;
             if (shouldDetach && isCatchDetachOwned()) {
-                const detached = runFrameSourceDetach(this, outcome, isCatchDetachOwned);
+                const detached = runFrameSourceDetach(this, outcome, canRunCatchDetach);
                 if (!detached && isCatchDetachOwned()) {
                     const timerArmBeforeInterval = frameSourceTimerArmCounts.get(this) || 0;
                     const interval = readTeardownField(() => /** @type {unknown} */ (this.interval));
@@ -7801,13 +7883,21 @@ class LiveVideoManager extends LiveFrameSource {
         const startCount = frameSourceStartCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
         const detachCount = frameSourceDetachCounts.get(this) || 0;
+        const realDetachCount = readFrameSourceRealDetachCount(this);
         const isStopCurrent = () =>
             (frameSourceStopCounts.get(this) || 0) === stopCount &&
             (frameSourceStartCounts.get(this) || 0) === startCount &&
             (frameSourceAttachCounts.get(this) || 0) === attachCount &&
             (frameSourceDetachCounts.get(this) || 0) === detachCount;
+        const canRunStopDetach = () =>
+            (frameSourceStopCounts.get(this) || 0) === stopCount &&
+            (frameSourceStartCounts.get(this) || 0) === startCount &&
+            (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+            readFrameSourceRealDetachCount(this) === realDetachCount;
         bumpMediaGeneration(this, "generation", isStopCurrent);
-        runFrameSourceDetach(this, null, isStopCurrent);
+        if (isStopCurrent()) {
+            runFrameSourceDetach(this, null, canRunStopDetach);
+        }
     }
 }
 
@@ -8020,13 +8110,21 @@ class LiveScreenManager extends LiveFrameSource {
         const startCount = frameSourceStartCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
         const detachCount = frameSourceDetachCounts.get(this) || 0;
+        const realDetachCount = readFrameSourceRealDetachCount(this);
         const isStopCurrent = () =>
             (frameSourceStopCounts.get(this) || 0) === stopCount &&
             (frameSourceStartCounts.get(this) || 0) === startCount &&
             (frameSourceAttachCounts.get(this) || 0) === attachCount &&
             (frameSourceDetachCounts.get(this) || 0) === detachCount;
+        const canRunStopDetach = () =>
+            (frameSourceStopCounts.get(this) || 0) === stopCount &&
+            (frameSourceStartCounts.get(this) || 0) === startCount &&
+            (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+            readFrameSourceRealDetachCount(this) === realDetachCount;
         bumpMediaGeneration(this, "generation", isStopCurrent);
-        runFrameSourceDetach(this, null, isStopCurrent);
+        if (isStopCurrent()) {
+            runFrameSourceDetach(this, null, canRunStopDetach);
+        }
     }
 }
 
@@ -8491,6 +8589,19 @@ const videoOutputFailCounts = new WeakMap();
 const videoOutputSyntheticFailCounts = new WeakMap();
 
 /**
+ * Returns the count of non-synthetic failPlayback bumps on a
+ * LiveVideoOutputManager so `runVideoOutputMethod(manager, "failPlayback", ...)`
+ * predicates still fall back to `LiveVideoOutputManager.prototype.failPlayback`
+ * after an inner synthetic failPlayback bump while skipping fallback when a
+ * real failPlayback ran.
+ * @param {object} manager
+ * @returns {number}
+ */
+function readVideoOutputRealFailCount(manager) {
+    return (videoOutputFailCounts.get(manager) || 0) - (videoOutputSyntheticFailCounts.get(manager) || 0);
+}
+
+/**
  * Counts clearRecordedChunks() runs per LiveVideoOutputManager so recordChunk()
  * and _finishRecording() stop stale recording mutations across synchronous
  * callbacks even on frozen instances.
@@ -8743,7 +8854,15 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
         }
         called = method;
         const result = /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
-        if (otherLifecycleChanged() || (!delegatedToPrototype() && shouldRun && !shouldRun())) {
+        if (
+            otherLifecycleChanged() ||
+            (!delegatedToPrototype() &&
+                shouldRun &&
+                ((methodName === "failPlayback" && (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount) ||
+                    (methodName === "clearRecordedChunks" &&
+                        (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount) ||
+                    !shouldRun()))
+        ) {
             notifySuperseded();
             return undefined;
         }
@@ -9814,6 +9933,13 @@ class LiveVideoOutputManager {
      */
     processQueue(chunkQueue = null, queuedBytes = null, queuedBytesVersion = null) {
         const isSuperseded = trackVideoOutputLifecycle(this);
+        const resetBefore = videoOutputResetCounts.get(this) || 0;
+        const initBefore = videoOutputInitCounts.get(this) || 0;
+        const realFailBefore = readVideoOutputRealFailCount(this);
+        const canRunFailPlayback = () =>
+            (videoOutputResetCounts.get(this) || 0) === resetBefore &&
+            (videoOutputInitCounts.get(this) || 0) === initBefore &&
+            readVideoOutputRealFailCount(this) === realFailBefore;
         const entryQueuedBytesVersion =
             typeof queuedBytesVersion === "number"
                 ? queuedBytesVersion
@@ -9835,7 +9961,7 @@ class LiveVideoOutputManager {
                 const detail = `MediaSource is ${formatMediaLabel(readyState)}`;
                 runVideoOutputMethod(this, "failPlayback", {
                     args: [detail, VIDEO_STOPPED_MESSAGE],
-                    shouldRun: () => !isSuperseded(),
+                    shouldRun: canRunFailPlayback,
                 });
                 return;
             }
@@ -9872,7 +9998,7 @@ class LiveVideoOutputManager {
             if (isSuperseded()) return;
             runVideoOutputMethod(this, "failPlayback", {
                 args: [detail, VIDEO_STOPPED_MESSAGE],
-                shouldRun: () => !isSuperseded(),
+                shouldRun: canRunFailPlayback,
             });
         }
     }
@@ -10643,6 +10769,26 @@ const g3RtcSyntheticTeardownCounters = {
 };
 
 /**
+ * Returns the count of non-synthetic bumps for a G3RtcWebRtcManager teardown
+ * method so `runWebRtcTeardownMethod(manager, methodName, ...)` predicates
+ * still fall back to `G3RtcWebRtcManager.prototype[methodName]` after an inner
+ * synthetic bump while skipping fallback when a real prototype call ran.
+ * @param {object} manager
+ * @param {"close" | "stopStatsPolling" | "clearConnectTimer" | "_failConnection" | "stopMicrophone" | "detachVideoStream" | "_clearSenderTrack"} methodName
+ * @returns {number}
+ */
+function readWebRtcRealTeardownCount(manager, methodName) {
+    const counterMap = Object.prototype.hasOwnProperty.call(g3RtcTeardownCounters, methodName)
+        ? g3RtcTeardownCounters[methodName]
+        : null;
+    if (!counterMap) return 0;
+    const syntheticCounterMap = Object.prototype.hasOwnProperty.call(g3RtcSyntheticTeardownCounters, methodName)
+        ? g3RtcSyntheticTeardownCounters[methodName]
+        : null;
+    return (counterMap.get(manager) || 0) - (syntheticCounterMap ? syntheticCounterMap.get(manager) || 0 : 0);
+}
+
+/**
  * Runs a G3RtcWebRtcManager teardown or failure helper in isolation, falling
  * back to the prototype method if the property getter throws, is not a
  * function, or throws during execution (without double-running when the
@@ -10680,7 +10826,10 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
-        if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+        if (
+            delegatedToPrototype() ||
+            (shouldRun && ((counterMap !== null && (counterMap.get(manager) || 0) !== beforeCount) || !shouldRun()))
+        ) {
             if (typeof onSuperseded === "function") onSuperseded();
             return false;
         }
@@ -10692,7 +10841,10 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         if (delegatedToPrototype()) {
             return true;
         }
-        if (shouldRun && !shouldRun()) {
+        if (
+            shouldRun &&
+            ((counterMap !== null && (counterMap.get(manager) || 0) !== beforeCount) || !shouldRun())
+        ) {
             if (typeof onSuperseded === "function") onSuperseded();
             return false;
         }
@@ -10703,7 +10855,10 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         if (delegatedToPrototype()) {
             return true;
         }
-        if (shouldRun && !shouldRun()) {
+        if (
+            shouldRun &&
+            ((counterMap !== null && (counterMap.get(manager) || 0) !== beforeCount) || !shouldRun())
+        ) {
             if (typeof onSuperseded === "function") onSuperseded();
             return false;
         }
@@ -10856,12 +11011,13 @@ class G3RtcWebRtcManager {
         ) {
             throw new Error("The WebRTC session was closed.");
         }
+        const realCloseCountBeforeEntry = readWebRtcRealTeardownCount(this, "close");
         let entryCloseSuperseded = false;
         // Session resumption renegotiates; keep sending the same mic and camera.
         runWebRtcTeardownMethod(this, "close", {
             args: [{ keepLocalMedia: true }],
             shouldRun: () =>
-                (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeEntry &&
+                readWebRtcRealTeardownCount(this, "close") === realCloseCountBeforeEntry &&
                 (g3RtcFullCloseCounts.get(this) || 0) === fullCloseCountBeforeEntry &&
                 (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeEntry,
             onSuperseded: () => {
@@ -10965,12 +11121,12 @@ class G3RtcWebRtcManager {
                 if (state === "failed") {
                     failed = true;
                     const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
-                    const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+                    const realConnectTimerClearCount = readWebRtcRealTeardownCount(this, "clearConnectTimer");
                     runWebRtcTeardownMethod(this, "clearConnectTimer", {
                         shouldRun: () =>
                             isPcOwned() &&
                             (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
-                            (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
+                            readWebRtcRealTeardownCount(this, "clearConnectTimer") === realConnectTimerClearCount,
                     });
                     if (!isPcOwned()) return;
                     runWebRtcTeardownMethod(this, "_failConnection", {
@@ -10990,12 +11146,12 @@ class G3RtcWebRtcManager {
                     // drop shows as "disconnected", which can recover, and then
                     // "failed" if it doesn't.
                     const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
-                    const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+                    const realConnectTimerClearCount = readWebRtcRealTeardownCount(this, "clearConnectTimer");
                     runWebRtcTeardownMethod(this, "clearConnectTimer", {
                         shouldRun: () =>
                             isPcOwned() &&
                             (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
-                            (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
+                            readWebRtcRealTeardownCount(this, "clearConnectTimer") === realConnectTimerClearCount,
                     });
                 }
             };
@@ -11302,9 +11458,12 @@ class G3RtcWebRtcManager {
                 cleanupSupersededOrUnowned();
                 throw error;
             }
+            const realCloseCountBeforeCatchClose = readWebRtcRealTeardownCount(this, "close");
             const pcClosedByClose = runWebRtcTeardownMethod(this, "close", {
                 args: [{ keepLocalMedia: true, markClosed: !failed }],
-                shouldRun: () => !isSuperseded(),
+                shouldRun: () =>
+                    readWebRtcRealTeardownCount(this, "close") === realCloseCountBeforeCatchClose &&
+                    (g3RtcInitiateCounts.get(this) || 0) === initiateCount,
             });
             if (pcClosedByClose) {
                 if (
@@ -11708,11 +11867,11 @@ class G3RtcWebRtcManager {
         }
         const stopOwnedStatsPolling = () => {
             const statsStartCount = g3RtcStatsStartCounts.get(this) || 0;
-            const statsStopCount = g3RtcStatsStopCounts.get(this) || 0;
+            const realStatsStopCount = readWebRtcRealTeardownCount(this, "stopStatsPolling");
             const isStatsStillOwned = () =>
                 isSessionOwned() &&
                 (g3RtcStatsStartCounts.get(this) || 0) === statsStartCount &&
-                (g3RtcStatsStopCounts.get(this) || 0) === statsStopCount;
+                readWebRtcRealTeardownCount(this, "stopStatsPolling") === realStatsStopCount;
             return runWebRtcTeardownMethod(this, "stopStatsPolling", {
                 shouldRun: () =>
                     isStatsStillOwned() &&
@@ -11722,11 +11881,11 @@ class G3RtcWebRtcManager {
         };
         const clearOwnedConnectTimer = () => {
             const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
-            const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+            const realConnectTimerClearCount = readWebRtcRealTeardownCount(this, "clearConnectTimer");
             const isConnectTimerStillOwned = () =>
                 isSessionOwned() &&
                 (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
-                (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount;
+                readWebRtcRealTeardownCount(this, "clearConnectTimer") === realConnectTimerClearCount;
             return runWebRtcTeardownMethod(this, "clearConnectTimer", {
                 shouldRun: () =>
                     isConnectTimerStillOwned() &&
@@ -11790,6 +11949,7 @@ class G3RtcWebRtcManager {
 
         const statsStartCountAfterStart = g3RtcStatsStartCounts.get(this) || 0;
         const statsStopCountAfterStart = g3RtcStatsStopCounts.get(this) || 0;
+        const realStatsStopCountAfterStart = readWebRtcRealTeardownCount(this, "stopStatsPolling");
         const statsStartedByBuiltIn = statsStartCountAfterStart !== statsStartCountBeforeStart;
         const shouldStopOwnedStats = () => {
             if (
@@ -11805,11 +11965,25 @@ class G3RtcWebRtcManager {
             const owner = g3RtcStatsOwnerPcs.get(this);
             return !owner || !owner.hasPc || owner.pc === pc;
         };
+        const canRunStopOwnedStats = () => {
+            if (
+                !statsPollingInvoked ||
+                (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+                (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
+                (g3RtcStatsStartCounts.get(this) || 0) !== statsStartCountAfterStart ||
+                readWebRtcRealTeardownCount(this, "stopStatsPolling") !== realStatsStopCountAfterStart
+            ) {
+                return false;
+            }
+            if (!statsStartedByBuiltIn) return true;
+            const owner = g3RtcStatsOwnerPcs.get(this);
+            return !owner || !owner.hasPc || owner.pc === pc;
+        };
 
         try {
             if (!isSessionStillOwned()) {
                 if (shouldStopOwnedStats()) {
-                    runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
+                    runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: canRunStopOwnedStats });
                 }
                 return;
             }
@@ -11820,7 +11994,7 @@ class G3RtcWebRtcManager {
                 const hasConnected = this.hasConnected;
                 if (!isSessionStillOwned()) {
                     if (shouldStopOwnedStats()) {
-                        runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
+                        runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: canRunStopOwnedStats });
                     }
                     return;
                 }
@@ -11999,7 +12173,7 @@ class G3RtcWebRtcManager {
                             clearTimeoutQuietly(armedTimer);
                         }
                         if (shouldStopOwnedStats() && !pcStillMatches() && shouldStopOwnedStats()) {
-                            runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
+                            runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: canRunStopOwnedStats });
                         }
                         return;
                     }
@@ -12014,7 +12188,7 @@ class G3RtcWebRtcManager {
                     if (!isStillOwned()) {
                         rollbackConnectTimer(timer);
                         if (shouldStopOwnedStats() && !pcStillMatches() && shouldStopOwnedStats()) {
-                            runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
+                            runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: canRunStopOwnedStats });
                         }
                     }
                 } finally {
@@ -12024,7 +12198,7 @@ class G3RtcWebRtcManager {
             }
         } catch (error) {
             if (shouldStopOwnedStats()) {
-                runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
+                runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: canRunStopOwnedStats });
             }
             throw error;
         }
@@ -12034,12 +12208,13 @@ class G3RtcWebRtcManager {
     async startMicrophone(deviceId = null) {
         const micStartCountBeforeEntry = g3RtcMicStartCounts.get(this) || 0;
         const micStopCountBeforeEntry = g3RtcMicStopCounts.get(this) || 0;
+        const realMicStopCountBeforeEntry = readWebRtcRealTeardownCount(this, "stopMicrophone");
         const fullCloseCountBeforeEntry = g3RtcFullCloseCounts.get(this) || 0;
         let entryStopSuperseded = false;
         runWebRtcTeardownMethod(this, "stopMicrophone", {
             shouldRun: () =>
                 (g3RtcMicStartCounts.get(this) || 0) === micStartCountBeforeEntry &&
-                (g3RtcMicStopCounts.get(this) || 0) === micStopCountBeforeEntry &&
+                readWebRtcRealTeardownCount(this, "stopMicrophone") === realMicStopCountBeforeEntry &&
                 (g3RtcFullCloseCounts.get(this) || 0) === fullCloseCountBeforeEntry,
             onSuperseded: () => {
                 entryStopSuperseded = true;
@@ -13157,13 +13332,14 @@ class G3RtcWebRtcManager {
     startStatsPolling() {
         const statsStartCountBeforeEntry = g3RtcStatsStartCounts.get(this) || 0;
         const statsStopCountBeforeEntry = g3RtcStatsStopCounts.get(this) || 0;
+        const realStatsStopCountBeforeEntry = readWebRtcRealTeardownCount(this, "stopStatsPolling");
         const closeCountBeforeEntry = g3RtcCloseCounts.get(this) || 0;
         const initiateCountBeforeEntry = g3RtcInitiateCounts.get(this) || 0;
         let entryStopSuperseded = false;
         runWebRtcTeardownMethod(this, "stopStatsPolling", {
             shouldRun: () =>
                 (g3RtcStatsStartCounts.get(this) || 0) === statsStartCountBeforeEntry &&
-                (g3RtcStatsStopCounts.get(this) || 0) === statsStopCountBeforeEntry &&
+                readWebRtcRealTeardownCount(this, "stopStatsPolling") === realStatsStopCountBeforeEntry &&
                 (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeEntry &&
                 (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeEntry,
             onSuperseded: () => {
@@ -13615,21 +13791,21 @@ class G3RtcWebRtcManager {
         const markClosed = readBooleanOption(options, "markClosed", true);
         if (isSuperseded()) return;
         const statsStartCount = g3RtcStatsStartCounts.get(this) || 0;
-        const statsStopCount = g3RtcStatsStopCounts.get(this) || 0;
+        const realStatsStopCount = readWebRtcRealTeardownCount(this, "stopStatsPolling");
         runWebRtcTeardownMethod(this, "stopStatsPolling", {
             shouldRun: () =>
                 !isSuperseded() &&
                 (g3RtcStatsStartCounts.get(this) || 0) === statsStartCount &&
-                (g3RtcStatsStopCounts.get(this) || 0) === statsStopCount,
+                readWebRtcRealTeardownCount(this, "stopStatsPolling") === realStatsStopCount,
         });
         if (isSuperseded()) return;
         const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
-        const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+        const realConnectTimerClearCount = readWebRtcRealTeardownCount(this, "clearConnectTimer");
         runWebRtcTeardownMethod(this, "clearConnectTimer", {
             shouldRun: () =>
                 !isSuperseded() &&
                 (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
-                (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
+                readWebRtcRealTeardownCount(this, "clearConnectTimer") === realConnectTimerClearCount,
         });
         if (isSuperseded()) return;
         writeTeardownField(() => {
@@ -13638,21 +13814,21 @@ class G3RtcWebRtcManager {
         if (isSuperseded()) return;
         if (!keepLocalMedia) {
             const micStartCount = g3RtcMicStartCounts.get(this) || 0;
-            const micStopCount = g3RtcMicStopCounts.get(this) || 0;
+            const realMicStopCount = readWebRtcRealTeardownCount(this, "stopMicrophone");
             runWebRtcTeardownMethod(this, "stopMicrophone", {
                 shouldRun: () =>
                     !isSuperseded() &&
                     (g3RtcMicStartCounts.get(this) || 0) === micStartCount &&
-                    (g3RtcMicStopCounts.get(this) || 0) === micStopCount,
+                    readWebRtcRealTeardownCount(this, "stopMicrophone") === realMicStopCount,
             });
             if (isSuperseded()) return;
             const videoAttachCount = g3RtcVideoAttachCounts.get(this) || 0;
-            const videoDetachCount = g3RtcVideoDetachCounts.get(this) || 0;
+            const realVideoDetachCount = readWebRtcRealTeardownCount(this, "detachVideoStream");
             runWebRtcTeardownMethod(this, "detachVideoStream", {
                 shouldRun: () =>
                     !isSuperseded() &&
                     (g3RtcVideoAttachCounts.get(this) || 0) === videoAttachCount &&
-                    (g3RtcVideoDetachCounts.get(this) || 0) === videoDetachCount,
+                    readWebRtcRealTeardownCount(this, "detachVideoStream") === realVideoDetachCount,
             });
             if (isSuperseded()) return;
         }
