@@ -49031,3 +49031,530 @@ test("GeminiLiveAPI.onReceiveMessage() snapshots message.answerSdp once with thr
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("GeminiLiveAPI.onReceiveMessage() guards non-iterable parseAll() results, malformed entries, and throwing message.data getters", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+    const makeHarness = () => {
+        const warns = [];
+        const errors = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "GeminiLiveResponseMessage"], {
+            console: {
+                log() {},
+                warn: (...args) => warns.push(args.map((a) => (typeof a === "symbol" ? String(a) : String(a))).join(" ")),
+                error: (...args) => errors.push(args.map((a) => (typeof a === "symbol" ? String(a) : String(a))).join(" ")),
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:8080/ws", "/api/control", "/api/post_endpoint");
+        const fakeWs = { readyState: 1, close() {} };
+        api.webSocket = fakeWs;
+        return { ...ctx, api, fakeWs, warns, errors };
+    };
+    try {
+        // 1. Non-iterable parseAll() results warn quietly and skip dispatch without throwing.
+        for (const [label, badEvents] of [
+            ["null", null],
+            ["undefined", undefined],
+            ["number", 42],
+            ["boolean", true],
+            ["string", "abc"],
+            ["symbol", Symbol("events")],
+            ["plain-object", { length: 1 }],
+        ]) {
+            const { api, fakeWs, GeminiLiveResponseMessage, warns, errors } = makeHarness();
+            const received = [];
+            api.onReceiveResponse = (msg) => received.push(msg);
+            GeminiLiveResponseMessage.parseAll = () => badEvents;
+            assert.doesNotThrow(
+                () => api.onReceiveMessage({ data: "{}" }, fakeWs),
+                `1/${label}: non-iterable parseAll() does not throw`
+            );
+            assert.deepEqual(received, [], `1/${label}: no events delivered`);
+            assert.equal(warns.length, 1, `1/${label}: warned once`);
+            assert.equal(errors.length, 0, `1/${label}: no console.error`);
+        }
+
+        // 2. Hostile [Symbol.iterator] getter/call, invalid iterators, and re-entrant supersession.
+        {
+            // 2a. Throwing [Symbol.iterator] getter and throwing call log error and return quietly.
+            for (const mode of ["getter-throw", "call-throw"]) {
+                const { api, fakeWs, GeminiLiveResponseMessage, errors } = makeHarness();
+                const received = [];
+                api.onReceiveResponse = (msg) => received.push(msg);
+                GeminiLiveResponseMessage.parseAll = () =>
+                    mode === "getter-throw"
+                        ? {
+                              get [Symbol.iterator]() {
+                                  throw new Error("iter-getter-boom");
+                              },
+                          }
+                        : {
+                              [Symbol.iterator]() {
+                                  throw new Error("iter-call-boom");
+                              },
+                          };
+                assert.doesNotThrow(() => api.onReceiveMessage({ data: "{}" }, fakeWs), `2a/${mode}: no throw`);
+                assert.deepEqual(received, [], `2a/${mode}: no events delivered`);
+                assert.equal(errors.length, 1, `2a/${mode}: error logged once`);
+            }
+
+            // 2b. Re-entrant disconnect() inside [Symbol.iterator] getter or call aborts with 0 logs.
+            for (const mode of ["getter-return", "getter-throw", "call-return", "call-throw", "call-invalid"]) {
+                const { api, fakeWs, GeminiLiveResponseMessage, warns, errors } = makeHarness();
+                let iterCalls = 0;
+                let nextCalls = 0;
+                const received = [];
+                api.onReceiveResponse = (msg) => received.push(msg);
+                GeminiLiveResponseMessage.parseAll = () => {
+                    if (mode === "getter-return" || mode === "getter-throw") {
+                        return {
+                            get [Symbol.iterator]() {
+                                api.disconnect();
+                                if (mode === "getter-throw") throw new Error("stale iter getter");
+                                return () => {
+                                    iterCalls++;
+                                    return {
+                                        next() {
+                                            nextCalls++;
+                                            return { done: false, value: { type: "TEXT", data: "stale" } };
+                                        },
+                                    };
+                                };
+                            },
+                        };
+                    }
+                    return {
+                        [Symbol.iterator]() {
+                            api.disconnect();
+                            if (mode === "call-throw") throw new Error("stale iter call");
+                            if (mode === "call-invalid") return null;
+                            return {
+                                next() {
+                                    nextCalls++;
+                                    return { done: false, value: { type: "TEXT", data: "stale" } };
+                                },
+                            };
+                        },
+                    };
+                };
+                assert.doesNotThrow(() => api.onReceiveMessage({ data: "{}" }, fakeWs), `2b/${mode}: no throw`);
+                assert.equal(iterCalls, 0, `2b/${mode}: iterator method never invoked after getter disconnect`);
+                assert.equal(nextCalls, 0, `2b/${mode}: iterator.next never called after disconnect`);
+                assert.deepEqual(received, [], `2b/${mode}: no events delivered`);
+                assert.deepEqual(warns, [], `2b/${mode}: no stale warning`);
+                assert.deepEqual(errors, [], `2b/${mode}: no stale error`);
+            }
+
+            // 2c. Invalid iterators (null, primitive, missing next()) warn quietly without throwing.
+            for (const [label, badIter] of [
+                ["null-iter", null],
+                ["primitive-iter", 123],
+                ["missing-next", {}],
+            ]) {
+                const { api, fakeWs, GeminiLiveResponseMessage, warns, errors } = makeHarness();
+                GeminiLiveResponseMessage.parseAll = () => ({ [Symbol.iterator]: () => badIter });
+                assert.doesNotThrow(() => api.onReceiveMessage({ data: "{}" }, fakeWs), `2c/${label}: no throw`);
+                assert.equal(warns.length, 1, `2c/${label}: warned once`);
+                assert.equal(errors.length, 0, `2c/${label}: no console.error`);
+            }
+        }
+
+        // 3. Iterator step errors (next getter/call, non-object step, step.done, step.value) and supersession.
+        {
+            // 3a. Throwing next getter, throwing next(), non-object step, throwing step.done stop cleanly.
+            for (const mode of ["next-getter-throw", "next-call-throw", "non-object-step", "done-throw"]) {
+                const { api, fakeWs, GeminiLiveResponseMessage, warns, errors } = makeHarness();
+                const received = [];
+                api.onReceiveResponse = (msg) => received.push(msg.type);
+                let stepIdx = 0;
+                GeminiLiveResponseMessage.parseAll = () => ({
+                    [Symbol.iterator]() {
+                        if (mode === "next-getter-throw") {
+                            return {
+                                get next() {
+                                    throw new Error("next-getter-boom");
+                                },
+                            };
+                        }
+                        return {
+                            next() {
+                                stepIdx++;
+                                if (stepIdx === 1) return { done: false, value: { type: "TEXT", data: "first" } };
+                                if (mode === "next-call-throw") throw new Error("next-call-boom");
+                                if (mode === "non-object-step") return null;
+                                return {
+                                    get done() {
+                                        throw new Error("done-boom");
+                                    },
+                                };
+                            },
+                        };
+                    },
+                });
+                assert.doesNotThrow(() => api.onReceiveMessage({ data: "{}" }, fakeWs), `3a/${mode}: no throw`);
+                assert.deepEqual(
+                    received,
+                    mode === "next-getter-throw" ? [] : ["TEXT"],
+                    `3a/${mode}: prior valid event delivered before failure`
+                );
+                assert.equal(
+                    mode === "non-object-step" ? warns.length : errors.length,
+                    1,
+                    `3a/${mode}: logged once`
+                );
+            }
+
+            // 3b. Throwing step.value skips only that step and delivers subsequent valid events.
+            {
+                const { api, fakeWs, GeminiLiveResponseMessage, warns, errors } = makeHarness();
+                const received = [];
+                api.onReceiveResponse = (msg) => received.push(msg.type);
+                let idx = 0;
+                GeminiLiveResponseMessage.parseAll = () => ({
+                    [Symbol.iterator]() {
+                        return {
+                            next() {
+                                idx++;
+                                if (idx === 1) {
+                                    return {
+                                        done: false,
+                                        get value() {
+                                            throw new Error("step-value-boom");
+                                        },
+                                    };
+                                }
+                                if (idx === 2) return { done: false, value: { type: "TEXT", data: "second" } };
+                                return { done: true, value: undefined };
+                            },
+                        };
+                    },
+                });
+                assert.doesNotThrow(() => api.onReceiveMessage({ data: "{}" }, fakeWs), "3b: no throw");
+                assert.deepEqual(received, ["TEXT"], "3b: subsequent valid event delivered");
+                assert.equal(warns.length, 1, "3b: warned once for bad step.value");
+                assert.equal(errors.length, 0, "3b: no console.error");
+            }
+
+            // 3c. Re-entrant disconnect() inside next getter, next(), step.done, or step.value aborts silently.
+            for (const mode of [
+                "next-getter-return",
+                "next-getter-throw",
+                "next-call-return",
+                "next-call-throw",
+                "done-return",
+                "done-throw",
+                "value-return",
+                "value-throw",
+            ]) {
+                const { api, fakeWs, GeminiLiveResponseMessage, warns, errors } = makeHarness();
+                const received = [];
+                api.onReceiveResponse = (msg) => received.push(msg.type);
+                let calls = 0;
+                GeminiLiveResponseMessage.parseAll = () => ({
+                    [Symbol.iterator]() {
+                        if (mode === "next-getter-return" || mode === "next-getter-throw") {
+                            return {
+                                get next() {
+                                    api.disconnect();
+                                    if (mode === "next-getter-throw") throw new Error("stale next getter");
+                                    return () => {
+                                        calls++;
+                                        return { done: false, value: { type: "TEXT", data: "stale" } };
+                                    };
+                                },
+                            };
+                        }
+                        return {
+                            next() {
+                                calls++;
+                                if (mode === "next-call-return" || mode === "next-call-throw") {
+                                    api.disconnect();
+                                    if (mode === "next-call-throw") throw new Error("stale next call");
+                                    return { done: false, value: { type: "TEXT", data: "stale" } };
+                                }
+                                if (mode === "done-return" || mode === "done-throw") {
+                                    return {
+                                        get done() {
+                                            api.disconnect();
+                                            if (mode === "done-throw") throw new Error("stale done");
+                                            return false;
+                                        },
+                                        value: { type: "TEXT", data: "stale" },
+                                    };
+                                }
+                                return {
+                                    done: false,
+                                    get value() {
+                                        api.disconnect();
+                                        if (mode === "value-throw") throw new Error("stale value");
+                                        return { type: "TEXT", data: "stale" };
+                                    },
+                                };
+                            },
+                        };
+                    },
+                });
+                assert.doesNotThrow(() => api.onReceiveMessage({ data: "{}" }, fakeWs), `3c/${mode}: no throw`);
+                assert.deepEqual(received, [], `3c/${mode}: no events delivered`);
+                assert.deepEqual(warns, [], `3c/${mode}: no stale warnings`);
+                assert.deepEqual(errors, [], `3c/${mode}: no stale errors`);
+                if (mode.startsWith("next-getter")) {
+                    assert.equal(calls, 0, `3c/${mode}: next() never invoked`);
+                } else {
+                    assert.equal(calls, 1, `3c/${mode}: iterator did not advance past supersession`);
+                }
+            }
+        }
+
+        // 4. Malformed event entries and throwing message.type getters skip only that entry; supersession stops batch.
+        {
+            const { api, fakeWs, GeminiLiveResponseMessage, warns, errors } = makeHarness();
+            const received = [];
+            api.onReceiveResponse = (msg) => received.push([msg.type, msg.data]);
+            GeminiLiveResponseMessage.parseAll = () => [
+                null,
+                undefined,
+                "TEXT",
+                123,
+                Symbol("event"),
+                {
+                    get type() {
+                        throw new Error("type-boom");
+                    },
+                },
+                { type: "TEXT", data: "kept-1" },
+                {
+                    get type() {
+                        throw new Error("type-boom-2");
+                    },
+                },
+                { type: "END_OF_TURN", data: "" },
+            ];
+            assert.doesNotThrow(() => api.onReceiveMessage({ data: "{}" }, fakeWs), "4a: malformed entries do not throw");
+            assert.deepEqual(
+                received,
+                [
+                    ["TEXT", "kept-1"],
+                    ["END_OF_TURN", ""],
+                ],
+                "4a: valid events after malformed entries and throwing type getters are still delivered"
+            );
+            assert.equal(warns.length, 7, "4a: warned once per skipped malformed/throwing entry");
+            assert.equal(errors.length, 0, "4a: no console.error");
+
+            // 4b. Re-entrant disconnect() inside throwing message.type getter aborts batch with 0 stale logs.
+            for (const mode of ["return", "throw"]) {
+                const { api: api2, fakeWs: ws2, GeminiLiveResponseMessage: Msg2, warns: w2, errors: e2 } = makeHarness();
+                const seen = [];
+                api2.onReceiveResponse = (msg) => seen.push(msg.type);
+                Msg2.parseAll = () => [
+                    {
+                        get type() {
+                            api2.disconnect();
+                            if (mode === "throw") throw new Error("stale-type-boom");
+                            return "TEXT";
+                        },
+                    },
+                    { type: "TEXT", data: "trailing" },
+                ];
+                assert.doesNotThrow(() => api2.onReceiveMessage({ data: "{}" }, ws2), `4b/${mode}: no throw`);
+                assert.deepEqual(seen, [], `4b/${mode}: trailing events skipped`);
+                assert.deepEqual(w2, [], `4b/${mode}: no stale warning`);
+                assert.deepEqual(e2, [], `4b/${mode}: no stale error`);
+            }
+
+            // 4c. Re-entrant disconnect() inside console.warn on a malformed entry stops before next().
+            {
+                let nextCalls = 0;
+                const received3 = [];
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "GeminiLiveResponseMessage"], {
+                    console: {
+                        log() {},
+                        warn() {
+                            api3.disconnect();
+                        },
+                        error() {},
+                    },
+                });
+                const api3 = new ctx.GeminiLiveAPI("ws://localhost:8080/ws", "/api/control", "/api/post_endpoint");
+                const ws3 = { readyState: 1, close() {} };
+                api3.webSocket = ws3;
+                api3.onReceiveResponse = (msg) => received3.push(msg.type);
+                ctx.GeminiLiveResponseMessage.parseAll = () => ({
+                    [Symbol.iterator]() {
+                        return {
+                            next() {
+                                nextCalls++;
+                                if (nextCalls === 1) return { done: false, value: null };
+                                return { done: false, value: { type: "TEXT", data: "stale" } };
+                            },
+                        };
+                    },
+                });
+                assert.doesNotThrow(() => api3.onReceiveMessage({ data: "{}" }, ws3), "4c: no throw");
+                assert.equal(nextCalls, 1, "4c: iterator stopped after console.warn disconnected");
+                assert.deepEqual(received3, [], "4c: trailing event skipped");
+            }
+        }
+
+        // 5. Throwing and superseding message.data getters on VOICE_ACTIVITY, TRANSCRIPTION_EVENTS, and RESUMPTION.
+        {
+            // 5a. Throwing message.data on VOICE_ACTIVITY / INPUT_TRANSCRIPTION / OUTPUT_TRANSCRIPTION skips
+            //     activity tracking without throwing and still delivers the event and subsequent events.
+            for (const eventType of ["VOICE_ACTIVITY", "INPUT_TRANSCRIPTION", "OUTPUT_TRANSCRIPTION"]) {
+                const { api, fakeWs, GeminiLiveResponseMessage, warns, errors } = makeHarness();
+                let activityNotes = 0;
+                api._noteActivityQuietly = () => {
+                    activityNotes++;
+                };
+                const received = [];
+                api.onReceiveResponse = (msg) => received.push(msg.type);
+                let dataReads = 0;
+                GeminiLiveResponseMessage.parseAll = () => [
+                    {
+                        type: eventType,
+                        get data() {
+                            dataReads++;
+                            throw new Error(`${eventType}-data-boom`);
+                        },
+                    },
+                    { type: "TEXT", data: "after" },
+                ];
+                assert.doesNotThrow(
+                    () => api.onReceiveMessage({ data: "{}" }, fakeWs),
+                    `5a/${eventType}: throwing message.data does not escape onReceiveMessage`
+                );
+                assert.equal(dataReads, 1, `5a/${eventType}: message.data read once`);
+                assert.equal(activityNotes, 1, `5a/${eventType}: activity noted only for trailing TEXT`);
+                assert.deepEqual(
+                    received,
+                    [eventType, "TEXT"],
+                    `5a/${eventType}: current and trailing events still delivered`
+                );
+                assert.deepEqual(warns, [], `5a/${eventType}: no spurious warnings`);
+                assert.deepEqual(errors, [], `5a/${eventType}: no spurious errors`);
+            }
+
+            // 5b. Re-entrant disconnect() inside message.data getter (returning or throwing) aborts immediately.
+            for (const eventType of ["VOICE_ACTIVITY", "INPUT_TRANSCRIPTION", "OUTPUT_TRANSCRIPTION", "RESUMPTION"]) {
+                for (const outcome of ["return", "throw"]) {
+                    const { api, fakeWs, GeminiLiveResponseMessage, warns, errors } = makeHarness();
+                    let activityNotes = 0;
+                    let noteActivityReads = 0;
+                    let receiveRespReads = 0;
+                    Object.defineProperty(api, "_noteActivityQuietly", {
+                        configurable: true,
+                        get() {
+                            noteActivityReads++;
+                            return () => {
+                                activityNotes++;
+                            };
+                        },
+                    });
+                    api.latestResumptionHandle = "existing-handle";
+                    const received = [];
+                    Object.defineProperty(api, "onReceiveResponse", {
+                        configurable: true,
+                        get() {
+                            receiveRespReads++;
+                            return (msg) => received.push(msg.type);
+                        },
+                    });
+                    GeminiLiveResponseMessage.parseAll = () => [
+                        {
+                            type: eventType,
+                            get data() {
+                                api.disconnect();
+                                api.latestResumptionHandle = "replacement-handle";
+                                if (outcome === "throw") throw new Error("stale-data-boom");
+                                return eventType === "VOICE_ACTIVITY" ? "ACTIVITY_START" : "new-value";
+                            },
+                        },
+                        { type: "TEXT", data: "trailing" },
+                    ];
+                    assert.doesNotThrow(
+                        () => api.onReceiveMessage({ data: "{}" }, fakeWs),
+                        `5b/${eventType}/${outcome}: no throw`
+                    );
+                    assert.equal(noteActivityReads, 0, `5b/${eventType}/${outcome}: _noteActivityQuietly not read`);
+                    assert.equal(activityNotes, 0, `5b/${eventType}/${outcome}: activity not noted after disconnect`);
+                    assert.equal(receiveRespReads, 0, `5b/${eventType}/${outcome}: onReceiveResponse not read`);
+                    assert.equal(
+                        api.latestResumptionHandle,
+                        "replacement-handle",
+                        `5b/${eventType}/${outcome}: replacement resumption handle preserved`
+                    );
+                    assert.deepEqual(received, [], `5b/${eventType}/${outcome}: callbacks skipped after disconnect`);
+                    assert.deepEqual(warns, [], `5b/${eventType}/${outcome}: no stale warnings`);
+                    assert.deepEqual(errors, [], `5b/${eventType}/${outcome}: no stale errors`);
+                }
+            }
+
+            // 5c. RESUMPTION with throwing message.data preserves existing latestResumptionHandle and delivers event.
+            {
+                const { api, fakeWs, GeminiLiveResponseMessage } = makeHarness();
+                api.latestResumptionHandle = "keep-me";
+                const received = [];
+                api.onReceiveResponse = (msg) => received.push(msg.type);
+                GeminiLiveResponseMessage.parseAll = () => [
+                    {
+                        type: "RESUMPTION",
+                        get data() {
+                            throw new Error("resumption-data-boom");
+                        },
+                    },
+                    { type: "TEXT", data: "after" },
+                ];
+                assert.doesNotThrow(() => api.onReceiveMessage({ data: "{}" }, fakeWs), "5c: no throw");
+                assert.equal(api.latestResumptionHandle, "keep-me", "5c: prior handle preserved");
+                assert.deepEqual(received, ["RESUMPTION", "TEXT"], "5c: events delivered");
+            }
+
+            // 5d. Custom iterable (Set) with normal VOICE_ACTIVITY and transcription events reads message.data once
+            //     and notes activity only for active payloads.
+            {
+                const { api, fakeWs, GeminiLiveResponseMessage } = makeHarness();
+                let activityNotes = 0;
+                api._noteActivityQuietly = () => {
+                    activityNotes++;
+                };
+                const received = [];
+                api.onReceiveResponse = (msg) => received.push(msg.type);
+                const reads = [];
+                const makeMsg = (type, value) => ({
+                    type,
+                    get data() {
+                        reads.push(type);
+                        return value;
+                    },
+                });
+                GeminiLiveResponseMessage.parseAll = () =>
+                    new Set([
+                        makeMsg("VOICE_ACTIVITY", "ACTIVITY_START"),
+                        makeMsg("VOICE_ACTIVITY", "UNKNOWN"),
+                        makeMsg("INPUT_TRANSCRIPTION", "hi"),
+                        makeMsg("OUTPUT_TRANSCRIPTION", ""),
+                    ]);
+                api.onReceiveMessage({ data: "{}" }, fakeWs);
+                assert.deepEqual(
+                    received,
+                    ["VOICE_ACTIVITY", "VOICE_ACTIVITY", "INPUT_TRANSCRIPTION", "OUTPUT_TRANSCRIPTION"],
+                    "5d: Set iterable delivered all events in order"
+                );
+                assert.deepEqual(
+                    reads,
+                    ["VOICE_ACTIVITY", "VOICE_ACTIVITY", "INPUT_TRANSCRIPTION", "OUTPUT_TRANSCRIPTION"],
+                    "5d: each transcription/VA event read message.data once"
+                );
+                assert.equal(activityNotes, 2, "5d: only active VA and non-empty transcription noted activity");
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

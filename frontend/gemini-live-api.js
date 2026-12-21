@@ -6433,11 +6433,90 @@ class GeminiLiveAPI {
             const currentAttempt = readCurrentProp("connectAttempt");
             return !isLifecycleSuperseded() && currentAttempt.ok && isSameApiAttempt(currentAttempt.value, connectAttempt);
         };
-        for (const message of events) {
+        if (!events || (typeof events !== "object" && typeof events !== "function")) {
+            warnApiQuietly("Parsed WebSocket message did not return an iterable event list, ignoring:", events);
+            return;
+        }
+        /** @type {Iterator<any>} */
+        let iterator;
+        try {
+            const iteratorMethod = /** @type {any} */ (events)[Symbol.iterator];
             if (!isCurrent()) return;
-            const messageType = message.type;
+            if (typeof iteratorMethod !== "function") {
+                warnApiQuietly("Parsed WebSocket message did not return an iterable event list, ignoring:", events);
+                return;
+            }
+            iterator = iteratorMethod.call(events);
+        } catch (error) {
+            if (isCurrent()) {
+                errorApiQuietly("Failed to iterate parsed WebSocket events:", error);
+            }
+            return;
+        }
+        if (!iterator || (typeof iterator !== "object" && typeof iterator !== "function")) {
+            if (isCurrent()) {
+                warnApiQuietly("Parsed WebSocket message returned an invalid iterator, ignoring:", iterator);
+            }
+            return;
+        }
+        while (true) {
+            if (!isCurrent()) return;
+            /** @type {any} */
+            let step;
+            try {
+                const nextFn = iterator.next;
+                if (!isCurrent()) return;
+                if (typeof nextFn !== "function") {
+                    warnApiQuietly("Parsed WebSocket message iterator is missing next(), ignoring:", iterator);
+                    return;
+                }
+                step = nextFn.call(iterator);
+            } catch (error) {
+                if (isCurrent()) {
+                    errorApiQuietly("Failed to read next parsed WebSocket event:", error);
+                }
+                return;
+            }
+            if (!isCurrent()) return;
+            if (!step || (typeof step !== "object" && typeof step !== "function")) {
+                warnApiQuietly("Parsed WebSocket message iterator returned an invalid step, ignoring:", step);
+                return;
+            }
+            let done;
+            try {
+                done = Boolean(step.done);
+            } catch (error) {
+                if (isCurrent()) {
+                    errorApiQuietly("Failed to read parsed WebSocket event iterator completion:", error);
+                }
+                return;
+            }
+            if (!isCurrent()) return;
+            if (done) break;
+            /** @type {any} */
+            let message;
+            try {
+                message = step.value;
+            } catch (error) {
+                if (!isCurrent()) return;
+                warnApiQuietly("Failed to read parsed WebSocket event value, ignoring:", error);
+                continue;
+            }
+            if (!isCurrent()) return;
+            if (!message || (typeof message !== "object" && typeof message !== "function")) {
+                warnApiQuietly("Ignoring malformed parsed WebSocket event:", message);
+                continue;
+            }
+            let messageType;
+            try {
+                messageType = message.type;
+            } catch (error) {
+                if (!isCurrent()) return;
+                warnApiQuietly("Failed to read parsed WebSocket event type, ignoring:", error);
+                continue;
+            }
+            if (!isCurrent()) return;
             const messageTypeLabel = formatApiLabel(messageType);
-            if (!isCurrent()) return;
             /** @type {any} */
             let answerSdp;
             if (messageType === "SETUP COMPLETE") {
@@ -6511,40 +6590,63 @@ class GeminiLiveAPI {
                     if (!ok || !isCurrent()) return; // The session has ended; drop the rest.
                 }
             } else if (messageType === "RESUMPTION") {
+                let handle;
+                let hasHandle = false;
                 try {
-                    this.latestResumptionHandle = message.data;
+                    handle = message.data;
+                    hasHandle = true;
                 } catch {
                     // Best-effort handle storage; still deliver the event to onReceiveResponse.
                 }
                 if (!isCurrent()) return;
-            } else if (
-                ACTIVITY_EVENTS.has(messageType) ||
-                (TRANSCRIPTION_EVENTS.has(messageType) && Boolean(message.data)) ||
-                (messageType === "VOICE_ACTIVITY" && VOICE_ACTIVITY_EVENTS.has(message.data))
-            ) {
-                const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
-                const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
-                const activityNoteBefore = getApiCounter(activityNoteCounts, this);
-                /** @type {unknown} */
-                let noteActivityQuietly;
-                try {
-                    noteActivityQuietly = this._noteActivityQuietly;
-                } catch {
-                    noteActivityQuietly = null;
-                }
-                if (!isCurrent()) return;
-                if (
-                    typeof noteActivityQuietly === "function" &&
-                    getApiCounter(idleTimerClearCounts, this) === idleClearBefore &&
-                    getApiCounter(idleTimerStartCounts, this) === idleStartBefore &&
-                    getApiCounter(activityNoteCounts, this) === activityNoteBefore
-                ) {
+                if (hasHandle) {
                     try {
-                        noteActivityQuietly.call(this);
+                        this.latestResumptionHandle = handle;
                     } catch {
-                        // Best-effort idle-timer activity tracking.
+                        // Best-effort handle storage; still deliver the event to onReceiveResponse.
                     }
                     if (!isCurrent()) return;
+                }
+            } else {
+                let isActivity = ACTIVITY_EVENTS.has(messageType);
+                if (!isActivity && (TRANSCRIPTION_EVENTS.has(messageType) || messageType === "VOICE_ACTIVITY")) {
+                    try {
+                        const messageData = message.data;
+                        if (!isCurrent()) return;
+                        isActivity =
+                            messageType === "VOICE_ACTIVITY"
+                                ? VOICE_ACTIVITY_EVENTS.has(messageData)
+                                : Boolean(messageData);
+                    } catch {
+                        // Best-effort idle-timer activity tracking; still deliver the event.
+                        if (!isCurrent()) return;
+                    }
+                }
+                if (isActivity) {
+                    const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
+                    const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
+                    const activityNoteBefore = getApiCounter(activityNoteCounts, this);
+                    /** @type {unknown} */
+                    let noteActivityQuietly;
+                    try {
+                        noteActivityQuietly = this._noteActivityQuietly;
+                    } catch {
+                        noteActivityQuietly = null;
+                    }
+                    if (!isCurrent()) return;
+                    if (
+                        typeof noteActivityQuietly === "function" &&
+                        getApiCounter(idleTimerClearCounts, this) === idleClearBefore &&
+                        getApiCounter(idleTimerStartCounts, this) === idleStartBefore &&
+                        getApiCounter(activityNoteCounts, this) === activityNoteBefore
+                    ) {
+                        try {
+                            noteActivityQuietly.call(this);
+                        } catch {
+                            // Best-effort idle-timer activity tracking.
+                        }
+                        if (!isCurrent()) return;
+                    }
                 }
             }
             if (messageType === "SETUP COMPLETE" && answerSdp) {
