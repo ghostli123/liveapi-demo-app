@@ -6580,7 +6580,11 @@ function showMicState(on) {
     const isOn = Boolean(on);
     const micStateGen = ++micStateGeneration;
     const sessionAtStart = endSessionCount;
-    const isStillOwned = () => micStateGeneration === micStateGen && endSessionCount === sessionAtStart;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        micStateGeneration === micStateGen &&
+        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart;
     const micBtn = AppUI.getElement("micBtn");
     if (!isStillOwned()) return;
     if (micBtn) {
@@ -6609,7 +6613,11 @@ function showCameraState(on) {
     const isOn = Boolean(on);
     const cameraStateGen = ++cameraStateGeneration;
     const sessionAtStart = endSessionCount;
-    const isStillOwned = () => cameraStateGeneration === cameraStateGen && endSessionCount === sessionAtStart;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        cameraStateGeneration === cameraStateGen &&
+        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart;
     const cameraBtn = AppUI.getElement("cameraBtn");
     if (!isStillOwned()) return;
     if (cameraBtn) {
@@ -7286,7 +7294,7 @@ function stopAudioInput(api) {
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
     );
     if (!isInitialOwned()) return;
-    const micBump = bumpAttempt("micAttempt", "increment micAttempt");
+    const micBump = bumpAttempt("micAttempt", "increment micAttempt", isSameConnection);
     const isStillOwned = () =>
         isSameConnection() && !isAttemptRecordSuperseded("micAttempt", micBump) && isSameConnection();
     if (!isStillOwned()) return;
@@ -7488,7 +7496,7 @@ function cancelTurnStart() {
     if (!isStillOwned()) return;
     writeAppStateWithFallback("turnStarting", false, "clear turnStarting", isStillOwned);
     if (!isStillOwned()) return;
-    bumpAttempt("turnAttempt", "increment turnAttempt");
+    bumpAttempt("turnAttempt", "increment turnAttempt", hasScalarOwnership);
 }
 
 async function turnBtnClick() {
@@ -8942,7 +8950,11 @@ function announceConnectionStatus(status) {
 function setAppStatus(status) {
     const statusGen = ++appStatusGeneration;
     const sessionAtStart = endSessionCount;
-    const isCurrentStatus = () => appStatusGeneration === statusGen && endSessionCount === sessionAtStart;
+    const resumeAtStart = resumeAttempt;
+    const isCurrentStatus = () =>
+        appStatusGeneration === statusGen &&
+        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart;
     announceConnectionStatus(status);
     if (!isCurrentStatus()) return;
     setOwnedHidden(AppUI, "disconnected", true, isCurrentStatus);

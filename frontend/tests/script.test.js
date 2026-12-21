@@ -76203,3 +76203,437 @@ test("startCameraCapture() and startScreenCapture() snapshot resumeAttempt aroun
         assert.ok(errors.length >= 1, `5 (${kind}): error logged on real attach error`);
     }
 });
+
+test("showMicState(), showCameraState(), setAppStatus(), stopAudioInput(), and cancelTurnStart() guard resumeAttempt ownership", () => {
+    const setupResumableSession = (errors = []) => {
+        const app = loadSession({
+            console: {
+                error: (...args) => errors.push(args.map(String).join(" ")),
+                warn: () => {},
+                log: () => {},
+            },
+        });
+        const { context, api } = app;
+        api.isSetupComplete = true;
+        api.latestResumptionHandle = "resume-handle-siblings-959";
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        return { ...app, getResumeCalls: () => resumeCalls };
+    };
+
+    const installEarlyExitResumeApi = (context, api) => {
+        // First read (at handleSessionResumptionReconnect() entry) returns api so
+        // resumeAttempt increments; second read (inside isSessionUnended()) returns null
+        // so handleSessionResumptionReconnect() exits early before setAppStatus("connecting")
+        // or cancelTurnStart().
+        let apiReads = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                apiReads++;
+                return apiReads === 1 ? api : null;
+            },
+            set() {},
+        });
+        return () => apiReads;
+    };
+
+    // 1. showMicState() and showCameraState(): re-entrant resumption inside getElementById or
+    //    hidden setters skips remaining button writes and suppresses stale error logs.
+    for (const kind of ["mic", "camera"]) {
+        const onId = kind === "mic" ? "micBtn" : "cameraBtn";
+        const offId = kind === "mic" ? "micOffBtn" : "cameraOffBtn";
+        const fnName = kind === "mic" ? "showMicState" : "showCameraState";
+
+        for (const site of ["getOn", "setOn", "setOnThrow", "getOff", "setOffThrow"]) {
+            const errors = [];
+            const { context, element, document, getResumeCalls } = setupResumableSession(errors);
+            const onBtn = element(onId);
+            const offBtn = element(offId);
+            let onHidden = true;
+            let offHidden = false;
+            let onWrites = 0;
+            let offWrites = 0;
+            let triggerCount = 0;
+
+            const origGetById = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGetById(id);
+                if (site === "getOn" && id === onId && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                } else if (site === "getOff" && id === offId && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                }
+                return el;
+            };
+            Object.defineProperty(onBtn, "hidden", {
+                configurable: true,
+                get() {
+                    return onHidden;
+                },
+                set(v) {
+                    onWrites++;
+                    if ((site === "setOn" || site === "setOnThrow") && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "setOnThrow") {
+                            throw new Error(`stale ${onId} boom`);
+                        }
+                    }
+                    onHidden = v;
+                },
+            });
+            Object.defineProperty(offBtn, "hidden", {
+                configurable: true,
+                get() {
+                    return offHidden;
+                },
+                set(v) {
+                    offWrites++;
+                    if (site === "setOffThrow" && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        throw new Error(`stale ${offId} boom`);
+                    }
+                    offHidden = v;
+                },
+            });
+
+            context[fnName](true);
+
+            assert.equal(triggerCount, 1, `1 (${kind}/${site}): trigger ran`);
+            assert.equal(getResumeCalls(), 1, `1 (${kind}/${site}): resumption ran`);
+            if (site === "getOn") {
+                assert.equal(onWrites, 0, `1 (${kind}/${site}): #${onId}.hidden skipped`);
+                assert.equal(offWrites, 0, `1 (${kind}/${site}): #${offId}.hidden skipped`);
+            } else if (site === "setOffThrow") {
+                assert.equal(onWrites, 1, `1 (${kind}/${site}): #${onId}.hidden wrote before #${offId}`);
+                assert.equal(offWrites, 1, `1 (${kind}/${site}): #${offId}.hidden attempted once`);
+            } else {
+                assert.equal(onWrites, 1, `1 (${kind}/${site}): #${onId}.hidden attempted once`);
+                assert.equal(offWrites, 0, `1 (${kind}/${site}): #${offId}.hidden skipped after resumption`);
+                assert.equal(offHidden, false, `1 (${kind}/${site}): #${offId}.hidden preserved`);
+            }
+            assert.deepEqual(errors, [], `1 (${kind}/${site}): stale error logs suppressed`);
+        }
+
+        // Control without resumption: normal toggle and throwing setter logging still work.
+        {
+            const errors = [];
+            const { context, element } = setupResumableSession(errors);
+            context[fnName](true);
+            assert.equal(element(onId).hidden, false, `1 control (${kind}): #${onId} shown`);
+            assert.equal(element(offId).hidden, true, `1 control (${kind}): #${offId} hidden`);
+
+            Object.defineProperty(element(onId), "hidden", {
+                configurable: true,
+                get() {
+                    return false;
+                },
+                set() {
+                    throw new Error(`real ${onId} boom`);
+                },
+            });
+            context[fnName](false);
+            assert.equal(element(offId).hidden, false, `1 control (${kind}): #${offId} still updated after #${onId} throw`);
+            assert.equal(errors.length, 1, `1 control (${kind}): real #${onId} error logged`);
+            assert.ok(errors[0].includes(`#${onId}`), `1 control (${kind}): log names #${onId}`);
+        }
+    }
+
+    // 2. setAppStatus(): early-exit resumption (bumping resumeAttempt without changing
+    //    appStatusGeneration) stops subsequent DOM updates, recording cleanup, and stale error logs.
+    for (const site of [
+        "announcer",
+        "disconnectedHidden",
+        "disconnectedHiddenThrow",
+        "getRecordings",
+        "getRecordingsThrow",
+        "clearRecordingsThrow",
+    ]) {
+        const errors = [];
+        const { context, element, api } = setupResumableSession(errors);
+        const getApiReads = installEarlyExitResumeApi(context, api);
+        element("disconnected").hidden = false;
+        element("connecting").hidden = true;
+        element("connected").hidden = true;
+        element("speaking").hidden = true;
+        element("connectBtn").disabled = false;
+        element("disconnectBtn").disabled = true;
+
+        let triggerCount = 0;
+        let clearCalls = 0;
+        if (site === "announcer") {
+            const announcer = element("connection-announcer");
+            Object.defineProperty(announcer, "textContent", {
+                configurable: true,
+                get() {
+                    return "";
+                },
+                set() {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                    }
+                },
+            });
+        } else if (site === "disconnectedHidden" || site === "disconnectedHiddenThrow") {
+            let hiddenVal = false;
+            Object.defineProperty(element("disconnected"), "hidden", {
+                configurable: true,
+                get() {
+                    return hiddenVal;
+                },
+                set(v) {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "disconnectedHiddenThrow") {
+                            throw new Error("stale disconnected.hidden boom");
+                        }
+                    }
+                    hiddenVal = v;
+                },
+            });
+        } else {
+            context.AppState.liveVideoOutputManager = {
+                getRecordings() {
+                    if ((site === "getRecordings" || site === "getRecordingsThrow") && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "getRecordingsThrow") {
+                            throw new Error("stale getRecordings boom");
+                        }
+                    }
+                    return [new Blob(["x"], { type: "video/mp4" })];
+                },
+                clearRecordedChunks() {
+                    clearCalls++;
+                    if (site === "clearRecordingsThrow" && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        throw new Error("stale clearRecordedChunks boom");
+                    }
+                },
+            };
+        }
+
+        const targetStatus =
+            site === "getRecordings" || site === "getRecordingsThrow" || site === "clearRecordingsThrow"
+                ? "disconnected"
+                : "connected";
+        context.setAppStatus(targetStatus);
+
+        assert.equal(triggerCount, 1, `2 (${site}): trigger ran`);
+        assert.ok(getApiReads() >= 2, `2 (${site}): early-exit resumption ran`);
+        if (targetStatus === "connected") {
+            assert.equal(element("connected").hidden, true, `2 (${site}): #connected stayed hidden`);
+            assert.equal(element("connectBtn").disabled, false, `2 (${site}): #connectBtn preserved`);
+            assert.equal(element("disconnectBtn").disabled, true, `2 (${site}): #disconnectBtn preserved`);
+        } else if (site === "clearRecordingsThrow") {
+            assert.equal(clearCalls, 1, `2 (${site}): clearRecordedChunks ran once before throwing`);
+        } else {
+            assert.equal(clearCalls, 0, `2 (${site}): clearRecordedChunks skipped after resumption`);
+        }
+        assert.deepEqual(errors, [], `2 (${site}): stale error logs suppressed`);
+    }
+
+    // 2 control without resumption: normal status transition and recording error log still work.
+    {
+        const errors = [];
+        const { context, element } = setupResumableSession(errors);
+        context.setAppStatus("connected");
+        assert.equal(element("disconnected").hidden, true, "2 control: #disconnected hidden");
+        assert.equal(element("connected").hidden, false, "2 control: #connected shown");
+        assert.equal(element("connectBtn").disabled, true, "2 control: #connectBtn disabled");
+        assert.equal(element("disconnectBtn").disabled, false, "2 control: #disconnectBtn enabled");
+
+        let clearCalls = 0;
+        context.AppState.liveVideoOutputManager = {
+            getRecordings() {
+                throw new Error("real getRecordings boom");
+            },
+            clearRecordedChunks() {
+                clearCalls++;
+            },
+        };
+        context.setAppStatus("disconnected");
+        assert.equal(clearCalls, 1, "2 control: clearRecordedChunks ran in finally");
+        assert.equal(errors.length, 1, "2 control: real recording error logged");
+        assert.ok(errors[0].includes("Failed to save avatar video:"), "2 control: expected log message");
+    }
+
+    // 3. stopAudioInput() bumpAttempt(): re-entrant resumption inside AppState.micAttempt getter
+    //    or setter skips writing AppState.micAttempt, skips teardown, and suppresses stale error logs.
+    for (const callMode of ["explicitApi", "implicitApi"]) {
+        for (const site of ["getterReturn", "getterThrow", "setterThrow"]) {
+            const errors = [];
+            const { context, api, getResumeCalls } = setupResumableSession(errors);
+            let disconnectCalls = 0;
+            context.AppState.liveAudioInputManager = {
+                disconnectMicrophone() {
+                    disconnectCalls++;
+                },
+            };
+            let triggerCount = 0;
+            let micReads = 0;
+            let micWrites = 0;
+            let micVal = 4;
+            // explicitApi skips snapshotAttempt("micAttempt"), so bumpAttempt() is read 1.
+            // implicitApi reads micAttempt in snapshotAttempt() (read 1) and in isInitialOwned()
+            // before/after reading AppState.geminiLiveApi (reads 2 and 3), so bumpAttempt() is read 4.
+            const targetRead = callMode === "explicitApi" ? 1 : 4;
+            Object.defineProperty(context.AppState, "micAttempt", {
+                configurable: true,
+                get() {
+                    micReads++;
+                    if ((site === "getterReturn" || site === "getterThrow") && micReads === targetRead && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "getterThrow") {
+                            throw new Error("stale micAttempt getter boom");
+                        }
+                    }
+                    return micVal;
+                },
+                set(v) {
+                    micWrites++;
+                    if (site === "setterThrow" && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        throw new Error("stale micAttempt setter boom");
+                    }
+                    micVal = v;
+                },
+            });
+
+            if (callMode === "explicitApi") {
+                context.stopAudioInput(api);
+            } else {
+                context.stopAudioInput();
+            }
+
+            assert.equal(triggerCount, 1, `3 (${callMode}/${site}): trigger ran`);
+            assert.equal(getResumeCalls(), 1, `3 (${callMode}/${site}): resumption ran`);
+            if (site === "setterThrow") {
+                assert.equal(micWrites, 1, `3 (${callMode}/${site}): setter ran once before throwing`);
+            } else {
+                assert.equal(micWrites, 0, `3 (${callMode}/${site}): AppState.micAttempt write skipped`);
+                assert.equal(micVal, 4, `3 (${callMode}/${site}): AppState.micAttempt value preserved`);
+            }
+            assert.equal(disconnectCalls, 0, `3 (${callMode}/${site}): disconnectMicrophone skipped`);
+            assert.deepEqual(errors, [], `3 (${callMode}/${site}): stale cleanup log suppressed`);
+        }
+    }
+
+    // 3 control without resumption: normal stopAudioInput increments micAttempt and logs real getter throws.
+    {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        let disconnectCalls = 0;
+        context.AppState.liveAudioInputManager = {
+            disconnectMicrophone() {
+                disconnectCalls++;
+            },
+        };
+        context.AppState.micAttempt = 4;
+        context.stopAudioInput(api);
+        assert.equal(context.AppState.micAttempt, 5, "3 control: micAttempt incremented");
+        assert.equal(disconnectCalls, 1, "3 control: disconnectMicrophone ran");
+        assert.deepEqual(errors, [], "3 control: no error on normal stop");
+
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("real micAttempt getter boom");
+            },
+            set() {},
+        });
+        context.stopAudioInput(api);
+        assert.equal(disconnectCalls, 2, "3 control: disconnectMicrophone still ran on real throw");
+        assert.equal(errors.length, 1, "3 control: real increment micAttempt error logged");
+        assert.ok(errors[0].includes("increment micAttempt"), "3 control: log names increment micAttempt");
+    }
+
+    // 4. cancelTurnStart() bumpAttempt(): early-exit resumption inside AppState.turnAttempt getter
+    //    or setter skips writing AppState.turnAttempt and suppresses stale error logs.
+    for (const site of ["getterReturn", "getterThrow", "setterThrow"]) {
+        const errors = [];
+        const { context, api } = setupResumableSession(errors);
+        const getApiReads = installEarlyExitResumeApi(context, api);
+        let triggerCount = 0;
+        let turnReads = 0;
+        let turnWrites = 0;
+        let turnVal = 2;
+        Object.defineProperty(context.AppState, "turnAttempt", {
+            configurable: true,
+            get() {
+                turnReads++;
+                // Read 1: snapshotAttempt(); reads 2..3: isStillOwned() checks; read 4: bumpAttempt().
+                if ((site === "getterReturn" || site === "getterThrow") && turnReads === 4 && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "getterThrow") {
+                        throw new Error("stale turnAttempt getter boom");
+                    }
+                }
+                return turnVal;
+            },
+            set(v) {
+                turnWrites++;
+                if (site === "setterThrow" && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    throw new Error("stale turnAttempt setter boom");
+                }
+                turnVal = v;
+            },
+        });
+
+        context.cancelTurnStart();
+
+        assert.equal(triggerCount, 1, `4 (${site}): trigger ran`);
+        assert.ok(getApiReads() >= 2, `4 (${site}): early-exit resumption ran`);
+        if (site === "setterThrow") {
+            assert.equal(turnWrites, 1, `4 (${site}): setter ran once before throwing`);
+        } else {
+            assert.equal(turnWrites, 0, `4 (${site}): AppState.turnAttempt write skipped`);
+            assert.equal(turnVal, 2, `4 (${site}): AppState.turnAttempt value preserved`);
+        }
+        assert.deepEqual(errors, [], `4 (${site}): stale cleanup log suppressed`);
+    }
+
+    // 4 control without resumption: normal cancelTurnStart increments turnAttempt and logs real getter throws.
+    {
+        const errors = [];
+        const { context } = setupResumableSession(errors);
+        context.AppState.turnStarting = true;
+        context.AppState.turnAttempt = 2;
+        context.cancelTurnStart();
+        assert.equal(context.AppState.turnStarting, false, "4 control: turnStarting cleared");
+        assert.equal(context.AppState.turnAttempt, 3, "4 control: turnAttempt incremented");
+        assert.deepEqual(errors, [], "4 control: no error on normal cancelTurnStart");
+
+        let turnReads = 0;
+        Object.defineProperty(context.AppState, "turnAttempt", {
+            configurable: true,
+            get() {
+                turnReads++;
+                if (turnReads === 4) {
+                    throw new Error("real turnAttempt getter boom");
+                }
+                return 3;
+            },
+            set() {},
+        });
+        context.cancelTurnStart();
+        assert.equal(errors.length, 1, "4 control: real increment turnAttempt error logged");
+        assert.ok(errors[0].includes("increment turnAttempt"), "4 control: log names increment turnAttempt");
+    }
+});
