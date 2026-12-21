@@ -97845,3 +97845,1002 @@ test("MicLevelMeter.stop(), LiveVideoManager.stopWebcam(), and LiveScreenManager
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager._initializeAudioContext() guards sticky own-data generation mutations across entry and stale-teardown phases", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const settle = async () => {
+            for (let i = 0; i < 6; i++) await Promise.resolve();
+        };
+
+        const mutateGeneration = (target, mode) => {
+            if (mode === "inc") {
+                target.generation = (typeof target.generation === "number" ? target.generation : 0) + 1;
+            } else if (mode === "delete") {
+                delete target.generation;
+            } else if (mode === "setter-only") {
+                Object.defineProperty(target, "generation", {
+                    configurable: true,
+                    set() {},
+                });
+            }
+        };
+
+        const makeEnv = (overrides = {}) => {
+            let created = 0;
+            const errors = [];
+            const workletNodes = [];
+            let nowValue = overrides.nowValue !== undefined ? overrides.nowValue : 1000;
+            const env = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioOutputManager", "supersededAudioOutputPromises"],
+                {
+                    Promise,
+                    performance: {
+                        now: () => (overrides.onNow ? overrides.onNow() : nowValue),
+                    },
+                    console: {
+                        log() {},
+                        warn() {},
+                        error: (...args) => errors.push(args.join(" ")),
+                    },
+                    AudioContext: class {
+                        constructor() {
+                            created++;
+                            this.state = "running";
+                            this.destination = {};
+                            this.audioWorklet = {
+                                addModule: () => Promise.resolve(),
+                            };
+                        }
+                        close() {
+                            this.state = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                    AudioWorkletNode: class {
+                        constructor() {
+                            this.port = { postMessage() {} };
+                            this.connected = false;
+                            workletNodes.push(this);
+                        }
+                        connect() {
+                            this.connected = true;
+                        }
+                        disconnect() {
+                            this.connected = false;
+                        }
+                    },
+                    ...overrides.globals,
+                }
+            );
+            return {
+                LiveAudioOutputManager: env.LiveAudioOutputManager,
+                supersededAudioOutputPromises: env.supersededAudioOutputPromises,
+                getCreated: () => created,
+                errors,
+                workletNodes,
+                setNow: (v) => {
+                    nowValue = v;
+                },
+            };
+        };
+
+        const assertSupersededResult = async (result, supersededSet, label) => {
+            assert.equal(result.audioContext, null, `${label}: audioContext is null`);
+            assert.equal(supersededSet.has(result.ready), true, `${label}: ready marked superseded`);
+            await assert.rejects(result.ready, /Audio player initialization superseded/, `${label}: rejects superseded`);
+        };
+
+        const modes = ["inc", "delete", "setter-only"];
+
+        // 1. Entry phase: own-data generation mutations before initGen abort cleanly.
+        for (const mode of modes) {
+            // 1a. this.audioContext getter
+            {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let readyReads = 0;
+                Object.defineProperty(ao, "audioContext", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(ao, mode);
+                        return null;
+                    },
+                });
+                Object.defineProperty(ao, "ready", {
+                    configurable: true,
+                    get() {
+                        readyReads++;
+                        return null;
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1a(${mode})`);
+                assert.equal(readyReads, 0, `1a(${mode}): skipped ready read`);
+                assert.equal(getCreated(), 0, `1a(${mode}): did not create AudioContext`);
+            }
+
+            // 1b. audioContext.state getter (both running and closed)
+            for (const stateVal of ["running", "closed"]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let closeCalls = 0;
+                ao.close = () => {
+                    closeCalls++;
+                };
+                ao.audioContext = {
+                    get state() {
+                        mutateGeneration(ao, mode);
+                        return stateVal;
+                    },
+                    close() {
+                        return Promise.resolve();
+                    },
+                };
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1b(${mode}, ${stateVal})`);
+                assert.equal(closeCalls, 0, `1b(${mode}, ${stateVal}): did not call close()`);
+                assert.equal(getCreated(), 0, `1b(${mode}, ${stateVal}): did not create AudioContext`);
+            }
+
+            // 1c. Closed-context readAudioOutputReady(this) getter
+            {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let closeReads = 0;
+                ao.audioContext = { state: "closed", close() {} };
+                Object.defineProperty(ao, "ready", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(ao, mode);
+                        return null;
+                    },
+                });
+                Object.defineProperty(ao, "close", {
+                    configurable: true,
+                    get() {
+                        closeReads++;
+                        return LiveAudioOutputManager.prototype.close;
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1c(${mode})`);
+                assert.equal(closeReads, 0, `1c(${mode}): skipped close lookup`);
+                assert.equal(getCreated(), 0, `1c(${mode}): did not create AudioContext`);
+            }
+
+            // 1d. Closed-context this.close getter (fn / non-fn / throw)
+            for (const variant of ["fn", "nonfn", "throw"]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let closeRan = 0;
+                let protoCtxClosed = 0;
+                ao.audioContext = {
+                    state: "closed",
+                    close() {
+                        protoCtxClosed++;
+                        return Promise.resolve();
+                    },
+                };
+                ao.workletNode = {
+                    disconnect() {
+                        protoCtxClosed++;
+                    },
+                };
+                Object.defineProperty(ao, "close", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(ao, mode);
+                        if (variant === "throw") throw new Error("superseded close getter");
+                        if (variant === "nonfn") return 42;
+                        return () => {
+                            closeRan++;
+                        };
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1d(${mode}, ${variant})`);
+                assert.equal(closeRan, 0, `1d(${mode}, ${variant}): did not call returned close`);
+                assert.equal(protoCtxClosed, 0, `1d(${mode}, ${variant}): skipped prototype close fallback`);
+                assert.equal(getCreated(), 0, `1d(${mode}, ${variant}): did not create AudioContext`);
+            }
+
+            // 1e. Closed-context non-delegating this.close override (returning or throwing)
+            for (const shouldThrow of [false, true]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let overrideCalls = 0;
+                let protoDisconnected = 0;
+                ao.audioContext = { state: "closed", close() {} };
+                ao.workletNode = {
+                    disconnect() {
+                        protoDisconnected++;
+                    },
+                };
+                ao.close = () => {
+                    overrideCalls++;
+                    mutateGeneration(ao, mode);
+                    if (shouldThrow) throw new Error("superseded close override");
+                };
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1e(${mode}, throw=${shouldThrow})`);
+                assert.equal(overrideCalls, 1, `1e(${mode}, throw=${shouldThrow}): override ran once`);
+                assert.equal(protoDisconnected, 0, `1e(${mode}, throw=${shouldThrow}): skipped proto fallback`);
+                assert.equal(getCreated(), 0, `1e(${mode}, throw=${shouldThrow}): did not create AudioContext`);
+            }
+
+            // 1f. Non-closed this.ready getter (returning null or an existing ready Promise)
+            for (const returnExisting of [false, true]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                const existingReady = Promise.resolve("existing");
+                Object.defineProperty(ao, "ready", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(ao, mode);
+                        return returnExisting ? existingReady : null;
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                assert.notEqual(res.ready, existingReady, `1f(${mode}, ${returnExisting}): did not return stale ready`);
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1f(${mode}, ${returnExisting})`);
+                assert.equal(getCreated(), 0, `1f(${mode}, ${returnExisting}): did not create AudioContext`);
+            }
+
+            // 1g. this.failed getter (returning null or an existing failed Promise)
+            for (const returnFailed of [false, true]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                const existingFailed = Promise.reject(new Error("old failure"));
+                existingFailed.catch(() => {});
+                let retryAtReads = 0;
+                Object.defineProperty(ao, "failed", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(ao, mode);
+                        return returnFailed ? existingFailed : null;
+                    },
+                });
+                Object.defineProperty(ao, "retryAt", {
+                    configurable: true,
+                    get() {
+                        retryAtReads++;
+                        return 0;
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                assert.notEqual(res.ready, existingFailed, `1g(${mode}, ${returnFailed}): did not return old failed`);
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1g(${mode}, ${returnFailed})`);
+                assert.equal(retryAtReads, 0, `1g(${mode}, ${returnFailed}): skipped retryAt read`);
+                assert.equal(getCreated(), 0, `1g(${mode}, ${returnFailed}): did not create AudioContext`);
+            }
+
+            // 1h. this.retryAt getter (returning Infinity or elapsed timestamp)
+            for (const retryAtVal of [Infinity, 500]) {
+                let nowCalls = 0;
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv({
+                    onNow: () => {
+                        nowCalls++;
+                        return 1000;
+                    },
+                });
+                const ao = new LiveAudioOutputManager();
+                const existingFailed = Promise.reject(new Error("old failure"));
+                existingFailed.catch(() => {});
+                ao.failed = existingFailed;
+                Object.defineProperty(ao, "retryAt", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(ao, mode);
+                        return retryAtVal;
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                assert.notEqual(res.ready, existingFailed, `1h(${mode}, ${retryAtVal}): did not return old failed`);
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1h(${mode}, ${retryAtVal})`);
+                assert.equal(nowCalls, 0, `1h(${mode}, ${retryAtVal}): skipped performance.now()`);
+                assert.equal(getCreated(), 0, `1h(${mode}, ${retryAtVal}): did not create AudioContext`);
+            }
+
+            // 1i. performance.now() during backoff check (< retryAt and >= retryAt)
+            for (const nowVal of [500, 2000]) {
+                let aoRef = null;
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv({
+                    onNow: () => {
+                        mutateGeneration(aoRef, mode);
+                        return nowVal;
+                    },
+                });
+                const ao = new LiveAudioOutputManager();
+                aoRef = ao;
+                const existingFailed = Promise.reject(new Error("old failure"));
+                existingFailed.catch(() => {});
+                ao.failed = existingFailed;
+                ao.retryAt = 1000;
+                const res = ao._initializeAudioContext();
+                assert.notEqual(res.ready, existingFailed, `1i(${mode}, ${nowVal}): did not return old failed`);
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1i(${mode}, ${nowVal})`);
+                assert.equal(getCreated(), 0, `1i(${mode}, ${nowVal}): did not create AudioContext`);
+            }
+
+            // 1j. Post-legitimate-entry-close() re-snapshot catches subsequent generation mutations.
+            {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let failedVal = null;
+                ao.audioContext = { state: "closed", close() { return Promise.resolve(); } };
+                Object.defineProperty(ao, "failed", {
+                    configurable: true,
+                    get() {
+                        // Prototype close() already bumped generation from 0 to 1; now mutate again.
+                        assert.equal(ao.generation, 1, `1j(${mode}): legitimate entry close bumped generation to 1`);
+                        mutateGeneration(ao, mode);
+                        return failedVal;
+                    },
+                    set(v) {
+                        failedVal = v;
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `1j(${mode})`);
+                assert.equal(getCreated(), 0, `1j(${mode}): post-close generation mutation aborted init`);
+            }
+        }
+
+        // 2. Stale-teardown phase: own-data generation mutations abort before constructing a new AudioContext.
+        for (const mode of modes) {
+            // 2a. this.workletNode getter
+            {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let staleClosed = 0;
+                ao.audioContext = {
+                    state: "running",
+                    close() {
+                        staleClosed++;
+                        return Promise.resolve();
+                    },
+                };
+                Object.defineProperty(ao, "workletNode", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(ao, mode);
+                        return { disconnect() {} };
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `2a(${mode})`);
+                assert.equal(staleClosed, 0, `2a(${mode}): skipped stale context close`);
+                assert.equal(getCreated(), 0, `2a(${mode}): did not create AudioContext`);
+            }
+
+            // 2b. this.workletNode = null setter (with replacement audioContext preserved & without audioContext)
+            for (const withContext of [true, false]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let disconnected = 0;
+                let staleClosed = 0;
+                const replacementCtx = { state: "running", close() { return Promise.resolve(); } };
+                const staleCtx = {
+                    state: "running",
+                    close() {
+                        staleClosed++;
+                        throw new Error("stale close boom");
+                    },
+                };
+                let wnVal = {
+                    port: { postMessage() {} },
+                    disconnect() {
+                        disconnected++;
+                        throw new Error("stale disconnect boom");
+                    },
+                };
+                if (withContext) {
+                    ao.audioContext = staleCtx;
+                }
+                Object.defineProperty(ao, "workletNode", {
+                    configurable: true,
+                    get() {
+                        return wnVal;
+                    },
+                    set(v) {
+                        wnVal = v;
+                        mutateGeneration(ao, mode);
+                        if (withContext) {
+                            ao.audioContext = replacementCtx;
+                        }
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `2b(${mode}, ctx=${withContext})`);
+                assert.equal(disconnected, 1, `2b(${mode}, ctx=${withContext}): released stale worklet`);
+                assert.equal(staleClosed, withContext ? 1 : 0, `2b(${mode}, ctx=${withContext}): closed stale context`);
+                if (withContext) {
+                    assert.equal(ao.audioContext, replacementCtx, `2b(${mode}): preserved replacement audioContext`);
+                }
+                assert.deepEqual(errors, [], `2b(${mode}, ctx=${withContext}): suppressed stale teardown logs`);
+                assert.equal(getCreated(), 0, `2b(${mode}, ctx=${withContext}): did not create AudioContext`);
+            }
+
+            // 2c. Stale currentAudioContext.state getter inside stale-worklet release (running and closed)
+            for (const secondState of ["running", "closed"]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let stateReads = 0;
+                ao.audioContext = {
+                    get state() {
+                        stateReads++;
+                        if (stateReads === 1) return "running";
+                        mutateGeneration(ao, mode);
+                        return secondState;
+                    },
+                    close() {
+                        throw new Error("stale close boom");
+                    },
+                };
+                ao.workletNode = {
+                    port: { postMessage() {} },
+                    disconnect() {
+                        throw new Error("stale disconnect boom");
+                    },
+                };
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `2c(${mode}, ${secondState})`);
+                assert.deepEqual(errors, [], `2c(${mode}, ${secondState}): suppressed stale error logs`);
+                assert.equal(getCreated(), 0, `2c(${mode}, ${secondState}): did not create AudioContext`);
+            }
+
+            // 2d. Stale workletNode.port getter, port.postMessage getter, and postMessage("clear") (normal & throwing)
+            for (const step of ["port", "postMessage-get", "postMessage-call", "postMessage-throw"]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                ao.audioContext = {
+                    state: "running",
+                    close() {
+                        return Promise.resolve();
+                    },
+                };
+                const portObj = {};
+                if (step === "postMessage-get") {
+                    Object.defineProperty(portObj, "postMessage", {
+                        configurable: true,
+                        get() {
+                            mutateGeneration(ao, mode);
+                            return () => {};
+                        },
+                    });
+                } else {
+                    portObj.postMessage = () => {
+                        if (step === "postMessage-call" || step === "postMessage-throw") {
+                            mutateGeneration(ao, mode);
+                        }
+                        if (step === "postMessage-throw") {
+                            throw new Error("superseded postMessage boom");
+                        }
+                    };
+                }
+                const wn = {
+                    disconnect() {
+                        throw new Error("stale disconnect boom");
+                    },
+                };
+                if (step === "port") {
+                    Object.defineProperty(wn, "port", {
+                        configurable: true,
+                        get() {
+                            mutateGeneration(ao, mode);
+                            return portObj;
+                        },
+                    });
+                } else {
+                    wn.port = portObj;
+                }
+                ao.workletNode = wn;
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `2d(${mode}, ${step})`);
+                assert.deepEqual(errors, [], `2d(${mode}, ${step}): suppressed stale disconnect log`);
+                assert.equal(getCreated(), 0, `2d(${mode}, ${step}): did not create AudioContext`);
+            }
+
+            // 2e. Stale workletNode.onprocessorerror setter, disconnect getter, and disconnect() call
+            for (const step of ["onprocessorerror", "disconnect-get", "disconnect-call", "disconnect-throw"]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                const wn = {};
+                if (step === "onprocessorerror") {
+                    Object.defineProperty(wn, "onprocessorerror", {
+                        configurable: true,
+                        set() {
+                            mutateGeneration(ao, mode);
+                            throw new Error("superseded onprocessorerror boom");
+                        },
+                    });
+                    wn.disconnect = () => {
+                        throw new Error("stale disconnect boom");
+                    };
+                } else if (step === "disconnect-get") {
+                    Object.defineProperty(wn, "disconnect", {
+                        configurable: true,
+                        get() {
+                            mutateGeneration(ao, mode);
+                            return () => {
+                                throw new Error("stale disconnect boom");
+                            };
+                        },
+                    });
+                } else {
+                    wn.disconnect = () => {
+                        mutateGeneration(ao, mode);
+                        if (step === "disconnect-throw") {
+                            throw new Error("superseded disconnect boom");
+                        }
+                    };
+                }
+                ao.workletNode = wn;
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `2e(${mode}, ${step})`);
+                assert.deepEqual(errors, [], `2e(${mode}, ${step}): suppressed stale error logs`);
+                assert.equal(getCreated(), 0, `2e(${mode}, ${step}): did not create AudioContext`);
+            }
+
+            // 2f. Stale this.audioContext = null setter (returning normally or throwing)
+            for (const shouldThrow of [false, true]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                let closed = 0;
+                let ctxVal = {
+                    state: "running",
+                    close() {
+                        closed++;
+                        throw new Error("stale close boom");
+                    },
+                };
+                Object.defineProperty(ao, "audioContext", {
+                    configurable: true,
+                    get() {
+                        return ctxVal;
+                    },
+                    set(v) {
+                        ctxVal = v;
+                        mutateGeneration(ao, mode);
+                        if (shouldThrow) {
+                            throw new Error("superseded audioContext setter boom");
+                        }
+                    },
+                });
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `2f(${mode}, throw=${shouldThrow})`);
+                assert.equal(closed, 1, `2f(${mode}, throw=${shouldThrow}): still closed stale context`);
+                assert.deepEqual(errors, [], `2f(${mode}, throw=${shouldThrow}): suppressed stale close log`);
+                assert.equal(getCreated(), 0, `2f(${mode}, throw=${shouldThrow}): did not create AudioContext`);
+            }
+
+            // 2g. Stale currentAudioContext.close getter / call / custom _closeAudioContext override
+            for (const step of ["ctx-close-get", "ctx-close-call", "custom-close-ctx"]) {
+                const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                if (step === "custom-close-ctx") {
+                    ao.audioContext = {
+                        state: "running",
+                        close() {
+                            return Promise.resolve();
+                        },
+                    };
+                    ao._closeAudioContext = () => {
+                        mutateGeneration(ao, mode);
+                    };
+                } else if (step === "ctx-close-get") {
+                    ao.audioContext = {
+                        state: "running",
+                        get close() {
+                            mutateGeneration(ao, mode);
+                            return () => {
+                                throw new Error("stale close boom");
+                            };
+                        },
+                    };
+                } else {
+                    ao.audioContext = {
+                        state: "running",
+                        close() {
+                            mutateGeneration(ao, mode);
+                            throw new Error("superseded close boom");
+                        },
+                    };
+                }
+                const res = ao._initializeAudioContext();
+                await assertSupersededResult(res, supersededAudioOutputPromises, `2g(${mode}, ${step})`);
+                assert.deepEqual(errors, [], `2g(${mode}, ${step}): suppressed stale close log`);
+                assert.equal(getCreated(), 0, `2g(${mode}, ${step}): did not create AudioContext`);
+            }
+        }
+
+        // 2h. Proxy get trap on `const generation = this.generation` mutating own-data backing generation
+        {
+            const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+            const raw = new LiveAudioOutputManager();
+            let trapRan = false;
+            const proxy = new Proxy(raw, {
+                get(target, prop, receiver) {
+                    if (prop === "generation" && !trapRan) {
+                        trapRan = true;
+                        target.generation = 7;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            const res = proxy._initializeAudioContext();
+            assert.equal(trapRan, true, "2h: Proxy get trap ran");
+            await assertSupersededResult(res, supersededAudioOutputPromises, "2h");
+            assert.equal(getCreated(), 0, "2h: did not create AudioContext");
+        }
+
+        // 2i. Stale worklet disconnect() bumps generation -> post-stale-teardown guard skips reading this.generation
+        {
+            const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+            const raw = new LiveAudioOutputManager();
+            let genReads = 0;
+            raw.workletNode = {
+                disconnect() {
+                    raw.generation = 1;
+                },
+            };
+            const proxy = new Proxy(raw, {
+                get(target, prop, receiver) {
+                    if (prop === "generation") {
+                        genReads++;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            const res = proxy._initializeAudioContext();
+            assert.equal(genReads, 0, "2i: post-stale-teardown guard aborted before reading this.generation");
+            await assertSupersededResult(res, supersededAudioOutputPromises, "2i");
+            assert.equal(getCreated(), 0, "2i: did not create AudioContext");
+        }
+
+        // 3. Sticky bounce-back latches across entry and stale-teardown hook points.
+        // 3a. workletNode = null bumps generation, currentAudioContext.state bounces it back
+        {
+            const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+            const ao = new LiveAudioOutputManager();
+            let stateReads = 0;
+            let wnVal = {
+                port: { postMessage() {} },
+                disconnect() {
+                    throw new Error("stale disconnect after bounce");
+                },
+            };
+            ao.audioContext = {
+                get state() {
+                    stateReads++;
+                    if (stateReads === 2) {
+                        ao.generation = 0;
+                    }
+                    return "running";
+                },
+                close() {
+                    throw new Error("stale close after bounce");
+                },
+            };
+            Object.defineProperty(ao, "workletNode", {
+                configurable: true,
+                get: () => wnVal,
+                set(v) {
+                    wnVal = v;
+                    ao.generation = 1;
+                },
+            });
+            const res = ao._initializeAudioContext();
+            assert.equal(ao.generation, 0, "3a: bounced generation back to 0");
+            await assertSupersededResult(res, supersededAudioOutputPromises, "3a");
+            assert.deepEqual(errors, [], "3a: sticky latch suppressed stale error logs");
+            assert.equal(getCreated(), 0, "3a: sticky latch blocked AudioContext creation");
+        }
+
+        // 3b. currentAudioContext.state (running & closed) bumps generation; next step bounces it back immediately
+        for (const secondState of ["running", "closed"]) {
+            const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+            const ao = new LiveAudioOutputManager();
+            let stateReads = 0;
+            ao.audioContext = {
+                get state() {
+                    stateReads++;
+                    if (stateReads === 2) {
+                        ao.generation = 1;
+                        return secondState;
+                    }
+                    return "running";
+                },
+                close() {
+                    return Promise.resolve();
+                },
+            };
+            ao.workletNode = {
+                get port() {
+                    ao.generation = 0;
+                    return { postMessage() {} };
+                },
+                disconnect() {
+                    ao.generation = 0;
+                    throw new Error("stale disconnect after bounce");
+                },
+            };
+            const res = ao._initializeAudioContext();
+            assert.equal(ao.generation, 0, `3b(${secondState}): bounced generation back to 0`);
+            await assertSupersededResult(res, supersededAudioOutputPromises, `3b(${secondState})`);
+            assert.deepEqual(errors, [], `3b(${secondState}): sticky latch suppressed stale disconnect log`);
+            assert.equal(getCreated(), 0, `3b(${secondState}): sticky latch blocked AudioContext creation`);
+        }
+
+        // 3c-3e. port getter, postMessage getter, and postMessage("clear") (normal & throwing) bounce-back latches
+        for (const step of ["port", "postMessage-get", "postMessage-call", "postMessage-throw"]) {
+            const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+            const ao = new LiveAudioOutputManager();
+            ao.audioContext = {
+                state: "running",
+                close() {
+                    return Promise.resolve();
+                },
+            };
+            const portObj = {};
+            if (step === "port") {
+                Object.defineProperty(portObj, "postMessage", {
+                    configurable: true,
+                    get() {
+                        ao.generation = 0;
+                        return () => {};
+                    },
+                });
+            } else if (step === "postMessage-get") {
+                Object.defineProperty(portObj, "postMessage", {
+                    configurable: true,
+                    get() {
+                        ao.generation = 1;
+                        return () => {
+                            ao.generation = 0;
+                        };
+                    },
+                });
+            } else {
+                portObj.postMessage = () => {
+                    ao.generation = 1;
+                    if (step === "postMessage-throw") {
+                        throw new Error("superseded postMessage");
+                    }
+                };
+            }
+            const wn = {
+                disconnect() {
+                    ao.generation = 0;
+                    throw new Error("stale disconnect after bounce");
+                },
+            };
+            if (step === "port") {
+                Object.defineProperty(wn, "port", {
+                    configurable: true,
+                    get() {
+                        ao.generation = 1;
+                        return portObj;
+                    },
+                });
+            } else {
+                wn.port = portObj;
+            }
+            ao.workletNode = wn;
+            const res = ao._initializeAudioContext();
+            assert.equal(ao.generation, 0, `3c-e(${step}): bounced generation back to 0`);
+            await assertSupersededResult(res, supersededAudioOutputPromises, `3c-e(${step})`);
+            assert.deepEqual(errors, [], `3c-e(${step}): sticky latch suppressed stale disconnect log`);
+            assert.equal(getCreated(), 0, `3c-e(${step}): sticky latch blocked AudioContext creation`);
+        }
+
+        // 3f-3g. onprocessorerror setter and disconnect getter bounce-back inside releaseAudioWorkletNode()
+        for (const step of ["onprocessorerror", "disconnect-get"]) {
+            const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+            const ao = new LiveAudioOutputManager();
+            const wn = {};
+            if (step === "onprocessorerror") {
+                Object.defineProperty(wn, "onprocessorerror", {
+                    configurable: true,
+                    set() {
+                        ao.generation = 1;
+                    },
+                });
+                wn.disconnect = () => {
+                    ao.generation = 0;
+                    throw new Error("stale disconnect after bounce");
+                };
+            } else {
+                Object.defineProperty(wn, "disconnect", {
+                    configurable: true,
+                    get() {
+                        ao.generation = 1;
+                        return () => {
+                            ao.generation = 0;
+                            throw new Error("stale disconnect after bounce");
+                        };
+                    },
+                });
+            }
+            ao.workletNode = wn;
+            const res = ao._initializeAudioContext();
+            assert.equal(ao.generation, 0, `3f-g(${step}): bounced generation back to 0`);
+            await assertSupersededResult(res, supersededAudioOutputPromises, `3f-g(${step})`);
+            assert.deepEqual(errors, [], `3f-g(${step}): sticky latch suppressed stale error log`);
+            assert.equal(getCreated(), 0, `3f-g(${step}): sticky latch blocked AudioContext creation`);
+        }
+
+        // 3h. this.audioContext = null setter bumps generation (and throws), currentAudioContext.close() bounces it back
+        {
+            const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated, errors } = makeEnv();
+            const ao = new LiveAudioOutputManager();
+            let ctxVal = {
+                state: "running",
+                close() {
+                    ao.generation = 0;
+                    throw new Error("stale close after bounce");
+                },
+            };
+            Object.defineProperty(ao, "audioContext", {
+                configurable: true,
+                get: () => ctxVal,
+                set(v) {
+                    ctxVal = v;
+                    ao.generation = 1;
+                    throw new Error("superseded clear boom");
+                },
+            });
+            const res = ao._initializeAudioContext();
+            assert.equal(ao.generation, 0, "3h: bounced generation back to 0");
+            await assertSupersededResult(res, supersededAudioOutputPromises, "3h");
+            assert.deepEqual(errors, [], "3h: sticky latch suppressed stale close log");
+            assert.equal(getCreated(), 0, "3h: sticky latch blocked AudioContext creation and clearError rethrow");
+        }
+
+        // 3i. Entry closed-context this.close getter bumps generation and throws; Proxy bounces it back on next check.
+        {
+            const { LiveAudioOutputManager, supersededAudioOutputPromises, getCreated } = makeEnv();
+            const raw = new LiveAudioOutputManager();
+            let protoDisconnected = 0;
+            raw.audioContext = { state: "closed", close() {} };
+            raw.workletNode = {
+                disconnect() {
+                    protoDisconnected++;
+                },
+            };
+            let sawBump = false;
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                    if (prop === "generation" && desc && desc.value === 1 && !sawBump) {
+                        sawBump = true;
+                        return desc;
+                    }
+                    if (prop === "generation" && sawBump) {
+                        target.generation = 0;
+                        return Reflect.getOwnPropertyDescriptor(target, prop);
+                    }
+                    return desc;
+                },
+            });
+            Object.defineProperty(raw, "close", {
+                configurable: true,
+                get() {
+                    raw.generation = 1;
+                    throw new Error("superseded close getter with bounce");
+                },
+            });
+            const res = proxy._initializeAudioContext();
+            assert.equal(sawBump, true, "3i: observed first bump before bounce-back");
+            assert.equal(protoDisconnected, 0, "3i: sticky latch blocked prototype close fallback");
+            await assertSupersededResult(res, supersededAudioOutputPromises, "3i");
+            assert.equal(getCreated(), 0, "3i: did not create AudioContext");
+        }
+
+        // 4. Positive controls: normal, frozen-nan, and accessor-generation instances rebuild and report genuine errors.
+        for (const mode of ["normal", "frozen-nan", "accessor"]) {
+            const configureGeneration = (ao) => {
+                if (mode === "frozen-nan") {
+                    Object.defineProperty(ao, "generation", {
+                        configurable: true,
+                        writable: false,
+                        value: Number.NaN,
+                    });
+                } else if (mode === "accessor") {
+                    let g = 0;
+                    Object.defineProperty(ao, "generation", {
+                        configurable: true,
+                        get: () => g,
+                        set: (v) => {
+                            g = v;
+                        },
+                    });
+                }
+            };
+
+            // 4a. Closed-context rebuild succeeds via legitimate entry close().
+            {
+                const { LiveAudioOutputManager, getCreated, errors, workletNodes } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                configureGeneration(ao);
+                ao.audioContext = { state: "closed", close() { return Promise.resolve(); } };
+                const res = ao._initializeAudioContext();
+                const node = await res.ready;
+                assert.equal(getCreated(), 1, `4a(${mode}): created AudioContext`);
+                assert.equal(node, workletNodes[0], `4a(${mode}): resolved to new worklet node`);
+                assert.deepEqual(errors, [], `4a(${mode}): logged no errors`);
+                if (mode === "normal") {
+                    assert.equal(ao.generation, 1, "4a(normal): entry close bumped generation to 1");
+                }
+            }
+
+            // 4b. Stale-context + stale-worklet teardown succeeds and logs genuine unsuperseded disconnect/close errors.
+            {
+                const { LiveAudioOutputManager, getCreated, errors, workletNodes } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                configureGeneration(ao);
+                const clearedMessages = [];
+                ao.audioContext = {
+                    state: "running",
+                    close() {
+                        throw new Error("genuine close error");
+                    },
+                };
+                ao.workletNode = {
+                    port: {
+                        postMessage(msg) {
+                            clearedMessages.push(msg);
+                        },
+                    },
+                    disconnect() {
+                        throw new Error("genuine disconnect error");
+                    },
+                };
+                const res = ao._initializeAudioContext();
+                const node = await res.ready;
+                assert.deepEqual(clearedMessages, ["clear"], `4b(${mode}): posted clear to stale worklet`);
+                assert.equal(getCreated(), 1, `4b(${mode}): created replacement AudioContext`);
+                assert.equal(node, workletNodes[0], `4b(${mode}): resolved to new worklet node`);
+                assert.equal(errors.length, 2, `4b(${mode}): logged genuine disconnect and close errors`);
+            }
+
+            // 4c. Unsuperseded throwing this.audioContext = null setter still rethrows clearError while closing stale context.
+            {
+                const { LiveAudioOutputManager, getCreated } = makeEnv();
+                const ao = new LiveAudioOutputManager();
+                configureGeneration(ao);
+                let staleClosed = 0;
+                let ctxVal = {
+                    state: "running",
+                    close() {
+                        staleClosed++;
+                        return Promise.resolve();
+                    },
+                };
+                Object.defineProperty(ao, "audioContext", {
+                    configurable: true,
+                    get: () => ctxVal,
+                    set() {
+                        throw new Error("genuine clear boom");
+                    },
+                });
+                assert.throws(
+                    () => ao._initializeAudioContext(),
+                    /genuine clear boom/,
+                    `4c(${mode}): rethrew unsuperseded clearError`
+                );
+                assert.equal(staleClosed, 1, `4c(${mode}): closed stale context before rethrowing`);
+                assert.equal(getCreated(), 0, `4c(${mode}): did not create AudioContext after throw`);
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
