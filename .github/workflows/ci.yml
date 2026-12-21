@@ -71,8 +71,14 @@ jobs:
       - name: Install Playwright Firefox system deps
         if: matrix.browser == 'firefox'
         run: |
+          sudo tee /etc/apt/apt.conf.d/99-ci-playwright > /dev/null <<'EOF'
+          DPkg::Lock::Timeout "120";
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          Acquire::Retries "3";
+          EOF
           for attempt in 1 2 3; do
-            if timeout -k 15 180 npx playwright-core install-deps firefox > /tmp/pw-deps.log 2>&1; then
+            if sudo env "PATH=$PATH" timeout -k 15 180 ./node_modules/.bin/playwright-core install-deps firefox > /tmp/pw-deps.log 2>&1; then
               cat /tmp/pw-deps.log
               exit 0
             fi
@@ -82,6 +88,7 @@ jobs:
               exit 1
             fi
             echo "playwright-core install-deps failed or timed out (attempt $attempt); retrying..."
+            sudo dpkg --configure -a || true
             sleep $((attempt * 5))
           done
       - name: Install Playwright Firefox
