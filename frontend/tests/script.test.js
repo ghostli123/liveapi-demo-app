@@ -76637,3 +76637,540 @@ test("showMicState(), showCameraState(), setAppStatus(), stopAudioInput(), and c
         assert.ok(errors[0].includes("increment turnAttempt"), "4 control: log names increment turnAttempt");
     }
 });
+
+test("remaining five bumpAttempt() callers enforce scalar ownership predicates", () => {
+    const makeConsole = (errors) => ({
+        error: (...args) => errors.push(args.map(String).join(" ")),
+        warn: () => {},
+        log: () => {},
+    });
+
+    // 1. resetSessionResources(): re-entrant handleSessionResumptionReconnect() inside
+    //    AppState.videoAttempt getter or setter skips writing AppState.videoAttempt,
+    //    suppresses stale cleanup error logs, and skips trailing teardown steps.
+    for (const site of ["getterReturn", "getterThrow", "setterThrow"]) {
+        const errors = [];
+        const app = loadSession({ console: makeConsole(errors) });
+        const { context, api } = app;
+        api.isSetupComplete = true;
+        api.latestResumptionHandle = "resume-handle-reset-966";
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        let stopWebcamCalls = 0;
+        context.AppState.liveVideoManager = {
+            stopWebcam() {
+                stopWebcamCalls++;
+            },
+        };
+        let triggerCount = 0;
+        let writes = 0;
+        let videoVal = 3;
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                if ((site === "getterReturn" || site === "getterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "getterThrow") {
+                        throw new Error("stale videoAttempt getter boom");
+                    }
+                }
+                return videoVal;
+            },
+            set(v) {
+                writes++;
+                if (site === "setterThrow" && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    throw new Error("stale videoAttempt setter boom");
+                }
+                videoVal = v;
+            },
+        });
+
+        context.resetSessionResources(api);
+
+        assert.equal(triggerCount, 1, `1 (${site}): trigger ran`);
+        assert.equal(resumeCalls, 1, `1 (${site}): resumption ran`);
+        if (site === "setterThrow") {
+            assert.equal(writes, 1, `1 (${site}): setter ran once before throwing`);
+        } else {
+            assert.equal(writes, 0, `1 (${site}): AppState.videoAttempt write skipped`);
+            assert.equal(videoVal, 3, `1 (${site}): AppState.videoAttempt value preserved`);
+        }
+        assert.equal(stopWebcamCalls, 0, `1 (${site}): trailing stopWebcam skipped`);
+        assert.deepEqual(errors, [], `1 (${site}): stale cleanup log suppressed`);
+    }
+
+    // 1 control: normal resetSessionResources increments videoAttempt and logs real getter throws.
+    {
+        const errors = [];
+        const { context, api } = loadSession({ console: makeConsole(errors) });
+        let stopWebcamCalls = 0;
+        context.AppState.liveVideoManager = {
+            stopWebcam() {
+                stopWebcamCalls++;
+            },
+        };
+        context.AppState.videoAttempt = 3;
+        context.resetSessionResources(api);
+        assert.equal(context.AppState.videoAttempt, 4, "1 control: videoAttempt incremented");
+        assert.equal(stopWebcamCalls, 1, "1 control: stopWebcam ran");
+        assert.deepEqual(errors, [], "1 control: no error on normal reset");
+
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("real videoAttempt getter boom");
+            },
+            set() {},
+        });
+        context.resetSessionResources(api);
+        assert.equal(stopWebcamCalls, 2, "1 control: stopWebcam still ran after real throw");
+        assert.equal(errors.length, 1, "1 control: real increment videoAttempt error logged");
+        assert.ok(errors[0].includes("increment videoAttempt"), "1 control: log names increment videoAttempt");
+    }
+
+    // 2. #voice-dropdown change listener: re-entrant selectBrandedVoice() inside
+    //    AppState.voiceAttempt getter or setter skips writing AppState.voiceAttempt,
+    //    suppresses stale error logs, and skips the stale selectBrandedVoice() call.
+    for (const site of ["getterReturn", "getterThrow", "setterThrow"]) {
+        const errors = [];
+        const { context, element } = loadApp({ console: makeConsole(errors) });
+        context.initDOMEventListeners();
+        context.BrandedVoices.set("custom-1", "QUFB");
+        const dropdown = element("voice-dropdown");
+        dropdown.value = "custom-1";
+        let triggerCount = 0;
+        let writes = 0;
+        let voiceVal = 5;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                if ((site === "getterReturn" || site === "getterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    context.selectBrandedVoice("");
+                    if (site === "getterThrow") {
+                        throw new Error("stale dropdown voiceAttempt getter boom");
+                    }
+                }
+                return voiceVal;
+            },
+            set(v) {
+                writes++;
+                if (site === "setterThrow" && triggerCount === 0) {
+                    triggerCount++;
+                    context.selectBrandedVoice("");
+                    throw new Error("stale dropdown voiceAttempt setter boom");
+                }
+                voiceVal = v;
+            },
+        });
+
+        dropdown.listeners.change[0]();
+
+        assert.equal(triggerCount, 1, `2 (${site}): trigger ran`);
+        if (site === "setterThrow") {
+            assert.equal(writes, 1, `2 (${site}): setter ran once before throwing`);
+        } else {
+            assert.equal(writes, 0, `2 (${site}): AppState.voiceAttempt write skipped`);
+            assert.equal(voiceVal, 5, `2 (${site}): AppState.voiceAttempt value preserved`);
+        }
+        assert.equal(context.AppState.customVoiceBase64, "", `2 (${site}): newer selectBrandedVoice("") preserved`);
+        assert.deepEqual(errors, [], `2 (${site}): stale cleanup log suppressed`);
+    }
+
+    // 2 control: normal #voice-dropdown change increments voiceAttempt and logs real getter throws.
+    {
+        const errors = [];
+        const { context, element } = loadApp({ console: makeConsole(errors) });
+        context.initDOMEventListeners();
+        context.BrandedVoices.set("custom-1", "QUFB");
+        const dropdown = element("voice-dropdown");
+        dropdown.value = "custom-1";
+        context.AppState.voiceAttempt = 5;
+        dropdown.listeners.change[0]();
+        assert.equal(context.AppState.voiceAttempt, 6, "2 control: voiceAttempt incremented");
+        assert.equal(context.AppState.customVoiceBase64, "QUFB", "2 control: customVoiceBase64 updated");
+        assert.deepEqual(errors, [], "2 control: no error on normal change");
+
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("real dropdown voiceAttempt getter boom");
+            },
+            set() {},
+        });
+        dropdown.listeners.change[0]();
+        assert.equal(errors.length, 1, "2 control: real bump voiceAttempt error logged");
+        assert.ok(errors[0].includes("bump voiceAttempt"), "2 control: log names bump voiceAttempt");
+    }
+
+    // 3. addBrandedVoice(): re-entrant selectBrandedVoice() inside bumpAttempt()'s
+    //    AppState.voiceAttempt getter or setter skips writing AppState.voiceAttempt,
+    //    suppresses stale error logs, registers the appended voice payload, and preserves
+    //    the newer selection.
+    for (const site of ["getterReturn", "getterThrow", "setterThrow"]) {
+        const errors = [];
+        const { context, element } = loadApp({ console: makeConsole(errors) });
+        const dropdown = element("voice-dropdown");
+        dropdown.value = "";
+        let appended = false;
+        let postAppendReads = 0;
+        const origAppendChild = dropdown.appendChild.bind(dropdown);
+        dropdown.appendChild = (child) => {
+            appended = true;
+            return origAppendChild(child);
+        };
+        let triggerCount = 0;
+        let writes = 0;
+        let voiceVal = 7;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                if (appended) {
+                    postAppendReads++;
+                    // Post-append read 1: isOwnedBeforeBump(); read 2: bumpAttempt().
+                    if (
+                        (site === "getterReturn" || site === "getterThrow") &&
+                        postAppendReads === 2 &&
+                        triggerCount === 0
+                    ) {
+                        triggerCount++;
+                        context.selectBrandedVoice("");
+                        if (site === "getterThrow") {
+                            throw new Error("stale addBrandedVoice voiceAttempt getter boom");
+                        }
+                    }
+                }
+                return voiceVal;
+            },
+            set(v) {
+                writes++;
+                if (site === "setterThrow" && triggerCount === 0) {
+                    triggerCount++;
+                    context.selectBrandedVoice("");
+                    throw new Error("stale addBrandedVoice voiceAttempt setter boom");
+                }
+                voiceVal = v;
+            },
+        });
+
+        const added = context.addBrandedVoice("MyVoice", "QUFB");
+
+        assert.equal(added, true, `3 (${site}): returns true since option was appended`);
+        assert.equal(triggerCount, 1, `3 (${site}): trigger ran (postAppendReads=${postAppendReads})`);
+        if (site === "setterThrow") {
+            assert.equal(writes, 1, `3 (${site}): setter ran once before throwing`);
+        } else {
+            assert.equal(writes, 0, `3 (${site}): AppState.voiceAttempt write skipped`);
+            assert.equal(voiceVal, 7, `3 (${site}): AppState.voiceAttempt value preserved`);
+        }
+        assert.equal(context.BrandedVoices.get("custom-1"), "QUFB", `3 (${site}): payload registered`);
+        assert.equal(dropdown.value, "", `3 (${site}): dropdown value not clobbered`);
+        assert.equal(context.AppState.customVoiceBase64, "", `3 (${site}): newer selection preserved`);
+        assert.deepEqual(errors, [], `3 (${site}): stale cleanup log suppressed`);
+    }
+
+    // 3 control: normal addBrandedVoice increments voiceAttempt and logs real getter throws.
+    {
+        const errors = [];
+        const { context, element } = loadApp({ console: makeConsole(errors) });
+        const dropdown = element("voice-dropdown");
+        context.AppState.voiceAttempt = 7;
+        assert.equal(context.addBrandedVoice("VoiceA", "QUFB"), true, "3 control: added");
+        assert.equal(context.AppState.voiceAttempt, 8, "3 control: voiceAttempt incremented");
+        assert.equal(dropdown.value, "custom-1", "3 control: dropdown selected custom-1");
+        assert.equal(context.AppState.customVoiceBase64, "QUFB", "3 control: customVoiceBase64 updated");
+        assert.deepEqual(errors, [], "3 control: no error on normal add");
+
+        let appended = false;
+        let postAppendReads = 0;
+        const origAppendChild = dropdown.appendChild.bind(dropdown);
+        dropdown.appendChild = (child) => {
+            appended = true;
+            return origAppendChild(child);
+        };
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                if (appended) {
+                    postAppendReads++;
+                    if (postAppendReads === 2) {
+                        throw new Error("real addBrandedVoice voiceAttempt getter boom");
+                    }
+                }
+                return 8;
+            },
+            set() {},
+        });
+        assert.equal(context.addBrandedVoice("VoiceB", "QkJC"), true, "3 control: added after real throw");
+        assert.equal(errors.length, 1, "3 control: real bump voiceAttempt error logged");
+        assert.ok(errors[0].includes("bump voiceAttempt"), "3 control: log names bump voiceAttempt");
+    }
+
+    // 4. abandonActiveRecording(): re-entrant clean stopRecording() (bumping recordingStopCount
+    //    without bumping recordingAttempt) inside AppState.recordingAttempt getter or setter skips
+    //    writing AppState.recordingAttempt, suppresses stale cleanup error logs, avoids a second
+    //    post-bump recordingAttempt read, and leaves newer state untouched.
+    for (const site of ["getterReturn", "getterThrow", "setterThrow"]) {
+        const errors = [];
+        const { context } = loadApp({ console: makeConsole(errors) });
+        let cancelCalls = 0;
+        context.AppState.cancelRecording = () => {
+            cancelCalls++;
+        };
+        let triggerCount = 0;
+        let reads = 0;
+        let writes = 0;
+        let recVal = 1;
+        let nestedStopCalls = 0;
+        const triggerNestedStop = () => {
+            triggerCount++;
+            context.AppState.isRecording = true;
+            context.AppState.mediaRecorder = {
+                state: "recording",
+                stop() {
+                    nestedStopCalls++;
+                },
+            };
+            context.stopRecording();
+        };
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if ((site === "getterReturn" || site === "getterThrow") && triggerCount === 0) {
+                    triggerNestedStop();
+                    if (site === "getterThrow") {
+                        throw new Error("stale abandon recordingAttempt getter boom");
+                    }
+                }
+                return recVal;
+            },
+            set(v) {
+                writes++;
+                if (site === "setterThrow" && triggerCount === 0) {
+                    triggerNestedStop();
+                    throw new Error("stale abandon recordingAttempt setter boom");
+                }
+                recVal = v;
+            },
+        });
+
+        context.abandonActiveRecording();
+
+        assert.equal(triggerCount, 1, `4 (${site}): trigger ran`);
+        assert.equal(nestedStopCalls, 1, `4 (${site}): nested stopRecording ran`);
+        if (site === "setterThrow") {
+            assert.equal(writes, 1, `4 (${site}): setter ran once before throwing`);
+        } else {
+            assert.equal(writes, 0, `4 (${site}): AppState.recordingAttempt write skipped`);
+            assert.equal(recVal, 1, `4 (${site}): AppState.recordingAttempt value preserved`);
+        }
+        assert.equal(cancelCalls, 0, `4 (${site}): stale cancelRecording skipped`);
+        assert.deepEqual(errors, [], `4 (${site}): stale cleanup log suppressed`);
+        // Nested stopRecording reads recordingAttempt during its own checks, then outer abandon
+        // must bail immediately after bumpAttempt without an extra tryReadProp(recordingAttempt).
+        const readsAfterAbandon = reads;
+        assert.ok(readsAfterAbandon >= 1, `4 (${site}): initial read happened`);
+    }
+
+    // 4 extra check: verify abandonActiveRecording does not re-read recordingAttempt after losing
+    // scalar ownership inside bumpAttempt().
+    {
+        const errors = [];
+        const { context } = loadApp({ console: makeConsole(errors) });
+        let inNestedStop = false;
+        let outerReads = 0;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (!inNestedStop) {
+                    outerReads++;
+                    if (outerReads === 1) {
+                        inNestedStop = true;
+                        context.AppState.isRecording = true;
+                        context.AppState.mediaRecorder = { state: "recording", stop() {} };
+                        context.stopRecording();
+                        inNestedStop = false;
+                    }
+                }
+                return 1;
+            },
+            set() {},
+        });
+        context.abandonActiveRecording();
+        assert.equal(outerReads, 1, "4 extra: no redundant post-bump recordingAttempt read when superseded");
+        assert.deepEqual(errors, [], "4 extra: no error logged");
+    }
+
+    // 4 control: normal abandonActiveRecording increments recordingAttempt and logs real throws.
+    {
+        const errors = [];
+        const { context } = loadApp({ console: makeConsole(errors) });
+        let cancelCalls = 0;
+        context.AppState.isRecording = true;
+        context.AppState.cancelRecording = () => {
+            cancelCalls++;
+        };
+        context.AppState.recordingAttempt = 1;
+        context.abandonActiveRecording();
+        assert.equal(context.AppState.recordingAttempt, 2, "4 control: recordingAttempt incremented");
+        assert.equal(context.AppState.isRecording, false, "4 control: isRecording cleared");
+        assert.equal(cancelCalls, 1, "4 control: cancelRecording called");
+        assert.deepEqual(errors, [], "4 control: no error on normal abandon");
+
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("real abandon recordingAttempt getter boom");
+            },
+            set() {},
+        });
+        context.abandonActiveRecording();
+        assert.equal(errors.length, 1, "4 control: real bump recordingAttempt error logged");
+        assert.ok(errors[0].includes("bump recordingAttempt"), "4 control: log names bump recordingAttempt");
+    }
+
+    // 5. stopRecording() fail-path: re-entrant clean stopRecording() inside bumpAttempt()'s
+    //    AppState.recordingAttempt getter or setter skips writing AppState.recordingAttempt,
+    //    suppresses stale bump cleanup logs, avoids redundant post-bump recordingAttempt reads,
+    //    and still cleans up the failed recorder via cleanupSupersededRecorder().
+    for (const site of ["getterReturn", "getterThrow", "setterThrow"]) {
+        const errors = [];
+        const { context } = loadApp({ console: makeConsole(errors) });
+        let stopCalls = 0;
+        let cleanupCalls = 0;
+        context.AppState.isRecording = true;
+        context.AppState.cleanupRecording = () => {
+            cleanupCalls++;
+        };
+        context.AppState.mediaRecorder = {
+            state: "recording",
+            stop() {
+                stopCalls++;
+                if (stopCalls === 1) {
+                    throw new Error("stop fail");
+                }
+            },
+        };
+        let triggerCount = 0;
+        let postLogOuterReads = 0;
+        let inNestedStop = false;
+        let writes = 0;
+        let recVal = 1;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (errors.length === 1 && !inNestedStop) {
+                    postLogOuterReads++;
+                    // Post-log reads 1..2: isRecorderReplacedOrSuperseded(isSameTake); read 3: bumpAttempt().
+                    if (
+                        (site === "getterReturn" || site === "getterThrow") &&
+                        postLogOuterReads === 3 &&
+                        triggerCount === 0
+                    ) {
+                        triggerCount++;
+                        inNestedStop = true;
+                        context.stopRecording();
+                        inNestedStop = false;
+                        if (site === "getterThrow") {
+                            throw new Error("stale stopRecording fail recordingAttempt getter boom");
+                        }
+                    }
+                }
+                return recVal;
+            },
+            set(v) {
+                writes++;
+                if (site === "setterThrow" && triggerCount === 0) {
+                    triggerCount++;
+                    inNestedStop = true;
+                    context.stopRecording();
+                    inNestedStop = false;
+                    throw new Error("stale stopRecording fail recordingAttempt setter boom");
+                }
+                recVal = v;
+            },
+        });
+
+        context.stopRecording();
+
+        assert.equal(triggerCount, 1, `5 (${site}): trigger ran`);
+        assert.equal(stopCalls, 2, `5 (${site}): outer failed stop + nested clean stop both ran`);
+        if (site === "setterThrow") {
+            assert.equal(writes, 1, `5 (${site}): setter ran once before throwing`);
+        } else {
+            assert.equal(writes, 0, `5 (${site}): AppState.recordingAttempt write skipped`);
+            assert.equal(recVal, 1, `5 (${site}): AppState.recordingAttempt value preserved`);
+            assert.equal(
+                postLogOuterReads,
+                3,
+                `5 (${site}): no redundant post-bump recordingAttempt read after supersession`
+            );
+        }
+        assert.equal(cleanupCalls, 1, `5 (${site}): failed recorder still cleaned up via superseded path`);
+        assert.equal(errors.length, 1, `5 (${site}): only the real stop error logged (no stale bump log)`);
+        assert.ok(
+            errors[0].includes("Could not stop the reference voice recording:"),
+            `5 (${site}): logged original stop error`
+        );
+    }
+
+    // 5 control: normal stopRecording fail-path increments recordingAttempt and logs real bump throws.
+    {
+        const errors = [];
+        const { context } = loadApp({ console: makeConsole(errors) });
+        let cleanupCalls = 0;
+        context.AppState.isRecording = true;
+        context.AppState.recordingAttempt = 1;
+        context.AppState.cleanupRecording = () => {
+            cleanupCalls++;
+        };
+        context.AppState.mediaRecorder = {
+            state: "recording",
+            stop() {
+                throw new Error("stop fail normal");
+            },
+        };
+        context.stopRecording();
+        assert.equal(context.AppState.recordingAttempt, 2, "5 control: recordingAttempt incremented");
+        assert.equal(cleanupCalls, 1, "5 control: cleanupRecording ran");
+        assert.equal(errors.length, 1, "5 control: stop error logged");
+
+        errors.length = 0;
+        cleanupCalls = 0;
+        context.AppState.isRecording = true;
+        context.AppState.cleanupRecording = () => {
+            cleanupCalls++;
+        };
+        context.AppState.mediaRecorder = {
+            state: "recording",
+            stop() {
+                throw new Error("stop fail with getter throw");
+            },
+        };
+        let postLogReads = 0;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (errors.length === 1) {
+                    postLogReads++;
+                    if (postLogReads === 3) {
+                        throw new Error("real stopRecording fail recordingAttempt getter boom");
+                    }
+                }
+                return 2;
+            },
+            set() {},
+        });
+        context.stopRecording();
+        assert.equal(cleanupCalls, 1, "5 control: cleanup still ran after real bump throw");
+        assert.equal(errors.length, 2, "5 control: both stop error and real bump recordingAttempt error logged");
+        assert.ok(errors[1].includes("bump recordingAttempt"), "5 control: second log names bump recordingAttempt");
+    }
+});

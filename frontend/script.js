@@ -1932,11 +1932,12 @@ function initDOMEventListeners() {
     if (voiceDropdown) {
         addElementListener(voiceDropdown, "change", () => {
             const selectionGenBefore = brandedVoiceSelectionGeneration;
-            const voiceBump = bumpAttempt("voiceAttempt", "bump voiceAttempt"); // A voice file still being read doesn't replace this choice.
+            const hasScalarOwnership = () => brandedVoiceSelectionGeneration === selectionGenBefore;
+            const voiceBump = bumpAttempt("voiceAttempt", "bump voiceAttempt", hasScalarOwnership); // A voice file still being read doesn't replace this choice.
             if (
-                brandedVoiceSelectionGeneration !== selectionGenBefore ||
+                !hasScalarOwnership() ||
                 isAttemptRecordSuperseded("voiceAttempt", voiceBump) ||
-                brandedVoiceSelectionGeneration !== selectionGenBefore
+                !hasScalarOwnership()
             ) {
                 return;
             }
@@ -2885,7 +2886,7 @@ function addBrandedVoice(name, base64) {
             }
             return true;
         }
-        const bumped = bumpAttempt("voiceAttempt", "bump voiceAttempt"); // Supersedes voice files still being read.
+        const bumped = bumpAttempt("voiceAttempt", "bump voiceAttempt", hasScalarOwnership); // Supersedes voice files still being read.
         const isStillOwnedAfterBump = () =>
             hasScalarOwnership() &&
             !isAttemptRecordSuperseded("voiceAttempt", bumped) &&
@@ -9514,7 +9515,7 @@ function resetSessionResources(api) {
     if (!isCurrentSession()) return;
     runCleanupStep("stopAudioInput", () => (hasApi ? stopAudioInput(api) : stopAudioInput()), isCurrentSession);
     if (!isCurrentSession()) return;
-    bumpAttempt("videoAttempt", "increment videoAttempt");
+    bumpAttempt("videoAttempt", "increment videoAttempt", isCurrentSession);
     if (!isCurrentSession()) return;
     writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isCurrentSession);
     if (!isCurrentSession()) return;
@@ -10236,12 +10237,13 @@ function abandonActiveRecording() {
     const takeTokenAtStart = recordingTakeToken;
     const abandonCountAtStart = recordingAbandonCount;
     const stopCountAtStart = recordingStopCount;
-    const bumped = bumpAttempt("recordingAttempt", "bump recordingAttempt");
-    const attemptReadAtStart = bumped.attempt === undefined ? tryReadProp(AppState, "recordingAttempt") : null;
     const hasScalarOwnership = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
         recordingStopCount === stopCountAtStart;
+    const bumped = bumpAttempt("recordingAttempt", "bump recordingAttempt", hasScalarOwnership);
+    if (!hasScalarOwnership() || AppStateAttemptCounts.recordingAttempt !== bumped.count) return;
+    const attemptReadAtStart = bumped.attempt === undefined ? tryReadProp(AppState, "recordingAttempt") : null;
     const isSameTake = () =>
         hasScalarOwnership() &&
         !isAttemptRecordSuperseded("recordingAttempt", bumped) &&
@@ -11714,15 +11716,19 @@ function stopRecording() {
         }
     }
     expectedStopCount = ++recordingStopCount;
-    const bumpedAfterFail = bumpAttempt("recordingAttempt", "bump recordingAttempt");
-    const attemptReadAfterBump =
-        bumpedAfterFail.attempt === undefined ? tryReadProp(AppState, "recordingAttempt") : null;
-    const isSameTakeCountersAfterBump = () =>
+    const hasScalarOwnershipAfterBump = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
         modalStateChangeCount === modalGenAtStart &&
-        recordingStopCount === expectedStopCount &&
+        recordingStopCount === expectedStopCount;
+    const bumpedAfterFail = bumpAttempt("recordingAttempt", "bump recordingAttempt", hasScalarOwnershipAfterBump);
+    const isSameTakeCountersAfterBump = () =>
+        hasScalarOwnershipAfterBump() &&
         AppStateAttemptCounts.recordingAttempt === bumpedAfterFail.count;
+    const attemptReadAfterBump =
+        bumpedAfterFail.attempt === undefined && isSameTakeCountersAfterBump()
+            ? tryReadProp(AppState, "recordingAttempt")
+            : null;
     const isSameTakeAfterBump = () => {
         if (!isSameTakeCountersAfterBump() || isAttemptRecordSuperseded("recordingAttempt", bumpedAfterFail)) {
             return false;
