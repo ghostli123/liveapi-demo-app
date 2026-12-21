@@ -5055,12 +5055,21 @@ function clearConnectionTimerHandle(timer) {
 
 function startConnectionTimer() {
     const stopGenBefore = connectionTimerGeneration;
+    const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
     stopConnectionTimer();
-    if (connectionTimerGeneration !== stopGenBefore + 1) {
+    if (
+        connectionTimerGeneration !== stopGenBefore + 1 ||
+        endSessionCount !== sessionAtStart ||
+        resumeAttempt !== resumeAtStart
+    ) {
         return;
     }
     const generation = connectionTimerGeneration;
-    const isCurrent = () => connectionTimerGeneration === generation;
+    const isCurrent = () =>
+        connectionTimerGeneration === generation &&
+        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart;
     let timerDisarmed = false;
     const isTimerTickCurrent = () => !timerDisarmed && isCurrent();
     let startedAt = readPerformanceNow();
@@ -8947,13 +8956,31 @@ function announceConnectionStatus(status) {
     const text = CONNECTION_ANNOUNCEMENTS[key];
     if (!text || text === lastConnectionAnnouncement) return;
     const announcementGen = ++connectionAnnouncementGeneration;
+    const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
+    const prevAnnouncement = lastConnectionAnnouncement;
+    const isCurrentAnnouncement = () =>
+        connectionAnnouncementGeneration === announcementGen &&
+        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart;
     lastConnectionAnnouncement = text;
     const announcer = AppUI.getElement("connection-announcer");
-    if (!announcer || connectionAnnouncementGeneration !== announcementGen) return;
+    if (!isCurrentAnnouncement()) {
+        if (connectionAnnouncementGeneration === announcementGen) {
+            lastConnectionAnnouncement = prevAnnouncement;
+        }
+        return;
+    }
+    if (!announcer) return;
     try {
         announcer.textContent = text;
     } catch (error) {
-        if (connectionAnnouncementGeneration !== announcementGen) return;
+        if (!isCurrentAnnouncement()) {
+            if (connectionAnnouncementGeneration === announcementGen) {
+                lastConnectionAnnouncement = prevAnnouncement;
+            }
+            return;
+        }
         errorScriptQuietly("Failed to update text for #connection-announcer:", error);
     }
 }

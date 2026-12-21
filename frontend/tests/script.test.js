@@ -77888,3 +77888,366 @@ test("stopRecording() cleans up superseded recorder when cleanupRecording or can
         assert.deepEqual(errors, [], "5: no errors");
     }
 });
+
+test("startConnectionTimer() and announceConnectionStatus() snapshot endSessionCount and resumeAttempt across early-exit resumption and endSession (966-F3)", () => {
+    const triggerEarlyExitResume = (context) => {
+        let abortCalls = 0;
+        const api = {
+            resume() {},
+            disconnect() {},
+            onErrorMessage() {},
+        };
+        context.AppState.geminiLiveApi = api;
+        context.activeFunctionCalls.add({
+            abort() {
+                abortCalls++;
+                context.AppState.geminiLiveApi = null;
+            },
+        });
+        context.handleSessionResumptionReconnect();
+        return abortCalls;
+    };
+
+    // 1. startConnectionTimer() bails out when early-exit handleSessionResumptionReconnect() runs
+    //    during entry stopConnectionTimer()'s clearInterval(), first/second performance.now(), or
+    //    #connection-age lookup/setter (returning or throwing).
+    for (const phase of [
+        "clearInterval",
+        "initial-now",
+        "tick-now",
+        "age-lookup",
+        "age-setter",
+        "age-setter-throw",
+    ]) {
+        const errors = [];
+        const activeTimers = new Map();
+        let nextTimerId = 1;
+        let nowCalls = 0;
+        let abortCalls = 0;
+        let triggered = false;
+        let ctxRef = null;
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            performance: {
+                now() {
+                    nowCalls++;
+                    if (
+                        !triggered &&
+                        ((phase === "initial-now" && nowCalls === 1) || (phase === "tick-now" && nowCalls === 2))
+                    ) {
+                        triggered = true;
+                        abortCalls = triggerEarlyExitResume(ctxRef);
+                    }
+                    return 1000;
+                },
+            },
+            setInterval(fn) {
+                const id = nextTimerId++;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearInterval(id) {
+                activeTimers.delete(id);
+                if (phase === "clearInterval" && !triggered) {
+                    triggered = true;
+                    abortCalls = triggerEarlyExitResume(ctxRef);
+                }
+            },
+        });
+        ctxRef = context;
+
+        if (phase === "clearInterval") {
+            context.startConnectionTimer();
+            assert.equal(activeTimers.size, 1, "1 (clearInterval): seed timer armed");
+            nowCalls = 0;
+        }
+
+        const ageEl = element("connection-age");
+        let ageText = "--";
+        let setterWrites = 0;
+        Object.defineProperty(ageEl, "textContent", {
+            configurable: true,
+            get: () => ageText,
+            set(v) {
+                if ((phase === "age-setter" || phase === "age-setter-throw") && !triggered) {
+                    triggered = true;
+                    abortCalls = triggerEarlyExitResume(ctxRef);
+                    if (phase === "age-setter-throw") {
+                        throw new Error("stale age setter boom");
+                    }
+                    return;
+                }
+                setterWrites++;
+                ageText = v;
+            },
+        });
+        if (phase === "age-lookup") {
+            const origGetById = document.getElementById;
+            document.getElementById = (id) => {
+                if (id === "connection-age" && !triggered) {
+                    triggered = true;
+                    abortCalls = triggerEarlyExitResume(ctxRef);
+                }
+                return origGetById(id);
+            };
+        }
+
+        assert.doesNotThrow(() => context.startConnectionTimer(), `1 (${phase}): must not throw`);
+        assert.equal(triggered, true, `1 (${phase}): re-entrant resumption triggered`);
+        assert.equal(abortCalls, 1, `1 (${phase}): early-exit handleSessionResumptionReconnect() ran`);
+        assert.equal(activeTimers.size, 0, `1 (${phase}): must not arm leaked setInterval`);
+        assert.equal(ageText, "--", `1 (${phase}): must not overwrite #connection-age`);
+        assert.equal(setterWrites, 0, `1 (${phase}): must not write stale age text`);
+        if (phase === "clearInterval") {
+            assert.equal(nowCalls, 0, "1 (clearInterval): must bail before performance.now()");
+        }
+        assert.deepEqual(errors, [], `1 (${phase}): no stale error logs`);
+    }
+
+    // 2. startConnectionTimer() clears and disarms timer ID 0/1 when setInterval() triggers
+    //    early-exit handleSessionResumptionReconnect(), and suppresses catch logs when setInterval() throws.
+    for (const scenario of ["return-id-0", "return-id-1", "throw"]) {
+        const errors = [];
+        const activeTimers = new Map();
+        const cleared = [];
+        let capturedTick = null;
+        let nowCalls = 0;
+        let abortCalls = 0;
+        let ctxRef = null;
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            performance: {
+                now() {
+                    nowCalls++;
+                    return nowCalls * 1000;
+                },
+            },
+            setInterval(fn) {
+                capturedTick = fn;
+                abortCalls = triggerEarlyExitResume(ctxRef);
+                if (scenario === "throw") {
+                    throw new Error("superseded setInterval boom");
+                }
+                const id = scenario === "return-id-0" ? 0 : 1;
+                activeTimers.set(id, fn);
+                return id;
+            },
+            clearInterval(id) {
+                cleared.push(id);
+                activeTimers.delete(id);
+            },
+        });
+        ctxRef = context;
+
+        assert.doesNotThrow(() => context.startConnectionTimer(), `2 (${scenario}): must not throw`);
+        assert.equal(abortCalls, 1, `2 (${scenario}): early-exit resumption ran inside setInterval()`);
+        assert.equal(activeTimers.size, 0, `2 (${scenario}): leaked timer cleared immediately`);
+        if (scenario === "return-id-0") {
+            assert.deepEqual(cleared, [0], "2 (return-id-0): timer ID 0 cleared");
+        } else if (scenario === "return-id-1") {
+            assert.deepEqual(cleared, [1], "2 (return-id-1): timer ID 1 cleared");
+        }
+        assert.deepEqual(errors, [], `2 (${scenario}): no stale setInterval catch log`);
+
+        element("connection-age").textContent = "--";
+        const nowBeforeStaleTick = nowCalls;
+        capturedTick();
+        assert.equal(nowCalls, nowBeforeStaleTick, `2 (${scenario}): disarmed tick does not read performance.now()`);
+        assert.equal(element("connection-age").textContent, "--", `2 (${scenario}): disarmed tick leaves age untouched`);
+    }
+
+    // 3. startConnectionTimer() async tick becomes a no-op after an early-exit handleSessionResumptionReconnect(),
+    //    while a normal non-superseded timer updates and stops cleanly (positive control).
+    {
+        const errors = [];
+        let now = 1000;
+        let nowCalls = 0;
+        let capturedTick = null;
+        const cleared = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            performance: {
+                now() {
+                    nowCalls++;
+                    return now;
+                },
+            },
+            setInterval(fn) {
+                capturedTick = fn;
+                return 42;
+            },
+            clearInterval(id) {
+                cleared.push(id);
+            },
+        });
+
+        context.startConnectionTimer();
+        assert.equal(element("connection-age").textContent, "0:00", "3: initial tick writes 0:00");
+        now = 66_000;
+        capturedTick();
+        assert.equal(element("connection-age").textContent, "1:05", "3: live tick advances age to 1:05");
+
+        // Early-exit resumption without reaching stopConnectionTimer() still renders future ticks no-op.
+        const abortCalls = triggerEarlyExitResume(context);
+        assert.equal(abortCalls, 1, "3: early-exit resumption ran");
+        element("connection-age").textContent = "--";
+        now = 126_000;
+        const nowBeforeStaleTick = nowCalls;
+        capturedTick();
+        assert.equal(nowCalls, nowBeforeStaleTick, "3: superseded async tick skips performance.now()");
+        assert.equal(element("connection-age").textContent, "--", "3: superseded async tick leaves age at --");
+
+        context.stopConnectionTimer();
+        assert.deepEqual(cleared, [42], "3: stopConnectionTimer() still clears timer handle");
+        assert.deepEqual(errors, [], "3: no errors");
+    }
+
+    // 4. announceConnectionStatus() skips stale DOM writes and rolls back lastConnectionAnnouncement
+    //    after early-exit handleSessionResumptionReconnect() (pure resumeAttempt bump) or pure
+    //    endSessionCount bump (endSession() during announceConnectionStatus("disconnected")) inside
+    //    getElementById("connection-announcer"), including when the element lookup returns null.
+    for (const scenario of ["resume-early-exit", "resume-null-element", "end-session-disconnected"]) {
+        const errors = [];
+        const writes = [];
+        let reentered = false;
+        let abortCalls = 0;
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const announcer = element("connection-announcer");
+        let text = "Initial";
+        Object.defineProperty(announcer, "textContent", {
+            configurable: true,
+            get: () => text,
+            set(v) {
+                writes.push(v);
+                text = v;
+            },
+        });
+        const origGetById = document.getElementById;
+        document.getElementById = (id) => {
+            if (id === "connection-announcer" && !reentered) {
+                reentered = true;
+                if (scenario === "end-session-disconnected") {
+                    context.endSession();
+                } else {
+                    abortCalls = triggerEarlyExitResume(context);
+                }
+                if (scenario === "resume-null-element") {
+                    return null;
+                }
+            }
+            return origGetById(id);
+        };
+
+        const targetStatus = scenario === "end-session-disconnected" ? "disconnected" : "connected";
+        const expectedLaterText = targetStatus === "disconnected" ? "Disconnected" : "Connected";
+        context.announceConnectionStatus(targetStatus);
+        assert.equal(reentered, true, `4 (${scenario}): getElementById re-entered`);
+        if (scenario !== "end-session-disconnected") {
+            assert.equal(abortCalls, 1, `4 (${scenario}): early-exit resumption ran`);
+        }
+        assert.equal(text, "Initial", `4 (${scenario}): skipped stale DOM write`);
+        assert.deepEqual(writes, [], `4 (${scenario}): 0 writes during superseded call`);
+        assert.deepEqual(errors, [], `4 (${scenario}): no errors`);
+
+        // Because lastConnectionAnnouncement rolled back on un-replaced supersession, a subsequent
+        // legitimate announcement for the same status in the new session still updates #connection-announcer.
+        context.announceConnectionStatus(targetStatus);
+        assert.equal(text, expectedLaterText, `4 (${scenario}): subsequent announcement was not deduped away`);
+        assert.deepEqual(writes, [expectedLaterText], `4 (${scenario}): subsequent announcement wrote once`);
+        assert.deepEqual(errors, [], `4 (${scenario}): still no errors`);
+    }
+
+    // 5. announceConnectionStatus() preserves a newer announcement's lastConnectionAnnouncement when
+    //    a full handleSessionResumptionReconnect() announces "Connecting" inside getElementById().
+    {
+        const errors = [];
+        const writes = [];
+        let reentered = false;
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        context.AppState.geminiLiveApi = {
+            transportMode: "websocket",
+            latestResumptionHandle: "h-1",
+            resume() {},
+            disconnect() {},
+            onErrorMessage() {},
+        };
+        const announcer = element("connection-announcer");
+        let text = "Initial";
+        Object.defineProperty(announcer, "textContent", {
+            configurable: true,
+            get: () => text,
+            set(v) {
+                writes.push(v);
+                text = v;
+            },
+        });
+        const origGetById = document.getElementById;
+        document.getElementById = (id) => {
+            if (id === "connection-announcer" && !reentered) {
+                reentered = true;
+                context.handleSessionResumptionReconnect();
+            }
+            return origGetById(id);
+        };
+
+        context.announceConnectionStatus("connected");
+        assert.equal(reentered, true, "5: full resumption ran inside getElementById");
+        assert.equal(text, "Connecting", "5: newer Connecting announcement preserved");
+        assert.deepEqual(writes, ["Connecting"], "5: outer Connected did not overwrite Connecting");
+
+        // Dedup state must remain "Connecting" (not rolled back to ""), so repeating "connecting" is a no-op.
+        context.announceConnectionStatus("connecting");
+        assert.deepEqual(writes, ["Connecting"], "5: lastConnectionAnnouncement stayed Connecting");
+        context.announceConnectionStatus("connected");
+        assert.deepEqual(writes, ["Connecting", "Connected"], "5: subsequent Connected announces cleanly");
+        assert.deepEqual(errors, [], "5: no errors");
+    }
+
+    // 6. announceConnectionStatus() suppresses stale setter error logs and rolls back dedup state when
+    //    announcer.textContent throws after early-exit resumption or endSession(), while preserving
+    //    error logs for non-superseded throws (positive control).
+    for (const mode of ["resume-throw", "end-session-throw", "owned-throw"]) {
+        const errors = [];
+        let shouldThrow = true;
+        let text = "Initial";
+        const writes = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const announcer = element("connection-announcer");
+        Object.defineProperty(announcer, "textContent", {
+            configurable: true,
+            get: () => text,
+            set(v) {
+                if (shouldThrow) {
+                    shouldThrow = false;
+                    if (mode === "resume-throw") {
+                        triggerEarlyExitResume(context);
+                    } else if (mode === "end-session-throw") {
+                        context.endSession();
+                    }
+                    throw new Error("announcer setter boom");
+                }
+                writes.push(v);
+                text = v;
+            },
+        });
+
+        const status = mode === "end-session-throw" ? "disconnected" : "connected";
+        const expectedText = status === "disconnected" ? "Disconnected" : "Connected";
+        assert.doesNotThrow(() => context.announceConnectionStatus(status), `6 (${mode}): must not throw`);
+        if (mode === "owned-throw") {
+            assert.equal(errors.length, 1, "6 (owned-throw): non-superseded setter error still logged");
+            assert.match(errors[0], /Failed to update text for #connection-announcer:/);
+        } else {
+            assert.deepEqual(errors, [], `6 (${mode}): superseded setter error suppressed`);
+            context.announceConnectionStatus(status);
+            assert.equal(text, expectedText, `6 (${mode}): rolled-back dedup allows subsequent announcement`);
+            assert.deepEqual(writes, [expectedText], `6 (${mode}): subsequent announcement wrote once`);
+        }
+    }
+});
