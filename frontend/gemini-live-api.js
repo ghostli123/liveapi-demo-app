@@ -7086,16 +7086,101 @@ class GeminiLiveAPI {
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
         const prepareBefore = getApiCounter(prepareAttemptCounts, this);
+        const cancelBefore = getApiCounter(cancelPrepareCounts, this);
+        const abandonBefore = getApiCounter(abandonSessionCounts, this);
         const rawClearSetupBeforeEntry = getApiCounter(setupTimerClearCounts, this);
         const clearSetupBeforeEntry = getRealApiCounter(setupTimerClearCounts, this);
         const armSetupBeforeEntry = getApiCounter(setupTimerArmCounts, this);
-        const isSetupSuperseded = () =>
+        const isCounterSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsGen ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
-            getApiCounter(prepareAttemptCounts, this) !== prepareBefore;
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+            getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
+            getApiCounter(abandonSessionCounts, this) !== abandonBefore;
+        /** @param {"connectAttempt" | "webSocket"} key */
+        const readOwnPropDesc = (key) => {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, key);
+                if (desc && "value" in desc) {
+                    return { ok: true, hasDesc: true, hasData: true, hasGet: false, value: desc.value };
+                }
+                return {
+                    ok: true,
+                    hasDesc: Boolean(desc),
+                    hasData: false,
+                    hasGet: Boolean(desc && typeof desc.get === "function"),
+                    value: undefined,
+                };
+            } catch {
+                return { ok: false, hasDesc: false, hasData: false, hasGet: false, value: undefined };
+            }
+        };
+        const entryConnectAttempt = readOwnPropDesc("connectAttempt");
+        const isConnectAttemptDescriptorSuperseded = () => {
+            if (entryConnectAttempt.hasData) {
+                const cur = readOwnPropDesc("connectAttempt");
+                if (!cur.ok) return true;
+                if (cur.hasData) {
+                    return !isSameApiAttempt(cur.value, entryConnectAttempt.value);
+                }
+                if (!cur.hasDesc || !cur.hasGet) {
+                    return true;
+                }
+                return false;
+            }
+            if (entryConnectAttempt.ok && !entryConnectAttempt.hasDesc) {
+                const cur = readOwnPropDesc("connectAttempt");
+                if (!cur.ok || cur.hasData) return true;
+            }
+            return false;
+        };
+        const entryWebSocket = readOwnPropDesc("webSocket");
+        let webSocketInstalled = false;
+        /** @type {WebSocket | null} */
+        let installedWebSocket = null;
+        let installedWebSocketHadData = false;
+        let syncSetupSuperseded = false;
+        const isOwnWebSocketDescriptorSuperseded = () => {
+            if (!webSocketInstalled) {
+                if (entryWebSocket.hasData) {
+                    const cur = readOwnPropDesc("webSocket");
+                    if (!cur.ok || !cur.hasData || cur.value !== entryWebSocket.value) {
+                        return true;
+                    }
+                } else if (entryWebSocket.ok && !entryWebSocket.hasDesc) {
+                    const cur = readOwnPropDesc("webSocket");
+                    if (!cur.ok || cur.hasData) return true;
+                }
+                return false;
+            }
+            const cur = readOwnPropDesc("webSocket");
+            if (!cur.ok) return true;
+            if (cur.hasData) {
+                return cur.value !== installedWebSocket;
+            }
+            if (!cur.hasDesc) {
+                return installedWebSocketHadData;
+            }
+            if (!cur.hasGet) {
+                return true;
+            }
+            return false;
+        };
+        const isSetupSuperseded = () => {
+            if (syncSetupSuperseded) return true;
+            if (
+                isCounterSuperseded() ||
+                isConnectAttemptDescriptorSuperseded() ||
+                isOwnWebSocketDescriptorSuperseded()
+            ) {
+                syncSetupSuperseded = true;
+                return true;
+            }
+            return false;
+        };
 
         const proxyUrl = this.proxyUrl;
         if (isSetupSuperseded()) return;
@@ -7192,10 +7277,58 @@ class GeminiLiveAPI {
             recordOpenedWebSocket(this, setupWsGen, sessionId, webSocket);
             webSocketAttempted = true;
             this.webSocket = webSocket;
+            installedWebSocket = webSocket;
+            const postAssignWebSocket = readOwnPropDesc("webSocket");
+            installedWebSocketHadData = postAssignWebSocket.ok && postAssignWebSocket.hasData;
+            webSocketInstalled = true;
             if (isSetupSuperseded()) {
                 rollbackWebSocket();
                 return;
             }
+            const createWebSocketOwnedChecker = () => {
+                let superseded = false;
+                const isSupersededHere = () => {
+                    if (superseded) return true;
+                    if (
+                        syncSetupSuperseded ||
+                        isCounterSuperseded() ||
+                        isConnectAttemptDescriptorSuperseded() ||
+                        isOwnWebSocketDescriptorSuperseded()
+                    ) {
+                        superseded = true;
+                        return true;
+                    }
+                    return false;
+                };
+                return () => {
+                    if (isSupersededHere()) return false;
+                    try {
+                        const desc = Object.getOwnPropertyDescriptor(this, "webSocket");
+                        if (desc && "value" in desc) {
+                            if (desc.value !== webSocket || isSupersededHere()) {
+                                superseded = true;
+                                return false;
+                            }
+                            return true;
+                        }
+                        if (desc && typeof desc.get !== "function") {
+                            superseded = true;
+                            return false;
+                        }
+                        if (this.webSocket !== webSocket) {
+                            superseded = true;
+                            return false;
+                        }
+                    } catch {
+                        superseded = true;
+                        return false;
+                    }
+                    if (isSupersededHere()) {
+                        return false;
+                    }
+                    return true;
+                };
+            };
             let opened = false;
             this.isSetupComplete = false;
             if (isSetupSuperseded()) {
@@ -7233,15 +7366,32 @@ class GeminiLiveAPI {
                 const armedSetupTimer = setTimeout(() => {
                     if (setupTimerDisarmed) return;
                     setupTimerFired = true;
-                    if (isSetupTimerSuperseded()) return;
+                    const isTickWebSocketOwned = createWebSocketOwnedChecker();
+                    let tickSuperseded = false;
+                    const isTickSuperseded = () => {
+                        if (tickSuperseded) return true;
+                        if (
+                            setupTimerDisarmed ||
+                            syncSetupSuperseded ||
+                            isCounterSuperseded() ||
+                            isConnectAttemptDescriptorSuperseded() ||
+                            isOwnWebSocketDescriptorSuperseded() ||
+                            getApiCounter(setupTimerClearCounts, this) !== clearSetupBefore ||
+                            getApiCounter(setupTimerArmCounts, this) !== setupTimerArmGen
+                        ) {
+                            tickSuperseded = true;
+                            return true;
+                        }
+                        return false;
+                    };
+                    if (isTickSuperseded()) return;
                     if (setupTimerAttempted) {
                         clearOwnedSetupTimer(setupTimer);
-                        if (isSetupTimerSuperseded()) return;
+                        if (isTickSuperseded()) return;
                     }
-                    const currentWs = readErrorProp(this, "webSocket");
-                    if (isSetupTimerSuperseded() || currentWs !== webSocket) return;
+                    if (!isTickWebSocketOwned() || isTickSuperseded()) return;
                     const setupDone = readErrorProp(this, "isSetupComplete");
-                    if (isSetupTimerSuperseded() || setupDone) return;
+                    if (isTickSuperseded() || setupDone) return;
                     runGeminiErrorTeardownAndReport(
                         this,
                         "Timed out waiting for the server to set up the session."
@@ -7275,12 +7425,8 @@ class GeminiLiveAPI {
                 }
             }
 
-            const isCloseWebSocketOwned = () =>
-                !isSetupSuperseded() &&
-                readErrorProp(this, "webSocket") === webSocket &&
-                !isSetupSuperseded();
-
             webSocket.onclose = (event) => {
+                const isCloseWebSocketOwned = createWebSocketOwnedChecker();
                 if (!isCloseWebSocketOwned()) {
                     return; // Superseded by disconnect() or resume().
                 }
@@ -7303,14 +7449,32 @@ class GeminiLiveAPI {
                 const closeStartBefore = getApiCounter(sessionStartCounts, this);
                 const closePrepareBefore = getApiCounter(prepareAttemptCounts, this);
                 const closeCancelBefore = getApiCounter(cancelPrepareCounts, this);
-                const isCloseSuperseded = () =>
-                    getApiCounter(wsCloseCounts, this) !== closeWsGen ||
-                    getApiCounter(setupWsAttemptCounts, this) !== closeSetupWsGen ||
-                    getApiCounter(sessionTeardownCounts, this) !== closeTeardownBefore ||
-                    getApiCounter(disconnectCounts, this) !== closeDisconnectBefore ||
-                    getApiCounter(sessionStartCounts, this) !== closeStartBefore ||
-                    getApiCounter(prepareAttemptCounts, this) !== closePrepareBefore ||
-                    getApiCounter(cancelPrepareCounts, this) !== closeCancelBefore;
+                let closeAbandonBefore = getApiCounter(abandonSessionCounts, this);
+                let closeSuperseded = false;
+                const isCloseOwnWebSocketReplaced = () => {
+                    const cur = readOwnPropDesc("webSocket");
+                    if (!cur.ok) return true;
+                    return cur.hasData && cur.value != null && cur.value !== webSocket;
+                };
+                const isCloseSuperseded = () => {
+                    if (closeSuperseded) return true;
+                    if (
+                        getApiCounter(wsCloseCounts, this) !== closeWsGen ||
+                        getApiCounter(setupWsAttemptCounts, this) !== closeSetupWsGen ||
+                        getApiCounter(sessionTeardownCounts, this) !== closeTeardownBefore ||
+                        getApiCounter(disconnectCounts, this) !== closeDisconnectBefore ||
+                        getApiCounter(sessionStartCounts, this) !== closeStartBefore ||
+                        getApiCounter(prepareAttemptCounts, this) !== closePrepareBefore ||
+                        getApiCounter(cancelPrepareCounts, this) !== closeCancelBefore ||
+                        getApiCounter(abandonSessionCounts, this) !== closeAbandonBefore ||
+                        isConnectAttemptDescriptorSuperseded() ||
+                        isCloseOwnWebSocketReplaced()
+                    ) {
+                        closeSuperseded = true;
+                        return true;
+                    }
+                    return false;
+                };
                 markClosedSetupWebSocket(this, webSocket);
                 const wasSetUp = Boolean(readErrorProp(this, "isSetupComplete"));
                 if (isCloseSuperseded()) return;
@@ -7351,12 +7515,25 @@ class GeminiLiveAPI {
                 if (!opened) {
                     // The handshake failed (e.g. a proxy that drops upgrades), so
                     // the server may still hold the record waiting for it.
+                    let abandonSuperseded = false;
+                    const abandonBeforeOwn = closeAbandonBefore;
                     runGeminiTeardownMethodIf(
                         this,
                         "abandonSession",
-                        () => !isCloseSuperseded(),
+                        {
+                            shouldRun: () => !isCloseSuperseded(),
+                            onSuperseded: () => {
+                                abandonSuperseded = true;
+                            },
+                        },
                         sessionId
                     );
+                    const abandonAfterOwn = getApiCounter(abandonSessionCounts, this);
+                    if (abandonSuperseded || abandonAfterOwn > abandonBeforeOwn + 1) {
+                        closeSuperseded = true;
+                        return;
+                    }
+                    closeAbandonBefore = abandonAfterOwn;
                     if (isCloseSuperseded()) return;
                 }
                 // 1001 means the server is going away (e.g. the backend restarts
@@ -7424,9 +7601,18 @@ class GeminiLiveAPI {
                 if (isCloseSuperseded()) return;
                 if (resumable) {
                     const resumeHandledBefore = getResumeHandledCount(this);
-                    const isReconnectErrorCounterSuperseded = () =>
-                        isCloseSuperseded() ||
-                        getResumeHandledCount(this) !== resumeHandledBefore;
+                    let reconnectErrorSuperseded = false;
+                    const isReconnectErrorCounterSuperseded = () => {
+                        if (reconnectErrorSuperseded) return true;
+                        if (
+                            isCloseSuperseded() ||
+                            getResumeHandledCount(this) !== resumeHandledBefore
+                        ) {
+                            reconnectErrorSuperseded = true;
+                            return true;
+                        }
+                        return false;
+                    };
                     const isReconnectErrorSuperseded = () => {
                         if (isReconnectErrorCounterSuperseded()) {
                             return true;
@@ -7439,10 +7625,14 @@ class GeminiLiveAPI {
                         if (isReconnectErrorCounterSuperseded()) {
                             return true;
                         }
-                        return (
+                        if (
                             (currentAttempt !== undefined && !isSameApiAttempt(currentAttempt, connectAttempt)) ||
                             (currentWs != null && currentWs !== webSocket)
-                        );
+                        ) {
+                            reconnectErrorSuperseded = true;
+                            return true;
+                        }
+                        return false;
                     };
                     runWithErrorHandler(
                         () => {
@@ -7518,21 +7708,15 @@ class GeminiLiveAPI {
 
             // An error is always followed by a close event, which reports it.
             webSocket.onerror = (event) => {
-                if (
-                    isSetupSuperseded() ||
-                    readErrorProp(this, "webSocket") !== webSocket ||
-                    isSetupSuperseded()
-                ) {
+                const isErrorWebSocketOwned = createWebSocketOwnedChecker();
+                if (!isErrorWebSocketOwned()) {
                     return; // Superseded by disconnect() or resume().
                 }
                 warnApiQuietly("websocket error: ", event);
             };
 
             webSocket.onopen = async () => {
-                const isOpenOwned = () =>
-                    !isSetupSuperseded() &&
-                    readErrorProp(this, "webSocket") === webSocket &&
-                    !isSetupSuperseded();
+                const isOpenOwned = createWebSocketOwnedChecker();
                 if (!isOpenOwned()) {
                     return; // Superseded by disconnect() or resume().
                 }
@@ -7570,13 +7754,11 @@ class GeminiLiveAPI {
             };
 
             webSocket.onmessage = (event) => {
+                const isMessageWebSocketOwned = createWebSocketOwnedChecker();
                 invokeApiCallbackIf(
                     this,
                     "onReceiveMessage",
-                    () =>
-                        !isSetupSuperseded() &&
-                        readErrorProp(this, "webSocket") === webSocket &&
-                        !isSetupSuperseded(),
+                    isMessageWebSocketOwned,
                     event
                 );
             };
@@ -7586,14 +7768,31 @@ class GeminiLiveAPI {
             webSocket.send = (data) => {
                 const bandwidthStopBefore = getApiCounter(bandwidthStopCounts, this);
                 const bandwidthArmBefore = getApiCounter(bandwidthArmCounts, this);
-                const isSendBandwidthSuperseded = () =>
-                    isSetupSuperseded() ||
-                    getApiCounter(bandwidthStopCounts, this) !== bandwidthStopBefore ||
-                    getApiCounter(bandwidthArmCounts, this) !== bandwidthArmBefore;
-                const isSendBandwidthOwned = () =>
-                    !isSendBandwidthSuperseded() &&
-                    readErrorProp(this, "webSocket") === webSocket &&
-                    !isSendBandwidthSuperseded();
+                const isSendWebSocketOwned = createWebSocketOwnedChecker();
+                let sendSuperseded = false;
+                const isSendBandwidthSuperseded = () => {
+                    if (sendSuperseded) return true;
+                    if (
+                        syncSetupSuperseded ||
+                        isCounterSuperseded() ||
+                        isConnectAttemptDescriptorSuperseded() ||
+                        isOwnWebSocketDescriptorSuperseded() ||
+                        getApiCounter(bandwidthStopCounts, this) !== bandwidthStopBefore ||
+                        getApiCounter(bandwidthArmCounts, this) !== bandwidthArmBefore
+                    ) {
+                        sendSuperseded = true;
+                        return true;
+                    }
+                    return false;
+                };
+                const isSendBandwidthOwned = () => {
+                    if (isSendBandwidthSuperseded()) return false;
+                    if (!isSendWebSocketOwned() || isSendBandwidthSuperseded()) {
+                        sendSuperseded = true;
+                        return false;
+                    }
+                    return true;
+                };
                 originalSend(data);
                 try {
                     if (!isSendBandwidthOwned()) {

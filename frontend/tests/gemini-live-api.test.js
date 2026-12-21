@@ -57534,3 +57534,591 @@ test("runWithErrorHandler() and awaitOwnedApiValue() observe isOwned() before re
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("setupWebSocketToService() enforces cancelPrepare, abandonSession, and sticky own-data connectAttempt/webSocket supersession (984-F4)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((r) => setImmediate(r));
+        }
+    };
+    const makeEnv = (opts = {}) => {
+        const sockets = [];
+        const timers = [];
+        const intervals = [];
+        const logs = [];
+        const warns = [];
+        const errs = [];
+        class TrackingWS {
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = TrackingWS.CONNECTING;
+                this.sent = [];
+                this.closedWith = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                sockets.push(this);
+                if (opts.onWsConstruct) opts.onWsConstruct(this);
+            }
+            send(data) {
+                this.sent.push(data);
+                if (opts.onOriginalSend) opts.onOriginalSend(this, data);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = TrackingWS.CLOSED;
+            }
+        }
+        TrackingWS.CONNECTING = 0;
+        TrackingWS.OPEN = 1;
+        TrackingWS.CLOSING = 2;
+        TrackingWS.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: TrackingWS,
+            AbortController,
+            performance: { now: () => 1000 },
+            document: { getElementById: () => null },
+            setTimeout: (fn, ms) => {
+                const entry = { id: timers.length + 1, fn, ms, cleared: false };
+                timers.push(entry);
+                if (opts.onSetTimeout) opts.onSetTimeout(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const entry = { id: intervals.length + 1, fn, ms, cleared: false };
+                intervals.push(entry);
+                return entry.id;
+            },
+            clearInterval: (id) => {
+                const entry = intervals.find((i) => i.id === id);
+                if (entry) entry.cleared = true;
+            },
+            console: {
+                log(...args) {
+                    logs.push(args);
+                    if (opts.onLog) opts.onLog(...args);
+                },
+                warn(...args) {
+                    warns.push(args);
+                },
+                error(...args) {
+                    errs.push(args);
+                    if (opts.onConsoleError) opts.onConsoleError(...args);
+                },
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post");
+        api.sessionId = "s-984-f4";
+        api.connectAttempt = 1;
+        api.transportMode = "websocket";
+        return { ctx, api, TrackingWS, sockets, timers, intervals, logs, warns, errs };
+    };
+
+    try {
+        // 1. webSocket.onopen (984-F4a): cancelPrepare, abandonSession, own-data connectAttempt
+        //    mutations, and own-data webSocket mutations while CONNECTING skip sending setup.
+        const openTriggers = [
+            ["cancelPrepare", (api) => api.cancelPrepare()],
+            ["abandonSession", (api) => api.abandonSession("s-984-f4")],
+            ["attemptBump", (api) => { api.connectAttempt += 1; }],
+            ["attemptDelete", (api) => { delete api.connectAttempt; }],
+            ["attemptSetterOnly", (api) => Object.defineProperty(api, "connectAttempt", { configurable: true, set() {} })],
+            ["wsSwap", (api, _ws, TrackingWS) => { api.webSocket = new TrackingWS("ws://localhost:18731/ws?other=1"); }],
+            ["wsDelete", (api) => { delete api.webSocket; }],
+            ["wsSetterOnly", (api) => Object.defineProperty(api, "webSocket", { configurable: true, set() {} })],
+        ];
+        for (const [label, trigger] of openTriggers) {
+            const { api, TrackingWS, sockets } = makeEnv();
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.sendPostRequest = () => Promise.resolve({ status: "ok" });
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            const ws = sockets[0];
+            assert.equal(ws.readyState, TrackingWS.CONNECTING, `1/${label}: ws starts CONNECTING`);
+
+            trigger(api, ws, TrackingWS);
+            ws.readyState = TrackingWS.OPEN;
+            await ws.onopen();
+            await settle();
+
+            assert.equal(ws.sent.length, 0, `1/${label}: setup message skipped on superseded socket`);
+            assert.deepEqual(errors, [], `1/${label}: no stale error reported`);
+        }
+
+        // 1b. Positive control: normal open (including unchanged NaN connectAttempt) transmits setup.
+        for (const attemptVal of [1, Number.NaN]) {
+            const { api, TrackingWS, sockets } = makeEnv();
+            api.connectAttempt = attemptVal;
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            const ws = sockets[0];
+            ws.readyState = TrackingWS.OPEN;
+            await ws.onopen();
+            await settle();
+            assert.equal(ws.sent.length, 1, `1b/${attemptVal}: setup message transmitted`);
+            assert.ok(JSON.parse(ws.sent[0]).setup, `1b/${attemptVal}: sent setup frame`);
+            api.disconnect();
+        }
+
+        // 2. webSocket.onopen catch (984-F4b): throwing getter inside sendInitialSetupMessages() or
+        //    sync-throwing override after cancelPrepare/abandonSession/connectAttempt/webSocket
+        //    supersession suppresses "Setup failed" and preserves session state.
+        for (const [label, trigger] of [
+            ["model-cancelPrepare", (api) => api.cancelPrepare()],
+            ["model-abandonSession", (api) => api.abandonSession("s-984-f4")],
+            ["model-attemptBump", (api) => { api.connectAttempt += 1; }],
+            ["model-attemptDelete", (api) => { delete api.connectAttempt; }],
+            ["model-wsSwap", (api, TrackingWS) => { api.webSocket = new TrackingWS("ws://localhost:18731/ws?r=1"); }],
+        ]) {
+            const { api, TrackingWS, sockets, errs } = makeEnv();
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.sendPostRequest = () => Promise.resolve({ status: "ok" });
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            const ws = sockets[0];
+            let modelGetterCalls = 0;
+            Object.defineProperty(api, "model", {
+                configurable: true,
+                get() {
+                    modelGetterCalls++;
+                    trigger(api, TrackingWS);
+                    throw new Error("superseded model getter boom");
+                },
+            });
+            ws.readyState = TrackingWS.OPEN;
+            await ws.onopen();
+            await settle();
+            assert.equal(modelGetterCalls, 1, `2/${label}: model getter ran`);
+            assert.deepEqual(errors, [], `2/${label}: suppressed Setup failed error`);
+            assert.equal(errs.length, 0, `2/${label}: suppressed console.error`);
+            assert.deepEqual(ws.closedWith, [], `2/${label}: did not tear down socket`);
+        }
+
+        // 2b. Sticky bounce-back inside webSocket.onopen: hostile .then getter mutates connectAttempt
+        //     or webSocket (or setter-only) and Symbol.species bounces it back -> stays superseded!
+        for (const mode of ["attempt-bounce", "ws-bounce"]) {
+            const { api, TrackingWS, sockets, errs } = makeEnv();
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            const ws1 = sockets[0];
+            const ws2 = new TrackingWS("ws://localhost:18731/ws?r=bounce");
+            let thenGetterCalls = 0;
+            let speciesCalls = 0;
+            let bounced = false;
+            api.sendInitialSetupMessages = () => {
+                const p = Promise.resolve("ok");
+                const ctor = function BounceOpen(exec) {
+                    return new Promise(exec);
+                };
+                Object.defineProperty(ctor, Symbol.species, {
+                    get() {
+                        speciesCalls++;
+                        if (mode === "attempt-bounce" && api.connectAttempt === 2) {
+                            api.connectAttempt = 1;
+                            bounced = true;
+                        } else if (mode === "ws-bounce" && api.webSocket === ws2) {
+                            api.webSocket = ws1;
+                            bounced = true;
+                        }
+                        return Promise;
+                    },
+                });
+                Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    get() {
+                        thenGetterCalls++;
+                        if (mode === "attempt-bounce") {
+                            api.connectAttempt = 2;
+                        } else {
+                            api.webSocket = ws2;
+                        }
+                        throw new Error("hostile open .then boom");
+                    },
+                });
+                return p;
+            };
+            ws1.readyState = TrackingWS.OPEN;
+            await ws1.onopen();
+            await settle();
+            assert.equal(thenGetterCalls, 1, `2b/${mode}: hostile .then getter ran`);
+            assert.ok(speciesCalls >= 1, `2b/${mode}: Symbol.species ran`);
+            assert.equal(bounced, true, `2b/${mode}: Symbol.species bounced state back`);
+            assert.deepEqual(errors, [], `2b/${mode}: sticky latch suppressed Setup failed`);
+            assert.equal(errs.length, 0, `2b/${mode}: sticky latch suppressed console.error`);
+            assert.deepEqual(ws1.closedWith, [], `2b/${mode}: did not tear down socket`);
+            api.disconnect();
+        }
+
+        // 2c. Positive control: owned throwing sendInitialSetupMessages() reports Setup failed and closes ws.
+        {
+            const { api, TrackingWS, sockets, errs } = makeEnv();
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            const ws = sockets[0];
+            api.sendInitialSetupMessages = () => {
+                throw new Error("real setup boom");
+            };
+            ws.readyState = TrackingWS.OPEN;
+            await ws.onopen();
+            await settle();
+            assert.equal(errors.length, 1, "2c: owned error reported");
+            assert.match(errors[0], /Setup failed:.*real setup boom/);
+            assert.equal(errs.length, 1, "2c: owned error logged");
+            assert.deepEqual(ws.closedWith, [1000], "2c: owned error tore down socket");
+        }
+
+        // 3. Synchronous setupWebSocketToService() checkpoints (pre-install and post-install):
+        //    cancelPrepare, abandonSession, own-data connectAttempt/webSocket changes abort and roll back.
+        for (const [label, hook, trigger] of [
+            ["proxyUrl-cancelPrepare", "proxyUrl", (api) => api.cancelPrepare()],
+            ["proxyUrl-abandonSession", "proxyUrl", (api) => api.abandonSession("s-pre")],
+            ["proxyUrl-attemptBump", "proxyUrl", (api) => { api.connectAttempt += 1; }],
+            ["proxyUrl-wsSwap", "proxyUrl", (api, TrackingWS) => { api.webSocket = new TrackingWS("ws://x/other"); }],
+            ["wsCtor-attemptBump", "wsCtor", (api) => { api.connectAttempt += 1; }],
+            ["wsCtor-cancelPrepare", "wsCtor", (api) => api.cancelPrepare()],
+            ["isSetupComplete-attemptBump", "isSetupComplete", (api) => { api.connectAttempt += 1; }],
+            ["isSetupComplete-wsSwap", "isSetupComplete", (api, TrackingWS) => { api.webSocket = new TrackingWS("ws://x/repl"); }],
+            ["isSetupComplete-wsDelete", "isSetupComplete", (api) => { delete api.webSocket; }],
+            ["isSetupComplete-wsSetterOnly", "isSetupComplete", (api) => Object.defineProperty(api, "webSocket", { configurable: true, set() {} })],
+            ["updateBw-cancelPrepare-throw", "updateBwThrow", (api) => api.cancelPrepare()],
+            ["updateBw-attemptBump-throw", "updateBwThrow", (api) => { api.connectAttempt += 1; }],
+        ]) {
+            let apiRef = null;
+            let TrackingWSRef = null;
+            let hookRan = 0;
+            const env = makeEnv({
+                onWsConstruct:
+                    hook === "wsCtor"
+                        ? () => {
+                              hookRan++;
+                              if (hookRan === 1) trigger(apiRef, TrackingWSRef);
+                          }
+                        : null,
+            });
+            apiRef = env.api;
+            TrackingWSRef = env.TrackingWS;
+            env.api.sendPostRequest = () => Promise.resolve({ status: "ok" });
+            if (hook === "proxyUrl") {
+                Object.defineProperty(env.api, "proxyUrl", {
+                    configurable: true,
+                    get() {
+                        hookRan++;
+                        trigger(env.api, env.TrackingWS);
+                        return "ws://localhost:18731/ws";
+                    },
+                });
+            } else if (hook === "isSetupComplete") {
+                Object.defineProperty(env.api, "isSetupComplete", {
+                    configurable: true,
+                    get: () => false,
+                    set() {
+                        hookRan++;
+                        trigger(env.api, env.TrackingWS);
+                    },
+                });
+            } else if (hook === "updateBwThrow") {
+                env.api.updateBandwidthUsage = () => {
+                    hookRan++;
+                    trigger(env.api, env.TrackingWS);
+                    throw new Error("stale bw boom");
+                };
+            }
+
+            env.api.setupWebSocketToService();
+            assert.equal(hookRan, 1, `3/${label}: hook ran once`);
+            if (hook === "proxyUrl") {
+                assert.equal(
+                    env.sockets.filter((s) => s.url.includes("s-984-f4")).length,
+                    0,
+                    `3/${label}: skipped WebSocket construction`
+                );
+            } else {
+                const created = env.sockets.find((s) => s.url.includes("s-984-f4"));
+                assert.ok(created, `3/${label}: created socket was tracked`);
+                assert.deepEqual(created.closedWith, [1000], `3/${label}: rolled back socket closed`);
+                assert.notEqual(env.api.webSocket, created, `3/${label}: rolled back socket not left installed`);
+                if (label === "isSetupComplete-wsSwap") {
+                    assert.ok(
+                        env.api.webSocket && env.api.webSocket.url === "ws://x/repl",
+                        "3/isSetupComplete-wsSwap: preserved replacement webSocket"
+                    );
+                }
+            }
+            if (hook === "updateBwThrow") {
+                assert.deepEqual(env.warns, [], `3/${label}: suppressed stale bandwidth warning`);
+                assert.ok(env.timers.every((t) => t.cleared), `3/${label}: rolled back setupTimer`);
+            }
+        }
+
+        // 3b. Absent connectAttempt/webSocket at entry newly added as own data supersedes setup.
+        for (const key of ["connectAttempt", "webSocket"]) {
+            const { api, sockets } = makeEnv();
+            delete api[key];
+            let proxyReads = 0;
+            Object.defineProperty(api, "proxyUrl", {
+                configurable: true,
+                get() {
+                    proxyReads++;
+                    api[key] = key === "connectAttempt" ? 5 : { readyState: 1, close() {} };
+                    return "ws://localhost:18731/ws";
+                },
+            });
+            api.setupWebSocketToService();
+            assert.equal(proxyReads, 1, `3b/${key}: proxyUrl getter ran`);
+            assert.equal(sockets.length, 0, `3b/${key}: newly added own-data ${key} aborted setup`);
+        }
+
+        // 4. setupTimer, webSocket.onerror, webSocket.onmessage, and webSocket.send enforce
+        //    cancelPrepare, abandonSession, and own-data connectAttempt supersession.
+        for (const [label, trigger] of [
+            ["cancelPrepare", (api) => api.cancelPrepare()],
+            ["abandonSession", (api) => api.abandonSession("s-handlers")],
+            ["attemptBump", (api) => { api.connectAttempt += 1; }],
+        ]) {
+            // 4a. setupTimer
+            {
+                const { api, timers, sockets } = makeEnv();
+                const errors = [];
+                api.onErrorMessage = (msg) => errors.push(msg);
+                api.sendPostRequest = () => Promise.resolve({ status: "ok" });
+                api.setupWebSocketToService();
+                api.stopUpdateBandwidthUsage();
+                trigger(api);
+                timers[0].fn();
+                assert.deepEqual(errors, [], `4a/${label}: setupTimer suppressed`);
+                assert.deepEqual(sockets[0].closedWith, [], `4a/${label}: setupTimer did not close socket`);
+            }
+            // 4b. webSocket.onerror
+            {
+                const { api, sockets, warns } = makeEnv();
+                api.sendPostRequest = () => Promise.resolve({ status: "ok" });
+                api.setupWebSocketToService();
+                api.stopUpdateBandwidthUsage();
+                trigger(api);
+                sockets[0].onerror({ message: "boom" });
+                assert.deepEqual(warns, [], `4b/${label}: onerror warning suppressed`);
+            }
+            // 4c. webSocket.onmessage
+            {
+                const { api, sockets } = makeEnv();
+                api.sendPostRequest = () => Promise.resolve({ status: "ok" });
+                let received = 0;
+                api.onReceiveMessage = () => { received++; };
+                api.setupWebSocketToService();
+                api.stopUpdateBandwidthUsage();
+                trigger(api);
+                sockets[0].onmessage({ data: "{}" });
+                assert.equal(received, 0, `4c/${label}: onmessage skipped`);
+            }
+            // 4d. webSocket.send bandwidth accounting
+            {
+                const { api, sockets } = makeEnv();
+                api.sendPostRequest = () => Promise.resolve({ status: "ok" });
+                api.setupWebSocketToService();
+                api.stopUpdateBandwidthUsage();
+                api.bytesOut = 0;
+                trigger(api);
+                sockets[0].send("hello");
+                assert.deepEqual(sockets[0].sent, ["hello"], `4d/${label}: frame still sent`);
+                assert.equal(api.bytesOut, 0, `4d/${label}: stale bytesOut skipped`);
+            }
+        }
+
+        // 5. webSocket.onclose: pre-close, post-close (including !opened own abandonSession control
+        //    vs re-entrant extra abandonSession/attemptBump/wsSwap), and sticky 1001 reconnectError.
+        for (const [label, trigger] of [
+            ["preClose-cancelPrepare", (api) => api.cancelPrepare()],
+            ["preClose-abandonSession", (api) => api.abandonSession("s-close")],
+            ["preClose-attemptBump", (api) => { api.connectAttempt += 1; }],
+        ]) {
+            const { api, sockets } = makeEnv();
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.sendPostRequest = () => Promise.resolve({ status: "ok" });
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            trigger(api);
+            sockets[0].onclose({ code: 1006, reason: "" });
+            assert.deepEqual(errors, [], `5/${label}: pre-close supersession suppressed onclose`);
+        }
+
+        // 5b. !opened onclose positive control still runs its own abandonSession AND reports close error.
+        {
+            const { api, sockets } = makeEnv();
+            const errors = [];
+            const abandoned = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.abandonSession = (id) => abandoned.push(id);
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            sockets[0].onclose({ code: 1006, reason: "" });
+            assert.deepEqual(abandoned, ["s-984-f4"], "5b: !opened onclose abandoned session once");
+            assert.equal(errors.length, 1, "5b: !opened onclose still reported close error");
+        }
+
+        // 5c. Post-close supersession inside isSetupComplete / _closeWebRtcManager / !opened abandonSession
+        //     (via abandonSession on an opened socket, connectAttempt bump, or replacement webSocket) aborts trailing reportError.
+        for (const mode of [
+            "isSetupComplete-attempt",
+            "isSetupComplete-abandon-opened",
+            "isSetupComplete-wsSwap",
+            "abandon-extra",
+        ]) {
+            const { api, TrackingWS, sockets } = makeEnv();
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.sendPostRequest = () => Promise.resolve({ status: "ok" });
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            const ws = sockets[0];
+            if (mode === "isSetupComplete-abandon-opened") {
+                ws.readyState = TrackingWS.OPEN;
+                await ws.onopen();
+            }
+            let hookRan = 0;
+            if (mode.startsWith("isSetupComplete-")) {
+                Object.defineProperty(api, "isSetupComplete", {
+                    configurable: true,
+                    get() {
+                        hookRan++;
+                        if (mode === "isSetupComplete-attempt") {
+                            api.connectAttempt += 1;
+                        } else if (mode === "isSetupComplete-abandon-opened") {
+                            api.abandonSession("s-other");
+                        } else {
+                            api.webSocket = new TrackingWS("ws://localhost:18731/ws?new=1");
+                        }
+                        return false;
+                    },
+                    set() {},
+                });
+            } else {
+                const protoAbandon = api.abandonSession;
+                api.abandonSession = function (id) {
+                    hookRan++;
+                    protoAbandon.call(this, id);
+                    protoAbandon.call(this, "s-extra");
+                };
+            }
+            ws.onclose({ code: 1006, reason: "" });
+            assert.equal(hookRan, 1, `5c/${mode}: hook ran once`);
+            assert.deepEqual(errors, [], `5c/${mode}: suppressed stale close error report`);
+        }
+
+        // 5d. Sticky bounce-back inside 1001 onReconnectNeeded: transient connectAttempt bump +
+        //     bounce-back inside getter/Symbol.species keeps isReconnectErrorSuperseded() latched true.
+        {
+            const { api, TrackingWS, sockets } = makeEnv();
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.enableSessionResumption = true;
+            api.latestResumptionHandle = "h-1";
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            const ws = sockets[0];
+            ws.readyState = TrackingWS.OPEN;
+            await ws.onopen();
+            api.isSetupComplete = true;
+
+            let thenReads = 0;
+            let speciesReads = 0;
+            let bounced = false;
+            api.onReconnectNeeded = () => {
+                const p = Promise.resolve();
+                const ctor = function BounceReconnect(exec) {
+                    return new Promise(exec);
+                };
+                Object.defineProperty(ctor, Symbol.species, {
+                    get() {
+                        speciesReads++;
+                        if (api.connectAttempt === 2) {
+                            api.connectAttempt = 1;
+                            bounced = true;
+                        }
+                        return Promise;
+                    },
+                });
+                Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    get() {
+                        thenReads++;
+                        api.connectAttempt = 2;
+                        throw new Error("superseded reconnect boom");
+                    },
+                });
+                return p;
+            };
+
+            ws.onclose({ code: 1001, reason: "restart" });
+            await settle();
+            assert.equal(thenReads, 1, "5d: onReconnectNeeded .then getter ran");
+            assert.ok(speciesReads >= 1, "5d: Symbol.species ran");
+            assert.equal(bounced, true, "5d: Symbol.species bounced connectAttempt back");
+            assert.deepEqual(errors, [], "5d: sticky latch suppressed stale reconnect error");
+        }
+
+        // 5e. Sticky bounce-back inside 1001 onReconnectNeeded getter -> sync throw:
+        //     connectAttempt getter returns 2 on the first post-getter check then reverts to 1,
+        //     so sticky reconnectErrorSuperseded prevents onReconnectNeeded() from running.
+        {
+            const { api, TrackingWS, sockets } = makeEnv();
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.enableSessionResumption = true;
+            api.latestResumptionHandle = "h-1";
+            api.setupWebSocketToService();
+            api.stopUpdateBandwidthUsage();
+            const ws = sockets[0];
+            ws.readyState = TrackingWS.OPEN;
+            await ws.onopen();
+            api.isSetupComplete = true;
+
+            let attemptReads = 0;
+            let reconnectInvoked = 0;
+            Object.defineProperty(api, "onReconnectNeeded", {
+                configurable: true,
+                get() {
+                    Object.defineProperty(api, "connectAttempt", {
+                        configurable: true,
+                        get() {
+                            attemptReads++;
+                            return attemptReads === 1 ? 2 : 1;
+                        },
+                    });
+                    return () => {
+                        reconnectInvoked++;
+                        throw new Error("should-not-run");
+                    };
+                },
+            });
+
+            ws.onclose({ code: 1001, reason: "restart" });
+            await settle();
+            assert.equal(attemptReads, 1, "5e: connectAttempt getter observed transient mismatch once");
+            assert.equal(reconnectInvoked, 0, "5e: sticky reconnectErrorSuperseded skipped callback");
+            assert.deepEqual(errors, [], "5e: no stale reconnect error reported");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
