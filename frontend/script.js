@@ -6448,9 +6448,10 @@ function closeTranscriptLine(stream) {
  * @param {string} action - What the user tried, e.g. "speaking".
  */
 function notReadyMessage(action) {
+    const safeAction = formatScriptLabel(action, "that");
     return AppUI.isHidden("disconnected")
-        ? `The session is still connecting. Try ${action} again once it's connected.`
-        : `Connect before ${action}.`;
+        ? `The session is still connecting. Try ${safeAction} again once it's connected.`
+        : `Connect before ${safeAction}.`;
 }
 
 let userMessageGeneration = 0;
@@ -7109,12 +7110,26 @@ function nextAttempt(key) {
  * @returns {{ count: number, attempt: number | undefined }}
  */
 function bumpAttempt(key, label = `bump ${formatScriptLabel(key)}`, isStillOwned) {
+    const checkOwned = typeof isStillOwned === "function" ? isStillOwned : null;
+    if (checkOwned && !checkOwned()) {
+        return { count: AppStateAttemptCounts[key], attempt: undefined };
+    }
     const count = ++AppStateAttemptCounts[key];
     /** @type {number | undefined} */
     let attempt;
-    const isBumpOwned = () =>
-        AppStateAttemptCounts[key] === count &&
-        (!isStillOwned || (Boolean(isStillOwned()) && AppStateAttemptCounts[key] === count));
+    let bumpSuperseded = false;
+    const isBumpOwned = () => {
+        if (bumpSuperseded) return false;
+        if (AppStateAttemptCounts[key] !== count) {
+            bumpSuperseded = true;
+            return false;
+        }
+        if (checkOwned && (!checkOwned() || AppStateAttemptCounts[key] !== count)) {
+            bumpSuperseded = true;
+            return false;
+        }
+        return true;
+    };
     runCleanupStep(
         label,
         () => {
@@ -7128,7 +7143,7 @@ function bumpAttempt(key, label = `bump ${formatScriptLabel(key)}`, isStillOwned
         isBumpOwned
     );
     const record = { count, attempt };
-    if (AppStateAttemptCounts[key] === count) {
+    if (isBumpOwned()) {
         AppStateAttemptLastBumped[key] = record;
     }
     return record;
@@ -8662,6 +8677,7 @@ function newMicSelected() {
  */
 async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
     if (isStillOwned && !isStillOwned()) return [];
+    const safeFallbackName = formatScriptLabel(fallbackName, "Device");
     const isDevicesOwned = typeof isStillOwned === "function" ? isStillOwned : () => true;
     let devicesPromise;
     try {
@@ -8719,7 +8735,7 @@ async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
             devices.push({
                 id: typeof deviceId === "string" ? deviceId : "",
                 // Labels (and IDs) are blank until the user grants access.
-                name: (typeof label === "string" && label) || `${fallbackName} ${devices.length + 1}`,
+                name: (typeof label === "string" && label) || `${safeFallbackName} ${devices.length + 1}`,
             });
         }
         return devices;

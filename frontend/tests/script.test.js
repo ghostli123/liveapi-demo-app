@@ -137,6 +137,8 @@ function loadApp(globals = {}, { radios = [] } = {}) {
     const exportNames = [
         "AppState",
         "AppStateAttemptCounts",
+        "AppStateAttemptLastBumped",
+        "notReadyMessage",
         "handleReceiveResponse",
         "appendTranscript",
         "closeTranscriptLine",
@@ -78249,5 +78251,276 @@ test("startConnectionTimer() and announceConnectionStatus() snapshot endSessionC
             assert.equal(text, expectedText, `6 (${mode}): rolled-back dedup allows subsequent announcement`);
             assert.deepEqual(writes, [expectedText], `6 (${mode}): subsequent announcement wrote once`);
         }
+    }
+});
+
+test("bumpAttempt checks isStillOwned at entry and before recording last-bumped, and getAvailableDevices/notReadyMessage safely format labels", async () => {
+    // 1. bumpAttempt() with isStillOwned returning false at entry leaves AppStateAttemptCounts,
+    //    AppState[key], and AppStateAttemptLastBumped untouched.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const priorRecord = context.bumpAttempt("micAttempt", "seed");
+        const countBefore = context.AppStateAttemptCounts.micAttempt;
+        let getterCalls = 0;
+        let setterCalls = 0;
+        let backing = context.AppState.micAttempt;
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                getterCalls++;
+                return backing;
+            },
+            set(v) {
+                setterCalls++;
+                backing = v;
+            },
+        });
+        let predicateCalls = 0;
+        const staleRecord = context.bumpAttempt("micAttempt", "stale bump", () => {
+            predicateCalls++;
+            return false;
+        });
+        assert.equal(predicateCalls, 1, "1: entry ownership predicate ran once");
+        assert.equal(context.AppStateAttemptCounts.micAttempt, countBefore, "1: private count unchanged");
+        assert.equal(getterCalls, 0, "1: AppState[key] getter not called");
+        assert.equal(setterCalls, 0, "1: AppState[key] setter not called");
+        assert.equal(context.AppStateAttemptLastBumped.micAttempt, priorRecord, "1: last-bumped preserved");
+        assert.deepEqual(JSON.parse(JSON.stringify(staleRecord)), { count: countBefore }, "1: returned current count");
+        assert.equal(staleRecord.attempt, undefined, "1: attempt is undefined");
+        assert.deepEqual(errors, [], "1: no errors");
+
+        // Positive control: omitted or owned predicate increments count, AppState[key], and last-bumped.
+        const nextRecord = context.bumpAttempt("micAttempt", "owned bump", () => true);
+        assert.equal(context.AppStateAttemptCounts.micAttempt, countBefore + 1, "1 (positive): count incremented");
+        assert.equal(getterCalls, 1, "1 (positive): getter ran");
+        assert.equal(setterCalls, 1, "1 (positive): setter ran");
+        assert.equal(context.AppStateAttemptLastBumped.micAttempt, nextRecord, "1 (positive): last-bumped updated");
+        assert.equal(nextRecord.attempt, backing, "1 (positive): attempt matches written value");
+        assert.deepEqual(errors, [], "1 (positive): no errors");
+    }
+
+    // 2. bumpAttempt() skips write, suppresses stale throw logs, and preserves AppStateAttemptLastBumped
+    //    when isStillOwned flips false inside AppState[key] getter (returning, throwing, or sticky-flipping).
+    for (const mode of ["getter-return", "getter-throw", "getter-sticky"]) {
+        const errors = [];
+        const { context } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const priorRecord = context.bumpAttempt("videoAttempt", "seed");
+        let owned = true;
+        let getterCalls = 0;
+        let setterCalls = 0;
+        let predicateCalls = 0;
+        let backing = context.AppState.videoAttempt;
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                getterCalls++;
+                owned = false;
+                if (mode === "getter-throw") {
+                    throw new Error("videoAttempt getter boom");
+                }
+                return backing;
+            },
+            set(v) {
+                setterCalls++;
+                backing = v;
+            },
+        });
+
+        const record = context.bumpAttempt("videoAttempt", "superseded getter bump", () => {
+            predicateCalls++;
+            if (mode === "getter-sticky" && predicateCalls >= 3) {
+                // Would flip back to true if isBumpOwned were not sticky.
+                return true;
+            }
+            return owned;
+        });
+
+        assert.equal(getterCalls, 1, `2 (${mode}): getter ran`);
+        assert.equal(setterCalls, 0, `2 (${mode}): setter skipped`);
+        assert.equal(record.attempt, undefined, `2 (${mode}): attempt stays undefined`);
+        assert.equal(
+            context.AppStateAttemptLastBumped.videoAttempt,
+            priorRecord,
+            `2 (${mode}): last-bumped preserved`
+        );
+        if (mode === "getter-sticky") {
+            assert.equal(predicateCalls, 2, "2 (getter-sticky): sticky isBumpOwned did not re-invoke predicate");
+        }
+        assert.deepEqual(errors, [], `2 (${mode}): no stale error logged`);
+    }
+
+    // 3. bumpAttempt() preserves AppStateAttemptLastBumped when isStillOwned flips false inside
+    //    AppState[key] setter (returning or throwing) or inside console.error on an owned throw,
+    //    while keeping normal frozen-AppState error logging + last-bumped recording when still owned.
+    for (const mode of ["setter-return", "setter-throw", "console-error-supersede", "owned-frozen-throw"]) {
+        const errors = [];
+        let owned = true;
+        let setterCalls = 0;
+        const { context } = loadApp({
+            console: {
+                error: (...args) => {
+                    errors.push(args.join(" "));
+                    if (mode === "console-error-supersede") {
+                        owned = false;
+                    }
+                },
+                warn() {},
+                log() {},
+            },
+        });
+        const priorRecord = context.bumpAttempt("recordingAttempt", "seed");
+        let backing = context.AppState.recordingAttempt;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return backing;
+            },
+            set(v) {
+                setterCalls++;
+                if (mode === "setter-return") {
+                    owned = false;
+                    backing = v;
+                    return;
+                }
+                if (mode === "setter-throw") {
+                    owned = false;
+                    throw new Error("recordingAttempt setter boom");
+                }
+                throw new TypeError("read-only recordingAttempt");
+            },
+        });
+
+        const record = context.bumpAttempt("recordingAttempt", "setter bump", () => owned);
+        assert.equal(setterCalls, 1, `3 (${mode}): setter ran`);
+        if (mode === "owned-frozen-throw") {
+            assert.equal(errors.length, 1, "3 (owned-frozen-throw): owned write failure logged once");
+            assert.match(errors[0], /Cleanup step failed \(setter bump\):/);
+            assert.equal(
+                context.AppStateAttemptLastBumped.recordingAttempt,
+                record,
+                "3 (owned-frozen-throw): owned fallback record stored"
+            );
+            assert.equal(record.attempt, undefined, "3 (owned-frozen-throw): attempt stays undefined");
+        } else {
+            assert.equal(
+                context.AppStateAttemptLastBumped.recordingAttempt,
+                priorRecord,
+                `3 (${mode}): last-bumped preserved after supersession`
+            );
+            if (mode === "console-error-supersede") {
+                assert.equal(errors.length, 1, "3 (console-error-supersede): console.error ran once before superseding");
+            } else {
+                assert.deepEqual(errors, [], `3 (${mode}): no stale error logged`);
+            }
+        }
+    }
+
+    // 4. getAvailableDevices() safely formats Symbol, null-prototype, and hostile-toString fallbackName
+    //    without dropping enumerated devices, logging errors, or invoking user coercion hooks.
+    {
+        const errors = [];
+        let enumerateCalls = 0;
+        const { context } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            navigator: {
+                mediaDevices: {
+                    enumerateDevices: () => {
+                        enumerateCalls++;
+                        return Promise.resolve([
+                            { kind: "audioinput", deviceId: "mic-1", label: "" },
+                            { kind: "audioinput", deviceId: "mic-2", label: "USB Mic" },
+                        ]);
+                    },
+                },
+            },
+        });
+
+        const symDevices = await context.getAvailableDevices("audioinput", Symbol("bad-fallback"));
+        assert.deepEqual(JSON.parse(JSON.stringify(symDevices)), [
+            { id: "mic-1", name: "Device 1" },
+            { id: "mic-2", name: "USB Mic" },
+        ]);
+
+        const nullProtoDevices = await context.getAvailableDevices("audioinput", Object.create(null));
+        assert.deepEqual(JSON.parse(JSON.stringify(nullProtoDevices)), [
+            { id: "mic-1", name: "Device 1" },
+            { id: "mic-2", name: "USB Mic" },
+        ]);
+
+        let toStringCalls = 0;
+        let toPrimitiveCalls = 0;
+        const hostileFallback = {
+            toString() {
+                toStringCalls++;
+                return "HostileMic";
+            },
+            [Symbol.toPrimitive]() {
+                toPrimitiveCalls++;
+                return "HostilePrimitive";
+            },
+        };
+        const hostileDevices = await context.getAvailableDevices("audioinput", hostileFallback);
+        assert.deepEqual(JSON.parse(JSON.stringify(hostileDevices)), [
+            { id: "mic-1", name: "Device 1" },
+            { id: "mic-2", name: "USB Mic" },
+        ]);
+        assert.equal(toStringCalls, 0, "4: hostile toString() not invoked");
+        assert.equal(toPrimitiveCalls, 0, "4: hostile Symbol.toPrimitive not invoked");
+
+        // Positive control: normal string fallbackName preserved.
+        const normalDevices = await context.getAvailableDevices("audioinput", "Microphone");
+        assert.deepEqual(JSON.parse(JSON.stringify(normalDevices)), [
+            { id: "mic-1", name: "Microphone 1" },
+            { id: "mic-2", name: "USB Mic" },
+        ]);
+        assert.equal(enumerateCalls, 4, "4: enumerateDevices ran for all cases");
+        assert.deepEqual(errors, [], "4: no errors logged");
+    }
+
+    // 5. notReadyMessage() safely formats Symbol, null-prototype, and hostile-toString action in both
+    //    disconnected and connecting states while keeping normal strings unchanged.
+    {
+        const { context, element } = loadApp();
+        let toStringCalls = 0;
+        let toPrimitiveCalls = 0;
+        const hostileAction = {
+            toString() {
+                toStringCalls++;
+                return "bad";
+            },
+            [Symbol.toPrimitive]() {
+                toPrimitiveCalls++;
+                return "bad-prim";
+            },
+        };
+
+        for (const isConnecting of [false, true]) {
+            element("disconnected").hidden = isConnecting;
+            for (const bad of [Symbol("bad-action"), Object.create(null), hostileAction]) {
+                const msg = context.notReadyMessage(bad);
+                assert.equal(
+                    msg,
+                    isConnecting
+                        ? "The session is still connecting. Try that again once it's connected."
+                        : "Connect before that."
+                );
+            }
+            assert.equal(
+                context.notReadyMessage("speaking"),
+                isConnecting
+                    ? "The session is still connecting. Try speaking again once it's connected."
+                    : "Connect before speaking."
+            );
+        }
+        assert.equal(toStringCalls, 0, "5: hostile toString() not invoked");
+        assert.equal(toPrimitiveCalls, 0, "5: hostile Symbol.toPrimitive not invoked");
     }
 });
