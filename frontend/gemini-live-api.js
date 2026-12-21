@@ -2139,10 +2139,11 @@ function isSupersededAfterTeardown(
 
 /**
  * Captures session lifecycle WeakMap counters and entry own-data
- * `webSocket`/`connectAttempt` descriptors before reading setup config getters
- * so setup config builders can return `null` and skip trailing property reads
- * if a getter re-entrantly disconnects, tears down, closes, abandons,
- * prepares/cancels, starts/resumes, or swaps `webSocket`/`connectAttempt`.
+ * `webSocket`/`connectAttempt` descriptors before reading session/config
+ * getters so setup config builders and `canResume()` can bail and skip
+ * trailing property reads if a getter re-entrantly disconnects, tears down,
+ * closes, abandons, prepares/cancels, starts/resumes, or swaps
+ * `webSocket`/`connectAttempt`.
  * @param {unknown} instance
  * @returns {() => boolean}
  */
@@ -3606,11 +3607,14 @@ class GeminiLiveAPI {
             getApiCounter(idleTimerArmCounts, this) === idleTimerArmBefore;
         try {
             const abandonConnectingOpt = readErrorProp(options, "abandonConnecting");
+            if (isReplaced()) return;
             const abandonConnecting =
                 abandonConnectingOpt === undefined ? true : Boolean(abandonConnectingOpt);
             const closeWebRtcOpt = readErrorProp(options, "closeWebRtc");
+            if (isReplaced()) return;
             const closeWebRtc = closeWebRtcOpt === undefined ? true : Boolean(closeWebRtcOpt);
             const markClosedOpt = readErrorProp(options, "markClosed");
+            if (isReplaced()) return;
             const markClosed =
                 markClosedOpt === undefined
                     ? readErrorProp(this, "transportMode") === "webrtc"
@@ -4545,8 +4549,11 @@ class GeminiLiveAPI {
      * @returns {boolean}
      */
     canResume() {
-        if (!readErrorProp(this, "enableSessionResumption")) return false;
+        const isSuperseded = createSetupConfigSupersededChecker(this);
+        const enabled = readErrorProp(this, "enableSessionResumption");
+        if (isSuperseded() || !enabled) return false;
         const handle = readErrorProp(this, "latestResumptionHandle");
+        if (isSuperseded()) return false;
         return typeof handle === "string" && handle.trim().length > 0;
     }
 

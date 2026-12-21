@@ -52987,3 +52987,327 @@ test("_buildSystemInstructionConfig(), _buildSessionResumptionConfig(), _buildRe
         assert.equal(handleReads, 0);
     }
 });
+
+test("canResume() and _teardownSession() short-circuit WeakMap lifecycle checks between property reads", async () => {
+    function makeApi(extraGlobals = {}) {
+        const sockets = [];
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                this.closed = false;
+                this.sent = [];
+                sockets.push(this);
+            }
+            send(m) {
+                this.sent.push(m);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            AbortController,
+            fetch: () => new Promise(() => {}),
+            setTimeout: () => 11,
+            clearTimeout: () => {},
+            setInterval: () => 101,
+            clearInterval: () => {},
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+            ...extraGlobals,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        return { ctx, api, sockets, FakeWebSocket };
+    }
+
+    function triggerLifecycle(api, trigger, activeWs = null) {
+        if (trigger === "disconnect") {
+            api.disconnect();
+        } else if (trigger === "teardown") {
+            api._teardownSession();
+        } else if (trigger === "setupWs") {
+            api.setupWebSocketToService("sess-next");
+        } else if (trigger === "prepare") {
+            api.prepare().catch(() => {});
+        } else if (trigger === "cancelPrepare") {
+            api.cancelPrepare();
+        } else if (trigger === "abandonSession") {
+            api.abandonSession("sess-old");
+        } else if (trigger === "connect") {
+            api.connect().catch(() => {});
+        } else if (trigger === "resume") {
+            api.resume("h-next").catch(() => {});
+        } else if (trigger === "wsClose") {
+            activeWs.onclose({ code: 1006, reason: "closed" });
+        } else if (trigger === "wsSwap") {
+            api.webSocket = { readyState: 1, close() {}, send() {} };
+        } else if (trigger === "attemptSwap") {
+            api.connectAttempt = (api.connectAttempt || 0) + 1;
+        }
+    }
+
+    const canResumeTriggers = [
+        "disconnect",
+        "teardown",
+        "setupWs",
+        "prepare",
+        "cancelPrepare",
+        "abandonSession",
+        "connect",
+        "resume",
+        "wsClose",
+        "wsSwap",
+        "attemptSwap",
+    ];
+
+    // 1. canResume(): supersession inside enableSessionResumption getter returns false
+    //    without reading latestResumptionHandle.
+    for (const trigger of canResumeTriggers) {
+        const { api, sockets } = makeApi();
+        api.setupWebSocketToService("sess-1");
+        const activeWs = sockets[0];
+        let handleReads = 0;
+        Object.defineProperty(api, "enableSessionResumption", {
+            configurable: true,
+            get() {
+                triggerLifecycle(api, trigger, activeWs);
+                return true;
+            },
+        });
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: true,
+            get() {
+                handleReads++;
+                return "h-stale";
+            },
+        });
+        assert.equal(api.canResume(), false, `canResume enable/${trigger}: returns false`);
+        assert.equal(handleReads, 0, `canResume enable/${trigger}: skips latestResumptionHandle`);
+        api.disconnect();
+    }
+
+    // 2. canResume(): supersession inside latestResumptionHandle getter returns false.
+    for (const trigger of canResumeTriggers) {
+        const { api, sockets } = makeApi();
+        api.setupWebSocketToService("sess-1");
+        const activeWs = sockets[0];
+        api.enableSessionResumption = true;
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: true,
+            get() {
+                triggerLifecycle(api, trigger, activeWs);
+                return "h-valid";
+            },
+        });
+        assert.equal(api.canResume(), false, `canResume handle/${trigger}: returns false`);
+        api.disconnect();
+    }
+
+    // 3. canResume(): frozen instance still detects WeakMap supersession in both getters,
+    //    and goAwayAction() returns "unavailable" without reading latestResumptionHandle.
+    {
+        const { api } = makeApi();
+        let handleReads = 0;
+        Object.defineProperty(api, "enableSessionResumption", {
+            configurable: false,
+            get() {
+                api.disconnect();
+                return true;
+            },
+        });
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: false,
+            get() {
+                handleReads++;
+                return "h-frozen";
+            },
+        });
+        Object.freeze(api);
+        assert.equal(api.canResume(), false);
+        assert.equal(handleReads, 0);
+        assert.equal(api.goAwayAction(), "unavailable");
+        assert.equal(handleReads, 0);
+    }
+    {
+        const { api } = makeApi();
+        Object.defineProperty(api, "enableSessionResumption", {
+            configurable: false,
+            value: true,
+            writable: false,
+        });
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: false,
+            get() {
+                api.disconnect();
+                return "h-frozen-2";
+            },
+        });
+        Object.freeze(api);
+        assert.equal(api.canResume(), false);
+    }
+
+    // 4. canResume(): valid non-superseded controls continue returning expected values with single reads.
+    {
+        const { api } = makeApi();
+        let enableReads = 0;
+        let handleReads = 0;
+        Object.defineProperty(api, "enableSessionResumption", {
+            configurable: true,
+            get() {
+                enableReads++;
+                return true;
+            },
+        });
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: true,
+            get() {
+                handleReads++;
+                return "  h-ok  ";
+            },
+        });
+        assert.equal(api.canResume(), true);
+        assert.equal(enableReads, 1);
+        assert.equal(handleReads, 1);
+    }
+
+    // 5. _teardownSession(options): replacement session inside options.abandonConnecting,
+    //    options.closeWebRtc, options.markClosed, or this.transportMode getter (normal return
+    //    or throw) short-circuits immediately before subsequent getters and teardown steps.
+    const replaceTriggers = ["setupWs", "prepare", "connect", "resume"];
+    const optionStages = ["abandonConnecting", "closeWebRtc", "markClosed", "transportMode"];
+    for (const stage of optionStages) {
+        for (const trigger of replaceTriggers) {
+            for (const shouldThrow of [false, true]) {
+                const { api, sockets } = makeApi();
+                api.sessionId = "sess-old";
+                api.setupTimer = 11;
+                api.idleTimer = 12;
+                api.intervalId = 101;
+                let rtcCloses = 0;
+                const oldRtc = { close() { rtcCloses++; } };
+                api.webRtcManager = oldRtc;
+                let replacing = false;
+                let replaced = false;
+                let clearSetupCallsAfter = 0;
+                let stopBwCallsAfter = 0;
+                let clearIdleCallsAfter = 0;
+                api.clearSetupTimer = () => { if (replaced) clearSetupCallsAfter++; };
+                api.stopUpdateBandwidthUsage = () => { if (replaced) stopBwCallsAfter++; };
+                api.clearIdleTimer = () => { if (replaced) clearIdleCallsAfter++; };
+
+                let abandonReads = 0;
+                let closeWebRtcReads = 0;
+                let markClosedReads = 0;
+                let transportReadsAfter = 0;
+
+                const maybeReplace = (currentStage) => {
+                    if (stage === currentStage && !replacing) {
+                        replacing = true;
+                        triggerLifecycle(api, trigger);
+                        replaced = true;
+                        if (shouldThrow) {
+                            throw new Error(`${currentStage} boom`);
+                        }
+                    }
+                };
+
+                Object.defineProperty(api, "transportMode", {
+                    configurable: true,
+                    get() {
+                        if (replaced) transportReadsAfter++;
+                        maybeReplace("transportMode");
+                        return "webrtc";
+                    },
+                });
+
+                const opts = {
+                    get abandonConnecting() {
+                        abandonReads++;
+                        maybeReplace("abandonConnecting");
+                        return true;
+                    },
+                    get closeWebRtc() {
+                        closeWebRtcReads++;
+                        maybeReplace("closeWebRtc");
+                        return true;
+                    },
+                    get markClosed() {
+                        markClosedReads++;
+                        maybeReplace("markClosed");
+                        return undefined;
+                    },
+                };
+
+                const label = `_teardownSession ${stage}/${trigger}/throw=${shouldThrow}`;
+                assert.doesNotThrow(() => api._teardownSession(opts), label);
+                assert.equal(replaced, true, `${label}: replacement triggered`);
+                assert.equal(abandonReads, 1, `${label}: abandonConnecting read`);
+                assert.equal(
+                    closeWebRtcReads,
+                    stage === "abandonConnecting" ? 0 : 1,
+                    `${label}: closeWebRtc read count`
+                );
+                assert.equal(
+                    markClosedReads,
+                    stage === "abandonConnecting" || stage === "closeWebRtc" ? 0 : 1,
+                    `${label}: markClosed read count`
+                );
+                assert.equal(
+                    transportReadsAfter,
+                    0,
+                    `${label}: transportMode not read after replacement`
+                );
+                // No trailing teardown steps should run against the replacement session.
+                assert.equal(clearSetupCallsAfter, 0, `${label}: clearSetupTimer skipped`);
+                assert.equal(stopBwCallsAfter, 0, `${label}: stopUpdateBandwidthUsage skipped`);
+                assert.equal(clearIdleCallsAfter, 0, `${label}: clearIdleTimer skipped`);
+                if (trigger === "setupWs") {
+                    assert.equal(sockets.length, 1, `${label}: replacement WS opened`);
+                    assert.equal(sockets[0].closed, false, `${label}: replacement WS kept open`);
+                    assert.equal(api.webSocket, sockets[0], `${label}: replacement WS preserved`);
+                    assert.equal(rtcCloses, 0, `${label}: oldRtc untouched after replacement`);
+                }
+                api.disconnect();
+            }
+        }
+    }
+
+    // 6. _teardownSession(options): non-replaced control still reads options and tears down all resources.
+    {
+        const { api } = makeApi();
+        api.sessionId = "sess-ctrl";
+        let rtcClosedOpts = null;
+        api.webRtcManager = { close(o) { rtcClosedOpts = o; } };
+        let wsClosed = false;
+        api.webSocket = { readyState: 1, close() { wsClosed = true; } };
+        let abandonReads = 0;
+        let closeWebRtcReads = 0;
+        let markClosedReads = 0;
+        let transportReads = 0;
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                transportReads++;
+                return "webrtc";
+            },
+        });
+        api._teardownSession({
+            get abandonConnecting() { abandonReads++; return false; },
+            get closeWebRtc() { closeWebRtcReads++; return true; },
+            get markClosed() { markClosedReads++; return undefined; },
+        });
+        assert.equal(abandonReads, 1);
+        assert.equal(closeWebRtcReads, 1);
+        assert.equal(markClosedReads, 1);
+        assert.equal(transportReads, 1);
+        assert.equal(wsClosed, true);
+        assert.equal(api.webSocket, null);
+        assert.deepEqual(JSON.parse(JSON.stringify(rtcClosedOpts)), { markClosed: true });
+    }
+});
