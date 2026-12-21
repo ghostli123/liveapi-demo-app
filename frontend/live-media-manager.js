@@ -4893,12 +4893,19 @@ class LiveAudioInputManager {
         audioInputUpdateIntervalCounts.set(this, updateCount);
         const connectCountBefore = audioInputConnectCounts.get(this) || 0;
         const disconnectCountBefore = audioInputDisconnectCounts.get(this) || 0;
-        const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (!supersededByGeneration && isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isBeforeCallOwned = () =>
             (audioInputUpdateIntervalCounts.get(this) || 0) === updateCount &&
             (audioInputConnectCounts.get(this) || 0) === connectCountBefore &&
             (audioInputDisconnectCounts.get(this) || 0) === disconnectCountBefore &&
-            !isDataGenerationChanged();
+            !isGenerationSuperseded();
         this.intervalMs = parseIntervalMs(interval, AUDIO_INTERVAL_MS);
         if (!isBeforeCallOwned()) return;
         const connectMicrophone = this.connectMicrophone;
@@ -4908,15 +4915,15 @@ class LiveAudioInputManager {
         const expectedDisconnectCount = delegatedToConnect
             ? audioInputDisconnectCounts.get(this) || 0
             : disconnectCountBefore;
-        const isPostCallGenerationChanged = delegatedToConnect
-            ? createOwnDataChangeChecker(this, "generation")
-            : isDataGenerationChanged;
+        if (delegatedToConnect) {
+            isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        }
         const isUpdateOwned = () =>
             (audioInputUpdateIntervalCounts.get(this) || 0) === updateCount &&
             (audioInputConnectCounts.get(this) || 0) ===
                 (delegatedToConnect ? connectCountBefore + 1 : connectCountBefore) &&
             (audioInputDisconnectCounts.get(this) || 0) === expectedDisconnectCount &&
-            !isPostCallGenerationChanged();
+            !isGenerationSuperseded();
         await awaitOwnedMediaValue(pending, isUpdateOwned, { fallbackNativePromise: true });
     }
 
@@ -4958,18 +4965,27 @@ class LiveAudioInputManager {
                 return { ok: false, error };
             }
         };
-        const isDataGenerationChanged = () =>
-            isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
+        let supersededByGeneration = false;
+        const isDataGenerationChanged = () => {
+            if (!supersededByGeneration && isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData)) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isConnectSuperseded = () => isDisconnected() || isDataGenerationChanged();
         const isGenerationOwned = () => {
-            if (isDisconnected()) return false;
+            if (isConnectSuperseded()) return false;
             let currentGeneration;
             try {
                 currentGeneration = this.generation;
             } catch {
                 return false;
             }
-            return isSameMediaGeneration(generation, currentGeneration) && !isDisconnected();
+            if (!isSameMediaGeneration(generation, currentGeneration)) {
+                supersededByGeneration = true;
+                return false;
+            }
+            return !isConnectSuperseded();
         };
         const AudioContextCtor = getAudioContextConstructor();
         if (isConnectSuperseded()) return;
@@ -5165,8 +5181,11 @@ class LiveAudioInputManager {
                 (audioInputConnectCounts.get(this) || 0) === connectBeforeCleanup;
             const disconnectedBefore = disconnectBeforeCleanup !== disconnectCount;
             const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            if (isCurrentGeneration) isDataGenerationChanged();
             const streamState = stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
+            if (isCurrentGeneration) isDataGenerationChanged();
             const procState = createdProcessor ? readOwnedFieldState(() => this.processor, createdProcessor) : "empty";
+            if (isCurrentGeneration) isDataGenerationChanged();
             const ownsAudioContext = ctxState === "match";
             const ownsStream = Boolean(stream && streamState === "match");
             const ownsProcessor = Boolean(createdProcessor && procState === "match");
@@ -5278,10 +5297,14 @@ class LiveAudioInputManager {
             audioContextAttempted = true;
             this.audioContext = audioContext;
         } catch (error) {
+            isDataGenerationChanged();
             const disconnectedSince = releasePreStreamResources(null);
-            if (disconnectedSince) return;
+            if (disconnectedSince || isDataGenerationChanged()) return;
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) return;
+            if (isConnectSuperseded() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+                supersededByGeneration = true;
+                return;
+            }
             throw error;
         }
         if (isConnectSuperseded()) {
@@ -5346,26 +5369,31 @@ class LiveAudioInputManager {
                 ).value
             );
         } catch (error) {
+            isDataGenerationChanged();
             suppressNativePromiseRejection(streamPromise);
             const disconnectedSince = releasePreStreamResources(null);
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
-            if (disconnectedSince) return;
+            if (disconnectedSince || isConnectSuperseded()) return;
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) return;
+            if (isConnectSuperseded() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+                supersededByGeneration = true;
+                return;
+            }
             throw error;
         }
-        if (isDisconnected()) {
+        if (isConnectSuperseded()) {
             releasePreStreamResources(stream);
             return;
         }
         const genAfterMic = readGeneration();
         if (!genAfterMic.ok) {
             const disconnectedSince = releasePreStreamResources(stream);
-            if (disconnectedSince) return;
+            if (disconnectedSince || isConnectSuperseded()) return;
             throw genAfterMic.error;
         }
-        if (!isSameMediaGeneration(generation, genAfterMic.value) || isDisconnected()) {
+        if (!isSameMediaGeneration(generation, genAfterMic.value) || isConnectSuperseded()) {
+            supersededByGeneration = true;
             releasePreStreamResources(stream);
             return;
         }
@@ -5375,6 +5403,7 @@ class LiveAudioInputManager {
             streamAttempted = true;
             this.stream = stream;
         } catch (error) {
+            isDataGenerationChanged();
             const ctxState = !isReplacedByNewerConnect()
                 ? readOwnedFieldState(() => this.audioContext, audioContext)
                 : "empty";
@@ -5394,25 +5423,29 @@ class LiveAudioInputManager {
                 audioContextState: ctxState,
                 streamState,
             });
-            if (disconnectedSince || isDisconnected()) return;
+            if (disconnectedSince || isConnectSuperseded()) return;
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) return;
+            if (isConnectSuperseded() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+                supersededByGeneration = true;
+                return;
+            }
             throw error;
         }
-        if (isDisconnected()) {
+        if (isConnectSuperseded()) {
             releaseIfStillOwned();
             return;
         }
         const genAfterStream = readGeneration();
         if (!genAfterStream.ok) {
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
             cleanupOnFailure(false);
             throw genAfterStream.error;
         }
-        if (!isSameMediaGeneration(generation, genAfterStream.value) || isDisconnected()) {
+        if (!isSameMediaGeneration(generation, genAfterStream.value) || isConnectSuperseded()) {
+            supersededByGeneration = true;
             releaseIfStillOwned();
             return;
         }
@@ -5426,16 +5459,21 @@ class LiveAudioInputManager {
             throw new Error("Audio context closed during initialization");
         }
         const finishEndedTrack = () => {
+            if (isConnectSuperseded()) {
+                releaseIfStillOwned();
+                return;
+            }
             const genBeforeEnded = readGeneration();
             if (!genBeforeEnded.ok) {
-                if (isDisconnected()) {
+                if (isConnectSuperseded()) {
                     releaseIfStillOwned();
                     return;
                 }
                 cleanupOnFailure(false);
                 throw genBeforeEnded.error;
             }
-            if (!isSameMediaGeneration(generation, genBeforeEnded.value) || isDisconnected()) {
+            if (!isSameMediaGeneration(generation, genBeforeEnded.value) || isConnectSuperseded()) {
+                supersededByGeneration = true;
                 releaseIfStillOwned();
                 return;
             }
@@ -5447,12 +5485,19 @@ class LiveAudioInputManager {
             });
             const endedDisconnectCount = audioInputDisconnectCounts.get(this) || 0;
             const isEndedDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+            let endedSupersededByGeneration = false;
+            const isEndedGenerationSuperseded = () => {
+                if (!endedSupersededByGeneration && isEndedDataGenerationChanged()) {
+                    endedSupersededByGeneration = true;
+                }
+                return endedSupersededByGeneration;
+            };
             const isEndedOwned = () =>
                 !endedCleanupSuperseded &&
                 endedDisconnectCount <= disconnectCount + 1 &&
                 (audioInputDisconnectCounts.get(this) || 0) === endedDisconnectCount &&
                 (audioInputConnectCounts.get(this) || 0) === connectCount &&
-                !isEndedDataGenerationChanged();
+                !isEndedGenerationSuperseded();
             invokeMediaCallbackIf(this, "onMicrophoneEnded", isEndedOwned);
         };
         // A track that ended before we attach won't fire "ended"; tear down
@@ -5461,31 +5506,33 @@ class LiveAudioInputManager {
         let endedBeforeAttach = false;
         try {
             const initialTracks = readStreamTracks(stream, "getAudioTracks");
-            if (!isDisconnected() && !isDataGenerationChanged()) {
+            if (!isConnectSuperseded()) {
                 for (const track of initialTracks) {
                     if (readTrackReadyState(track) === "ended") {
                         endedBeforeAttach = true;
                         break;
                     }
-                    if (isDisconnected() || isDataGenerationChanged()) {
+                    if (isConnectSuperseded()) {
                         break;
                     }
                 }
             }
         } catch (error) {
-            if (isDisconnected()) {
+            isDataGenerationChanged();
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+            if (isConnectSuperseded() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+                supersededByGeneration = true;
                 releaseIfStillOwned();
                 return;
             }
             cleanupOnFailure(gen.ok);
             throw error;
         }
-        if (isDisconnected() || isDataGenerationChanged()) {
+        if (isConnectSuperseded()) {
             releaseIfStillOwned();
             return;
         }
@@ -5508,39 +5555,42 @@ class LiveAudioInputManager {
             addModulePromise = addModule.call(audioWorklet, "/frontend/input-processor.js");
             await awaitOwnedMediaValue(
                 addModulePromise,
-                () => !isDisconnected() && !isDataGenerationChanged(),
+                () => !isConnectSuperseded(),
                 { fallbackNativePromise: true }
             );
         } catch (error) {
+            isDataGenerationChanged();
             suppressNativePromiseRejection(addModulePromise);
             // Superseded: disconnectMicrophone() already released both, and
             // the fields may hold a newer connect's stream.
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+            if (isConnectSuperseded() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+                supersededByGeneration = true;
                 releaseIfStillOwned();
                 return;
             }
             cleanupOnFailure(gen.ok);
             throw error;
         }
-        if (isDisconnected()) {
+        if (isConnectSuperseded()) {
             releaseIfStillOwned();
             return;
         }
         const genAfterModule = readGeneration();
         if (!genAfterModule.ok) {
-            if (isDisconnected()) {
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
             cleanupOnFailure(false);
             throw genAfterModule.error;
         }
-        if (!isSameMediaGeneration(generation, genAfterModule.value) || isDisconnected()) {
+        if (!isSameMediaGeneration(generation, genAfterModule.value) || isConnectSuperseded()) {
+            supersededByGeneration = true;
             releaseIfStillOwned();
             return;
         }
@@ -5560,31 +5610,33 @@ class LiveAudioInputManager {
         let endedDuringLoad = false;
         try {
             audioTracks = readStreamTracks(stream, "getAudioTracks");
-            if (!isDisconnected() && !isDataGenerationChanged()) {
+            if (!isConnectSuperseded()) {
                 for (const track of audioTracks) {
                     if (readTrackReadyState(track) === "ended") {
                         endedDuringLoad = true;
                         break;
                     }
-                    if (isDisconnected() || isDataGenerationChanged()) {
+                    if (isConnectSuperseded()) {
                         break;
                     }
                 }
             }
         } catch (error) {
-            if (isDisconnected()) {
+            isDataGenerationChanged();
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+            if (isConnectSuperseded() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+                supersededByGeneration = true;
                 releaseIfStillOwned();
                 return;
             }
             cleanupOnFailure(gen.ok);
             throw error;
         }
-        if (isDisconnected() || isDataGenerationChanged()) {
+        if (isConnectSuperseded()) {
             releaseIfStillOwned();
             return;
         }
@@ -5599,7 +5651,8 @@ class LiveAudioInputManager {
                 return;
             }
             this.intervalMs = intervalMs;
-            if (isDisconnected() || !isSameMediaGeneration(generation, this.generation) || isDisconnected()) {
+            if (isConnectSuperseded() || !isSameMediaGeneration(generation, this.generation) || isConnectSuperseded()) {
+                supersededByGeneration = true;
                 releaseIfStillOwned();
                 return;
             }
@@ -5645,7 +5698,8 @@ class LiveAudioInputManager {
             if (!genAfterProcessor.ok) {
                 throw genAfterProcessor.error;
             }
-            if (!isSameMediaGeneration(generation, genAfterProcessor.value) || isDisconnected()) {
+            if (!isSameMediaGeneration(generation, genAfterProcessor.value) || isConnectSuperseded()) {
+                supersededByGeneration = true;
                 releaseIfStillOwned();
                 return;
             }
@@ -5780,11 +5834,16 @@ class LiveAudioInputManager {
             // Re-check after wiring and onTrackEnded(): a synchronous "ended"
             // callback or hostile host API may have disconnected or superseded
             // this connect before we arm the interval.
+            if (isConnectSuperseded()) {
+                releaseIfStillOwned();
+                return;
+            }
             const genBeforeInterval = readGeneration();
             if (!genBeforeInterval.ok) {
                 throw genBeforeInterval.error;
             }
-            if (!isSameMediaGeneration(generation, genBeforeInterval.value) || isDisconnected()) {
+            if (!isSameMediaGeneration(generation, genBeforeInterval.value) || isConnectSuperseded()) {
+                supersededByGeneration = true;
                 releaseIfStillOwned();
                 return;
             }
@@ -5849,17 +5908,25 @@ class LiveAudioInputManager {
                     invokeMediaCallbackIf(this, "recordChunk", isIntervalOwned);
                 }, intervalMs);
             } catch (error) {
+                isDataGenerationChanged();
                 intervalDisarmed = true;
                 throw error;
             }
 
+            if (isConnectSuperseded()) {
+                intervalDisarmed = true;
+                clearIntervalQuietly(interval);
+                releaseIfStillOwned();
+                return;
+            }
             const genAfterSetInterval = readGeneration();
             if (!genAfterSetInterval.ok) {
                 intervalDisarmed = true;
                 clearIntervalQuietly(interval);
                 throw genAfterSetInterval.error;
             }
-            if (!isSameMediaGeneration(generation, genAfterSetInterval.value) || isDisconnected()) {
+            if (!isSameMediaGeneration(generation, genAfterSetInterval.value) || isConnectSuperseded()) {
+                supersededByGeneration = true;
                 intervalDisarmed = true;
                 clearIntervalQuietly(interval);
                 releaseIfStillOwned();
@@ -5869,30 +5936,40 @@ class LiveAudioInputManager {
             try {
                 this.interval = interval;
             } catch (error) {
+                isDataGenerationChanged();
                 intervalDisarmed = true;
                 rollbackInterval(interval);
                 throw error;
             }
 
+            if (isConnectSuperseded()) {
+                intervalDisarmed = true;
+                rollbackInterval(interval);
+                releaseIfStillOwned();
+                return;
+            }
             const genAfterAssign = readGeneration();
             if (!genAfterAssign.ok) {
                 intervalDisarmed = true;
                 rollbackInterval(interval);
                 throw genAfterAssign.error;
             }
-            if (!isSameMediaGeneration(generation, genAfterAssign.value) || isDisconnected()) {
+            if (!isSameMediaGeneration(generation, genAfterAssign.value) || isConnectSuperseded()) {
+                supersededByGeneration = true;
                 intervalDisarmed = true;
                 rollbackInterval(interval);
                 releaseIfStillOwned();
                 return;
             }
         } catch (error) {
-            if (isDisconnected()) {
+            isDataGenerationChanged();
+            if (isConnectSuperseded()) {
                 releaseIfStillOwned();
                 return;
             }
             const gen = readGeneration();
-            if (isDisconnected() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+            if (isConnectSuperseded() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+                supersededByGeneration = true;
                 releaseIfStillOwned();
                 return;
             }
@@ -5905,13 +5982,20 @@ class LiveAudioInputManager {
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
         const connectCount = audioInputConnectCounts.get(this) || 0;
         const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (!supersededByGeneration && isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         invokeMediaCallbackIf(
             this,
             "onNewAudioRecordingChunk",
             () =>
                 (audioInputDisconnectCounts.get(this) || 0) === disconnectCount &&
                 (audioInputConnectCounts.get(this) || 0) === connectCount &&
-                !isDataGenerationChanged(),
+                !isGenerationSuperseded(),
             b64AudioData
         );
     }
@@ -5922,11 +6006,18 @@ class LiveAudioInputManager {
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
         const connectCount = audioInputConnectCounts.get(this) || 0;
         const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (!supersededByGeneration && isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isSuperseded = () =>
             (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount ||
             (audioInputConnectCounts.get(this) || 0) !== connectCount ||
             (audioInputRecordChunkCounts.get(this) || 0) !== recordChunkCount ||
-            isDataGenerationChanged();
+            isGenerationSuperseded();
         const pcmData = readTeardownField(() => this.pcmData);
         if (isSuperseded()) return;
         if (!pcmData || !isArrayValue(pcmData)) {

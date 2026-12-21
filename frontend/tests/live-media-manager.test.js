@@ -98844,3 +98844,695 @@ test("LiveAudioOutputManager._initializeAudioContext() guards sticky own-data ge
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioInputManager connectMicrophone, updateAudioInterval, newAudioRecording, and recordChunk latch sticky own-data generation supersession (972-F5)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const mutateGeneration = (target, kind) => {
+        if (kind === "bump") {
+            target.generation += 1;
+        } else if (kind === "delete") {
+            delete target.generation;
+        } else if (kind === "setter-only") {
+            Object.defineProperty(target, "generation", {
+                configurable: true,
+                enumerable: true,
+                set() {},
+            });
+        }
+    };
+
+    const restoreGeneration = (target, gen0) => {
+        Object.defineProperty(target, "generation", {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: gen0,
+        });
+    };
+
+    // Builds a native Promise whose [Symbol.species] mutates generation on its first
+    // attachMediaNativePromiseHandlers() attempt (so shouldRetry() observes supersession)
+    // and bounces generation back inside the second constructor read before final check.
+    const makeSpeciesBouncePromise = (target, kind, gen0, label) => {
+        const p = Promise.resolve();
+        let ctorReads = 0;
+        let bounceCount = 0;
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            get() {
+                ctorReads++;
+                if (ctorReads === 1) {
+                    return {
+                        get [Symbol.species]() {
+                            mutateGeneration(target, kind);
+                            throw new Error(`species ${label} boom`);
+                        },
+                    };
+                }
+                bounceCount++;
+                restoreGeneration(target, gen0);
+                return Promise;
+            },
+        });
+        return { promise: p, getBounceCount: () => bounceCount };
+    };
+
+    const makeConnectedEnv = (opts = {}) => {
+        const errors = [];
+        const warns = [];
+        let capturedOnMessage = null;
+        let capturedOnProcessorError = null;
+        let capturedIntervalTick = null;
+        let endedHandler = null;
+        const closedContexts = [];
+        const stoppedTracks = [];
+        const clearedIntervals = [];
+
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.audioWorklet = {
+                    addModule: opts.addModule || (() => Promise.resolve()),
+                };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.state = "closed";
+                closedContexts.push(this);
+                return Promise.resolve();
+            }
+        }
+        class FakeWorkletNode {
+            constructor() {
+                this.port = {
+                    set onmessage(fn) {
+                        capturedOnMessage = fn;
+                    },
+                    get onmessage() {
+                        return capturedOnMessage;
+                    },
+                };
+                Object.defineProperty(this, "onprocessorerror", {
+                    configurable: true,
+                    set(fn) {
+                        capturedOnProcessorError = fn;
+                    },
+                    get() {
+                        return capturedOnProcessorError;
+                    },
+                });
+            }
+            disconnect() {}
+        }
+
+        const track = {
+            kind: "audio",
+            readyState: opts.trackReadyState || "live",
+            stop() {
+                this.readyState = "ended";
+                stoppedTracks.push(this);
+            },
+            addEventListener(type, fn) {
+                if (type === "ended") endedHandler = fn;
+                if (opts.onAddEndedListener) opts.onAddEndedListener(type, fn);
+            },
+            removeEventListener() {},
+        };
+        const stream = {
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+        };
+
+        const vmCtx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            window: { AudioContext: FakeAudioContext, btoa },
+            AudioWorkletNode: FakeWorkletNode,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: opts.getUserMedia || (() => Promise.resolve(stream)),
+                },
+            },
+            setInterval: (fn) => {
+                capturedIntervalTick = fn;
+                if (opts.onSetInterval) opts.onSetInterval(fn);
+                return 42;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+            },
+            console: {
+                log() {},
+                warn: (...args) => warns.push(args),
+                error: (...args) => errors.push(args),
+            },
+        });
+        return {
+            LiveAudioInputManager: vmCtx.LiveAudioInputManager,
+            stream,
+            track,
+            errors,
+            warns,
+            closedContexts,
+            stoppedTracks,
+            clearedIntervals,
+            getOnMessage: () => capturedOnMessage,
+            getOnProcessorError: () => capturedOnProcessorError,
+            getIntervalTick: () => capturedIntervalTick,
+            getEndedHandler: () => endedHandler,
+        };
+    };
+
+    try {
+        // 1. connectMicrophone() post-connect callbacks (onmessage, setInterval, onprocessorerror, onTrackEnded)
+        //    latch sticky generation supersession across bump/delete/setter-only and accessor bounce-backs.
+        for (const kind of ["bump", "delete", "setter-only"]) {
+            for (const firstObserver of ["onmessage", "interval", "processorerror", "trackended"]) {
+                const env = makeConnectedEnv();
+                const mgr = new env.LiveAudioInputManager();
+                const chunks = [];
+                let endedCalls = 0;
+                let failedCalls = 0;
+                mgr.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+                mgr.onMicrophoneEnded = () => endedCalls++;
+                mgr.onMicrophoneFailed = () => failedCalls++;
+
+                await mgr.connectMicrophone();
+                const gen0 = mgr.generation;
+                assert.equal(typeof env.getOnMessage(), "function", `1/${kind}/${firstObserver}: onmessage wired`);
+                assert.equal(typeof env.getIntervalTick(), "function", `1/${kind}/${firstObserver}: interval wired`);
+
+                // Mutate own-data generation, observe via one callback, then bounce back to gen0.
+                mutateGeneration(mgr, kind);
+                if (firstObserver === "onmessage") {
+                    env.getOnMessage()({ data: new Int16Array([100, 200]) });
+                } else if (firstObserver === "interval") {
+                    mgr.pcmData = [100, 200];
+                    env.getIntervalTick()();
+                    mgr.pcmData = [];
+                } else if (firstObserver === "processorerror") {
+                    env.getOnProcessorError()(new Error("superseded proc error"));
+                } else if (firstObserver === "trackended") {
+                    env.getEndedHandler()();
+                }
+
+                restoreGeneration(mgr, gen0);
+
+                // After bounce-back, ALL four post-connect callbacks must stay permanently superseded.
+                env.getOnMessage()({ data: new Int16Array([300, 400]) });
+                assert.equal(mgr.pcmData.length, 0, `1/${kind}/${firstObserver}: onmessage stays superseded`);
+                mgr.pcmData = [300, 400];
+                env.getIntervalTick()();
+                assert.equal(chunks.length, 0, `1/${kind}/${firstObserver}: setInterval tick stays superseded`);
+                env.getOnProcessorError()(new Error("post-bounce proc error"));
+                assert.equal(failedCalls, 0, `1/${kind}/${firstObserver}: onprocessorerror stays superseded`);
+                assert.equal(env.errors.length, 0, `1/${kind}/${firstObserver}: no stale processorerror log`);
+                env.getEndedHandler()();
+                assert.equal(endedCalls, 0, `1/${kind}/${firstObserver}: onTrackEnded stays superseded`);
+            }
+        }
+
+        // 1b. Accessor generation returning mismatched value once then bouncing back also latches permanently.
+        {
+            const env = makeConnectedEnv();
+            const mgr = new env.LiveAudioInputManager();
+            const chunks = [];
+            let genVal = 1;
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                enumerable: true,
+                get: () => genVal,
+                set(v) {
+                    genVal = v;
+                },
+            });
+            mgr.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+            await mgr.connectMicrophone();
+            const gen0 = genVal;
+            genVal = gen0 + 1;
+            env.getOnMessage()({ data: new Int16Array([10, 20]) });
+            genVal = gen0;
+            env.getOnMessage()({ data: new Int16Array([30, 40]) });
+            assert.equal(mgr.pcmData.length, 0, "1b: accessor mismatch bounce-back keeps onmessage superseded");
+            mgr.pcmData = [30, 40];
+            env.getIntervalTick()();
+            assert.equal(chunks.length, 0, "1b: accessor mismatch bounce-back keeps setInterval superseded");
+        }
+
+        // 2. connectMicrophone() async setup & rollback paths latch sticky generation supersession across bounce-back.
+        for (const kind of ["bump", "delete", "setter-only"]) {
+            // 2a. getUserMedia returns non-thenable stream after mutating generation; onSupersededValue bounces back.
+            {
+                let mgr;
+                let getTracksCalls = 0;
+                let trackStops = 0;
+                let gen0;
+                const bounceStream = {
+                    getTracks() {
+                        getTracksCalls++;
+                        restoreGeneration(mgr, gen0);
+                        return [{ stop: () => trackStops++ }];
+                    },
+                    getAudioTracks: () => [],
+                };
+                const env = makeConnectedEnv({
+                    getUserMedia() {
+                        gen0 = mgr.generation;
+                        mutateGeneration(mgr, kind);
+                        return bounceStream;
+                    },
+                });
+                mgr = new env.LiveAudioInputManager();
+                await assert.doesNotReject(() => mgr.connectMicrophone());
+                assert.equal(getTracksCalls, 1, `2a/${kind}: onSupersededValue ran`);
+                assert.equal(trackStops, 1, `2a/${kind}: superseded stream stopped`);
+                assert.equal(mgr.stream, null, `2a/${kind}: did not install undefined stream after bounce-back`);
+                assert.equal(env.closedContexts.length, 1, `2a/${kind}: closed audioContext after bounce-back`);
+                assert.equal(env.getIntervalTick(), null, `2a/${kind}: did not arm interval after bounce-back`);
+            }
+
+            // 2a-ii. onSupersededValue redefines generation to a throwing getter -> sticky post-getUserMedia
+            //        isConnectSuperseded() returns before readGeneration() instead of throwing.
+            {
+                let mgr;
+                let genGetterCalls = 0;
+                const throwStream = {
+                    getTracks() {
+                        Object.defineProperty(mgr, "generation", {
+                            configurable: true,
+                            enumerable: true,
+                            get() {
+                                genGetterCalls++;
+                                throw new Error("post-mic generation getter boom");
+                            },
+                        });
+                        return [{ stop() {} }];
+                    },
+                    getAudioTracks: () => [],
+                };
+                const env = makeConnectedEnv({
+                    getUserMedia() {
+                        mutateGeneration(mgr, kind);
+                        return throwStream;
+                    },
+                });
+                mgr = new env.LiveAudioInputManager();
+                await assert.doesNotReject(() => mgr.connectMicrophone(), `2a-ii/${kind}: skipped genAfterMic throw`);
+                assert.equal(genGetterCalls, 0, `2a-ii/${kind}: genAfterMic readGeneration() skipped`);
+                assert.equal(env.closedContexts.length, 1, `2a-ii/${kind}: closed context`);
+            }
+
+            // 2b. addModule returns custom thenable whose .then getter mutates generation; bounce-back before genAfterModule.
+            {
+                let mgr;
+                let gen0;
+                let thenReads = 0;
+                let thenCalls = 0;
+                const env = makeConnectedEnv({
+                    addModule() {
+                        return {
+                            get then() {
+                                thenReads++;
+                                gen0 = mgr.generation;
+                                mutateGeneration(mgr, kind);
+                                queueMicrotask(() => restoreGeneration(mgr, gen0));
+                                return (res) => {
+                                    thenCalls++;
+                                    res();
+                                };
+                            },
+                        };
+                    },
+                });
+                mgr = new env.LiveAudioInputManager();
+                const origGetAudioTracks = env.stream.getAudioTracks;
+                let audioTrackReads = 0;
+                env.stream.getAudioTracks = () => {
+                    audioTrackReads++;
+                    return origGetAudioTracks();
+                };
+                await assert.doesNotReject(() => mgr.connectMicrophone());
+                assert.equal(thenReads, 1, `2b/${kind}: addModule .then getter ran`);
+                assert.equal(thenCalls, 0, `2b/${kind}: superseded custom thenable .then skipped`);
+                assert.equal(audioTrackReads, 1, `2b/${kind}: post-addModule getAudioTracks skipped`);
+                assert.equal(env.getIntervalTick(), null, `2b/${kind}: interval not armed after addModule bounce-back`);
+                assert.equal(env.closedContexts.length, 1, `2b/${kind}: context closed`);
+            }
+
+            // 2b-ii. addModule custom thenable .then getter mutates generation, then microtask installs throwing
+            //        generation getter -> sticky post-addModule isConnectSuperseded() skips readGeneration().
+            {
+                let mgr;
+                let genGetterCalls = 0;
+                const env = makeConnectedEnv({
+                    addModule() {
+                        mutateGeneration(mgr, kind);
+                        return {
+                            get then() {
+                                return (res) => res();
+                            },
+                        };
+                    },
+                });
+                mgr = new env.LiveAudioInputManager();
+                const origProtoClose = env.LiveAudioInputManager.prototype._releaseConnectResources;
+                assert.equal(typeof origProtoClose, "function");
+                const p = mgr.connectMicrophone();
+                // Wait for getUserMedia to resolve and addModule to run; before connectMicrophone resumes,
+                // install throwing getter on generation.
+                await Promise.resolve();
+                await Promise.resolve();
+                Object.defineProperty(mgr, "generation", {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        genGetterCalls++;
+                        throw new Error("post-addModule generation getter boom");
+                    },
+                });
+                await assert.doesNotReject(() => p, `2b-ii/${kind}: skipped genAfterModule throw`);
+                assert.equal(genGetterCalls, 0, `2b-ii/${kind}: genAfterModule readGeneration() skipped`);
+                assert.equal(env.closedContexts.length, 1, `2b-ii/${kind}: context closed`);
+            }
+
+            // 2c. Throwing this.audioContext / this.stream / this.interval setters mutate generation, while rollback getter bounces back.
+            for (const field of ["audioContext", "stream", "interval"]) {
+                let setterRan = 0;
+                let getterRan = 0;
+                const env = makeConnectedEnv();
+                const mgr = new env.LiveAudioInputManager();
+                let gen0;
+                Object.defineProperty(mgr, field, {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        getterRan++;
+                        if (setterRan > 0) restoreGeneration(mgr, gen0);
+                        return null;
+                    },
+                    set(val) {
+                        if (setterRan === 0 && val !== null) {
+                            setterRan++;
+                            gen0 = mgr.generation;
+                            mutateGeneration(mgr, kind);
+                            throw new Error(`${field} setter boom`);
+                        }
+                    },
+                });
+                await assert.doesNotReject(
+                    () => mgr.connectMicrophone(),
+                    `2c/${kind}/${field}: suppressed stale throw after bounce-back`
+                );
+                assert.equal(setterRan, 1, `2c/${kind}/${field}: setter ran`);
+                assert.ok(getterRan >= 1, `2c/${kind}/${field}: rollback getter bounced generation back`);
+                assert.equal(env.closedContexts.length, 1, `2c/${kind}/${field}: context released`);
+            }
+
+            // 2d. cleanupOnFailure() inside finishEndedTrack(): this.audioContext getter bumps generation,
+            //     this.stream getter bounces back -> skips disconnectMicrophone and suppresses onMicrophoneEnded.
+            {
+                let endedCalls = 0;
+                let cleanupDisconnectCalls = 0;
+                let armed = false;
+                let gen0;
+                let streamVal = null;
+                let ctxVal = null;
+                const env = makeConnectedEnv({ trackReadyState: "ended" });
+                const mgr = new env.LiveAudioInputManager();
+                const origProtoDisconnect = env.LiveAudioInputManager.prototype.disconnectMicrophone;
+                mgr.disconnectMicrophone = function () {
+                    if (armed) cleanupDisconnectCalls++;
+                    return origProtoDisconnect.call(this);
+                };
+                mgr.onMicrophoneEnded = () => endedCalls++;
+                Object.defineProperty(mgr, "audioContext", {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        if (armed) {
+                            gen0 = mgr.generation;
+                            mutateGeneration(mgr, kind);
+                        }
+                        return ctxVal;
+                    },
+                    set(v) {
+                        ctxVal = v;
+                    },
+                });
+                Object.defineProperty(mgr, "stream", {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        if (armed && gen0 !== undefined) {
+                            restoreGeneration(mgr, gen0);
+                        }
+                        return streamVal;
+                    },
+                    set(v) {
+                        streamVal = v;
+                        if (v) armed = true;
+                    },
+                });
+                await assert.doesNotReject(() => mgr.connectMicrophone());
+                assert.equal(armed, true, `2d/${kind}: armed after stream store`);
+                assert.equal(cleanupDisconnectCalls, 0, `2d/${kind}: cleanupOnFailure skipped disconnectMicrophone`);
+                assert.equal(endedCalls, 0, `2d/${kind}: finishEndedTrack suppressed onMicrophoneEnded`);
+            }
+
+            // 2e. finishEndedTrack() onMicrophoneEnded returns a rejecting native Promise whose
+            //     Symbol.species mutates generation and whose suppressNativePromiseRejection bounces back.
+            {
+                let callbackCalls = 0;
+                let bounceState = null;
+                const env = makeConnectedEnv({ trackReadyState: "ended" });
+                const mgr = new env.LiveAudioInputManager();
+                mgr.onMicrophoneEnded = () => {
+                    callbackCalls++;
+                    bounceState = makeSpeciesBouncePromise(mgr, kind, mgr.generation, "ended");
+                    return bounceState.promise;
+                };
+                await assert.doesNotReject(() => mgr.connectMicrophone());
+                assert.equal(callbackCalls, 1, `2e/${kind}: onMicrophoneEnded ran`);
+                assert.ok(bounceState && bounceState.getBounceCount() >= 1, `2e/${kind}: bounced generation back`);
+                assert.equal(env.errors.length, 0, `2e/${kind}: sticky latch suppressed stale attachError log`);
+            }
+        }
+
+        // 3. updateAudioInterval() latches sticky generation supersession across bounce-back.
+        for (const kind of ["bump", "delete", "setter-only"]) {
+            // 3a. Non-delegating connectMicrophone override returns native Promise whose Symbol.species
+            //     mutates generation on first attach and bounces back before second check -> resolves quietly.
+            {
+                let connectCalls = 0;
+                let bounceState = null;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const mgr = new LiveAudioInputManager();
+                const gen0 = mgr.generation;
+                mgr.connectMicrophone = () => {
+                    connectCalls++;
+                    bounceState = makeSpeciesBouncePromise(mgr, kind, gen0, "update-non-delegating");
+                    return bounceState.promise;
+                };
+                await assert.doesNotReject(() => mgr.updateAudioInterval(250));
+                assert.equal(connectCalls, 1, `3a/${kind}: non-delegating override ran`);
+                assert.ok(bounceState && bounceState.getBounceCount() >= 1, `3a/${kind}: bounced generation back`);
+            }
+
+            // 3b. Non-delegating connectMicrophone override mutates generation and returns thenable that bounces back.
+            {
+                let connectCalls = 0;
+                let thenReads = 0;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const mgr = new LiveAudioInputManager();
+                const gen0 = mgr.generation;
+                mgr.connectMicrophone = () => {
+                    connectCalls++;
+                    mutateGeneration(mgr, kind);
+                    return {
+                        get then() {
+                            thenReads++;
+                            restoreGeneration(mgr, gen0);
+                            return (res) => res();
+                        },
+                    };
+                };
+                await assert.doesNotReject(() => mgr.updateAudioInterval(300));
+                assert.equal(connectCalls, 1, `3b/${kind}: override ran`);
+                assert.equal(thenReads, 0, `3b/${kind}: latched before .then read`);
+            }
+
+            // 3c. Delegating connectMicrophone override returns native Promise whose Symbol.species mutates
+            //     generation on first attach and bounces back before second check -> no stale throw.
+            {
+                let connectCalls = 0;
+                let bounceState = null;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const mgr = new LiveAudioInputManager();
+                mgr.connectMicrophone = () => {
+                    connectCalls++;
+                    LiveAudioInputManager.prototype.connectMicrophone.call(mgr).catch(() => {});
+                    bounceState = makeSpeciesBouncePromise(mgr, kind, mgr.generation, "update");
+                    return bounceState.promise;
+                };
+                await assert.doesNotReject(() => mgr.updateAudioInterval(300));
+                assert.equal(connectCalls, 1, `3c/${kind}: delegating override ran`);
+                assert.ok(bounceState && bounceState.getBounceCount() >= 1, `3c/${kind}: bounced generation back`);
+            }
+        }
+
+        // 4. newAudioRecording() & recordChunk() latch sticky generation supersession across bounce-back.
+        for (const kind of ["bump", "delete", "setter-only"]) {
+            // 4a. newAudioRecording(): callback returns native Promise whose Symbol.species mutates generation
+            //     and bounces back during suppressNativePromiseRejection -> sticky latch suppresses attachError log.
+            {
+                const errors = [];
+                let cbCalls = 0;
+                let bounceState = null;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+                });
+                const mgr = new LiveAudioInputManager();
+                const gen0 = mgr.generation;
+                mgr.onNewAudioRecordingChunk = () => {
+                    cbCalls++;
+                    bounceState = makeSpeciesBouncePromise(mgr, kind, gen0, "newAudioRecording");
+                    return bounceState.promise;
+                };
+                mgr.newAudioRecording("QUJD");
+                assert.equal(cbCalls, 1, `4a/${kind}: callback ran`);
+                assert.ok(bounceState && bounceState.getBounceCount() >= 1, `4a/${kind}: bounced generation back`);
+                assert.equal(errors.length, 0, `4a/${kind}: sticky latch suppressed stale attachError log`);
+            }
+
+            // 4b. recordChunk(): newAudioRecording returns native Promise whose Symbol.species mutates generation
+            //     and bounces back during suppressNativePromiseRejection -> sticky latch suppresses attachError log.
+            {
+                const errors = [];
+                let newAudioCalls = 0;
+                let bounceState = null;
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    window: { btoa },
+                    console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+                });
+                const mgr = new LiveAudioInputManager();
+                mgr.pcmData = [100, 200];
+                const gen0 = mgr.generation;
+                mgr.newAudioRecording = () => {
+                    newAudioCalls++;
+                    bounceState = makeSpeciesBouncePromise(mgr, kind, gen0, "recordChunk");
+                    return bounceState.promise;
+                };
+                mgr.recordChunk();
+                assert.equal(newAudioCalls, 1, `4b/${kind}: newAudioRecording ran`);
+                assert.ok(bounceState && bounceState.getBounceCount() >= 1, `4b/${kind}: bounced generation back`);
+                assert.equal(errors.length, 0, `4b/${kind}: sticky latch suppressed stale attachError log`);
+            }
+
+            // 4c. recordChunk(): Proxy getOwnPropertyDescriptor bounces generation back after ArrayBuffer catch's
+            //     first isSuperseded() check -> sticky latch still skips stale errorMediaQuietly log.
+            {
+                const errors = [];
+                let ctorCalls = 0;
+                let lengthSets = 0;
+                let descReadsAfterOom = 0;
+                let oomFired = false;
+                const vmCtx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    window: { btoa },
+                    ArrayBuffer: function FakeAB() {
+                        ctorCalls++;
+                        oomFired = true;
+                        mutateGeneration(mgr, kind);
+                        throw new RangeError("OOM");
+                    },
+                    console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+                });
+                const mgr = new vmCtx.LiveAudioInputManager();
+                const gen0 = mgr.generation;
+                const pcmProxy = new Proxy([10, 20], {
+                    set(t, prop, val, recv) {
+                        if (prop === "length") lengthSets++;
+                        return Reflect.set(t, prop, val, recv);
+                    },
+                });
+                Object.defineProperty(mgr, "pcmData", {
+                    configurable: true,
+                    get: () => pcmProxy,
+                    set() {
+                        throw new Error("pcmData readonly");
+                    },
+                });
+                const mgrProxy = new Proxy(mgr, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "generation" && oomFired) {
+                            descReadsAfterOom++;
+                            if (descReadsAfterOom === 1) {
+                                restoreGeneration(target, gen0);
+                            }
+                        }
+                        return desc;
+                    },
+                });
+                vmCtx.LiveAudioInputManager.prototype.recordChunk.call(mgrProxy);
+                assert.equal(ctorCalls, 1, `4c/${kind}: ArrayBuffer ran`);
+                assert.equal(descReadsAfterOom, 1, `4c/${kind}: descriptor read once then bounced back`);
+                assert.equal(lengthSets, 0, `4c/${kind}: skipped pcmData.length = 0`);
+                assert.equal(errors.length, 0, `4c/${kind}: sticky latch suppressed stale OOM log`);
+            }
+        }
+
+        // 5. Positive controls: normal, NaN, and accessor generation still allow onmessage, setInterval,
+        //    onprocessorerror, onTrackEnded, updateAudioInterval, recordChunk, and newAudioRecording.
+        for (const mode of ["normal", "nan", "accessor"]) {
+            const env = makeConnectedEnv();
+            const mgr = new env.LiveAudioInputManager();
+            if (mode === "nan") {
+                mgr.generation = Number.NaN;
+            } else if (mode === "accessor") {
+                let g = 7;
+                Object.defineProperty(mgr, "generation", {
+                    configurable: true,
+                    enumerable: true,
+                    get: () => g,
+                    set(v) {
+                        g = v;
+                    },
+                });
+            }
+            const chunks = [];
+            let endedCalls = 0;
+            let failedCalls = 0;
+            mgr.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+            mgr.onMicrophoneEnded = () => endedCalls++;
+            mgr.onMicrophoneFailed = () => failedCalls++;
+
+            await mgr.updateAudioInterval(250);
+            assert.equal(mgr.intervalMs, 250, `5/${mode}: updateAudioInterval updated intervalMs`);
+            env.getOnMessage()({ data: new Int16Array([1000, -1000]) });
+            assert.equal(mgr.pcmData.length, 2, `5/${mode}: onmessage buffered samples`);
+            env.getIntervalTick()();
+            assert.equal(chunks.length, 1, `5/${mode}: setInterval emitted chunk`);
+            mgr.newAudioRecording("QUJD");
+            assert.equal(chunks.length, 2, `5/${mode}: direct newAudioRecording emitted chunk`);
+            env.getOnProcessorError()(new Error("real worklet error"));
+            assert.equal(failedCalls, 1, `5/${mode}: onprocessorerror reported`);
+            env.getEndedHandler()();
+            assert.equal(endedCalls, 1, `5/${mode}: onTrackEnded reported`);
+            mgr.disconnectMicrophone();
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
