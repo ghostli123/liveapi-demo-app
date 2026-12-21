@@ -94510,3 +94510,821 @@ test("LiveAudioOutputManager resume(), processorFailed(), reportFailure(), and b
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager.initiateSession() guards sticky own-data micGeneration and videoGeneration mutations", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+        }
+    };
+
+    const makeTrack = (kind, readyState = "live") => ({
+        kind,
+        readyState,
+        stop() {
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+    });
+
+    const mutateField = (target, field, mode) => {
+        if (mode === "increment") {
+            target[field] = (typeof target[field] === "number" ? target[field] : 0) + 1;
+        } else if (mode === "delete") {
+            delete target[field];
+        } else if (mode === "setter-only") {
+            Object.defineProperty(target, field, {
+                configurable: true,
+                set() {},
+            });
+        }
+    };
+
+    const makeHarness = (opts = {}) => {
+        const audioReplaced = [];
+        const videoReplaced = [];
+        const setParamsCalls = [];
+        const warns = [];
+        let getParamsCalls = 0;
+        let lastPc = null;
+
+        class FakeRTCPeerConnection {
+            constructor() {
+                lastPc = this;
+                this.iceGatheringState = "complete";
+                this.connectionState = "new";
+                this.localDescription = {
+                    sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\n",
+                };
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind, cfg) {
+                if (cfg.direction === "sendonly" && kind === "audio") {
+                    const sender = {
+                        replaceTrack(track) {
+                            audioReplaced.push(track);
+                            if (typeof opts.onAudioReplace === "function") {
+                                return opts.onAudioReplace(track, sender, lastPc);
+                            }
+                            return Promise.resolve();
+                        },
+                    };
+                    if (typeof opts.configureAudioSender === "function") {
+                        opts.configureAudioSender(sender, lastPc);
+                    }
+                    return { mid: "0", sender };
+                }
+                if (cfg.direction === "sendonly" && kind === "video") {
+                    const sender = {
+                        replaceTrack(track) {
+                            videoReplaced.push(track);
+                            if (typeof opts.onVideoReplace === "function") {
+                                return opts.onVideoReplace(track, sender, lastPc);
+                            }
+                            return Promise.resolve();
+                        },
+                        getParameters() {
+                            getParamsCalls++;
+                            if (typeof opts.onGetParameters === "function") {
+                                return opts.onGetParameters(sender, lastPc);
+                            }
+                            return { encodings: [{}] };
+                        },
+                        setParameters(params) {
+                            setParamsCalls.push(params);
+                            if (typeof opts.onSetParameters === "function") {
+                                return opts.onSetParameters(params, sender, lastPc);
+                            }
+                            return Promise.resolve();
+                        },
+                    };
+                    if (typeof opts.configureVideoSender === "function") {
+                        opts.configureVideoSender(sender, lastPc);
+                    }
+                    return { mid: "1", sender };
+                }
+                return {
+                    mid: kind === "audio" ? "2" : "3",
+                    receiver: { track: makeTrack(kind) },
+                };
+            }
+            setLocalDescription() {
+                return Promise.resolve();
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            close() {}
+        }
+
+        class FakeMediaStream {
+            constructor() {
+                this.id = "remote-stream";
+            }
+            addTrack() {}
+        }
+
+        const lmm = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            Promise,
+            RTCPeerConnection: FakeRTCPeerConnection,
+            MediaStream: FakeMediaStream,
+            randomId: () => "gid-1",
+            console: {
+                log() {},
+                warn: (...args) => warns.push(args),
+                error() {},
+            },
+        });
+        const rtc = new lmm.G3RtcWebRtcManager(null);
+        return {
+            lmm,
+            rtc,
+            audioReplaced,
+            videoReplaced,
+            setParamsCalls,
+            warns,
+            getGetParamsCalls: () => getParamsCalls,
+            getPc: () => lastPc,
+        };
+    };
+
+    const modes = ["increment", "delete", "setter-only"];
+
+    try {
+        for (const mode of modes) {
+            // 1a. micStream getter mutating micGeneration skips getAudioTracks and audioSender.replaceTrack,
+            //     while still attaching unaffected videoTrack and producing offer SDP.
+            {
+                const { rtc, audioReplaced, videoReplaced, setParamsCalls } = makeHarness();
+                const micTrack = makeTrack("audio");
+                const vidTrack = makeTrack("video");
+                let micGetterRan = 0;
+                let getAudioTracksRan = 0;
+                rtc.videoTrack = vidTrack;
+                Object.defineProperty(rtc, "micStream", {
+                    configurable: true,
+                    get() {
+                        micGetterRan++;
+                        mutateField(rtc, "micGeneration", mode);
+                        return {
+                            getAudioTracks() {
+                                getAudioTracksRan++;
+                                return [micTrack];
+                            },
+                        };
+                    },
+                    set() {},
+                });
+                const sdp = await rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp, "string", `mic/${mode}/micStream-get: returned SDP`);
+                assert.equal(micGetterRan, 1, `mic/${mode}/micStream-get: entry getter ran`);
+                assert.equal(getAudioTracksRan, 0, `mic/${mode}/micStream-get: skipped getAudioTracks`);
+                assert.deepEqual(audioReplaced, [], `mic/${mode}/micStream-get: skipped audio replaceTrack`);
+                assert.deepEqual(videoReplaced, [vidTrack], `mic/${mode}/micStream-get: unaffected video attached`);
+                assert.equal(setParamsCalls.length, 1, `mic/${mode}/micStream-get: unaffected video setParameters ran`);
+            }
+
+            // 1b. micStream.getAudioTracks() mutating micGeneration skips track readyState and replaceTrack.
+            {
+                const { rtc, audioReplaced } = makeHarness();
+                let readyReads = 0;
+                const micTrack = {
+                    kind: "audio",
+                    get readyState() {
+                        readyReads++;
+                        return "live";
+                    },
+                };
+                let getAudioTracksRan = 0;
+                rtc.micStream = {
+                    getAudioTracks() {
+                        getAudioTracksRan++;
+                        mutateField(rtc, "micGeneration", mode);
+                        return [micTrack];
+                    },
+                };
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp, "string", `mic/${mode}/getAudioTracks: returned SDP`);
+                assert.equal(getAudioTracksRan, 1, `mic/${mode}/getAudioTracks: entry ran`);
+                assert.equal(readyReads, 0, `mic/${mode}/getAudioTracks: skipped readyState read`);
+                assert.deepEqual(audioReplaced, [], `mic/${mode}/getAudioTracks: skipped audio replaceTrack`);
+
+                const warnH = makeHarness();
+                let throwRan = 0;
+                warnH.rtc.micStream = {
+                    getAudioTracks() {
+                        throwRan++;
+                        mutateField(warnH.rtc, "micGeneration", mode);
+                        throw new Error("stale-tracks-boom");
+                    },
+                };
+                const sdpThrow = await warnH.rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdpThrow, "string", `mic/${mode}/getAudioTracks-throw: returned SDP`);
+                assert.equal(throwRan, 1, `mic/${mode}/getAudioTracks-throw: entry ran`);
+                assert.deepEqual(warnH.warns, [], `mic/${mode}/getAudioTracks-throw: suppressed stale warning`);
+            }
+
+            // 1c. micTrack.readyState getter mutating micGeneration breaks iteration (ended) and skips replaceTrack (live).
+            {
+                const { rtc, audioReplaced } = makeHarness();
+                let t0Reads = 0;
+                let t1Reads = 0;
+                const t0 = {
+                    kind: "audio",
+                    get readyState() {
+                        t0Reads++;
+                        mutateField(rtc, "micGeneration", mode);
+                        return "ended";
+                    },
+                };
+                const t1 = {
+                    kind: "audio",
+                    get readyState() {
+                        t1Reads++;
+                        return "live";
+                    },
+                };
+                rtc.micStream = { getAudioTracks: () => [t0, t1] };
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp, "string", `mic/${mode}/readyState-ended: returned SDP`);
+                assert.equal(t0Reads, 1, `mic/${mode}/readyState-ended: track 0 read`);
+                assert.equal(t1Reads, 0, `mic/${mode}/readyState-ended: broke loop before track 1`);
+                assert.deepEqual(audioReplaced, [], `mic/${mode}/readyState-ended: skipped replaceTrack`);
+
+                const liveH = makeHarness();
+                let liveReads = 0;
+                const liveTrack = {
+                    kind: "audio",
+                    get readyState() {
+                        liveReads++;
+                        mutateField(liveH.rtc, "micGeneration", mode);
+                        return "live";
+                    },
+                };
+                liveH.rtc.micStream = { getAudioTracks: () => [liveTrack] };
+                const sdp2 = await liveH.rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp2, "string", `mic/${mode}/readyState-live: returned SDP`);
+                assert.equal(liveReads, 1, `mic/${mode}/readyState-live: track read`);
+                assert.deepEqual(liveH.audioReplaced, [], `mic/${mode}/readyState-live: skipped replaceTrack`);
+            }
+
+            // 1d. this._replaceTrack getter and inside-_replaceTrack getters mutating micGeneration skip sender.replaceTrack.
+            {
+                const { lmm, rtc, audioReplaced } = makeHarness();
+                const micTrack = makeTrack("audio");
+                rtc.micStream = { getAudioTracks: () => [micTrack] };
+                let getterRan = 0;
+                Object.defineProperty(rtc, "_replaceTrack", {
+                    configurable: true,
+                    get() {
+                        getterRan++;
+                        mutateField(rtc, "micGeneration", mode);
+                        return lmm.G3RtcWebRtcManager.prototype._replaceTrack;
+                    },
+                });
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp, "string", `mic/${mode}/_replaceTrack-get: returned SDP`);
+                assert.equal(getterRan, 1, `mic/${mode}/_replaceTrack-get: entry getter ran`);
+                assert.deepEqual(audioReplaced, [], `mic/${mode}/_replaceTrack-get: skipped replaceTrack`);
+
+                let senderGetterRan = 0;
+                const senderH = makeHarness({
+                    configureAudioSender(sender) {
+                        const orig = sender.replaceTrack;
+                        Object.defineProperty(sender, "replaceTrack", {
+                            configurable: true,
+                            get() {
+                                senderGetterRan++;
+                                mutateField(senderH.rtc, "micGeneration", mode);
+                                return orig;
+                            },
+                        });
+                    },
+                });
+                senderH.rtc.micStream = { getAudioTracks: () => [makeTrack("audio")] };
+                const sdp2 = await senderH.rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp2, "string", `mic/${mode}/sender.replaceTrack-get: returned SDP`);
+                assert.equal(senderGetterRan, 1, `mic/${mode}/sender.replaceTrack-get: entry getter ran`);
+                assert.deepEqual(senderH.audioReplaced, [], `mic/${mode}/sender.replaceTrack-get: skipped replaceTrack`);
+            }
+
+            // 1e. audioSender.replaceTrack() or custom _replaceTrack mutating micGeneration and throwing/rejecting
+            //     suppresses the stale error without failing initiateSession() or blocking video attachment.
+            {
+                const vidTrack = makeTrack("video");
+                let syncThrowRan = 0;
+                const syncH = makeHarness({
+                    onAudioReplace() {
+                        syncThrowRan++;
+                        mutateField(syncH.rtc, "micGeneration", mode);
+                        throw new Error("stale-audio-sync");
+                    },
+                });
+                syncH.rtc.micStream = { getAudioTracks: () => [makeTrack("audio")] };
+                syncH.rtc.videoTrack = vidTrack;
+                const sdp1 = await syncH.rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp1, "string", `mic/${mode}/replace-sync-throw: returned SDP`);
+                assert.equal(syncThrowRan, 1, `mic/${mode}/replace-sync-throw: entry ran`);
+                assert.deepEqual(syncH.videoReplaced, [vidTrack], `mic/${mode}/replace-sync-throw: video still attached`);
+
+                let rejectRan = 0;
+                const rejH = makeHarness();
+                rejH.rtc.micStream = { getAudioTracks: () => [makeTrack("audio")] };
+                rejH.rtc._replaceTrack = () => {
+                    rejectRan++;
+                    mutateField(rejH.rtc, "micGeneration", mode);
+                    return Promise.reject(new Error("stale-audio-reject"));
+                };
+                const sdp2 = await rejH.rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp2, "string", `mic/${mode}/custom-replace-reject: returned SDP`);
+                assert.equal(rejectRan, 1, `mic/${mode}/custom-replace-reject: entry ran`);
+            }
+
+            // 2a. videoTrack getter mutating videoGeneration skips readyState, replaceTrack, and setParameters,
+            //     while unaffected micTrack WAS attached.
+            {
+                const { rtc, audioReplaced, videoReplaced, setParamsCalls, getGetParamsCalls } = makeHarness();
+                const micTrack = makeTrack("audio");
+                let vidReadyReads = 0;
+                const vidTrack = {
+                    kind: "video",
+                    get readyState() {
+                        vidReadyReads++;
+                        return "live";
+                    },
+                };
+                let vidGetterRan = 0;
+                rtc.micStream = { getAudioTracks: () => [micTrack] };
+                Object.defineProperty(rtc, "videoTrack", {
+                    configurable: true,
+                    get() {
+                        vidGetterRan++;
+                        mutateField(rtc, "videoGeneration", mode);
+                        return vidTrack;
+                    },
+                    set() {},
+                });
+                const sdp = await rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp, "string", `video/${mode}/videoTrack-get: returned SDP`);
+                assert.equal(vidGetterRan, 1, `video/${mode}/videoTrack-get: entry getter ran`);
+                assert.deepEqual(audioReplaced, [micTrack], `video/${mode}/videoTrack-get: unaffected mic attached`);
+                assert.equal(vidReadyReads, 0, `video/${mode}/videoTrack-get: skipped readyState read`);
+                assert.deepEqual(videoReplaced, [], `video/${mode}/videoTrack-get: skipped video replaceTrack`);
+                assert.equal(getGetParamsCalls(), 0, `video/${mode}/videoTrack-get: skipped getParameters`);
+                assert.equal(setParamsCalls.length, 0, `video/${mode}/videoTrack-get: skipped setParameters`);
+            }
+
+            // 2b. videoTrack.readyState getter and _replaceTrack / videoSender.replaceTrack getters mutating videoGeneration.
+            {
+                const { rtc, videoReplaced, setParamsCalls } = makeHarness();
+                let readyReads = 0;
+                rtc.videoTrack = {
+                    kind: "video",
+                    get readyState() {
+                        readyReads++;
+                        mutateField(rtc, "videoGeneration", mode);
+                        return "live";
+                    },
+                };
+                const sdp = await rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp, "string", `video/${mode}/readyState-live: returned SDP`);
+                assert.equal(readyReads, 1, `video/${mode}/readyState-live: entry read`);
+                assert.deepEqual(videoReplaced, [], `video/${mode}/readyState-live: skipped replaceTrack`);
+                assert.equal(setParamsCalls.length, 0, `video/${mode}/readyState-live: skipped setParameters`);
+
+                let senderGetterRan = 0;
+                const senderH = makeHarness({
+                    configureVideoSender(sender) {
+                        const orig = sender.replaceTrack;
+                        Object.defineProperty(sender, "replaceTrack", {
+                            configurable: true,
+                            get() {
+                                senderGetterRan++;
+                                mutateField(senderH.rtc, "videoGeneration", mode);
+                                return orig;
+                            },
+                        });
+                    },
+                });
+                senderH.rtc.videoTrack = makeTrack("video");
+                const sdp2 = await senderH.rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp2, "string", `video/${mode}/sender.replaceTrack-get: returned SDP`);
+                assert.equal(senderGetterRan, 1, `video/${mode}/sender.replaceTrack-get: entry getter ran`);
+                assert.deepEqual(senderH.videoReplaced, [], `video/${mode}/sender.replaceTrack-get: skipped replaceTrack`);
+                assert.equal(senderH.setParamsCalls.length, 0, `video/${mode}/sender.replaceTrack-get: skipped setParameters`);
+            }
+
+            // 2c. videoSender.replaceTrack() resolving or rejecting after mutating videoGeneration skips maxFramerate
+            //     and suppresses stale errors.
+            {
+                let resRan = 0;
+                const resH = makeHarness({
+                    onVideoReplace() {
+                        resRan++;
+                        mutateField(resH.rtc, "videoGeneration", mode);
+                        return Promise.resolve();
+                    },
+                });
+                resH.rtc.videoTrack = makeTrack("video");
+                const sdp1 = await resH.rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp1, "string", `video/${mode}/replace-resolve: returned SDP`);
+                assert.equal(resRan, 1, `video/${mode}/replace-resolve: entry ran`);
+                assert.equal(resH.getGetParamsCalls(), 0, `video/${mode}/replace-resolve: skipped getParameters`);
+                assert.equal(resH.setParamsCalls.length, 0, `video/${mode}/replace-resolve: skipped setParameters`);
+
+                let rejRan = 0;
+                const rejH = makeHarness();
+                rejH.rtc.videoTrack = makeTrack("video");
+                rejH.rtc._replaceTrack = () => {
+                    rejRan++;
+                    mutateField(rejH.rtc, "videoGeneration", mode);
+                    return Promise.reject(new Error("stale-video-reject"));
+                };
+                const sdp2 = await rejH.rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp2, "string", `video/${mode}/custom-replace-reject: returned SDP`);
+                assert.equal(rejRan, 1, `video/${mode}/custom-replace-reject: entry ran`);
+                assert.equal(rejH.getGetParamsCalls(), 0, `video/${mode}/custom-replace-reject: skipped getParameters`);
+                assert.equal(rejH.setParamsCalls.length, 0, `video/${mode}/custom-replace-reject: skipped setParameters`);
+            }
+
+            // 2d. videoSender.getParameters() mutating videoGeneration aborts _applyVideoSenderMaxFramerate before setParameters.
+            {
+                let getParamsMutRan = 0;
+                const gpH = makeHarness({
+                    onGetParameters() {
+                        getParamsMutRan++;
+                        mutateField(gpH.rtc, "videoGeneration", mode);
+                        return { encodings: [{}] };
+                    },
+                });
+                gpH.rtc.videoTrack = makeTrack("video");
+                const sdp = await gpH.rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp, "string", `video/${mode}/getParameters: returned SDP`);
+                assert.equal(getParamsMutRan, 1, `video/${mode}/getParameters: entry ran`);
+                assert.equal(gpH.setParamsCalls.length, 0, `video/${mode}/getParameters: skipped setParameters`);
+            }
+        }
+
+        // 3. Sticky bounce-back: mutating micGeneration or videoGeneration and bouncing it back to 0 inside
+        //    this.pc getter (during ensureOpen()) stays latched superseded across micStream, track.readyState,
+        //    videoTrack, replaceTrack resolve, and replaceTrack reject catches.
+        {
+            const installBounceBackPc = (rtc, field, shouldBounce) => {
+                let storedPc = null;
+                let bounced = 0;
+                Object.defineProperty(rtc, "pc", {
+                    configurable: true,
+                    get() {
+                        if (shouldBounce()) {
+                            bounced++;
+                            rtc[field] = 0;
+                        }
+                        return storedPc;
+                    },
+                    set(v) {
+                        storedPc = v;
+                    },
+                });
+                return () => bounced;
+            };
+
+            // 3a. micStream getter bumps micGeneration, pc getter bounces it back to 0.
+            {
+                const { rtc, audioReplaced } = makeHarness();
+                let shouldBounce = false;
+                let getAudioTracksRan = 0;
+                const getBounced = installBounceBackPc(rtc, "micGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                Object.defineProperty(rtc, "micStream", {
+                    configurable: true,
+                    get() {
+                        rtc.micGeneration += 1;
+                        shouldBounce = true;
+                        return {
+                            getAudioTracks() {
+                                getAudioTracksRan++;
+                                return [makeTrack("audio")];
+                            },
+                        };
+                    },
+                    set() {},
+                });
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp, "string", "sticky/micStream: returned SDP");
+                assert.equal(getBounced(), 1, "sticky/micStream: pc getter bounced micGeneration back to 0");
+                assert.equal(rtc.micGeneration, 0, "sticky/micStream: micGeneration bounced back");
+                assert.equal(getAudioTracksRan, 0, "sticky/micStream: stayed superseded before getAudioTracks");
+                assert.deepEqual(audioReplaced, [], "sticky/micStream: stayed superseded before replaceTrack");
+            }
+
+            // 3b. mic track.readyState returns "live" + bumps micGeneration, pc getter bounces it back.
+            {
+                const { rtc, audioReplaced } = makeHarness();
+                let shouldBounce = false;
+                const getBounced = installBounceBackPc(rtc, "micGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                rtc.micStream = {
+                    getAudioTracks: () => [
+                        {
+                            kind: "audio",
+                            get readyState() {
+                                rtc.micGeneration += 1;
+                                shouldBounce = true;
+                                return "live";
+                            },
+                        },
+                    ],
+                };
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp, "string", "sticky/mic-readyState: returned SDP");
+                assert.equal(getBounced(), 1, "sticky/mic-readyState: pc getter bounced micGeneration back to 0");
+                assert.deepEqual(audioReplaced, [], "sticky/mic-readyState: stayed superseded before replaceTrack");
+            }
+
+            // 3c. custom mic _replaceTrack bumps micGeneration + throws sync, pc getter bounces it back inside catch.
+            {
+                const { rtc } = makeHarness();
+                let shouldBounce = false;
+                const getBounced = installBounceBackPc(rtc, "micGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                rtc.micStream = { getAudioTracks: () => [makeTrack("audio")] };
+                rtc._replaceTrack = () => {
+                    rtc.micGeneration += 1;
+                    shouldBounce = true;
+                    throw new Error("bounced-mic-sync-throw");
+                };
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp, "string", "sticky/mic-sync-throw: suppressed stale throw");
+                assert.equal(getBounced(), 1, "sticky/mic-sync-throw: pc getter bounced micGeneration back to 0");
+            }
+
+            // 3d. videoTrack getter bumps videoGeneration, pc getter bounces it back to 0.
+            {
+                const { rtc, videoReplaced, setParamsCalls } = makeHarness();
+                let shouldBounce = false;
+                let readyReads = 0;
+                const getBounced = installBounceBackPc(rtc, "videoGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                Object.defineProperty(rtc, "videoTrack", {
+                    configurable: true,
+                    get() {
+                        rtc.videoGeneration += 1;
+                        shouldBounce = true;
+                        return {
+                            kind: "video",
+                            get readyState() {
+                                readyReads++;
+                                return "live";
+                            },
+                        };
+                    },
+                    set() {},
+                });
+                const sdp = await rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp, "string", "sticky/videoTrack: returned SDP");
+                assert.equal(getBounced(), 1, "sticky/videoTrack: pc getter bounced videoGeneration back to 0");
+                assert.equal(readyReads, 0, "sticky/videoTrack: stayed superseded before readyState");
+                assert.deepEqual(videoReplaced, [], "sticky/videoTrack: stayed superseded before replaceTrack");
+                assert.equal(setParamsCalls.length, 0, "sticky/videoTrack: stayed superseded before setParameters");
+            }
+
+            // 3e. videoSender.replaceTrack resolves after an async videoGeneration bump, pc getter bounces it back before maxFramerate.
+            {
+                let shouldBounce = false;
+                const h = makeHarness({
+                    onVideoReplace() {
+                        return Promise.resolve().then(() => {
+                            h.rtc.videoGeneration += 1;
+                            shouldBounce = true;
+                        });
+                    },
+                });
+                const getBounced = installBounceBackPc(h.rtc, "videoGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                h.rtc.videoTrack = makeTrack("video");
+                const sdp = await h.rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp, "string", "sticky/video-replace-resolve: returned SDP");
+                assert.equal(getBounced(), 1, "sticky/video-replace-resolve: pc getter bounced videoGeneration back to 0");
+                assert.equal(h.getGetParamsCalls(), 0, "sticky/video-replace-resolve: stayed superseded before getParameters");
+                assert.equal(h.setParamsCalls.length, 0, "sticky/video-replace-resolve: stayed superseded before setParameters");
+            }
+
+            // 3f. custom video _replaceTrack bumps videoGeneration + throws sync, pc getter bounces it back inside catch.
+            {
+                const { rtc, getGetParamsCalls, setParamsCalls } = makeHarness();
+                let shouldBounce = false;
+                const getBounced = installBounceBackPc(rtc, "videoGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                rtc.videoTrack = makeTrack("video");
+                rtc._replaceTrack = () => {
+                    rtc.videoGeneration += 1;
+                    shouldBounce = true;
+                    throw new Error("bounced-video-sync-throw");
+                };
+                const sdp = await rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp, "string", "sticky/video-sync-throw: suppressed stale throw");
+                assert.equal(getBounced(), 1, "sticky/video-sync-throw: pc getter bounced videoGeneration back to 0");
+                assert.equal(getGetParamsCalls(), 0, "sticky/video-sync-throw: skipped getParameters");
+                assert.equal(setParamsCalls.length, 0, "sticky/video-sync-throw: skipped setParameters");
+            }
+
+            // 3g. micStream.getAudioTracks() bumps micGeneration, pc getter bounces it back before loop.
+            {
+                const { rtc, audioReplaced } = makeHarness();
+                let shouldBounce = false;
+                let readyReads = 0;
+                const getBounced = installBounceBackPc(rtc, "micGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                rtc.micStream = {
+                    getAudioTracks() {
+                        rtc.micGeneration += 1;
+                        shouldBounce = true;
+                        return [
+                            {
+                                kind: "audio",
+                                get readyState() {
+                                    readyReads++;
+                                    return "live";
+                                },
+                            },
+                        ];
+                    },
+                };
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp, "string", "sticky/getAudioTracks: returned SDP");
+                assert.equal(getBounced(), 1, "sticky/getAudioTracks: pc getter bounced micGeneration back to 0");
+                assert.equal(readyReads, 0, "sticky/getAudioTracks: stayed superseded before track readyState");
+                assert.deepEqual(audioReplaced, [], "sticky/getAudioTracks: stayed superseded before replaceTrack");
+            }
+
+            // 3h. mic this._replaceTrack getter bumps micGeneration, pc getter bounces it back.
+            {
+                const { lmm, rtc, audioReplaced } = makeHarness();
+                let shouldBounce = false;
+                const getBounced = installBounceBackPc(rtc, "micGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                rtc.micStream = { getAudioTracks: () => [makeTrack("audio")] };
+                Object.defineProperty(rtc, "_replaceTrack", {
+                    configurable: true,
+                    get() {
+                        rtc.micGeneration += 1;
+                        shouldBounce = true;
+                        return lmm.G3RtcWebRtcManager.prototype._replaceTrack;
+                    },
+                });
+                const sdp = await rtc.initiateSession({ wantsVideo: false });
+                assert.equal(typeof sdp, "string", "sticky/mic-_replaceTrack: returned SDP");
+                assert.equal(getBounced(), 1, "sticky/mic-_replaceTrack: pc getter bounced micGeneration back to 0");
+                assert.deepEqual(audioReplaced, [], "sticky/mic-_replaceTrack: stayed superseded before replaceTrack");
+            }
+
+            // 3i. videoTrack.readyState getter bumps videoGeneration, pc getter bounces it back.
+            {
+                const { rtc, videoReplaced, setParamsCalls } = makeHarness();
+                let shouldBounce = false;
+                const getBounced = installBounceBackPc(rtc, "videoGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                rtc.videoTrack = {
+                    kind: "video",
+                    get readyState() {
+                        rtc.videoGeneration += 1;
+                        shouldBounce = true;
+                        return "live";
+                    },
+                };
+                const sdp = await rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp, "string", "sticky/video-readyState: returned SDP");
+                assert.equal(getBounced(), 1, "sticky/video-readyState: pc getter bounced videoGeneration back to 0");
+                assert.deepEqual(videoReplaced, [], "sticky/video-readyState: stayed superseded before replaceTrack");
+                assert.equal(setParamsCalls.length, 0, "sticky/video-readyState: stayed superseded before setParameters");
+            }
+
+            // 3j. video this._replaceTrack getter bumps videoGeneration, pc getter bounces it back.
+            {
+                const { lmm, rtc, videoReplaced, setParamsCalls } = makeHarness();
+                let shouldBounce = false;
+                const getBounced = installBounceBackPc(rtc, "videoGeneration", () => {
+                    if (!shouldBounce) return false;
+                    shouldBounce = false;
+                    return true;
+                });
+                rtc.videoTrack = makeTrack("video");
+                Object.defineProperty(rtc, "_replaceTrack", {
+                    configurable: true,
+                    get() {
+                        rtc.videoGeneration += 1;
+                        shouldBounce = true;
+                        return lmm.G3RtcWebRtcManager.prototype._replaceTrack;
+                    },
+                });
+                const sdp = await rtc.initiateSession({ wantsVideo: true });
+                assert.equal(typeof sdp, "string", "sticky/video-_replaceTrack: returned SDP");
+                assert.equal(getBounced(), 1, "sticky/video-_replaceTrack: pc getter bounced videoGeneration back to 0");
+                assert.deepEqual(videoReplaced, [], "sticky/video-_replaceTrack: stayed superseded before replaceTrack");
+                assert.equal(setParamsCalls.length, 0, "sticky/video-_replaceTrack: stayed superseded before setParameters");
+            }
+        }
+
+        // 4. Positive controls: normal (0) and NaN (SameValueZero) attach both mic and video and apply maxFramerate;
+        //    a videoGeneration change during audio replaceTrack (before the video snapshot) still attaches the new
+        //    videoTrack; unchanged generations still propagate real replaceTrack rejections.
+        for (const initialGen of [0, Number.NaN]) {
+            const { rtc, audioReplaced, videoReplaced, setParamsCalls } = makeHarness();
+            const micTrack = makeTrack("audio");
+            const vidTrack = makeTrack("video");
+            rtc.micGeneration = initialGen;
+            rtc.videoGeneration = initialGen;
+            rtc.micStream = { getAudioTracks: () => [micTrack] };
+            rtc.videoTrack = vidTrack;
+            const sdp = await rtc.initiateSession({ wantsVideo: true });
+            assert.match(sdp, /a=g3rtc-attrs group-id:gid-1/, `control(gen=${initialGen}): SDP carries group-id`);
+            assert.deepEqual(audioReplaced, [micTrack], `control(gen=${initialGen}): attached micTrack`);
+            assert.deepEqual(videoReplaced, [vidTrack], `control(gen=${initialGen}): attached videoTrack`);
+            assert.equal(setParamsCalls.length, 1, `control(gen=${initialGen}): applied maxFramerate`);
+            assert.equal(setParamsCalls[0].encodings[0].maxFramerate, 1, `control(gen=${initialGen}): maxFramerate=1`);
+        }
+
+        {
+            const lateVidTrack = makeTrack("video");
+            const h = makeHarness({
+                onAudioReplace() {
+                    h.rtc.videoGeneration += 1;
+                    h.rtc.videoTrack = lateVidTrack;
+                    return Promise.resolve();
+                },
+            });
+            const micTrack = makeTrack("audio");
+            h.rtc.micStream = { getAudioTracks: () => [micTrack] };
+            const sdp = await h.rtc.initiateSession({ wantsVideo: true });
+            assert.equal(typeof sdp, "string", "control/video-change-during-audio: returned SDP");
+            assert.deepEqual(h.audioReplaced, [micTrack], "control/video-change-during-audio: attached micTrack");
+            assert.deepEqual(h.videoReplaced, [lateVidTrack], "control/video-change-during-audio: attached new videoTrack");
+            assert.equal(h.setParamsCalls.length, 1, "control/video-change-during-audio: applied maxFramerate");
+        }
+
+        {
+            const h = makeHarness({
+                onAudioReplace() {
+                    return Promise.reject(new Error("real-audio-replace-failure"));
+                },
+            });
+            h.rtc.micStream = { getAudioTracks: () => [makeTrack("audio")] };
+            await assert.rejects(
+                () => h.rtc.initiateSession({ wantsVideo: false }),
+                /real-audio-replace-failure/,
+                "control/unchanged-mic-reject: propagates real error"
+            );
+        }
+
+        {
+            const h = makeHarness({
+                onVideoReplace() {
+                    return Promise.reject(new Error("real-video-replace-failure"));
+                },
+            });
+            h.rtc.videoTrack = makeTrack("video");
+            await assert.rejects(
+                () => h.rtc.initiateSession({ wantsVideo: true }),
+                /real-video-replace-failure/,
+                "control/unchanged-video-reject: propagates real error"
+            );
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

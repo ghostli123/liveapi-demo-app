@@ -11334,10 +11334,20 @@ class G3RtcWebRtcManager {
 
             const micStopCount = g3RtcMicStopCounts.get(this) || 0;
             const micStartCount = g3RtcMicStartCounts.get(this) || 0;
+            const isDataMicGenerationChanged = createOwnDataChangeChecker(this, "micGeneration");
+            let supersededByMicGeneration = false;
+            const isMicGenerationChanged = () => {
+                if (isDataMicGenerationChanged()) {
+                    supersededByMicGeneration = true;
+                }
+                return supersededByMicGeneration;
+            };
             const isMicChanged = () =>
                 (g3RtcMicStopCounts.get(this) || 0) !== micStopCount ||
-                (g3RtcMicStartCounts.get(this) || 0) !== micStartCount;
+                (g3RtcMicStartCounts.get(this) || 0) !== micStartCount ||
+                isMicGenerationChanged();
             const micStream = this.micStream;
+            isMicChanged();
             ensureOpen();
             const micTracks = isMicChanged()
                 ? []
@@ -11352,16 +11362,18 @@ class G3RtcWebRtcManager {
                           !isSuperseded() &&
                           !isMicChanged()
                   );
+            isMicChanged();
             ensureOpen();
             /** @type {MediaStreamTrack | null} */
             let micTrack = null;
             if (!isMicChanged()) {
                 for (const track of micTracks) {
-                    if (readTrackReadyState(track) === "live") {
-                        micTrack = track;
+                    const trackLive = readTrackReadyState(track) === "live";
+                    if (isMicChanged() || !isSessionOpen()) {
                         break;
                     }
-                    if (!isSessionOpen() || isMicChanged()) {
+                    if (trackLive) {
+                        micTrack = track;
                         break;
                     }
                 }
@@ -11369,6 +11381,7 @@ class G3RtcWebRtcManager {
             ensureOpen();
             if (micTrack && !isMicChanged()) {
                 const replaceTrack = this._replaceTrack;
+                isMicChanged();
                 ensureOpen();
                 if (!isMicChanged()) {
                     try {
@@ -11378,6 +11391,7 @@ class G3RtcWebRtcManager {
                             { fallbackNativePromise: true }
                         );
                     } catch (error) {
+                        isMicChanged();
                         ensureOpen();
                         if (!isMicChanged()) {
                             throw error;
@@ -11388,15 +11402,27 @@ class G3RtcWebRtcManager {
             }
             const videoDetachCount = g3RtcVideoDetachCounts.get(this) || 0;
             const videoAttachCount = g3RtcVideoAttachCounts.get(this) || 0;
+            const isDataVideoGenerationChanged = createOwnDataChangeChecker(this, "videoGeneration");
+            let supersededByVideoGeneration = false;
+            const isVideoGenerationChanged = () => {
+                if (isDataVideoGenerationChanged()) {
+                    supersededByVideoGeneration = true;
+                }
+                return supersededByVideoGeneration;
+            };
             const isVideoChanged = () =>
                 (g3RtcVideoDetachCounts.get(this) || 0) !== videoDetachCount ||
-                (g3RtcVideoAttachCounts.get(this) || 0) !== videoAttachCount;
+                (g3RtcVideoAttachCounts.get(this) || 0) !== videoAttachCount ||
+                isVideoGenerationChanged();
             const videoTrack = this.videoTrack;
+            isVideoChanged();
             ensureOpen();
             const videoTrackLive = !isVideoChanged() && readTrackReadyState(videoTrack) === "live";
+            isVideoChanged();
             ensureOpen();
             if (videoTrackLive && !isVideoChanged()) {
                 const replaceTrack = this._replaceTrack;
+                isVideoChanged();
                 ensureOpen();
                 if (!isVideoChanged()) {
                     try {
@@ -11406,11 +11432,13 @@ class G3RtcWebRtcManager {
                             { fallbackNativePromise: true }
                         );
                     } catch (error) {
+                        isVideoChanged();
                         ensureOpen();
                         if (!isVideoChanged()) {
                             throw error;
                         }
                     }
+                    isVideoChanged();
                     ensureOpen();
                     if (!isVideoChanged()) {
                         await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
