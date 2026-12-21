@@ -52570,3 +52570,420 @@ test("runGeminiTeardownMethodIf() guards post-getter and post-call non-delegatin
         assert.equal(ctx.idleTimerClearCounts.get(api) || 0, before + 1, "false-return control: synthetic bump applied");
     }
 });
+
+test("_buildSystemInstructionConfig(), _buildSessionResumptionConfig(), _buildRealtimeInputConfig(), and _buildProactivityConfig() check isSuperseded() across getters", async () => {
+    const plain = (value) => JSON.parse(JSON.stringify(value));
+
+    function makeApi(extraGlobals = {}) {
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI"],
+            {
+                setTimeout: () => 1,
+                clearTimeout: () => {},
+                setInterval: () => 1,
+                clearInterval: () => {},
+                ...extraGlobals,
+            }
+        );
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = { readyState: 1, close() {}, send() {} };
+        return { ctx, api };
+    }
+
+    const triggers = [
+        ["disconnect", (api) => api.disconnect()],
+        ["_teardownSession", (api) => api._teardownSession()],
+        ["cancelPrepare", (api) => api.cancelPrepare()],
+        ["abandonSession", (api) => api.abandonSession("sess-old")],
+        ["prepare", (api) => {
+            api.sendPostRequest = () => new Promise(() => {});
+            api.prepare().catch(() => {});
+        }],
+        ["connect", (api) => {
+            api.prepare = () => new Promise(() => {});
+            api.connect().catch(() => {});
+        }],
+        ["resume", (api) => {
+            api.prepare = () => new Promise(() => {});
+            api.resume("handle-next").catch(() => {});
+        }],
+        ["setupWebSocketToService", (api) => {
+            api.setupWebSocketToService("sess-next");
+        }],
+        ["webSocket swap", (api) => {
+            api.webSocket = { readyState: 1, close() {}, send() {} };
+        }],
+        ["connectAttempt bump", (api) => {
+            api.connectAttempt += 1;
+        }],
+    ];
+
+    const FakeWebSocket = class {
+        constructor() {
+            this.readyState = 0;
+        }
+        close() {}
+        send() {}
+    };
+
+    // 1. _buildSystemInstructionConfig(): all lifecycle/own-data supersession triggers and frozen-instance disconnect return null.
+    for (const [label, trigger] of triggers) {
+        const { api } = makeApi({ WebSocket: FakeWebSocket });
+        let reads = 0;
+        Object.defineProperty(api, "systemInstructions", {
+            configurable: true,
+            get() {
+                reads++;
+                trigger(api);
+                return "Be concise.";
+            },
+        });
+        assert.equal(api._buildSystemInstructionConfig(), null, `sysInstr(${label}): returns null`);
+        assert.equal(reads, 1, `sysInstr(${label}): single read`);
+    }
+    {
+        const { api } = makeApi();
+        let reads = 0;
+        Object.defineProperty(api, "systemInstructions", {
+            configurable: true,
+            get() {
+                reads++;
+                api.disconnect();
+                return "Be concise.";
+            },
+        });
+        Object.freeze(api);
+        assert.equal(api._buildSystemInstructionConfig(), null, "sysInstr(frozen): returns null");
+        assert.equal(reads, 1);
+    }
+    {
+        const { api } = makeApi();
+        api.systemInstructions = "Be concise.";
+        assert.deepEqual(plain(api._buildSystemInstructionConfig()), {
+            parts: [{ text: "Be concise." }],
+        });
+    }
+
+    // 2. _buildSessionResumptionConfig(): supersession inside enableSessionResumption skips resumptionHandle;
+    //    supersession inside resumptionHandle (non-empty or blank) returns null instead of {} or { handle }.
+    for (const [label, trigger] of triggers) {
+        const { api } = makeApi({ WebSocket: FakeWebSocket });
+        let enableReads = 0;
+        let handleReads = 0;
+        Object.defineProperty(api, "enableSessionResumption", {
+            configurable: true,
+            get() {
+                enableReads++;
+                trigger(api);
+                return true;
+            },
+        });
+        Object.defineProperty(api, "resumptionHandle", {
+            configurable: true,
+            get() {
+                handleReads++;
+                return "handle-123";
+            },
+        });
+        assert.equal(api._buildSessionResumptionConfig(), null, `resumption.enable(${label}): returns null`);
+        assert.equal(enableReads, 1, `resumption.enable(${label}): single enable read`);
+        assert.equal(handleReads, 0, `resumption.enable(${label}): skipped resumptionHandle`);
+    }
+    for (const handleVal of ["handle-123", "", null]) {
+        for (const [label, trigger] of [
+            ["disconnect", (api) => api.disconnect()],
+            ["webSocket swap", (api) => {
+                api.webSocket = { readyState: 1, close() {} };
+            }],
+            ["connectAttempt bump", (api) => {
+                api.connectAttempt += 1;
+            }],
+        ]) {
+            const { api } = makeApi();
+            api.enableSessionResumption = true;
+            let handleReads = 0;
+            Object.defineProperty(api, "resumptionHandle", {
+                configurable: true,
+                get() {
+                    handleReads++;
+                    trigger(api);
+                    return handleVal;
+                },
+            });
+            assert.equal(
+                api._buildSessionResumptionConfig(),
+                null,
+                `resumption.handle(${label}, ${JSON.stringify(handleVal)}): returns null`
+            );
+            assert.equal(handleReads, 1);
+        }
+    }
+    {
+        const { api } = makeApi();
+        let handleReads = 0;
+        Object.defineProperty(api, "enableSessionResumption", {
+            configurable: true,
+            get() {
+                api.disconnect();
+                return true;
+            },
+        });
+        Object.defineProperty(api, "resumptionHandle", {
+            configurable: true,
+            get() {
+                handleReads++;
+                return "handle-frozen";
+            },
+        });
+        Object.freeze(api);
+        assert.equal(api._buildSessionResumptionConfig(), null, "resumption(frozen): returns null");
+        assert.equal(handleReads, 0);
+    }
+    {
+        const { api } = makeApi();
+        api.enableSessionResumption = true;
+        api.resumptionHandle = "  handle-ok\n";
+        assert.deepEqual(plain(api._buildSessionResumptionConfig()), { handle: "handle-ok" });
+        api.resumptionHandle = "   ";
+        assert.deepEqual(plain(api._buildSessionResumptionConfig()), {});
+        api.enableSessionResumption = false;
+        assert.equal(api._buildSessionResumptionConfig(), null);
+    }
+
+    // 3. _buildRealtimeInputConfig(): supersession at each of the 4 getters skips all subsequent getters and returns null.
+    const rtFields = [
+        ["startSensitivity", "high"],
+        ["endSensitivity", "low"],
+        ["disableDetection", true],
+        ["disableInterruption", true],
+    ];
+    for (let stopIdx = 0; stopIdx < rtFields.length; stopIdx++) {
+        for (const [label, trigger] of [
+            ["disconnect", (api) => api.disconnect()],
+            ["cancelPrepare", (api) => api.cancelPrepare()],
+            ["abandonSession", (api) => api.abandonSession("sess-old")],
+            ["webSocket swap", (api) => {
+                api.webSocket = { readyState: 1, close() {} };
+            }],
+            ["connectAttempt bump", (api) => {
+                api.connectAttempt += 1;
+            }],
+        ]) {
+            const { api } = makeApi();
+            const counts = [0, 0, 0, 0];
+            rtFields.forEach(([field, value], idx) => {
+                Object.defineProperty(api, field, {
+                    configurable: true,
+                    get() {
+                        counts[idx]++;
+                        if (idx === stopIdx) trigger(api);
+                        return value;
+                    },
+                });
+            });
+            assert.equal(
+                api._buildRealtimeInputConfig(),
+                null,
+                `realtime(${rtFields[stopIdx][0]}, ${label}): returns null`
+            );
+            for (let idx = 0; idx < rtFields.length; idx++) {
+                assert.equal(
+                    counts[idx],
+                    idx <= stopIdx ? 1 : 0,
+                    `realtime(${rtFields[stopIdx][0]}, ${label}): ${rtFields[idx][0]} read count`
+                );
+            }
+        }
+    }
+    {
+        const { api } = makeApi();
+        const counts = [0, 0, 0, 0];
+        rtFields.forEach(([field, value], idx) => {
+            Object.defineProperty(api, field, {
+                configurable: true,
+                get() {
+                    counts[idx]++;
+                    if (idx === 0) api.disconnect();
+                    return value;
+                },
+            });
+        });
+        Object.freeze(api);
+        assert.equal(api._buildRealtimeInputConfig(), null, "realtime(frozen): returns null");
+        assert.deepEqual(counts, [1, 0, 0, 0]);
+    }
+    {
+        const { api } = makeApi();
+        api.startSensitivity = "high";
+        api.endSensitivity = "low";
+        api.disableDetection = true;
+        api.disableInterruption = true;
+        assert.deepEqual(plain(api._buildRealtimeInputConfig()), {
+            automatic_activity_detection: {
+                start_of_speech_sensitivity: "START_SENSITIVITY_HIGH",
+                end_of_speech_sensitivity: "END_SENSITIVITY_LOW",
+                disabled: true,
+            },
+            activity_handling: "NO_INTERRUPTION",
+        });
+    }
+
+    // 4. _buildProactivityConfig(): all lifecycle/own-data supersession triggers and frozen-instance disconnect return null.
+    for (const [label, trigger] of triggers) {
+        const { api } = makeApi({ WebSocket: FakeWebSocket });
+        let reads = 0;
+        Object.defineProperty(api, "enableProactiveVideo", {
+            configurable: true,
+            get() {
+                reads++;
+                trigger(api);
+                return true;
+            },
+        });
+        assert.equal(api._buildProactivityConfig(), null, `proactivity(${label}): returns null`);
+        assert.equal(reads, 1, `proactivity(${label}): single read`);
+    }
+    {
+        const { api } = makeApi();
+        let reads = 0;
+        Object.defineProperty(api, "enableProactiveVideo", {
+            configurable: true,
+            get() {
+                reads++;
+                api.disconnect();
+                return true;
+            },
+        });
+        Object.freeze(api);
+        assert.equal(api._buildProactivityConfig(), null, "proactivity(frozen): returns null");
+        assert.equal(reads, 1);
+    }
+    {
+        const { api } = makeApi();
+        api.enableProactiveVideo = true;
+        assert.deepEqual(plain(api._buildProactivityConfig()), { proactive_video: true });
+        api.enableProactiveVideo = false;
+        assert.equal(api._buildProactivityConfig(), null);
+    }
+
+    // 5. sendInitialSetupMessages() integration: disconnect() inside startSensitivity or
+    //    enableSessionResumption short-circuits trailing getters within that builder, skips later
+    //    builders, and sends no setup message.
+    {
+        const { api } = makeApi();
+        const sent = [];
+        api.webSocket = { readyState: 1, close() {}, send: (m) => sent.push(m) };
+        let endReads = 0;
+        let disableDetReads = 0;
+        let disableIntReads = 0;
+        let proactivityReads = 0;
+        Object.defineProperty(api, "startSensitivity", {
+            configurable: true,
+            get() {
+                api.disconnect();
+                return "high";
+            },
+        });
+        Object.defineProperty(api, "endSensitivity", {
+            configurable: true,
+            get() {
+                endReads++;
+                return "low";
+            },
+        });
+        Object.defineProperty(api, "disableDetection", {
+            configurable: true,
+            get() {
+                disableDetReads++;
+                return true;
+            },
+        });
+        Object.defineProperty(api, "disableInterruption", {
+            configurable: true,
+            get() {
+                disableIntReads++;
+                return true;
+            },
+        });
+        Object.defineProperty(api, "enableProactiveVideo", {
+            configurable: true,
+            get() {
+                proactivityReads++;
+                return true;
+            },
+        });
+        await api.sendInitialSetupMessages();
+        assert.equal(endReads, 0);
+        assert.equal(disableDetReads, 0);
+        assert.equal(disableIntReads, 0);
+        assert.equal(proactivityReads, 0);
+        assert.equal(sent.length, 0);
+    }
+    {
+        const { api } = makeApi();
+        const sent = [];
+        api.webSocket = { readyState: 1, close() {}, send: (m) => sent.push(m) };
+        let handleReads = 0;
+        let startReads = 0;
+        Object.defineProperty(api, "enableSessionResumption", {
+            configurable: true,
+            get() {
+                api.disconnect();
+                return true;
+            },
+        });
+        Object.defineProperty(api, "resumptionHandle", {
+            configurable: true,
+            get() {
+                handleReads++;
+                return "handle-123";
+            },
+        });
+        Object.defineProperty(api, "startSensitivity", {
+            configurable: true,
+            get() {
+                startReads++;
+                return "high";
+            },
+        });
+        await api.sendInitialSetupMessages();
+        assert.equal(handleReads, 0);
+        assert.equal(startReads, 0);
+        assert.equal(sent.length, 0);
+    }
+
+    // 6. ws.onclose supersession trigger: closing the WebSocket inside a config getter returns null
+    //    and skips trailing getters.
+    {
+        let openedWs = null;
+        const { api } = makeApi({
+            WebSocket: class {
+                constructor() {
+                    this.readyState = 1;
+                    openedWs = this;
+                }
+                close() {}
+                send() {}
+            },
+        });
+        api.setupWebSocketToService("sess-close");
+        let handleReads = 0;
+        Object.defineProperty(api, "enableSessionResumption", {
+            configurable: true,
+            get() {
+                openedWs.onclose({ code: 1006, reason: "closed" });
+                return true;
+            },
+        });
+        Object.defineProperty(api, "resumptionHandle", {
+            configurable: true,
+            get() {
+                handleReads++;
+                return "handle-123";
+            },
+        });
+        assert.equal(api._buildSessionResumptionConfig(), null);
+        assert.equal(handleReads, 0);
+    }
+});

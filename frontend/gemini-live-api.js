@@ -2138,6 +2138,37 @@ function isSupersededAfterTeardown(
 }
 
 /**
+ * Captures session lifecycle WeakMap counters and entry own-data
+ * `webSocket`/`connectAttempt` descriptors before reading setup config getters
+ * so setup config builders can return `null` and skip trailing property reads
+ * if a getter re-entrantly disconnects, tears down, closes, abandons,
+ * prepares/cancels, starts/resumes, or swaps `webSocket`/`connectAttempt`.
+ * @param {unknown} instance
+ * @returns {() => boolean}
+ */
+function createSetupConfigSupersededChecker(instance) {
+    const teardownBefore = getApiCounter(sessionTeardownCounts, instance);
+    const disconnectBefore = getApiCounter(disconnectCounts, instance);
+    const startBefore = getApiCounter(sessionStartCounts, instance);
+    const setupWsBefore = getApiCounter(setupWsAttemptCounts, instance);
+    const wsCloseBefore = getApiCounter(wsCloseCounts, instance);
+    const prepareBefore = getApiCounter(prepareAttemptCounts, instance);
+    const cancelBefore = getApiCounter(cancelPrepareCounts, instance);
+    const abandonBefore = getApiCounter(abandonSessionCounts, instance);
+    const isEntryOwnDataChanged = createEntryOwnDataChangeChecker(instance);
+    return () =>
+        getApiCounter(sessionTeardownCounts, instance) !== teardownBefore ||
+        getApiCounter(disconnectCounts, instance) !== disconnectBefore ||
+        getApiCounter(sessionStartCounts, instance) !== startBefore ||
+        getApiCounter(setupWsAttemptCounts, instance) !== setupWsBefore ||
+        getApiCounter(wsCloseCounts, instance) !== wsCloseBefore ||
+        getApiCounter(prepareAttemptCounts, instance) !== prepareBefore ||
+        getApiCounter(cancelPrepareCounts, instance) !== cancelBefore ||
+        getApiCounter(abandonSessionCounts, instance) !== abandonBefore ||
+        isEntryOwnDataChanged();
+}
+
+/**
  * Tracks active `setupWebSocketToService()` invocations so rollback knows
  * whether teardown already closed the socket or cancelled `setupTimer`.
  * @type {Array<{ api: unknown, webSocket: unknown, closed: boolean, cancelledTimers: Set<unknown> }>}
@@ -8390,8 +8421,9 @@ class GeminiLiveAPI {
     }
 
     _buildSystemInstructionConfig() {
+        const isSuperseded = createSetupConfigSupersededChecker(this);
         const instructions = this.systemInstructions;
-        if (typeof instructions !== "string" || !instructions.trim()) {
+        if (isSuperseded() || typeof instructions !== "string" || !instructions.trim()) {
             return null;
         }
         return {
@@ -8400,13 +8432,18 @@ class GeminiLiveAPI {
     }
 
     _buildSessionResumptionConfig() {
-        if (!this.enableSessionResumption) {
+        const isSuperseded = createSetupConfigSupersededChecker(this);
+        const enabled = Boolean(this.enableSessionResumption);
+        if (isSuperseded() || !enabled) {
             return null;
         }
         const config = {};
         // A handle pasted into Advanced Settings can carry a trailing newline
         // or space; send only the handle itself.
         const rawHandle = this.resumptionHandle;
+        if (isSuperseded()) {
+            return null;
+        }
         const handle = typeof rawHandle === "string" ? rawHandle.trim() : "";
         if (handle) {
             config.handle = handle;
@@ -8415,15 +8452,28 @@ class GeminiLiveAPI {
     }
 
     _buildRealtimeInputConfig() {
+        const isSuperseded = createSetupConfigSupersededChecker(this);
         const startSensitivity = normalizeVadSensitivity(this.startSensitivity);
+        if (isSuperseded()) {
+            return null;
+        }
         const endSensitivity = normalizeVadSensitivity(this.endSensitivity);
+        if (isSuperseded()) {
+            return null;
+        }
         const disableDetection = Boolean(this.disableDetection);
+        if (isSuperseded()) {
+            return null;
+        }
         const hasDetectionConfig =
             disableDetection ||
             Boolean(startSensitivity) ||
             Boolean(endSensitivity);
 
         const hasInterruptionConfig = Boolean(this.disableInterruption);
+        if (isSuperseded()) {
+            return null;
+        }
 
         if (!hasDetectionConfig && !hasInterruptionConfig) {
             return null;
@@ -8455,7 +8505,9 @@ class GeminiLiveAPI {
     }
 
     _buildProactivityConfig() {
-        if (!this.enableProactiveVideo) {
+        const isSuperseded = createSetupConfigSupersededChecker(this);
+        const enabled = Boolean(this.enableProactiveVideo);
+        if (isSuperseded() || !enabled) {
             return null;
         }
         return {
