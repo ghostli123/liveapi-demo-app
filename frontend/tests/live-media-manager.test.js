@@ -101489,3 +101489,721 @@ test("MicLevelMeter.start() latches sticky own-data generation supersession acro
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager initiateSession() and waitForIceGathering() latch sticky pc swap supersession", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((r) => setImmediate(r));
+        }
+    };
+    const mutatePc = (mgr, mode, otherPc) => {
+        if (mode === "swap") {
+            mgr.pc = otherPc;
+        } else if (mode === "delete") {
+            delete mgr.pc;
+        } else {
+            Object.defineProperty(mgr, "pc", { configurable: true, enumerable: true, set() {} });
+        }
+    };
+    const restorePc = (mgr, pc) => {
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: pc,
+        });
+    };
+
+    try {
+        // 1. initiateSession() async await sites: swapping/deleting/redefining this.pc inside a custom
+        //    thenable .then getter (so awaitOwnedMediaValue observes !isSessionOpen() and skips .then())
+        //    and bouncing this.pc back before ensureOpen() still rejects with "The WebRTC session was closed."
+        //    and runs cleanupSupersededOrUnowned() instead of this.close().
+        for (const site of ["micReplace", "videoReplace", "setLocal1", "waitIce", "setLocal2"]) {
+            for (const mode of ["swap", "delete", "setterOnly"]) {
+                const otherPc = { other: true };
+                let createdPc = null;
+                let pcClosed = 0;
+                let dcClosed = 0;
+                let closeOverrideCalls = 0;
+                let sldCalls = 0;
+                let waitIceCalls = 0;
+                let replaceCalls = 0;
+                let thenGetterReads = 0;
+                let thenInvoked = 0;
+                let stateText = "idle";
+                const stateEl = {
+                    get textContent() {
+                        return stateText;
+                    },
+                    set textContent(v) {
+                        stateText = v;
+                    },
+                };
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    randomId: () => "g1",
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    document: {
+                        getElementById: (id) => (id === "webrtc-state" ? stateEl : null),
+                    },
+                    MediaStream: class {
+                        constructor() {
+                            this.id = "remote-1";
+                        }
+                        addTrack() {}
+                    },
+                    RTCPeerConnection: class {
+                        constructor() {
+                            createdPc = this;
+                            this.iceGatheringState = "complete";
+                            this.connectionState = "new";
+                            this.localDescription = { sdp: "v=0\r\n" };
+                        }
+                        createDataChannel() {
+                            return {
+                                close() {
+                                    dcClosed++;
+                                },
+                            };
+                        }
+                        addTransceiver(kind) {
+                            return {
+                                mid: kind === "audio" ? "0" : "1",
+                                sender: {
+                                    kind,
+                                    replaceTrack: () => Promise.resolve(),
+                                    getParameters: () => ({ encodings: [{}] }),
+                                    setParameters: () => Promise.resolve(),
+                                },
+                                receiver: { track: {} },
+                            };
+                        }
+                        setLocalDescription() {
+                            sldCalls++;
+                            if ((site === "setLocal1" && sldCalls === 1) || (site === "setLocal2" && sldCalls === 2)) {
+                                return makeSwapThenable();
+                            }
+                            return Promise.resolve();
+                        }
+                        addEventListener() {}
+                        removeEventListener() {}
+                        close() {
+                            pcClosed++;
+                        }
+                    },
+                });
+                const mgr = new G3RtcWebRtcManager(null);
+                const origClose = mgr.close.bind(mgr);
+                let afterEntry = false;
+                mgr.close = (...args) => {
+                    if (afterEntry) {
+                        closeOverrideCalls++;
+                    }
+                    return origClose(...args);
+                };
+                if (site === "micReplace") {
+                    mgr.micStream = {
+                        getAudioTracks: () => [{ readyState: "live", stop() {} }],
+                    };
+                }
+                if (site === "videoReplace") {
+                    mgr.videoTrack = { readyState: "live", stop() {} };
+                }
+                const origReplace = mgr._replaceTrack.bind(mgr);
+                mgr._replaceTrack = (sender, track, isAborted) => {
+                    replaceCalls++;
+                    if (
+                        (site === "micReplace" && sender.kind === "audio") ||
+                        (site === "videoReplace" && sender.kind === "video")
+                    ) {
+                        afterEntry = true;
+                        return makeSwapThenable();
+                    }
+                    return origReplace(sender, track, isAborted);
+                };
+                const origWaitIce = mgr.waitForIceGathering.bind(mgr);
+                mgr.waitForIceGathering = (ms) => {
+                    waitIceCalls++;
+                    if (site === "waitIce") {
+                        afterEntry = true;
+                        return makeSwapThenable();
+                    }
+                    return origWaitIce(ms);
+                };
+                const makeSwapThenable = () => {
+                    afterEntry = true;
+                    return {
+                        get then() {
+                            thenGetterReads++;
+                            mutatePc(mgr, mode, otherPc);
+                            // Bounce back on the very next microtask (before post-await ensureOpen() runs).
+                            Promise.resolve().then(() => {
+                                restorePc(mgr, createdPc);
+                            });
+                            return () => {
+                                thenInvoked++;
+                            };
+                        },
+                    };
+                };
+
+                await assert.rejects(
+                    () => mgr.initiateSession(),
+                    /The WebRTC session was closed\./,
+                    `1/${site}/${mode}: initiateSession rejects even after pc bounce-back`
+                );
+                assert.equal(thenGetterReads, 1, `1/${site}/${mode}: custom thenable .then getter ran`);
+                assert.equal(thenInvoked, 0, `1/${site}/${mode}: superseded custom thenable .then was skipped`);
+                if (site === "setLocal1") {
+                    assert.equal(sldCalls, 1, `1/${site}/${mode}: did not proceed to second setLocalDescription`);
+                    assert.equal(waitIceCalls, 0, `1/${site}/${mode}: did not proceed to waitForIceGathering`);
+                } else if (site === "waitIce") {
+                    assert.equal(waitIceCalls, 1, `1/${site}/${mode}: waitForIceGathering ran once`);
+                    assert.equal(sldCalls, 1, `1/${site}/${mode}: did not proceed to final setLocalDescription`);
+                } else if (site === "setLocal2") {
+                    assert.equal(sldCalls, 2, `1/${site}/${mode}: final setLocalDescription ran`);
+                } else {
+                    assert.equal(replaceCalls, 1, `1/${site}/${mode}: _replaceTrack ran once`);
+                    assert.equal(sldCalls, 0, `1/${site}/${mode}: did not proceed to setLocalDescription`);
+                }
+                assert.equal(
+                    closeOverrideCalls,
+                    0,
+                    `1/${site}/${mode}: catch took cleanupSupersededOrUnowned() instead of this.close()`
+                );
+                assert.equal(pcClosed, 1, `1/${site}/${mode}: leaked pc was closed once`);
+                assert.equal(dcClosed, 1, `1/${site}/${mode}: leaked dataChannel was closed once`);
+                assert.equal(mgr.pc, null, `1/${site}/${mode}: bounced-back owned pc field cleared`);
+                assert.notEqual(stateText, "closed", `1/${site}/${mode}: did not overwrite state with closed`);
+            }
+        }
+
+        // 2. initiateSession() showState("negotiating", isSessionOpen), _applyVideoSenderMaxFramerate(),
+        //    and pc.onconnectionstatechange sticky pcSwapped latch across bounce-backs.
+        {
+            // 2a. showState("negotiating") DOM lookup swaps pc and bounces back -> skips writing "negotiating"
+            //     and subsequent ensureOpen() throws without calling this.close().
+            for (const mode of ["swap", "delete", "setterOnly"]) {
+                let createdPc = null;
+                let pcClosed = 0;
+                let closeCalls = 0;
+                let domWrites = 0;
+                let domLookups = 0;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    randomId: () => "g2",
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    document: {
+                        getElementById(id) {
+                            if (id !== "webrtc-state") return null;
+                            domLookups++;
+                            if (domLookups === 2 && createdPc) {
+                                mutatePc(mgr, mode, { other: true });
+                            }
+                            return {
+                                set textContent(_v) {
+                                    domWrites++;
+                                },
+                            };
+                        },
+                    },
+                    MediaStream: class {
+                        addTrack() {}
+                    },
+                    RTCPeerConnection: class {
+                        constructor() {
+                            createdPc = this;
+                            this.iceGatheringState = "complete";
+                            this.connectionState = "new";
+                            this.localDescription = { sdp: "v=0\r\n" };
+                        }
+                        close() {
+                            pcClosed++;
+                        }
+                    },
+                });
+                const mgr = new G3RtcWebRtcManager(null);
+                const origClose = mgr.close.bind(mgr);
+                let afterEntry = false;
+                mgr.close = (...args) => {
+                    if (afterEntry) closeCalls++;
+                    return origClose(...args);
+                };
+                let sawSwap = false;
+                const proxyMgr = new Proxy(mgr, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "pc" && afterEntry && domLookups >= 2 && !sawSwap) {
+                            sawSwap = true;
+                            restorePc(target, createdPc);
+                            return desc;
+                        }
+                        return desc;
+                    },
+                });
+                const origShowState = G3RtcWebRtcManager.showState;
+                G3RtcWebRtcManager.showState = (state, isOwned) => {
+                    if (state === "negotiating") afterEntry = true;
+                    return origShowState(state, isOwned);
+                };
+                await assert.rejects(
+                    () => proxyMgr.initiateSession(),
+                    /The WebRTC session was closed\./,
+                    `2a/${mode}: sticky pcSwapped from showState("negotiating") rejects at ensureOpen() after bounce-back`
+                );
+                assert.equal(sawSwap, true, `2a/${mode}: isSessionOpen observed pc mutation inside showState`);
+                assert.equal(domWrites, 1, `2a/${mode}: only entry close() wrote state; negotiating write skipped`);
+                assert.equal(closeCalls, 0, `2a/${mode}: catch did not invoke this.close()`);
+                assert.equal(pcClosed, 1, `2a/${mode}: pc closed once`);
+            }
+
+            // 2b. pc.onconnectionstatechange sticky pcSwapped across swap/delete/setterOnly and accessor mismatch:
+            //     once an event sees pc swapped, bouncing pc back must NOT re-activate later events.
+            for (const mode of ["swap", "delete", "setterOnly", "accessor"]) {
+                let createdPc = null;
+                let failedCalls = 0;
+                const states = [];
+                const stateEl = {
+                    set textContent(v) {
+                        states.push(v);
+                    },
+                };
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    randomId: () => "g2b",
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    document: {
+                        getElementById: (id) => (id === "webrtc-state" ? stateEl : null),
+                    },
+                    MediaStream: class {
+                        addTrack() {}
+                    },
+                    RTCPeerConnection: class {
+                        constructor() {
+                            createdPc = this;
+                            this.iceGatheringState = "complete";
+                            this.connectionState = "new";
+                            this.localDescription = { sdp: "v=0\r\n" };
+                        }
+                        createDataChannel() {
+                            return { close() {} };
+                        }
+                        addTransceiver() {
+                            return {
+                                mid: "0",
+                                sender: { replaceTrack: () => Promise.resolve() },
+                                receiver: { track: {} },
+                            };
+                        }
+                        setLocalDescription() {
+                            return Promise.resolve();
+                        }
+                        addEventListener() {}
+                        removeEventListener() {}
+                        close() {}
+                    },
+                });
+                const mgr = new G3RtcWebRtcManager(null);
+                mgr.onConnectionFailed = () => {
+                    failedCalls++;
+                };
+                let accessorPc = null;
+                if (mode === "accessor") {
+                    Object.defineProperty(mgr, "pc", {
+                        configurable: true,
+                        enumerable: true,
+                        get: () => accessorPc,
+                        set(v) {
+                            accessorPc = v;
+                        },
+                    });
+                }
+                const sdp = await mgr.initiateSession();
+                assert.equal(sdp, "v=0\r\n", `2b/${mode}: initiateSession succeeded`);
+                const statesBefore = states.length;
+                if (mode === "accessor") {
+                    accessorPc = { other: true };
+                } else {
+                    mutatePc(mgr, mode, { other: true });
+                }
+                createdPc.connectionState = "connected";
+                createdPc.onconnectionstatechange();
+                assert.equal(mgr.hasConnected, false, `2b/${mode}: dropped connected while swapped`);
+                if (mode === "accessor") {
+                    accessorPc = createdPc;
+                } else {
+                    restorePc(mgr, createdPc);
+                }
+                createdPc.connectionState = "connected";
+                createdPc.onconnectionstatechange();
+                createdPc.connectionState = "failed";
+                createdPc.onconnectionstatechange();
+                assert.equal(mgr.hasConnected, false, `2b/${mode}: stayed superseded after pc bounce-back (connected)`);
+                assert.equal(failedCalls, 0, `2b/${mode}: stayed superseded after pc bounce-back (failed)`);
+                assert.equal(states.length, statesBefore, `2b/${mode}: no stale state DOM updates after bounce-back`);
+            }
+
+            // 2c. _applyVideoSenderMaxFramerate() getParameters() swaps pc and bounces back ->
+            //     setParameters() skipped, ensureOpen() rejects, catch skips this.close().
+            {
+                let createdPc = null;
+                let setParamsCalls = 0;
+                let getParamsCalls = 0;
+                let closeCalls = 0;
+                let pcClosed = 0;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    randomId: () => "g2c",
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    MediaStream: class {
+                        addTrack() {}
+                    },
+                    RTCPeerConnection: class {
+                        constructor() {
+                            createdPc = this;
+                            this.iceGatheringState = "complete";
+                            this.connectionState = "new";
+                            this.localDescription = { sdp: "v=0\r\n" };
+                        }
+                        createDataChannel() {
+                            return { close() {} };
+                        }
+                        addTransceiver(kind) {
+                            return {
+                                mid: kind === "audio" ? "0" : "1",
+                                sender: {
+                                    kind,
+                                    replaceTrack: () => Promise.resolve(),
+                                    getParameters() {
+                                        getParamsCalls++;
+                                        mgr.pc = { other: true };
+                                        return { encodings: [{}] };
+                                    },
+                                    setParameters() {
+                                        setParamsCalls++;
+                                        return Promise.resolve();
+                                    },
+                                },
+                                receiver: { track: {} },
+                            };
+                        }
+                        setLocalDescription() {
+                            return Promise.resolve();
+                        }
+                        addEventListener() {}
+                        removeEventListener() {}
+                        close() {
+                            pcClosed++;
+                        }
+                    },
+                });
+                const mgr = new G3RtcWebRtcManager(null);
+                mgr.videoTrack = { readyState: "live", stop() {} };
+                const origClose = mgr.close.bind(mgr);
+                let afterEntry = false;
+                mgr.close = (...args) => {
+                    if (afterEntry) closeCalls++;
+                    return origClose(...args);
+                };
+                let restored = false;
+                let catchPcReads = 0;
+                const proxyMgr = new Proxy(mgr, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "pc" && getParamsCalls > 0 && !restored && desc && desc.value !== createdPc) {
+                            afterEntry = true;
+                            restored = true;
+                            target.pc = createdPc;
+                            return desc;
+                        }
+                        return desc;
+                    },
+                    get(target, prop, receiver) {
+                        if (prop === "pc" && getParamsCalls > 0) {
+                            if (!restored && target.pc !== createdPc) {
+                                afterEntry = true;
+                                restored = true;
+                                const val = target.pc;
+                                target.pc = createdPc;
+                                return val;
+                            }
+                            if (restored) {
+                                catchPcReads++;
+                            }
+                        }
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+                await assert.rejects(
+                    () => proxyMgr.initiateSession(),
+                    /The WebRTC session was closed\./,
+                    "2c: sticky pcSwapped from _applyVideoSenderMaxFramerate rejects at ensureOpen() after bounce-back"
+                );
+                assert.equal(getParamsCalls, 1, "2c: getParameters ran");
+                assert.equal(setParamsCalls, 0, "2c: setParameters skipped after pc swap");
+                assert.equal(closeCalls, 0, "2c: catch did not call this.close()");
+                assert.equal(pcClosed, 1, "2c: leaked pc closed once");
+                assert.equal(catchPcReads, 1, "2c: only cleanupSupersededOrUnowned clearOwnedField read this.pc once (no redundant catch ownsPc read)");
+            }
+        }
+
+        // 3. waitForIceGathering() sticky pcSwapped across swap/delete/setterOnly, checkState accessor mismatch,
+        //    and Proxy getOwnPropertyDescriptor throw + bounce-back: suppresses stale cleanup/catch warnings.
+        for (const mode of ["swap", "delete", "setterOnly"]) {
+            for (const site of ["addEventListener", "setTimeout", "onSendersDroppedAdd", "addEventListenerThrow"]) {
+                const warnings = [];
+                let addCalls = 0;
+                let removeCalls = 0;
+                let deleteCalls = 0;
+                let stateReads = 0;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    setTimeout() {
+                        if (site === "setTimeout") {
+                            mutatePc(mgr, mode, { other: true });
+                        }
+                        return 1;
+                    },
+                    clearTimeout() {},
+                    console: {
+                        log() {},
+                        warn: (...args) => warnings.push(args.join(" ")),
+                        error() {},
+                    },
+                });
+                const mgr = new G3RtcWebRtcManager(null);
+                const pc = {
+                    get iceGatheringState() {
+                        stateReads++;
+                        if (site === "addEventListenerThrow" && stateReads >= 2) {
+                            restorePc(mgr, pc);
+                        }
+                        return "gathering";
+                    },
+                    addEventListener() {
+                        addCalls++;
+                        if (site === "addEventListener") {
+                            mutatePc(mgr, mode, { other: true });
+                        } else if (site === "addEventListenerThrow") {
+                            mutatePc(mgr, mode, { other: true });
+                            throw new Error("stale addEventListener failure");
+                        }
+                    },
+                    removeEventListener() {
+                        removeCalls++;
+                        restorePc(mgr, pc);
+                        throw new Error("stale removeEventListener failure");
+                    },
+                };
+                mgr.pc = pc;
+                const backing = new Set();
+                mgr.onSendersDropped = {
+                    add(fn) {
+                        backing.add(fn);
+                        if (site === "onSendersDroppedAdd") {
+                            mutatePc(mgr, mode, { other: true });
+                        }
+                    },
+                    delete(fn) {
+                        deleteCalls++;
+                        backing.delete(fn);
+                        restorePc(mgr, pc);
+                        throw new Error("stale sendersDropped.delete failure");
+                    },
+                };
+                await mgr.waitForIceGathering(1000);
+                assert.equal(addCalls, 1, `3/${site}/${mode}: addEventListener ran`);
+                if (site !== "addEventListenerThrow") {
+                    assert.equal(removeCalls, 1, `3/${site}/${mode}: removeEventListener ran and bounced pc back`);
+                }
+                if (site === "onSendersDroppedAdd") {
+                    assert.equal(deleteCalls, 1, `3/${site}/${mode}: sendersDropped.delete ran and bounced pc back`);
+                }
+                assert.deepEqual(
+                    warnings,
+                    [],
+                    `3/${site}/${mode}: sticky pcSwapped suppressed stale warnings after pc bounce-back`
+                );
+            }
+        }
+
+        // 3b. waitForIceGathering() checkState() accessor mismatch + removeEventListener bounce-back,
+        //     and Proxy getOwnPropertyDescriptor throw + subsequent normal descriptor.
+        {
+            const warnings = [];
+            let listener = null;
+            let removeCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setTimeout: () => 1,
+                clearTimeout() {},
+                console: {
+                    log() {},
+                    warn: (...args) => warnings.push(args.join(" ")),
+                    error() {},
+                },
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            const pc = {
+                iceGatheringState: "gathering",
+                addEventListener(_ev, fn) {
+                    listener = fn;
+                },
+                removeEventListener() {
+                    removeCalls++;
+                    accessorPc = pc;
+                    throw new Error("stale removeEventListener after accessor mismatch");
+                },
+            };
+            let accessorPc = pc;
+            Object.defineProperty(mgr, "pc", {
+                configurable: true,
+                enumerable: true,
+                get: () => accessorPc,
+                set(v) {
+                    accessorPc = v;
+                },
+            });
+            const waitPromise = mgr.waitForIceGathering(1000);
+            assert.equal(typeof listener, "function", "3b/accessor: registered icegatheringstatechange listener");
+            accessorPc = { other: true };
+            listener();
+            await waitPromise;
+            assert.equal(removeCalls, 1, "3b/accessor: removeEventListener ran");
+            assert.deepEqual(warnings, [], "3b/accessor: checkState accessor mismatch latched sticky pcSwapped");
+        }
+        {
+            const warnings = [];
+            let removeCalls = 0;
+            let throwNextDesc = false;
+            let threwDesc = false;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setTimeout: () => 1,
+                clearTimeout() {},
+                console: {
+                    log() {},
+                    warn: (...args) => warnings.push(args.join(" ")),
+                    error() {},
+                },
+            });
+            const rawMgr = new G3RtcWebRtcManager(null);
+            const pc = {
+                iceGatheringState: "gathering",
+                addEventListener() {
+                    throwNextDesc = true;
+                },
+                removeEventListener() {
+                    removeCalls++;
+                    throwNextDesc = false;
+                    throw new Error("stale removeEventListener after Proxy descriptor throw");
+                },
+            };
+            rawMgr.pc = pc;
+            const proxyMgr = new Proxy(rawMgr, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (prop === "pc" && throwNextDesc) {
+                        threwDesc = true;
+                        throwNextDesc = false;
+                        throw new Error("transient proxy descriptor error");
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            await proxyMgr.waitForIceGathering(1000);
+            assert.equal(threwDesc, true, "3b/proxy: descriptor trap threw once");
+            assert.equal(removeCalls, 1, "3b/proxy: removeEventListener ran after descriptor recovered");
+            assert.deepEqual(warnings, [], "3b/proxy: transient Proxy descriptor throw latched sticky pcSwapped");
+        }
+
+        // 4. Positive controls: normal own-data pc and accessor pc still succeed in initiateSession(),
+        //    update onconnectionstatechange, wait for ICE gathering, and log genuine owned cleanup warnings.
+        for (const mode of ["data", "accessor"]) {
+            const warnings = [];
+            let createdPc = null;
+            let iceListener = null;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                randomId: () => "g4",
+                setTimeout: () => 1,
+                clearTimeout() {},
+                console: {
+                    log() {},
+                    warn: (...args) => warnings.push(args.join(" ")),
+                    error() {},
+                },
+                MediaStream: class {
+                    addTrack() {}
+                },
+                RTCPeerConnection: class {
+                    constructor() {
+                        createdPc = this;
+                        this.iceGatheringState = "gathering";
+                        this.connectionState = "new";
+                        this.localDescription = { sdp: "v=0\r\n" };
+                    }
+                    createDataChannel() {
+                        return { close() {} };
+                    }
+                    addTransceiver() {
+                        return {
+                            mid: "0",
+                            sender: { replaceTrack: () => Promise.resolve() },
+                            receiver: { track: {} },
+                        };
+                    }
+                    setLocalDescription() {
+                        return Promise.resolve();
+                    }
+                    addEventListener(_ev, fn) {
+                        iceListener = fn;
+                    }
+                    removeEventListener() {
+                        throw new Error("owned removeEventListener failure");
+                    }
+                    close() {}
+                },
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            let storedPc = null;
+            if (mode === "accessor") {
+                Object.defineProperty(mgr, "pc", {
+                    configurable: true,
+                    enumerable: true,
+                    get: () => storedPc,
+                    set(v) {
+                        storedPc = v;
+                    },
+                });
+            }
+            const initPromise = mgr.initiateSession();
+            await settle();
+            assert.equal(typeof iceListener, "function", `4/${mode}: registered ICE listener`);
+            createdPc.iceGatheringState = "complete";
+            iceListener();
+            const sdp = await initPromise;
+            assert.equal(sdp, "v=0\r\n", `4/${mode}: initiateSession resolved SDP`);
+            assert.equal(warnings.length, 1, `4/${mode}: genuine owned removeEventListener error still logged`);
+            createdPc.connectionState = "connected";
+            createdPc.onconnectionstatechange();
+            assert.equal(mgr.hasConnected, true, `4/${mode}: owned connected event still sets hasConnected`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

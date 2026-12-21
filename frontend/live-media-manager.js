@@ -11562,12 +11562,27 @@ class G3RtcWebRtcManager {
             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
             (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
         let pcHadOwnData = false;
-        const isDataPcChanged = () => isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData);
+        let pcSwapped = false;
+        const isDataPcChanged = () => {
+            if (pcSwapped) return true;
+            if (isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData)) {
+                pcSwapped = true;
+                return true;
+            }
+            return false;
+        };
         const isSessionOpen = () => !isSuperseded() && !isDataPcChanged();
         // close() (e.g. Disconnect) or a newer initiateSession() may run while
         // this sets up or awaits; stop then instead of touching the newer connection.
         const ensureOpen = () => {
-            if (isSuperseded() || this.pc !== pc || isSuperseded()) {
+            if (isSuperseded() || isDataPcChanged()) {
+                throw new Error("The WebRTC session was closed.");
+            }
+            if (this.pc !== pc) {
+                pcSwapped = true;
+                throw new Error("The WebRTC session was closed.");
+            }
+            if (isSuperseded() || isDataPcChanged()) {
                 throw new Error("The WebRTC session was closed.");
             }
         };
@@ -11609,10 +11624,16 @@ class G3RtcWebRtcManager {
             pcAssigned = true;
             pcHadOwnData = hasOwnDataProperty(this, "pc");
             // close() above showed "closed"; this connection is still being set up.
-            G3RtcWebRtcManager.showState("negotiating", () => !isSuperseded());
+            G3RtcWebRtcManager.showState("negotiating", isSessionOpen);
             ensureOpen();
-            const isPcOwned = () =>
-                !isSuperseded() && readTeardownField(() => this.pc) === pc && !isSuperseded();
+            const isPcOwned = () => {
+                if (isSuperseded() || isDataPcChanged()) return false;
+                if (readTeardownField(() => this.pc) !== pc) {
+                    pcSwapped = true;
+                    return false;
+                }
+                return !isSuperseded() && !isDataPcChanged();
+            };
             pc.onconnectionstatechange = () => {
                 if (!isPcOwned()) return; // A newer session replaced this one.
                 const state = readPeerConnectionState(pc);
@@ -11720,10 +11741,9 @@ class G3RtcWebRtcManager {
                       "getAudioTracks",
                       "microphone",
                       () =>
-                          !isSuperseded() &&
+                          isSessionOpen() &&
                           !isMicChanged() &&
-                          readTeardownField(() => this.pc) === pc &&
-                          !isSuperseded() &&
+                          isPcOwned() &&
                           !isMicChanged()
                   );
             isMicChanged();
@@ -11810,11 +11830,11 @@ class G3RtcWebRtcManager {
                             sendVideoSender,
                             WEBRTC_MAX_VIDEO_FRAMERATE,
                             () =>
-                                isSuperseded() ||
+                                !isSessionOpen() ||
                                 isVideoChanged() ||
-                                readTeardownField(() => this.pc) !== pc ||
+                                !isPcOwned() ||
                                 readTeardownField(() => this.videoSender) !== sendVideoSender ||
-                                isSuperseded() ||
+                                !isSessionOpen() ||
                                 isVideoChanged()
                         );
                         ensureOpen();
@@ -11959,7 +11979,7 @@ class G3RtcWebRtcManager {
                 clearOwnedField("pc", pc);
                 closeResourceOnce(pc);
             };
-            if (isSuperseded()) {
+            if (isSuperseded() || isDataPcChanged()) {
                 cleanupSupersededOrUnowned();
                 throw error;
             }
@@ -11971,19 +11991,20 @@ class G3RtcWebRtcManager {
             } catch {
                 ownsPc = true;
             }
-            if (isSuperseded() || !ownsPc) {
+            if (isSuperseded() || isDataPcChanged() || !ownsPc) {
+                if (!ownsPc) pcSwapped = true;
                 cleanupSupersededOrUnowned();
                 throw error;
             }
             let closeWillSeeDataChannel = false;
-            if (createdDataChannel && dataChannelAssigned && !isSuperseded()) {
+            if (createdDataChannel && dataChannelAssigned && !isSuperseded() && !isDataPcChanged()) {
                 try {
                     closeWillSeeDataChannel = this.dataChannel === createdDataChannel;
                 } catch {
                     closeWillSeeDataChannel = false;
                 }
             }
-            if (isSuperseded()) {
+            if (isSuperseded() || isDataPcChanged()) {
                 cleanupSupersededOrUnowned();
                 throw error;
             }
@@ -11992,7 +12013,8 @@ class G3RtcWebRtcManager {
                 args: [{ keepLocalMedia: true, markClosed: !failed }],
                 shouldRun: () =>
                     readWebRtcRealTeardownCount(this, "close") === realCloseCountBeforeCatchClose &&
-                    (g3RtcInitiateCounts.get(this) || 0) === initiateCount,
+                    (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
+                    !isDataPcChanged(),
             });
             if (pcClosedByClose) {
                 if (
@@ -12005,7 +12027,7 @@ class G3RtcWebRtcManager {
                 if (!closeWillSeePc || initRecord.protoClosed) {
                     closeResourceOnce(pc);
                 }
-            } else if (isSuperseded()) {
+            } else if (isSuperseded() || isDataPcChanged()) {
                 cleanupSupersededOrUnowned();
             } else {
                 if (createdDataChannel && dataChannelAssigned) {
@@ -12015,30 +12037,30 @@ class G3RtcWebRtcManager {
                     } catch {
                         // Best effort: getter threw after assignment; clear unless a
                         // replacement peer connection owns the manager, and still close below.
-                        if (isSuperseded()) {
+                        if (isSuperseded() || isDataPcChanged()) {
                             clearDataChannelField = false;
                         } else {
                             try {
                                 const currentPc = this.pc;
-                                if (isSuperseded() || (currentPc && currentPc !== pc)) {
+                                if (isSuperseded() || isDataPcChanged() || (currentPc && currentPc !== pc)) {
                                     clearDataChannelField = false;
                                 }
                             } catch {
-                                if (isSuperseded()) {
+                                if (isSuperseded() || isDataPcChanged()) {
                                     clearDataChannelField = false;
                                 }
                                 // Unreadable pc too; still clear below unless superseded.
                             }
                         }
                     }
-                    if (clearDataChannelField && !isSuperseded()) {
+                    if (clearDataChannelField && !isSuperseded() && !isDataPcChanged()) {
                         writeTeardownField(() => {
                             this.dataChannel = null;
                         });
                     }
                     closeResourceOnce(createdDataChannel);
                 }
-                let stillOwnsPc = !isSuperseded();
+                let stillOwnsPc = !isSuperseded() && !isDataPcChanged();
                 if (stillOwnsPc) {
                     try {
                         stillOwnsPc = this.pc === pc;
@@ -12046,7 +12068,7 @@ class G3RtcWebRtcManager {
                         // Best effort: getter threw after assignment, so clear and close below.
                     }
                 }
-                if (stillOwnsPc && !isSuperseded()) {
+                if (stillOwnsPc && !isSuperseded() && !isDataPcChanged()) {
                     writeTeardownField(() => {
                         this.pc = null;
                     });
@@ -12078,10 +12100,17 @@ class G3RtcWebRtcManager {
             return Promise.resolve();
         }
         const pcHadOwnData = pcHadOwnDataBefore || hasOwnDataProperty(this, "pc");
-        const isPcSwapped = () =>
+        let pcSwapped = false;
+        const isPcSwapped = () => {
+            if (pcSwapped) return true;
             // Check a plain own data property without re-invoking a one-shot
             // this.pc getter during setup.
-            isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData, true);
+            if (isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData, true)) {
+                pcSwapped = true;
+                return true;
+            }
+            return false;
+        };
         let initialState;
         try {
             initialState = pc.iceGatheringState;
@@ -12114,7 +12143,16 @@ class G3RtcWebRtcManager {
                 return settled || state === "complete" || isClosed() || isPcSwapped();
             };
             const checkState = () => {
-                if (settled || isClosed() || readTeardownField(() => this.pc) !== pc || settled || isClosed()) {
+                if (settled || isClosed() || isPcSwapped()) {
+                    finish();
+                    return;
+                }
+                if (readTeardownField(() => this.pc) !== pc) {
+                    pcSwapped = true;
+                    finish();
+                    return;
+                }
+                if (settled || isClosed() || isPcSwapped()) {
                     finish();
                     return;
                 }
