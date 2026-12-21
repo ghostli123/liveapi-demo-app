@@ -1874,6 +1874,9 @@ function runAudioOutputMethodIf(manager, methodName, shouldRun, ...args) {
             if (otherCoreLifecycleChanged()) {
                 return false;
             }
+            if (shouldRun && ((audioOutputCloseCounts.get(manager) || 0) !== beforeCloseCount || !shouldRun())) {
+                return false;
+            }
             if ((audioOutputCloseCounts.get(manager) || 0) === beforeCloseCount) {
                 audioOutputCloseCounts.set(manager, beforeCloseCount + 1);
                 audioOutputSyntheticCloseCounts.set(

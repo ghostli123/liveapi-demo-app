@@ -92822,3 +92822,269 @@ test("G3RtcWebRtcManager ignores nested synthetic teardown bumps in shouldRun fa
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("runAudioOutputMethodIf(close) aborts post-call non-delegating normal returns after nested synthetic close bumps or shouldRun flip", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHarness = () => {
+        const createdContexts = [];
+        const lmm = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager", "runAudioOutputMethod", "runAudioOutputMethodIf"],
+            {
+                Promise,
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.destination = {};
+                        this.closeCalls = 0;
+                        this.resumeCalls = 0;
+                        this.audioWorklet = { addModule: async () => {} };
+                        createdContexts.push(this);
+                    }
+                    close() {
+                        this.closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                    resume() {
+                        this.resumeCalls++;
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage() {} };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+        return { lmm, createdContexts };
+    };
+
+    try {
+        // 1. LiveAudioOutputManager.resume(): non-delegating close() override that triggers an inner
+        //    synthetic close (via backed-off _initializeAudioContext()) and returns normally must
+        //    abort resume() before calling resumeContext() (both fresh and with pre-existing counts).
+        for (const withPreexisting of [false, true]) {
+            const { lmm } = makeHarness();
+            const ao = new lmm.LiveAudioOutputManager();
+            if (withPreexisting) {
+                ao.close();
+                const origClose = ao.close;
+                ao.close = () => {};
+                lmm.runAudioOutputMethod(ao, "close");
+                ao.close = origClose;
+            }
+            ao.audioContext = { state: "closed", close() {} };
+            const backedOff = Promise.reject(new Error("backoff"));
+            backedOff.catch(() => {});
+            ao.failed = backedOff;
+            ao.retryAt = Infinity;
+            let closeCalls = 0;
+            let resumeContextCalls = 0;
+            ao.resumeContext = () => {
+                resumeContextCalls++;
+            };
+            ao.close = () => {
+                closeCalls++;
+                if (closeCalls === 1) {
+                    ao._initializeAudioContext().ready.catch(() => {});
+                }
+            };
+            ao.resume();
+            assert.equal(closeCalls, 2, `resume(preexisting=${withPreexisting}): entry and inner close ran`);
+            assert.equal(
+                resumeContextCalls,
+                0,
+                `resume(preexisting=${withPreexisting}): must not invoke resumeContext() after inner synthetic close`
+            );
+        }
+
+        // 2. LiveAudioOutputManager._initializeAudioContext(): non-delegating close() override that
+        //    triggers an inner synthetic close and returns normally must abort without creating an AudioContext.
+        for (const withPreexisting of [false, true]) {
+            const { lmm, createdContexts } = makeHarness();
+            const ao = new lmm.LiveAudioOutputManager();
+            if (withPreexisting) {
+                ao.close();
+                const origClose = ao.close;
+                ao.close = () => {};
+                lmm.runAudioOutputMethod(ao, "close");
+                ao.close = origClose;
+            }
+            ao.audioContext = { state: "closed", close() {} };
+            let closeCalls = 0;
+            ao.close = () => {
+                closeCalls++;
+                if (closeCalls === 1) {
+                    const backedOff = Promise.reject(new Error("backoff"));
+                    backedOff.catch(() => {});
+                    ao.failed = backedOff;
+                    ao.retryAt = Infinity;
+                    ao._initializeAudioContext().ready.catch(() => {});
+                    ao.failed = null;
+                    ao.retryAt = 0;
+                }
+            };
+            const outer = ao._initializeAudioContext();
+            assert.equal(closeCalls, 2, `init(preexisting=${withPreexisting}): entry and inner close ran`);
+            assert.equal(
+                createdContexts.length,
+                0,
+                `init(preexisting=${withPreexisting}): must not create AudioContext after inner synthetic close`
+            );
+            assert.equal(outer.audioContext, null);
+            await assert.rejects(() => outer.ready, /superseded/i);
+        }
+
+        // 3. Direct runAudioOutputMethodIf(ao, "close", shouldRun): non-delegating close() flipping
+        //    shouldRun() to false without changing WeakMap counters returns false and does not synthesize a bump.
+        {
+            const { lmm } = makeHarness();
+            const ao = new lmm.LiveAudioOutputManager();
+            let allowed = true;
+            let closeCalls = 0;
+            let ran = null;
+            let resumeContextCalls = 0;
+            ao.resumeContext = () => {
+                resumeContextCalls++;
+            };
+            ao.close = () => {
+                closeCalls++;
+                allowed = false;
+            };
+            Object.defineProperty(ao, "audioContext", {
+                configurable: true,
+                get() {
+                    ran = lmm.runAudioOutputMethodIf(ao, "close", () => allowed);
+                    return null;
+                },
+            });
+            ao.resume();
+            assert.equal(closeCalls, 1, "entry close override ran");
+            assert.equal(ran, false, "must return false when shouldRun flips false post-call");
+            assert.equal(
+                resumeContextCalls,
+                1,
+                "no synthetic close bump was synthesized when shouldRun flipped false post-call"
+            );
+        }
+
+        // 4. Controls:
+        //    (a) Normal non-delegating close() override without inner synthetic close still succeeds in
+        //        resume() and _initializeAudioContext().
+        {
+            const { lmm, createdContexts } = makeHarness();
+            const ao = new lmm.LiveAudioOutputManager();
+            ao.audioContext = { state: "closed", close() {} };
+            let closeCalls = 0;
+            let resumeContextCalls = 0;
+            ao.close = () => {
+                closeCalls++;
+            };
+            ao.resumeContext = () => {
+                resumeContextCalls++;
+            };
+            ao.resume();
+            assert.equal(closeCalls, 1, "normal resume close ran once");
+            assert.equal(resumeContextCalls, 1, "normal resume still invokes resumeContext()");
+
+            ao.audioContext = { state: "closed", close() {} };
+            const init = ao._initializeAudioContext();
+            await init.ready;
+            assert.equal(closeCalls, 2, "normal init close ran once");
+            assert.equal(createdContexts.length, 1, "normal init still creates AudioContext");
+        }
+
+        //    (b) runAudioOutputMethod(ao, "close") with shouldRun=null still returns true on nested synthetic close.
+        {
+            const { lmm } = makeHarness();
+            const ao = new lmm.LiveAudioOutputManager();
+            let closeCalls = 0;
+            ao.close = () => {
+                closeCalls++;
+                if (closeCalls === 1) {
+                    lmm.runAudioOutputMethod(ao, "close");
+                }
+            };
+            assert.equal(lmm.runAudioOutputMethod(ao, "close"), true);
+            assert.equal(closeCalls, 2);
+        }
+
+        //    (c) Throwing non-delegating close() override after inner synthetic close still falls back to
+        //        prototype.close while aborting _initializeAudioContext().
+        {
+            const { lmm, createdContexts } = makeHarness();
+            const ao = new lmm.LiveAudioOutputManager();
+            ao.audioContext = { state: "closed", close() {} };
+            let closeCtxCalls = 0;
+            ao._closeAudioContext = () => {
+                closeCtxCalls++;
+            };
+            let closeCalls = 0;
+            ao.close = () => {
+                closeCalls++;
+                if (closeCalls === 1) {
+                    const backedOff = Promise.reject(new Error("backoff"));
+                    backedOff.catch(() => {});
+                    ao.failed = backedOff;
+                    ao.retryAt = Infinity;
+                    ao._initializeAudioContext().ready.catch(() => {});
+                    ao.failed = null;
+                    ao.retryAt = 0;
+                    throw new Error("override boom after synthetic close");
+                }
+            };
+            const outer = ao._initializeAudioContext();
+            assert.equal(closeCalls, 2, "entry and inner close ran");
+            assert.equal(closeCtxCalls, 1, "catch still fell back to prototype.close");
+            assert.equal(createdContexts.length, 0, "outer init still aborted after fallback");
+            await assert.rejects(() => outer.ready, /superseded/i);
+        }
+
+        //    (d) Normal-returning close getter that triggers inner synthetic close aborts before invoking stale fn.
+        {
+            const { lmm } = makeHarness();
+            const ao = new lmm.LiveAudioOutputManager();
+            ao.audioContext = { state: "closed", close() {} };
+            const backedOff = Promise.reject(new Error("backoff"));
+            backedOff.catch(() => {});
+            ao.failed = backedOff;
+            ao.retryAt = Infinity;
+            let staleCalled = 0;
+            let resumeContextCalls = 0;
+            ao.resumeContext = () => {
+                resumeContextCalls++;
+            };
+            let firstGet = true;
+            Object.defineProperty(ao, "close", {
+                configurable: true,
+                get() {
+                    if (firstGet) {
+                        firstGet = false;
+                        ao._initializeAudioContext().ready.catch(() => {});
+                        return () => {
+                            staleCalled++;
+                        };
+                    }
+                    return () => {};
+                },
+            });
+            ao.resume();
+            assert.equal(staleCalled, 0, "stale close function from getter must not be invoked");
+            assert.equal(resumeContextCalls, 0, "resume() must abort after getter inner synthetic close");
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
