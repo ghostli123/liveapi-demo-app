@@ -50034,3 +50034,449 @@ test("GeminiLiveAPI.send*() methods guard own-data webSocket and connectAttempt 
         assert.deepEqual(warns, []);
     }
 });
+
+test("postWithRetry() preserves abortedInFlight for structured abort reasons and sendPostRequest() guards AbortController throws (954-F1, 954-F4)", async () => {
+    const makeControlHarness = (overrides = {}) => {
+        const posts = [];
+        const errors = [];
+        const warns = [];
+        let connectFetchCount = 0;
+        const { GeminiLiveAPI: API, TypeError: VmTypeError } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "TypeError"],
+            {
+                AbortController: overrides.AbortController || AbortController,
+                setTimeout,
+                clearTimeout,
+                console: {
+                    log() {},
+                    warn: (...args) => warns.push(args),
+                    error: (...args) => errors.push(args),
+                },
+                fetch: (url, init) => {
+                    const body = JSON.parse(init.body);
+                    posts.push({ url, body });
+                    if (body.command === "connect") {
+                        connectFetchCount++;
+                        if (overrides.onConnectFetch) {
+                            return overrides.onConnectFetch(url, init, body);
+                        }
+                        return new Promise((_resolve, reject) => {
+                            init.signal.addEventListener("abort", () => reject(init.signal.reason));
+                        });
+                    }
+                    return Promise.resolve({
+                        ok: true,
+                        status: 200,
+                        statusText: "OK",
+                        headers: { get: () => "application/json" },
+                        json: async () => ({ status: "ok" }),
+                    });
+                },
+            }
+        );
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setApiHost("autopush-common");
+        return { api, posts, errors, warns, VmTypeError, getConnectFetchCount: () => connectFetchCount };
+    };
+
+    const structuredReasons = [
+        {
+            name: "cancelled",
+            make: () => Object.assign(new Error("prior cancel"), { cancelled: true }),
+        },
+        {
+            name: "cancelled-with-false-abortedInFlight",
+            make: () => Object.assign(new Error("prior cancel false"), { cancelled: true, abortedInFlight: false }),
+        },
+        {
+            name: "frozen-cancelled",
+            make: () => Object.freeze(Object.assign(new Error("frozen cancel"), { cancelled: true })),
+        },
+        {
+            name: "http-status",
+            make: () => Object.assign(new Error("prior HTTP 400"), { status: 400 }),
+        },
+        {
+            name: "serializationError",
+            make: () => Object.assign(new Error("prior serialization"), { serializationError: true }),
+        },
+        {
+            name: "timeout",
+            make: () => Object.assign(new Error("prior timeout"), { timeout: true }),
+        },
+    ];
+
+    // 1. In-flight caller aborts with structured reasons preserve abortedInFlight: true,
+    //    do not inflate timeouts, and send disconnect POSTs from initBackendService().
+    for (const reasonCase of structuredReasons) {
+        // 1a. Standard AbortController via direct initBackendService().
+        {
+            const h = makeControlHarness();
+            const ac = new AbortController();
+            const sid = `s-inflight-${reasonCase.name}`;
+            const req = h.api.initBackendService(sid, () => true, ac.signal);
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(h.getConnectFetchCount(), 1, `${reasonCase.name}: connect fetch started`);
+            ac.abort(reasonCase.make());
+            await assert.rejects(
+                () => req,
+                (err) =>
+                    err &&
+                    err.cancelled === true &&
+                    err.cause &&
+                    err.cause.cancelled === true &&
+                    err.cause.abortedInFlight === true &&
+                    err.cause.timeouts === 0
+            );
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(
+                h.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === sid).length,
+                1,
+                `${reasonCase.name}: sends disconnect POST`
+            );
+            assert.deepEqual(h.errors, [], `${reasonCase.name}: no console.error`);
+        }
+
+        // 1b. Async sendPostRequest wrapper override forwarding options.
+        {
+            const h = makeControlHarness();
+            const origSend = h.api.sendPostRequest;
+            h.api.sendPostRequest = async function (url, data, opts) {
+                return await origSend.call(this, url, data, opts);
+            };
+            const ac = new AbortController();
+            const sid = `s-wrapper-${reasonCase.name}`;
+            const req = h.api.initBackendService(sid, () => true, ac.signal);
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(h.getConnectFetchCount(), 1, `wrapper/${reasonCase.name}: connect fetch started`);
+            ac.abort(reasonCase.make());
+            await assert.rejects(
+                () => req,
+                (err) =>
+                    err &&
+                    err.cancelled === true &&
+                    err.cause &&
+                    err.cause.abortedInFlight === true &&
+                    err.cause.timeouts === 0
+            );
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(
+                h.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === sid).length,
+                1,
+                `wrapper/${reasonCase.name}: sends disconnect POST`
+            );
+        }
+
+        // 1c. Non-sticky EventTarget "abort" dispatch with one-shot structured signal.reason.
+        {
+            const h = makeControlHarness();
+            const target = new EventTarget();
+            const reason = reasonCase.make();
+            let reasonRead = false;
+            Object.defineProperty(target, "aborted", { value: false });
+            Object.defineProperty(target, "reason", {
+                get() {
+                    if (reasonRead) return undefined;
+                    reasonRead = true;
+                    return reason;
+                },
+            });
+            const sid = `s-nonsticky-${reasonCase.name}`;
+            const req = h.api.initBackendService(sid, () => true, target);
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(h.getConnectFetchCount(), 1, `nonsticky/${reasonCase.name}: connect fetch started`);
+            target.dispatchEvent(new Event("abort"));
+            await assert.rejects(
+                () => req,
+                (err) =>
+                    err &&
+                    err.cancelled === true &&
+                    err.cause &&
+                    err.cause.abortedInFlight === true &&
+                    err.cause.timeouts === 0
+            );
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(
+                h.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === sid).length,
+                1,
+                `nonsticky/${reasonCase.name}: sends disconnect POST`
+            );
+        }
+    }
+
+    // 2. Pre-fetch aborts with structured reasons (toJSON throw, toJSON undefined,
+    //    this.fetchJson getter abort) stay abortedInFlight: false and send 0 disconnects.
+    for (const reasonCase of structuredReasons) {
+        // 2a. toJSON() aborts with structured reason and throws that same reason.
+        {
+            const h = makeControlHarness();
+            const ac = new AbortController();
+            const reason = reasonCase.make();
+            await assert.rejects(
+                () =>
+                    h.api.postWithRetry(
+                        "/api/control",
+                        {
+                            toJSON() {
+                                ac.abort(reason);
+                                throw reason;
+                            },
+                        },
+                        { attempts: 3, signal: ac.signal }
+                    ),
+                (err) => err && err.cancelled === true && err.abortedInFlight === false && err.timeouts === 0
+            );
+            assert.equal(h.getConnectFetchCount(), 0, `toJSON-throw/${reasonCase.name}: fetch never ran`);
+        }
+
+        // 2b. toJSON() aborts with structured reason and returns undefined (including under an
+        //     async sendPostRequest wrapper that drops sendOptions and rethrows signal.reason).
+        {
+            const h = makeControlHarness();
+            const origSend = h.api.sendPostRequest;
+            h.api.sendPostRequest = async function (url, data, opts) {
+                try {
+                    return await origSend.call(this, url, data, { signal: opts.signal, timeoutMs: opts.timeoutMs });
+                } catch {
+                    throw opts.signal.reason;
+                }
+            };
+            const ac = new AbortController();
+            const reason = reasonCase.make();
+            await assert.rejects(
+                () =>
+                    h.api.postWithRetry(
+                        "/api/control",
+                        {
+                            toJSON() {
+                                ac.abort(reason);
+                                return undefined;
+                            },
+                        },
+                        { attempts: 3, signal: ac.signal }
+                    ),
+                (err) => err && err.cancelled === true && err.abortedInFlight === false && err.timeouts === 0
+            );
+            assert.equal(h.getConnectFetchCount(), 0, `toJSON-undef/${reasonCase.name}: fetch never ran`);
+        }
+
+        // 2c. this.fetchJson getter aborts with structured reason before fetchJson runs.
+        {
+            const h = makeControlHarness();
+            const ac = new AbortController();
+            const sid = `s-prefetch-getter-${reasonCase.name}`;
+            const origFetchJson = h.api.fetchJson;
+            let firstRead = true;
+            Object.defineProperty(h.api, "fetchJson", {
+                configurable: true,
+                get() {
+                    if (firstRead) {
+                        firstRead = false;
+                        ac.abort(reasonCase.make());
+                    }
+                    return origFetchJson;
+                },
+            });
+            await assert.rejects(
+                () => h.api.initBackendService(sid, () => true, ac.signal),
+                (err) =>
+                    err &&
+                    err.cancelled === true &&
+                    err.cause &&
+                    err.cause.abortedInFlight === false &&
+                    err.cause.timeouts === 0
+            );
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(h.getConnectFetchCount(), 0, `getter/${reasonCase.name}: fetch never ran`);
+            assert.equal(
+                h.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === sid).length,
+                0,
+                `getter/${reasonCase.name}: no spurious disconnect POST`
+            );
+        }
+    }
+
+    // 3. 954-F4: AbortController constructor or .signal getter failing before fetch()
+    //    sets state.preFetchAborted = true and avoids spurious disconnect POSTs.
+    {
+        // 3a. new AbortController() aborts signal and throws a different error.
+        let ac;
+        let ctorCalls = 0;
+        const h = makeControlHarness({
+            AbortController: function () {
+                ctorCalls++;
+                if (ctorCalls === 1) {
+                    ac.abort(new Error("ac-ctor-abort"));
+                    throw new Error("AbortController constructor unavailable");
+                }
+                return new AbortController();
+            },
+        });
+        ac = new AbortController();
+        await assert.rejects(
+            () => h.api.initBackendService("s-f4-ac-throw", () => true, ac.signal),
+            (err) =>
+                err &&
+                err.cancelled === true &&
+                err.cause &&
+                err.cause.abortedInFlight === false &&
+                err.cause.timeouts === 0
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(h.getConnectFetchCount(), 0);
+        assert.equal(
+            h.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === "s-f4-ac-throw").length,
+            0
+        );
+    }
+    {
+        // 3b. new AbortController() aborts signal with structured reason and throws that same reason,
+        //     even across an async sendPostRequest wrapper that drops sendOptions.
+        let ac;
+        let ctorCalls = 0;
+        const reason = Object.assign(new Error("ac-ctor-cancelled"), { cancelled: true });
+        const h = makeControlHarness({
+            AbortController: function () {
+                ctorCalls++;
+                if (ctorCalls === 1) {
+                    ac.abort(reason);
+                    throw reason;
+                }
+                return new AbortController();
+            },
+        });
+        const origSend = h.api.sendPostRequest;
+        h.api.sendPostRequest = async function (url, data, opts) {
+            return await origSend.call(this, url, data, { signal: opts.signal, timeoutMs: opts.timeoutMs });
+        };
+        ac = new AbortController();
+        await assert.rejects(
+            () => h.api.initBackendService("s-f4-wrapper", () => true, ac.signal),
+            (err) =>
+                err &&
+                err.cancelled === true &&
+                err.cause &&
+                err.cause.abortedInFlight === false &&
+                err.cause.timeouts === 0
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(h.getConnectFetchCount(), 0);
+        assert.equal(
+            h.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === "s-f4-wrapper").length,
+            0
+        );
+    }
+    {
+        // 3c. localController.signal getter aborts signal and throws before fetchJson runs.
+        let ac;
+        let ctorCalls = 0;
+        const h = makeControlHarness({
+            AbortController: function () {
+                ctorCalls++;
+                if (ctorCalls === 1) {
+                    return {
+                        abort() {},
+                        get signal() {
+                            ac.abort(new Error("signal-getter-abort"));
+                            throw new Error("localController.signal boom");
+                        },
+                    };
+                }
+                return new AbortController();
+            },
+        });
+        ac = new AbortController();
+        await assert.rejects(
+            () => h.api.initBackendService("s-f4-signal-getter", () => true, ac.signal),
+            (err) =>
+                err &&
+                err.cancelled === true &&
+                err.cause &&
+                err.cause.abortedInFlight === false &&
+                err.cause.timeouts === 0
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(h.getConnectFetchCount(), 0);
+        assert.equal(
+            h.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === "s-f4-signal-getter").length,
+            0
+        );
+    }
+
+    // 4. Genuine HTTP 400 error while signal aborts with a different reason stays abortedInFlight: false,
+    //    and a dynamic signal.reason getter is read at most once in postWithRetry()'s catch block.
+    {
+        const ac = new AbortController();
+        let jsonRead = false;
+        const h = makeControlHarness({
+            onConnectFetch: async () => ({
+                ok: false,
+                status: 400,
+                statusText: "Bad Request",
+                headers: { get: () => "application/json" },
+                json: async () => {
+                    jsonRead = true;
+                    return { error: "bad request" };
+                },
+            }),
+        });
+        await assert.rejects(
+            () =>
+                h.api.initBackendService(
+                    "s-http-400-diff-abort",
+                    () => {
+                        if (jsonRead) {
+                            ac.abort(new Error("unrelated abort"));
+                        }
+                        return true;
+                    },
+                    ac.signal
+                ),
+            (err) => err && err.cancelled === true && err.cause && err.cause.abortedInFlight === false
+        );
+        assert.equal(jsonRead, true);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(
+            h.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === "s-http-400-diff-abort")
+                .length,
+            0
+        );
+    }
+    {
+        let reasonReads = 0;
+        let aborted = false;
+        const listeners = new Set();
+        const dynamicSignal = {
+            get aborted() {
+                return aborted;
+            },
+            get reason() {
+                reasonReads++;
+                return aborted ? new Error(`dynamic-reason-${reasonReads}`) : undefined;
+            },
+            addEventListener(type, fn) {
+                if (type === "abort") listeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (type === "abort") listeners.delete(fn);
+            },
+        };
+        const h = makeControlHarness({
+            onConnectFetch: () =>
+                new Promise((_resolve, reject) => {
+                    setImmediate(() => {
+                        aborted = true;
+                        for (const fn of listeners) fn();
+                        reject(new h.VmTypeError("different network error"));
+                    });
+                }),
+        });
+        await assert.rejects(
+            () => h.api.postWithRetry("/api/control", { command: "connect" }, { signal: dynamicSignal }),
+            (err) => err && err.cancelled === true && err.abortedInFlight === false
+        );
+        // 1 read in sendPostRequest forwardAbort() + 1 read in postWithRetry() catch (cached, never 2 in catch).
+        assert.equal(reasonReads, 2);
+    }
+});

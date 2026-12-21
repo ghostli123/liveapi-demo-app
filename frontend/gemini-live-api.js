@@ -8666,206 +8666,219 @@ class GeminiLiveAPI {
                 }
                 const effectiveTimeoutMs = hasTimeout ? Math.min(timeoutMs, MAX_TIMEOUT_MS) : 0;
                 const callStartSeq = recordSignalRequestStart(signal);
-            // AbortSignal.any() and AbortSignal.timeout() would do this, but
-            // any() needs Safari 17.4 and Firefox 124. Bridging through a local
-            // AbortController also shields fetch() from non-AbortSignal or hostile
-            // caller signals even when no timeout is configured.
-            const controller = new AbortController();
-            let settled = false;
-            let timedOut = false;
-            let callerAborted = false;
-            let abortCountForCall = 0;
-            let fetchJsonStarted = false;
-            let hasAbortError = false;
-            /** @type {unknown} */
-            let abortError = undefined;
-            /** @type {ReturnType<typeof setTimeout> | null} */
-            let timer = null;
-            let timerDisarmed = false;
-            const clearTimer = () => {
-                const activeTimer = timer;
-                timer = null;
-                if (activeTimer !== null && activeTimer !== undefined) {
-                    try {
-                        clearTimeout(activeTimer);
-                    } catch {
-                        // Best effort; continue abort forwarding and listener cleanup.
+                // AbortSignal.any() and AbortSignal.timeout() would do this, but
+                // any() needs Safari 17.4 and Firefox 124. Bridging through a local
+                // AbortController also shields fetch() from non-AbortSignal or hostile
+                // caller signals even when no timeout is configured.
+                /** @type {AbortController | null} */
+                let controller = null;
+                /** @type {AbortSignal | null} */
+                let localSignal = null;
+                let settled = false;
+                let timedOut = false;
+                let callerAborted = false;
+                let abortCountForCall = 0;
+                let fetchJsonStarted = false;
+                let hasAbortError = false;
+                /** @type {unknown} */
+                let abortError = undefined;
+                /** @type {ReturnType<typeof setTimeout> | null} */
+                let timer = null;
+                let timerDisarmed = false;
+                const clearTimer = () => {
+                    const activeTimer = timer;
+                    timer = null;
+                    if (activeTimer !== null && activeTimer !== undefined) {
+                        try {
+                            clearTimeout(activeTimer);
+                        } catch {
+                            // Best effort; continue abort forwarding and listener cleanup.
+                        }
                     }
-                }
-            };
-            const makeTimeoutError = () =>
-                Object.assign(new Error(`the server didn't answer within ${effectiveTimeoutMs / 1000} s`), {
-                    timeout: true,
-                });
-            const forwardAbort = () => {
-                if (settled || callerAborted) return;
-                callerAborted = true;
-                state.callerAborted = true;
-                abortCountForCall = recordSignalAbortStart(signal);
-                clearTimer();
+                };
+                const makeTimeoutError = () =>
+                    Object.assign(new Error(`the server didn't answer within ${effectiveTimeoutMs / 1000} s`), {
+                        timeout: true,
+                    });
+                const forwardAbort = () => {
+                    if (settled || callerAborted) return;
+                    callerAborted = true;
+                    state.callerAborted = true;
+                    abortCountForCall = recordSignalAbortStart(signal);
+                    clearTimer();
+                    try {
+                        const reason = readErrorProp(signal, "reason");
+                        if (controller) {
+                            controller.abort(reason);
+                        }
+                        const forwarded = controller ? readErrorProp(controller.signal, "reason") : undefined;
+                        const effectiveReason = forwarded !== undefined ? forwarded : reason;
+                        if (effectiveReason !== undefined) {
+                            state.hasAbortReason = true;
+                            state.abortReason = effectiveReason;
+                        }
+                    } catch (err) {
+                        if (!hasAbortError) {
+                            hasAbortError = true;
+                            abortError = err;
+                        }
+                    }
+                };
+                let removeAbortListener = () => {};
                 try {
-                    const reason = readErrorProp(signal, "reason");
-                    controller.abort(reason);
-                    const forwarded = readErrorProp(controller.signal, "reason");
-                    const effectiveReason = forwarded !== undefined ? forwarded : reason;
-                    if (effectiveReason !== undefined) {
-                        state.hasAbortReason = true;
-                        state.abortReason = effectiveReason;
-                    }
-                } catch (err) {
-                    if (!hasAbortError) {
-                        hasAbortError = true;
-                        abortError = err;
-                    }
-                }
-            };
-            let removeAbortListener = () => {};
-            try {
-                const abortedAtEntry = isSignalAborted(signal);
-                if (abortedAtEntry) {
-                    forwardAbort();
-                } else {
-                    removeAbortListener = listenForAbort(signal, forwardAbort);
-                    if (!callerAborted && isSignalAborted(signal)) {
+                    const localController = new AbortController();
+                    controller = localController;
+                    const abortedAtEntry = isSignalAborted(signal);
+                    if (abortedAtEntry) {
                         forwardAbort();
-                    }
-                    if (callerAborted) {
-                        removeAbortListener();
-                    }
-                }
-                if (hasTimeout && !callerAborted) {
-                    let timerFired = false;
-                    /** @type {ReturnType<typeof setTimeout>} */
-                    let armedTimer;
-                    try {
-                        armedTimer = setTimeout(() => {
-                            if (timerDisarmed || settled) return;
-                            timerFired = true;
-                            timer = null;
-                            if (!callerAborted && !timedOut) {
-                                timedOut = true;
-                                try {
-                                    controller.abort();
-                                } catch {
-                                    // Best effort; avoid an uncaught timer callback throw.
-                                }
-                            }
-                        }, effectiveTimeoutMs);
-                    } catch (error) {
-                        timerDisarmed = true;
-                        throw error;
-                    }
-                    if (!callerAborted && isSignalAborted(signal)) {
-                        forwardAbort();
-                    }
-                    if (callerAborted) {
-                        timerDisarmed = true;
-                        if (!timerFired) {
-                            timer = armedTimer;
-                            clearTimer();
-                        }
-                        removeAbortListener();
-                    } else if (!timerFired) {
-                        timer = armedTimer;
-                    }
-                }
-                if (timedOut) {
-                    throw makeTimeoutError();
-                }
-                if (hasAbortError) {
-                    throw abortError;
-                }
-                if (!abortedAtEntry && callerAborted) {
-                    const reason = readErrorProp(controller.signal, "reason");
-                    throw reason !== undefined ? reason : signalAbortError(signal);
-                }
-                const fetchJson = this.fetchJson;
-                if (timedOut) {
-                    throw makeTimeoutError();
-                }
-                if (!callerAborted && isSignalAborted(signal)) {
-                    forwardAbort();
-                }
-                if (hasAbortError) {
-                    throw abortError;
-                }
-                if (!abortedAtEntry && callerAborted) {
-                    const reason = readErrorProp(controller.signal, "reason");
-                    throw reason !== undefined ? reason : signalAbortError(signal);
-                }
-                if (typeof fetchJson !== "function") {
-                    throw new TypeError("fetchJson is not a function");
-                }
-                let fetchAborted = false;
-                fetchJsonStarted = true;
-                const fetchPromise = fetchJson.call(this, url, data, controller.signal);
-                const ownedResult = await awaitOwnedApiValue(
-                    fetchPromise,
-                    () => {
-                        if (timedOut || callerAborted) return false;
-                        if (isSignalAborted(signal)) {
-                            fetchAborted = true;
+                    } else {
+                        removeAbortListener = listenForAbort(signal, forwardAbort);
+                        if (!callerAborted && isSignalAborted(signal)) {
                             forwardAbort();
-                            return false;
                         }
-                        return true;
-                    },
-                    {
-                        fallbackNativePromise: true,
-                        settleSupersededNativePromise: true,
+                        if (callerAborted) {
+                            removeAbortListener();
+                        }
                     }
-                );
-                if (timedOut) {
-                    throw makeTimeoutError();
-                }
-                const newlyAborted =
-                    !abortedAtEntry && (callerAborted || fetchAborted || isSignalAborted(signal));
-                if (ownedResult.superseded || newlyAborted) {
+                    if (hasTimeout && !callerAborted) {
+                        let timerFired = false;
+                        /** @type {ReturnType<typeof setTimeout>} */
+                        let armedTimer;
+                        try {
+                            armedTimer = setTimeout(() => {
+                                if (timerDisarmed || settled) return;
+                                timerFired = true;
+                                timer = null;
+                                if (!callerAborted && !timedOut) {
+                                    timedOut = true;
+                                    try {
+                                        localController.abort();
+                                    } catch {
+                                        // Best effort; avoid an uncaught timer callback throw.
+                                    }
+                                }
+                            }, effectiveTimeoutMs);
+                        } catch (error) {
+                            timerDisarmed = true;
+                            throw error;
+                        }
+                        if (!callerAborted && isSignalAborted(signal)) {
+                            forwardAbort();
+                        }
+                        if (callerAborted) {
+                            timerDisarmed = true;
+                            if (!timerFired) {
+                                timer = armedTimer;
+                                clearTimer();
+                            }
+                            removeAbortListener();
+                        } else if (!timerFired) {
+                            timer = armedTimer;
+                        }
+                    }
+                    if (timedOut) {
+                        throw makeTimeoutError();
+                    }
+                    if (hasAbortError) {
+                        throw abortError;
+                    }
+                    if (!abortedAtEntry && callerAborted) {
+                        const reason = readErrorProp(localController.signal, "reason");
+                        throw reason !== undefined ? reason : signalAbortError(signal);
+                    }
+                    const fetchJson = this.fetchJson;
+                    if (timedOut) {
+                        throw makeTimeoutError();
+                    }
                     if (!callerAborted && isSignalAborted(signal)) {
                         forwardAbort();
                     }
                     if (hasAbortError) {
                         throw abortError;
                     }
-                    const reason = readErrorProp(controller.signal, "reason");
-                    throw reason !== undefined ? reason : signalAbortError(signal);
+                    if (!abortedAtEntry && callerAborted) {
+                        const reason = readErrorProp(localController.signal, "reason");
+                        throw reason !== undefined ? reason : signalAbortError(signal);
+                    }
+                    if (typeof fetchJson !== "function") {
+                        throw new TypeError("fetchJson is not a function");
+                    }
+                    localSignal = localController.signal;
+                    let fetchAborted = false;
+                    fetchJsonStarted = true;
+                    const fetchPromise = fetchJson.call(this, url, data, localSignal);
+                    const ownedResult = await awaitOwnedApiValue(
+                        fetchPromise,
+                        () => {
+                            if (timedOut || callerAborted) return false;
+                            if (isSignalAborted(signal)) {
+                                fetchAborted = true;
+                                forwardAbort();
+                                return false;
+                            }
+                            return true;
+                        },
+                        {
+                            fallbackNativePromise: true,
+                            settleSupersededNativePromise: true,
+                        }
+                    );
+                    if (timedOut) {
+                        throw makeTimeoutError();
+                    }
+                    const newlyAborted =
+                        !abortedAtEntry && (callerAborted || fetchAborted || isSignalAborted(signal));
+                    if (ownedResult.superseded || newlyAborted) {
+                        if (!callerAborted && isSignalAborted(signal)) {
+                            forwardAbort();
+                        }
+                        if (hasAbortError) {
+                            throw abortError;
+                        }
+                        const reason = readErrorProp(localSignal, "reason");
+                        throw reason !== undefined ? reason : signalAbortError(signal);
+                    }
+                    return /** @type {Object} */ (ownedResult.value);
+                } catch (error) {
+                    timerDisarmed = true;
+                    if (timedOut) {
+                        throw makeTimeoutError();
+                    }
+                    state.settledWithError = true;
+                    const preFetchAborted =
+                        !fetchJsonStarted ||
+                        (Boolean(
+                            localSignal && (typeof localSignal === "object" || typeof localSignal === "function")
+                        ) &&
+                            preFetchAbortedSignals.has(/** @type {object} */ (localSignal)));
+                    if (preFetchAborted) {
+                        state.preFetchAborted = true;
+                    }
+                    const signalAbortedNow = callerAborted || isSignalAborted(signal);
+                    if (!preFetchAborted && signalAbortedNow) {
+                        state.inFlightAborted = true;
+                    }
+                    if (preFetchAborted || signalAbortedNow) {
+                        recordSignalAbortOutcome(signal, preFetchAborted, callStartSeq);
+                    }
+                    if (callerAborted) {
+                        const isErrorAbortReason =
+                            (state.hasAbortReason && Object.is(error, state.abortReason)) ||
+                            (hasAbortError && Object.is(error, abortError));
+                        markCallerAbortedPostError(error, signal, {
+                            isAbortReason: isErrorAbortReason,
+                            preFetchAborted,
+                            abortCount: abortCountForCall,
+                            startSeq: callStartSeq,
+                        });
+                    }
+                    throw error;
+                } finally {
+                    settled = true;
+                    timerDisarmed = true;
+                    clearTimer();
+                    removeAbortListener();
                 }
-                return /** @type {Object} */ (ownedResult.value);
-            } catch (error) {
-                timerDisarmed = true;
-                if (timedOut) {
-                    throw makeTimeoutError();
-                }
-                state.settledWithError = true;
-                const preFetchAborted = !fetchJsonStarted || preFetchAbortedSignals.has(controller.signal);
-                if (preFetchAborted) {
-                    state.preFetchAborted = true;
-                }
-                const signalAbortedNow = callerAborted || isSignalAborted(signal);
-                if (!preFetchAborted && signalAbortedNow) {
-                    state.inFlightAborted = true;
-                }
-                if (preFetchAborted || signalAbortedNow) {
-                    recordSignalAbortOutcome(signal, preFetchAborted, callStartSeq);
-                }
-                if (callerAborted) {
-                    const isErrorAbortReason =
-                        (state.hasAbortReason && Object.is(error, state.abortReason)) ||
-                        (hasAbortError && Object.is(error, abortError));
-                    markCallerAbortedPostError(error, signal, {
-                        isAbortReason: isErrorAbortReason,
-                        preFetchAborted,
-                        abortCount: abortCountForCall,
-                        startSeq: callStartSeq,
-                    });
-                }
-                throw error;
-            } finally {
-                settled = true;
-                timerDisarmed = true;
-                clearTimer();
-                removeAbortListener();
-            }
             })();
         } finally {
             activePostSendCalls.pop();
@@ -8887,6 +8900,7 @@ class GeminiLiveAPI {
         try {
             body = JSON.stringify(data);
         } catch (error) {
+            markPreFetchAbortedSignal(signal);
             // Tag pre-fetch serialization failures (circular refs, BigInt,
             // throwing toJSON) so postWithRetry() does not confuse a
             // JSON.stringify TypeError with a transient fetch() network error.
@@ -8909,6 +8923,7 @@ class GeminiLiveAPI {
             );
         }
         if (typeof body !== "string") {
+            markPreFetchAbortedSignal(signal);
             throw Object.assign(new TypeError("Request body is not JSON-serializable"), {
                 serializationError: true,
             });
@@ -9229,6 +9244,45 @@ class GeminiLiveAPI {
                     )
                 ).value;
             } catch (error) {
+                const ownStates = getOwnStates();
+                const abortEntry = getCallerAbortedPostErrorEntry(error, signal);
+                const activeAbortEntry =
+                    abortEntry &&
+                    (abortEntry.abortCount > signalAbortBefore ||
+                        (isSignalAborted(signal) && abortEntry.startSeq > signalStartSeqBefore))
+                        ? abortEntry
+                        : null;
+                const callerAbortedInSend =
+                    hasOwnCallerAbort() || Boolean(activeAbortEntry) || hasSignalAbortedInSend();
+                const isCallerAborted = abortedDuringSend || callerAbortedInSend || isSignalAborted(signal);
+                const isPreFetchAbort = () =>
+                    ownStates.length
+                        ? ownStates.every(
+                              (s) => s.settledWithError && s.preFetchAborted && !s.inFlightAborted
+                          )
+                        : !hasInFlightAbortSince() &&
+                          (activeAbortEntry && activeAbortEntry.startSeq > signalStartSeqBefore
+                              ? activeAbortEntry.preFetchAborted
+                              : hasPreFetchAbortSince());
+                if (isCallerAborted) {
+                    const abortReason = readErrorProp(signal, "reason");
+                    const isAbortReason =
+                        (abortReason !== undefined && Object.is(error, abortReason)) ||
+                        ownStates.some((s) => s.hasAbortReason && Object.is(error, s.abortReason)) ||
+                        Boolean(activeAbortEntry?.isAbortReason);
+                    if (isAbortReason) {
+                        // A caller abort reason can carry arbitrary properties
+                        // (e.g. a reused error with cancelled, status, timeout,
+                        // or serializationError); classify it strictly by
+                        // whether fetch() had started, never by properties on
+                        // the reason.
+                        throw Object.assign(new Error("cancelled"), {
+                            cancelled: true,
+                            abortedInFlight: !isPreFetchAbort(),
+                            timeouts,
+                        });
+                    }
+                }
                 if (readErrorProp(error, "cancelled")) {
                     throw withTimeouts(error, { cancelled: true });
                 }
@@ -9250,43 +9304,20 @@ class GeminiLiveAPI {
                     // Proxy with throwing getPrototypeOf trap.
                 }
                 if (isTimeout) timeouts++;
-                const ownStates = getOwnStates();
-                const abortEntry = getCallerAbortedPostErrorEntry(error, signal);
-                const activeAbortEntry =
-                    abortEntry &&
-                    (abortEntry.abortCount > signalAbortBefore ||
-                        (isSignalAborted(signal) && abortEntry.startSeq > signalStartSeqBefore))
-                        ? abortEntry
-                        : null;
-                const callerAbortedInSend =
-                    hasOwnCallerAbort() || Boolean(activeAbortEntry) || hasSignalAbortedInSend();
                 const makeAbortedError = () => {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
-                    // A caller can also pass a TypeError to AbortController.abort(),
-                    // or a post-response body read can reject with a TypeError, so
-                    // only exclude pre-response TypeErrors that did not come from
-                    // signal.reason. Pre-fetch aborts (before fetch() started)
-                    // never reached the server and stay abortedInFlight: false.
-                    const abortReason = readErrorProp(signal, "reason");
-                    const isAbortReason =
-                        (abortReason !== undefined && Object.is(error, abortReason)) ||
-                        ownStates.some((s) => s.hasAbortReason && Object.is(error, s.abortReason)) ||
-                        Boolean(activeAbortEntry?.isAbortReason);
-                    const isPreFetchAbort = ownStates.length
-                        ? ownStates.every(
-                              (s) => s.settledWithError && s.preFetchAborted && !s.inFlightAborted
-                          )
-                        : !hasInFlightAbortSince() &&
-                          (activeAbortEntry && activeAbortEntry.startSeq > signalStartSeqBefore
-                              ? activeAbortEntry.preFetchAborted
-                              : hasPreFetchAbortSince());
+                    // Caller abort reasons (including TypeErrors or structured
+                    // errors) are already handled above, so only exclude
+                    // pre-response failures here. Pre-fetch aborts (before
+                    // fetch() started) never reached the server and stay
+                    // abortedInFlight: false.
                     const abortedInFlight =
+                        !isPreFetchAbort() &&
                         !isTimeout &&
                         !status &&
                         !isSerializationError &&
-                        !isPreFetchAbort &&
-                        (isPostFetch || isAbortReason || !isTypeError);
+                        (isPostFetch || !isTypeError);
                     return Object.assign(new Error("cancelled"), {
                         cancelled: true,
                         abortedInFlight,
@@ -9304,7 +9335,7 @@ class GeminiLiveAPI {
                         timeouts,
                     });
                 };
-                if (abortedDuringSend || callerAbortedInSend || isSignalAborted(signal)) {
+                if (isCallerAborted) {
                     throw makeAbortedError();
                 }
                 if (supersededDuringSend) {
