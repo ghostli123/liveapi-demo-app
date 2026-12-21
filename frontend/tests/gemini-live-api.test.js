@@ -56224,3 +56224,778 @@ test("_teardownSessionQuietly() and connect() pre-prepare catch use getRealApiCo
         assert.equal(errors.length, 1, "4b: connect error reported");
     }
 });
+
+test("prepare() latches sticky own-data connectAttempt supersession, honors awaitOwnedApiValue().superseded, and guards synchronous checkpoints (984-F2)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setImmediate(r));
+
+    const makeHarness = ({ AbortControllerCtor = AbortController, onLog = null } = {}) => {
+        const posts = [];
+        const errors = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "prepareSuccessCounts", "Promise", "Error"], {
+            WebSocket: FakeWebSocket,
+            AbortController: AbortControllerCtor,
+            setTimeout,
+            clearTimeout,
+            setInterval: () => 500,
+            clearInterval: () => {},
+            fetch: async (url, init) => {
+                const body = init?.body ? JSON.parse(init.body) : {};
+                posts.push({ url, body });
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "proj-ok", idle_timeout_s: 60 }),
+                };
+            },
+            console: {
+                log(...args) {
+                    if (onLog) onLog(args.join(" "));
+                },
+                warn() {},
+                error() {},
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post_endpoint");
+        api.onErrorMessage = (msg) => errors.push(msg);
+        return { ctx, api, posts, errors };
+    };
+
+    const mutateAttempt = (api, mode, nextVal = 2) => {
+        if (mode === "bump") {
+            api.connectAttempt = nextVal;
+        } else if (mode === "delete") {
+            delete api.connectAttempt;
+        } else if (mode === "setterOnly") {
+            Object.defineProperty(api, "connectAttempt", { configurable: true, set() {} });
+        }
+    };
+
+    const restoreAttempt = (api, val = 1) => {
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            writable: true,
+            enumerable: true,
+            value: val,
+        });
+    };
+
+    try {
+        // 1. 984-F2a: setupFcPromise .then getter mutates own-data connectAttempt (bump/delete/setterOnly)
+        //    and Symbol.species bounces it back to 1 before awaitOwnedApiValue returns { superseded: true }.
+        for (const mode of ["bump", "delete", "setterOnly"]) {
+            for (const passAttempt of [true, false]) {
+                const createdControllers = [];
+                class TrackingAC extends AbortController {
+                    constructor() {
+                        super();
+                        createdControllers.push(this);
+                    }
+                }
+                const { ctx, api, posts, errors } = makeHarness({ AbortControllerCtor: TrackingAC });
+                api.connectAttempt = 1;
+                api.sessionId = `sid-fc-${mode}-${passAttempt}`;
+                let thenGetterCalls = 0;
+                let thenInvocations = 0;
+                let speciesCalls = 0;
+                const order = [];
+                let pcValue = null;
+                Object.defineProperty(api, "prepareController", {
+                    configurable: true,
+                    get() {
+                        return pcValue;
+                    },
+                    set(v) {
+                        if (v === null && pcValue !== null) {
+                            order.push("clear-pc");
+                        }
+                        pcValue = v;
+                    },
+                });
+                const origAbandon = api.abandonSession.bind(api);
+                api.abandonSession = (sid) => {
+                    order.push("abandon");
+                    return origAbandon(sid);
+                };
+                api.setupFuncDeclarationToService = () => {
+                    const p = ctx.Promise.resolve();
+                    p.constructor = {
+                        get [Symbol.species]() {
+                            speciesCalls++;
+                            restoreAttempt(api, 1);
+                            return ctx.Promise;
+                        },
+                    };
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenGetterCalls++;
+                            mutateAttempt(api, mode);
+                            return () => {
+                                thenInvocations++;
+                            };
+                        },
+                    });
+                    return p;
+                };
+
+                const successBefore = ctx.prepareSuccessCounts.get(api) || 0;
+                const ready = await (passAttempt ? api.prepare(1) : api.prepare());
+                await settle();
+
+                assert.equal(thenGetterCalls, 1, `1(${mode}/${passAttempt}): .then getter ran`);
+                assert.equal(thenInvocations, 0, `1(${mode}/${passAttempt}): .then() skipped after supersession`);
+                assert.ok(speciesCalls >= 1, `1(${mode}/${passAttempt}): Symbol.species bounced connectAttempt back`);
+                assert.equal(api.connectAttempt, 1, `1(${mode}/${passAttempt}): connectAttempt bounced back to 1`);
+                assert.equal(ready, false, `1(${mode}/${passAttempt}): prepare() returned false`);
+                assert.equal(api.prepareController, null, `1(${mode}/${passAttempt}): prepareController cleared`);
+                assert.deepEqual(
+                    order,
+                    ["abandon", "clear-pc"],
+                    `1(${mode}/${passAttempt}): setupFcResult.superseded abandons before finally clears prepareController`
+                );
+                assert.equal(createdControllers[0].signal.aborted, true, `1(${mode}/${passAttempt}): controller aborted`);
+                assert.equal(
+                    ctx.prepareSuccessCounts.get(api) || 0,
+                    successBefore,
+                    `1(${mode}/${passAttempt}): prepareSuccessCounts not incremented`
+                );
+                assert.equal(
+                    posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+                    1,
+                    `1(${mode}/${passAttempt}): session abandoned once`
+                );
+                assert.deepEqual(errors, [], `1(${mode}/${passAttempt}): no spurious error`);
+            }
+        }
+
+        // 2. initPromise supersession + bounce-back:
+        //    (a) native Promise with Symbol.species returning Promise (settleSuperseded awaits native -> { value })
+        //    (b) native Promise with Symbol.species throwing (settleSuperseded returns { superseded: true })
+        //    (c) custom thenable with microtask bouncing connectAttempt back to 1
+        for (const variant of ["species-promise", "species-throw", "custom-thenable"]) {
+            const { api, posts, errors } = makeHarness();
+            api.connectAttempt = 1;
+            api.sessionId = `sid-init-${variant}`;
+            api.setFunctionCall([{ name: "demo_fn" }]);
+            let thenGetterCalls = 0;
+            let thenInvocations = 0;
+            let speciesCalls = 0;
+            let fcCalls = 0;
+            api.setupFuncDeclarationToService = async () => {
+                fcCalls++;
+            };
+            api.initBackendService = () => {
+                if (variant === "custom-thenable") {
+                    const t = {};
+                    Object.defineProperty(t, "then", {
+                        configurable: true,
+                        get() {
+                            thenGetterCalls++;
+                            mutateAttempt(api, "bump");
+                            Promise.resolve().then(() => restoreAttempt(api, 1));
+                            return (res) => {
+                                thenInvocations++;
+                                res({ project_id: "stale-init", idle_timeout_s: 90 });
+                            };
+                        },
+                    });
+                    return t;
+                }
+                const p = Promise.resolve({ project_id: "stale-init", idle_timeout_s: 90 });
+                p.constructor = {
+                    get [Symbol.species]() {
+                        speciesCalls++;
+                        restoreAttempt(api, 1);
+                        if (variant === "species-throw") {
+                            throw new Error("species boom");
+                        }
+                        return Promise;
+                    },
+                };
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    get() {
+                        thenGetterCalls++;
+                        mutateAttempt(api, "bump");
+                        return () => {
+                            thenInvocations++;
+                        };
+                    },
+                });
+                return p;
+            };
+
+            const ready = await api.prepare(1);
+            await settle();
+
+            assert.equal(thenGetterCalls, 1, `2(${variant}): .then getter ran`);
+            assert.equal(thenInvocations, 0, `2(${variant}): .then() skipped`);
+            if (variant !== "custom-thenable") {
+                assert.ok(speciesCalls >= 1, `2(${variant}): Symbol.species ran and bounced back`);
+            }
+            assert.equal(api.connectAttempt, 1, `2(${variant}): connectAttempt bounced back to 1`);
+            assert.equal(ready, false, `2(${variant}): prepare() returned false`);
+            assert.equal(api.projectId, null, `2(${variant}): stale projectId not applied`);
+            assert.equal(api.idleTimeoutMs, 0, `2(${variant}): stale idleTimeoutMs not applied`);
+            assert.equal(fcCalls, 0, `2(${variant}): setupFuncDeclarationToService not called`);
+            assert.equal(
+                posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+                1,
+                `2(${variant}): session abandoned once`
+            );
+            assert.deepEqual(errors, [], `2(${variant}): no spurious error`);
+        }
+
+        // 3. Pre-init synchronous checkpoints: own-data connectAttempt mutation stops prepare() immediately.
+        {
+            // 3a. AbortController constructor mutates connectAttempt -> skips sessionId, prepareController, init.
+            let sessionIdReads = 0;
+            let initCalls = 0;
+            let apiRef = null;
+            class MutatingAC extends AbortController {
+                constructor() {
+                    super();
+                    if (apiRef) apiRef.connectAttempt = 2;
+                }
+            }
+            const { api, errors } = makeHarness({ AbortControllerCtor: MutatingAC });
+            api.connectAttempt = 1;
+            apiRef = api;
+            Object.defineProperty(api, "sessionId", {
+                configurable: true,
+                get() {
+                    sessionIdReads++;
+                    return "sid-ac";
+                },
+            });
+            api.initBackendService = async () => {
+                initCalls++;
+                return {};
+            };
+            assert.equal(await api.prepare(1), false, "3a: AC mutation returns false");
+            assert.equal(sessionIdReads, 0, "3a: sessionId not read");
+            assert.equal(initCalls, 0, "3a: initBackendService not called");
+            assert.deepEqual(errors, []);
+        }
+
+        for (const mode of ["bump", "delete", "setterOnly"]) {
+            // 3b. sessionId getter mutates connectAttempt (including delete shadowed by proto getter returning 1)
+            //     -> skips readConnectAttempt(), prepareController, and initBackendService.
+            const { api, errors } = makeHarness();
+            let protoAttemptReads = 0;
+            if (mode === "delete") {
+                const proto = Object.create(Object.getPrototypeOf(api));
+                Object.defineProperty(proto, "connectAttempt", {
+                    configurable: true,
+                    get() {
+                        protoAttemptReads++;
+                        return 1;
+                    },
+                });
+                Object.setPrototypeOf(api, proto);
+            }
+            api.connectAttempt = 1;
+            let pcReads = 0;
+            let initCalls = 0;
+            Object.defineProperty(api, "prepareController", {
+                configurable: true,
+                get() {
+                    pcReads++;
+                    return null;
+                },
+                set() {},
+            });
+            Object.defineProperty(api, "sessionId", {
+                configurable: true,
+                get() {
+                    mutateAttempt(api, mode);
+                    return "sid-session-getter";
+                },
+            });
+            api.initBackendService = async () => {
+                initCalls++;
+                return {};
+            };
+            assert.equal(await api.prepare(1), false, `3b(${mode}): sessionId mutation returns false`);
+            assert.equal(protoAttemptReads, 0, `3b(${mode}): prototype connectAttempt getter not invoked`);
+            assert.equal(pcReads, 0, `3b(${mode}): prepareController not read`);
+            assert.equal(initCalls, 0, `3b(${mode}): initBackendService not called`);
+            assert.deepEqual(errors, []);
+        }
+
+        {
+            // 3c. prepareController getter mutates connectAttempt -> does not write prepareController or init.
+            const { api, errors } = makeHarness();
+            api.connectAttempt = 1;
+            let pcWrites = 0;
+            let initCalls = 0;
+            Object.defineProperty(api, "prepareController", {
+                configurable: true,
+                get() {
+                    api.connectAttempt = 2;
+                    return null;
+                },
+                set() {
+                    pcWrites++;
+                },
+            });
+            api.initBackendService = async () => {
+                initCalls++;
+                return {};
+            };
+            assert.equal(await api.prepare(1), false, "3c: prepareController getter mutation returns false");
+            assert.equal(pcWrites, 0, "3c: prepareController setter not called");
+            assert.equal(initCalls, 0, "3c: initBackendService not called");
+            assert.deepEqual(errors, []);
+        }
+
+        for (const setterThrows of [false, true]) {
+            // 3d. prepareController setter mutates connectAttempt (normal or throwing) and
+            //     previousController.abort() bounces connectAttempt back to 1 -> skips init & suppresses error.
+            const { api, errors } = makeHarness();
+            api.connectAttempt = 1;
+            let prevAborted = 0;
+            let initCalls = 0;
+            let stored = {
+                abort() {
+                    prevAborted++;
+                    restoreAttempt(api, 1);
+                },
+            };
+            Object.defineProperty(api, "prepareController", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set(v) {
+                    if (v !== null) {
+                        api.connectAttempt = 2;
+                        if (setterThrows) {
+                            throw new Error("superseded setter boom");
+                        }
+                    }
+                    stored = v;
+                },
+            });
+            api.initBackendService = async () => {
+                initCalls++;
+                return {};
+            };
+            const ready = await api.prepare(1);
+            assert.equal(ready, false, `3d(throw=${setterThrows}): returns false despite bounce-back`);
+            assert.equal(prevAborted, 1, `3d(throw=${setterThrows}): previousController aborted once`);
+            assert.equal(api.connectAttempt, 1, `3d(throw=${setterThrows}): bounced back to 1`);
+            assert.equal(initCalls, 0, `3d(throw=${setterThrows}): initBackendService not called`);
+            assert.deepEqual(errors, [], `3d(throw=${setterThrows}): no stale error reported`);
+        }
+
+        {
+            // 3e. console.log("Initializing...") mutates connectAttempt -> skips this.initBackendService getter.
+            let apiRef = null;
+            let initGetterCalls = 0;
+            const { api, errors } = makeHarness({
+                onLog(msg) {
+                    if (msg.includes("Initializing backend service") && apiRef) {
+                        apiRef.connectAttempt = 2;
+                    }
+                },
+            });
+            api.connectAttempt = 1;
+            apiRef = api;
+            Object.defineProperty(api, "initBackendService", {
+                configurable: true,
+                get() {
+                    initGetterCalls++;
+                    return async () => ({});
+                },
+            });
+            assert.equal(await api.prepare(1), false, "3e: log mutation returns false");
+            assert.equal(initGetterCalls, 0, "3e: initBackendService getter not invoked");
+            assert.deepEqual(errors, []);
+        }
+
+        {
+            // 3f. this.initBackendService getter mutates connectAttempt -> skips calling initBackendService.
+            const { api, errors } = makeHarness();
+            api.connectAttempt = 1;
+            let initCalls = 0;
+            Object.defineProperty(api, "initBackendService", {
+                configurable: true,
+                get() {
+                    api.connectAttempt = 2;
+                    return async () => {
+                        initCalls++;
+                        return {};
+                    };
+                },
+            });
+            assert.equal(await api.prepare(1), false, "3f: initBackendService getter mutation returns false");
+            assert.equal(initCalls, 0, "3f: initBackendService not invoked");
+            assert.deepEqual(errors, []);
+        }
+
+        // 4. 984-F2b: Post-init synchronous checkpoints across control.project_id, setProjectId getter/call,
+        //    control.idle_timeout_s, idleTimeoutMs setter, console.log("Setting up function declarations..."),
+        //    and setupFuncDeclarationToService getter.
+        const postInitPoints = [
+            "project_id_getter",
+            "project_id_getter_throw",
+            "setProjectId_getter",
+            "setProjectId_call",
+            "idle_timeout_s_getter",
+            "idleTimeoutMs_setter",
+            "fc_log",
+            "setupFc_getter",
+        ];
+        for (const point of postInitPoints) {
+            let apiRef = null;
+            const { api, posts, errors } = makeHarness({
+                onLog(msg) {
+                    if (point === "fc_log" && msg.includes("Setting up function declarations") && apiRef) {
+                        apiRef.connectAttempt = 2;
+                    }
+                },
+            });
+            api.connectAttempt = 1;
+            api.sessionId = `sid-post-${point}`;
+            apiRef = api;
+            api.setFunctionCall([{ name: "demo_fn" }]);
+            let setProjectGetterReads = 0;
+            let setProjectCalls = 0;
+            let idleGetterReads = 0;
+            let idleWrites = 0;
+            let setupFcGetterReads = 0;
+            let setupFcCalls = 0;
+            const origSetProject = api.setProjectId.bind(api);
+            Object.defineProperty(api, "setProjectId", {
+                configurable: true,
+                get() {
+                    setProjectGetterReads++;
+                    if (point === "setProjectId_getter") {
+                        api.connectAttempt = 2;
+                    }
+                    return (p) => {
+                        setProjectCalls++;
+                        if (point === "setProjectId_call") {
+                            api.connectAttempt = 2;
+                        }
+                        return origSetProject(p);
+                    };
+                },
+            });
+            let idleStored = 0;
+            Object.defineProperty(api, "idleTimeoutMs", {
+                configurable: true,
+                get() {
+                    return idleStored;
+                },
+                set(v) {
+                    idleWrites++;
+                    idleStored = v;
+                    if (point === "idleTimeoutMs_setter") {
+                        api.connectAttempt = 2;
+                    }
+                },
+            });
+            Object.defineProperty(api, "setupFuncDeclarationToService", {
+                configurable: true,
+                get() {
+                    setupFcGetterReads++;
+                    if (point === "setupFc_getter") {
+                        api.connectAttempt = 2;
+                    }
+                    return async () => {
+                        setupFcCalls++;
+                    };
+                },
+            });
+            api.initBackendService = async () => ({
+                get project_id() {
+                    if (point === "project_id_getter") {
+                        api.connectAttempt = 2;
+                        return "stale-proj";
+                    }
+                    if (point === "project_id_getter_throw") {
+                        api.connectAttempt = 2;
+                        throw new Error("project_id getter boom");
+                    }
+                    return "proj-ok";
+                },
+                get idle_timeout_s() {
+                    idleGetterReads++;
+                    if (point === "idle_timeout_s_getter") {
+                        api.connectAttempt = 2;
+                    }
+                    return 120;
+                },
+            });
+
+            const ready = await api.prepare(1);
+            await settle();
+
+            assert.equal(ready, false, `4(${point}): prepare() returned false`);
+            assert.equal(setupFcCalls, 0, `4(${point}): setupFuncDeclarationToService not called`);
+            assert.equal(
+                posts.filter((p) => p.body.objective === "fc_definition").length,
+                0,
+                `4(${point}): no stale fc_definition POST`
+            );
+            assert.equal(
+                posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+                1,
+                `4(${point}): session abandoned once`
+            );
+            assert.deepEqual(errors, [], `4(${point}): no spurious error`);
+
+            if (point === "project_id_getter" || point === "project_id_getter_throw") {
+                assert.equal(setProjectGetterReads, 0, `4(${point}): setProjectId getter skipped`);
+                assert.equal(setProjectCalls, 0, `4(${point}): setProjectId not called`);
+                assert.equal(api.projectId, null, `4(${point}): projectId untouched`);
+                assert.equal(idleGetterReads, 0, `4(${point}): idle_timeout_s getter skipped`);
+                assert.equal(idleWrites, 0, `4(${point}): idleTimeoutMs not written`);
+            } else if (point === "setProjectId_getter") {
+                assert.equal(setProjectCalls, 0, `4(${point}): setProjectId not called`);
+                assert.equal(idleGetterReads, 0, `4(${point}): idle_timeout_s getter skipped`);
+                assert.equal(idleWrites, 0, `4(${point}): idleTimeoutMs not written`);
+            } else if (point === "setProjectId_call") {
+                assert.equal(idleGetterReads, 0, `4(${point}): idle_timeout_s getter skipped`);
+                assert.equal(idleWrites, 0, `4(${point}): idleTimeoutMs not written`);
+            } else if (point === "idle_timeout_s_getter") {
+                assert.equal(idleWrites, 0, `4(${point}): idleTimeoutMs not written`);
+                assert.equal(setupFcGetterReads, 0, `4(${point}): setupFc getter skipped`);
+            } else if (point === "idleTimeoutMs_setter" || point === "fc_log") {
+                assert.equal(setupFcGetterReads, 0, `4(${point}): setupFc getter skipped`);
+            }
+        }
+
+        // 5. Sticky latch across catch abandonSession bounce-back, isInitCurrent accessor bounce-back,
+        //    and finally prepareController getter/setter bounce-back.
+        for (const mode of ["sync-throw", "deferred-reject"]) {
+            // 5a. catch: setupFuncDeclarationToService mutates connectAttempt = 2 and fails directly into catch
+            //     (before any prior isDataConnectAttemptChanged check), then abandonSession bounces connectAttempt
+            //     back to 1 -> prepare() still returns false cleanly.
+            const { ctx, api, posts, errors } = makeHarness();
+            api.connectAttempt = 1;
+            api.sessionId = `sid-catch-bounce-${mode}`;
+            let abandonOverrideCalls = 0;
+            api.abandonSession = function (sid) {
+                abandonOverrideCalls++;
+                restoreAttempt(this, 1);
+                return ctx.GeminiLiveAPI.prototype.abandonSession.call(this, sid);
+            };
+            let rejectDeferred = null;
+            api.setupFuncDeclarationToService = () => {
+                if (mode === "sync-throw") {
+                    api.connectAttempt = 2;
+                    throw new Error("superseded sync fc error");
+                }
+                return new Promise((_resolve, reject) => {
+                    rejectDeferred = reject;
+                });
+            };
+
+            const readyPromise = api.prepare(1);
+            if (mode === "deferred-reject") {
+                await settle();
+                assert.equal(typeof rejectDeferred, "function", "5a(deferred-reject): deferred armed");
+                api.connectAttempt = 2;
+                rejectDeferred(new Error("superseded async fc error"));
+            }
+            const ready = await readyPromise;
+            await settle();
+            assert.equal(abandonOverrideCalls, 1, `5a(${mode}): abandonSession ran`);
+            assert.equal(api.connectAttempt, 1, `5a(${mode}): connectAttempt bounced back to 1 inside abandonSession`);
+            assert.equal(ready, false, `5a(${mode}): catch honored sticky latch and returned false`);
+            assert.deepEqual(errors, [], `5a(${mode}): no stale error reported`);
+            assert.equal(
+                posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+                1,
+                `5a(${mode}): session abandoned once`
+            );
+        }
+
+        {
+            // 5b. isInitCurrent(): accessor returns 2 when initBackendService checks isInitCurrent(),
+            //     then bounces back to 1 before resolving -> sticky latch still makes prepare() return false.
+            const { api, posts, errors } = makeHarness();
+            api.sessionId = "sid-accessor-bounce";
+            let attemptVal = 1;
+            let isInitCurrentResult = null;
+            let fcCalls = 0;
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+            api.initBackendService = async (_sid, isCurrentFn) => {
+                attemptVal = 2;
+                isInitCurrentResult = isCurrentFn();
+                attemptVal = 1;
+                return { project_id: "stale-accessor", idle_timeout_s: 30 };
+            };
+            api.setupFuncDeclarationToService = async () => {
+                fcCalls++;
+            };
+
+            const ready = await api.prepare(1);
+            await settle();
+            assert.equal(isInitCurrentResult, false, "5b: isInitCurrent() observed accessor mismatch");
+            assert.equal(ready, false, "5b: prepare() stayed superseded after accessor bounce-back");
+            assert.equal(api.projectId, null, "5b: stale projectId not applied");
+            assert.equal(fcCalls, 0, "5b: setupFuncDeclarationToService not called");
+            assert.equal(
+                posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+                1,
+                "5b: session abandoned once"
+            );
+            assert.deepEqual(errors, []);
+        }
+
+        {
+            // 5c. finally: prepareController getter mutates connectAttempt = 2 and setter bounces back to 1 ->
+            //     clearOwnedApiField() latches supersession so post-finally !isCurrent() abandons and returns false.
+            const { api, posts, errors } = makeHarness();
+            api.connectAttempt = 1;
+            api.sessionId = "sid-finally-bounce";
+            let storedPc = null;
+            let inFinally = false;
+            Object.defineProperty(api, "prepareController", {
+                configurable: true,
+                get() {
+                    if (inFinally) {
+                        api.connectAttempt = 2;
+                    }
+                    return storedPc;
+                },
+                set(v) {
+                    if (inFinally && v === null) {
+                        restoreAttempt(api, 1);
+                    }
+                    storedPc = v;
+                },
+            });
+            api.setupFuncDeclarationToService = async () => {
+                inFinally = true;
+            };
+
+            const ready = await api.prepare(1);
+            await settle();
+            assert.equal(api.connectAttempt, 1, "5c: bounced back to 1 in finally setter");
+            assert.equal(storedPc, null, "5c: prepareController still cleared");
+            assert.equal(ready, false, "5c: post-finally !isCurrent() honored sticky latch");
+            assert.equal(
+                posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+                1,
+                "5c: session abandoned once"
+            );
+            assert.deepEqual(errors, []);
+        }
+
+        // 6. Positive controls: normal, NaN, custom-getter (zero extra reads), and unreadable error propagation.
+        {
+            // 6a. Normal prepare(1) and prepare() succeed.
+            for (const passAttempt of [true, false]) {
+                const { ctx, api, posts, errors } = makeHarness();
+                api.connectAttempt = 1;
+                api.setFunctionCall([{ name: "demo_fn", description: "demo" }]);
+                const before = ctx.prepareSuccessCounts.get(api) || 0;
+                const ready = await (passAttempt ? api.prepare(1) : api.prepare());
+                assert.equal(ready, true, `6a(passAttempt=${passAttempt}): prepare() succeeded`);
+                assert.equal(api.projectId, "proj-ok", `6a(passAttempt=${passAttempt}): projectId applied`);
+                assert.equal(api.idleTimeoutMs, 60000, `6a(passAttempt=${passAttempt}): idleTimeoutMs applied`);
+                assert.equal(api.prepareController, null, `6a(passAttempt=${passAttempt}): prepareController cleared`);
+                assert.equal(
+                    ctx.prepareSuccessCounts.get(api),
+                    before + 1,
+                    `6a(passAttempt=${passAttempt}): prepareSuccessCounts incremented`
+                );
+                assert.equal(
+                    posts.filter((p) => p.body.objective === "fc_definition").length,
+                    1,
+                    `6a(passAttempt=${passAttempt}): fc_definition POST sent`
+                );
+                assert.deepEqual(errors, []);
+            }
+
+            // 6b. NaN connectAttempt does not self-supersede.
+            for (const passAttempt of [true, false]) {
+                const { api, errors } = makeHarness();
+                api.connectAttempt = NaN;
+                const ready = await (passAttempt ? api.prepare(NaN) : api.prepare());
+                assert.equal(ready, true, `6b(passAttempt=${passAttempt}): NaN connectAttempt succeeds`);
+                assert.equal(api.projectId, "proj-ok");
+                assert.deepEqual(errors, []);
+            }
+
+            // 6c. Custom getter connectAttempt succeeds with zero extra getter reads during synchronous
+            //     post-init checkpoints and awaitOwnedApiValue().
+            {
+                const { api, errors } = makeHarness();
+                let getterReads = 0;
+                Object.defineProperty(api, "connectAttempt", {
+                    configurable: true,
+                    get() {
+                        getterReads++;
+                        return 4;
+                    },
+                });
+                let readsAfterInit = 0;
+                let readsAtSetupFc = 0;
+                const origInit = api.initBackendService.bind(api);
+                api.initBackendService = async (...args) => {
+                    const res = await origInit(...args);
+                    readsAfterInit = getterReads;
+                    return res;
+                };
+                api.setupFuncDeclarationToService = async () => {
+                    readsAtSetupFc = getterReads;
+                };
+                const ready = await api.prepare(4);
+                assert.equal(ready, true, "6c: custom getter connectAttempt succeeds");
+                // Only one read at post-init !isCurrent() between initBackendService and setupFuncDeclarationToService
+                assert.equal(
+                    readsAtSetupFc - readsAfterInit,
+                    1,
+                    "6c: synchronous post-init checkpoints do not invoke custom connectAttempt getter"
+                );
+                assert.deepEqual(errors, []);
+            }
+
+            // 6d. Unreadable/throwing connectAttempt getter during real initBackendService rejection still
+            //     reports and rethrows the original error.
+            {
+                const { api, errors } = makeHarness();
+                let throwAttempt = false;
+                Object.defineProperty(api, "connectAttempt", {
+                    configurable: true,
+                    get() {
+                        if (throwAttempt) throw new Error("unreadable attempt");
+                        return 1;
+                    },
+                });
+                const boom = new Error("real backend failure");
+                api.initBackendService = async () => {
+                    throwAttempt = true;
+                    throw boom;
+                };
+                await assert.rejects(() => api.prepare(1), (err) => err === boom);
+                assert.deepEqual(errors, ["real backend failure"]);
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

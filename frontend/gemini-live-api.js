@@ -3134,6 +3134,7 @@ class GeminiLiveAPI {
         let targetAttempt = attempt;
         let hasAttempt = attempt !== undefined;
         let connectAttemptHadOwnData = hasAttempt ? hasOwnApiDataProperty(this, "connectAttempt") : false;
+        let supersededByConnectAttempt = false;
         const cancelBefore = getApiCounter(cancelPrepareCounts, this);
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
         const disconnectBefore = getApiCounter(disconnectCounts, this);
@@ -3156,23 +3157,40 @@ class GeminiLiveAPI {
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
             getApiCounter(prepareAttemptCounts, this) !== prepareToken;
+        const isDataConnectAttemptChanged = () => {
+            if (supersededByConnectAttempt) return true;
+            if (
+                hasAttempt &&
+                isOwnApiDataFieldChanged(this, "connectAttempt", targetAttempt, connectAttemptHadOwnData)
+            ) {
+                supersededByConnectAttempt = true;
+            }
+            return supersededByConnectAttempt;
+        };
+        const isPrepareAwaitSuperseded = () => isCancelledByCounter() || isDataConnectAttemptChanged();
         const isCurrent = () => {
-            if (!hasAttempt || isCancelledByCounter()) return false;
+            if (!hasAttempt || isPrepareAwaitSuperseded()) return false;
             const current = readConnectAttempt();
-            if (isCancelledByCounter()) return false;
-            return current.ok && isSameApiAttempt(current.value, targetAttempt);
+            if (isPrepareAwaitSuperseded()) return false;
+            if (!current.ok) return false;
+            if (!isSameApiAttempt(current.value, targetAttempt)) {
+                supersededByConnectAttempt = true;
+                return false;
+            }
+            return true;
         };
         const isSuperseded = () => {
-            if (isCancelledByCounter()) return true;
+            if (isPrepareAwaitSuperseded()) return true;
             if (!hasAttempt) return false;
             const current = readConnectAttempt();
-            if (isCancelledByCounter()) return true;
-            return current.ok && !isSameApiAttempt(current.value, targetAttempt);
+            if (isPrepareAwaitSuperseded()) return true;
+            if (current.ok && !isSameApiAttempt(current.value, targetAttempt)) {
+                supersededByConnectAttempt = true;
+                return true;
+            }
+            return false;
         };
         const isInitCurrent = () => hasAttempt && !isSuperseded();
-        const isDataConnectAttemptChanged = () =>
-            hasAttempt && isOwnApiDataFieldChanged(this, "connectAttempt", targetAttempt, connectAttemptHadOwnData);
-        const isPrepareAwaitSuperseded = () => isCancelledByCounter() || isDataConnectAttemptChanged();
         /** @type {AbortController | null} */
         let controller = null;
         /** @type {AbortSignal | null} */
@@ -3218,23 +3236,28 @@ class GeminiLiveAPI {
             const nextController = new AbortController();
             controller = nextController;
             signal = nextController.signal;
-            if (isCancelledByCounter()) {
+            if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 return false;
             }
             sessionId = this.sessionId;
-            if (isCancelledByCounter()) {
+            if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 return false;
             }
             const currentAttempt = hasAttempt ? readConnectAttempt() : { ok: false, value: undefined };
-            if (isCancelledByCounter() || (currentAttempt.ok && !isSameApiAttempt(currentAttempt.value, targetAttempt))) {
+            if (isPrepareAwaitSuperseded()) {
+                abortNextController();
+                return false;
+            }
+            if (currentAttempt.ok && !isSameApiAttempt(currentAttempt.value, targetAttempt)) {
+                supersededByConnectAttempt = true;
                 abortNextController();
                 return false;
             }
             if (currentAttempt.ok && isSameApiAttempt(currentAttempt.value, targetAttempt)) {
                 const previousController = readErrorProp(this, "prepareController");
-                if (isCancelledByCounter()) {
+                if (isPrepareAwaitSuperseded()) {
                     abortNextController();
                     return false;
                 }
@@ -3242,12 +3265,14 @@ class GeminiLiveAPI {
                     prepareControllerAttempted = true;
                     this.prepareController = nextController;
                 } catch (error) {
+                    isDataConnectAttemptChanged();
                     abortPreviousIfNotAborted(previousController);
                     abortNextController();
                     throw error;
                 }
+                isDataConnectAttemptChanged();
                 const abortedPrevious = abortPreviousIfNotAborted(previousController);
-                if (isCancelledByCounter() || (abortedPrevious && isSuperseded())) {
+                if (isPrepareAwaitSuperseded() || (abortedPrevious && isSuperseded())) {
                     abortNextController();
                     return false;
                 }
@@ -3255,12 +3280,12 @@ class GeminiLiveAPI {
                 abortNextController();
             }
             logApiQuietly("prepare(): Initializing backend service...");
-            if (isCancelledByCounter()) {
+            if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 return false;
             }
             const initBackendService = this.initBackendService;
-            if (isCancelledByCounter()) {
+            if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 return false;
             }
@@ -3268,28 +3293,30 @@ class GeminiLiveAPI {
                 throw new TypeError("initBackendService is not a function");
             }
             const initPromise = initBackendService.call(this, sessionId, isInitCurrent, signal);
-            const control = (
-                await awaitOwnedApiValue(initPromise, () => !isPrepareAwaitSuperseded(), {
-                    fallbackNativePromise: true,
-                    settleSupersededNativePromise: true,
-                })
-            ).value;
+            const initResult = await awaitOwnedApiValue(initPromise, () => !isPrepareAwaitSuperseded(), {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
+            });
             created = true;
-            if (!isCurrent()) {
+            if (initResult.superseded) {
+                supersededByConnectAttempt = true;
+            }
+            if (initResult.superseded || !isCurrent()) {
                 abortNextController();
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 return false;
             }
+            const control = initResult.value;
             const controlObj = isNonArrayObject(control) ? control : null;
             const projectId = normalizeTrimmedString(readErrorProp(controlObj, "project_id"));
-            if (isCancelledByCounter()) {
+            if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 return false;
             }
             if (projectId) {
                 const setProjectId = this.setProjectId;
-                if (isCancelledByCounter()) {
+                if (isPrepareAwaitSuperseded()) {
                     abortNextController();
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     return false;
@@ -3298,33 +3325,33 @@ class GeminiLiveAPI {
                     throw new TypeError("setProjectId is not a function");
                 }
                 setProjectId.call(this, projectId);
-                if (isCancelledByCounter()) {
+                if (isPrepareAwaitSuperseded()) {
                     abortNextController();
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     return false;
                 }
             }
             const idleTimeoutMs = parseIdleTimeoutMs(readErrorProp(controlObj, "idle_timeout_s"));
-            if (isCancelledByCounter()) {
+            if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 return false;
             }
             this.idleTimeoutMs = idleTimeoutMs;
-            if (isCancelledByCounter()) {
+            if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 return false;
             }
 
             logApiQuietly("prepare(): Setting up function declarations...");
-            if (isCancelledByCounter()) {
+            if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 return false;
             }
             const setupFuncDeclarationToService = this.setupFuncDeclarationToService;
-            if (isCancelledByCounter()) {
+            if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 return false;
@@ -3333,10 +3360,17 @@ class GeminiLiveAPI {
                 throw new TypeError("setupFuncDeclarationToService is not a function");
             }
             const setupFcPromise = setupFuncDeclarationToService.call(this, sessionId, signal);
-            await awaitOwnedApiValue(setupFcPromise, () => !isPrepareAwaitSuperseded(), {
+            const setupFcResult = await awaitOwnedApiValue(setupFcPromise, () => !isPrepareAwaitSuperseded(), {
                 fallbackNativePromise: true,
             });
+            if (setupFcResult.superseded) {
+                supersededByConnectAttempt = true;
+                abortNextController();
+                runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                return false;
+            }
         } catch (error) {
+            isDataConnectAttemptChanged();
             if (created) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
             }
@@ -3361,16 +3395,15 @@ class GeminiLiveAPI {
             if (prepareControllerAttempted && controller !== null) {
                 const prepareCountBeforeFinally = getApiCounter(prepareAttemptCounts, this);
                 if (prepareCountBeforeFinally === prepareToken) {
-                    clearOwnedApiField(
-                        this,
-                        "prepareController",
-                        controller,
-                        () => getApiCounter(prepareAttemptCounts, this) === prepareToken
-                    );
+                    clearOwnedApiField(this, "prepareController", controller, () => {
+                        isDataConnectAttemptChanged();
+                        return getApiCounter(prepareAttemptCounts, this) === prepareToken;
+                    });
                 } else if (
                     readErrorProp(this, "prepareController") === controller &&
                     getApiCounter(prepareAttemptCounts, this) === prepareCountBeforeFinally
                 ) {
+                    isDataConnectAttemptChanged();
                     try {
                         this.prepareController = null;
                     } catch {
