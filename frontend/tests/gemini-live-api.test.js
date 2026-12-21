@@ -53311,3 +53311,602 @@ test("canResume() and _teardownSession() short-circuit WeakMap lifecycle checks 
         assert.deepEqual(JSON.parse(JSON.stringify(rtcClosedOpts)), { markClosed: true });
     }
 });
+
+test("takeAutoResume(), updateBandwidthUsage(), sendInitialSetupMessages(), _responseModalities(), and _functionDeclarations() pass lifecycle shouldStop predicates to safeArrayItems()", async () => {
+    const makeCtx = () => {
+        let now = 10000;
+        let tickFn = null;
+        const intervals = [];
+        const clearedIntervals = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            setInterval: (fn) => {
+                tickFn = fn;
+                const id = intervals.length + 1;
+                intervals.push({ id, fn });
+                return id;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+            },
+            setTimeout: () => 42,
+            clearTimeout: () => {},
+            performance: { now: () => now },
+            WebSocket: class {
+                static OPEN = 1;
+                constructor() {
+                    this.readyState = 1;
+                }
+                close() {}
+                send() {}
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return {
+            ctx,
+            getTick: () => tickFn,
+            setNow: (v) => {
+                now = v;
+            },
+            clearedIntervals,
+        };
+    };
+
+    const makeApi = () => {
+        const env = makeCtx();
+        const api = new env.ctx.GeminiLiveAPI("http://localhost:8080", "proj", "gemini-3.8-live", "us-central1");
+        return { ...env, api };
+    };
+
+    // 1. takeAutoResume(): length, has, and slot-0 supersession stop safeArrayItems() before later slots.
+    for (const stage of ["length", "has0", "slot0", "slot0Throw"]) {
+        for (const trigger of ["disconnect", "nestedTake"]) {
+            const { api } = makeApi();
+            let slot0Reads = 0;
+            let slot1Reads = 0;
+            let fired = false;
+            let inFire = false;
+            const fire = () => {
+                if (fired) return;
+                fired = true;
+                inFire = true;
+                try {
+                    if (trigger === "disconnect") {
+                        api.disconnect();
+                    } else {
+                        api.takeAutoResume();
+                    }
+                } finally {
+                    inFire = false;
+                }
+            };
+            const target = [9000, 9500];
+            const proxy = new Proxy(target, {
+                get(t, prop, recv) {
+                    if (prop === "length") {
+                        if (stage === "length") fire();
+                        return 2;
+                    }
+                    if (prop === "0") {
+                        slot0Reads++;
+                        if (stage === "slot0" || stage === "slot0Throw") {
+                            fire();
+                            if (stage === "slot0Throw") throw new Error("slot0 boom");
+                        }
+                        return 9000;
+                    }
+                    if (prop === "1") {
+                        slot1Reads++;
+                        return 9500;
+                    }
+                    return Reflect.get(t, prop, recv);
+                },
+                has(t, prop) {
+                    if (prop === "0" && stage === "has0") {
+                        fire();
+                    }
+                    return Reflect.has(t, prop);
+                },
+            });
+            let historyWritesAfter = 0;
+            Object.defineProperty(api, "autoResumeTimes", {
+                configurable: true,
+                get() {
+                    return fired && trigger === "nestedTake" ? [10000] : proxy;
+                },
+                set() {
+                    if (fired && !inFire) historyWritesAfter++;
+                },
+            });
+            const label = `takeAutoResume ${stage}/${trigger}`;
+            assert.equal(api.takeAutoResume(), false, label);
+            assert.equal(fired, true, `${label}: trigger fired`);
+            assert.equal(
+                slot0Reads,
+                stage === "length" || stage === "has0" ? 0 : 1,
+                `${label}: slot 0 read count`
+            );
+            assert.equal(slot1Reads, 0, `${label}: slot 1 not read after supersession`);
+            assert.equal(historyWritesAfter, 0, `${label}: stale autoResumeTimes write skipped`);
+        }
+    }
+    {
+        // Positive control for takeAutoResume().
+        const { api } = makeApi();
+        api.autoResumeTimes = [9000, 9500];
+        assert.equal(api.takeAutoResume(), true);
+        assert.deepEqual(JSON.parse(JSON.stringify(api.autoResumeTimes)), [9000, 9500, 10000]);
+    }
+
+    // 2. updateBandwidthUsage() interval fallback: length, has, and slot-0 supersession stop safeArrayItems().
+    for (const stage of ["length", "has0", "slot0", "slot0Throw"]) {
+        for (const trigger of ["stop", "disconnect", "rearm"]) {
+            const { api, getTick } = makeApi();
+            let slot0Reads = 0;
+            let slot1Reads = 0;
+            let fired = false;
+            let inFire = false;
+            const fire = () => {
+                if (fired) return;
+                fired = true;
+                inFire = true;
+                try {
+                    if (trigger === "stop") {
+                        api.stopUpdateBandwidthUsage();
+                    } else if (trigger === "disconnect") {
+                        api.disconnect();
+                    } else {
+                        api.intervalId = null;
+                        api.updateBandwidthUsage();
+                    }
+                } finally {
+                    inFire = false;
+                }
+            };
+            const target = [{ uploadKbps: 1 }, { uploadKbps: 2 }];
+            const proxy = new Proxy(target, {
+                get(t, prop, recv) {
+                    if (prop === "push") return null; // Force fallback path into safeArrayItems().
+                    if (prop === "length") {
+                        if (stage === "length") fire();
+                        return 2;
+                    }
+                    if (prop === "0") {
+                        slot0Reads++;
+                        if (stage === "slot0" || stage === "slot0Throw") {
+                            fire();
+                            if (stage === "slot0Throw") throw new Error("hist0 boom");
+                        }
+                        return { uploadKbps: 1 };
+                    }
+                    if (prop === "1") {
+                        slot1Reads++;
+                        return { uploadKbps: 2 };
+                    }
+                    return Reflect.get(t, prop, recv);
+                },
+                has(t, prop) {
+                    if (prop === "0" && stage === "has0") fire();
+                    return Reflect.has(t, prop);
+                },
+            });
+            let historyWritesAfter = 0;
+            Object.defineProperty(api, "history", {
+                configurable: true,
+                get() {
+                    return proxy;
+                },
+                set() {
+                    if (fired && !inFire) historyWritesAfter++;
+                },
+            });
+            api.updateBandwidthUsage();
+            const tick = getTick();
+            assert.equal(typeof tick, "function");
+            tick();
+            const label = `updateBandwidthUsage ${stage}/${trigger}`;
+            assert.equal(fired, true, `${label}: trigger fired`);
+            assert.equal(
+                slot0Reads,
+                stage === "length" || stage === "has0" ? 0 : 1,
+                `${label}: slot 0 read count`
+            );
+            assert.equal(slot1Reads, 0, `${label}: slot 1 not read after supersession`);
+            assert.equal(historyWritesAfter, 0, `${label}: stale history write skipped`);
+            api.disconnect();
+        }
+    }
+    {
+        // Positive control for updateBandwidthUsage() fallback path.
+        const { api, getTick } = makeApi();
+        const frozen = Object.freeze([{ uploadKbps: 1, downloadKbps: 2, totalKbps: 3 }]);
+        api.history = frozen;
+        api.bytesOut = 1024;
+        api.bytesIn = 2048;
+        api.updateBandwidthUsage();
+        getTick()();
+        assert.equal(api.history.length, 2);
+        assert.equal(api.history[0].uploadKbps, 1);
+        assert.equal(api.history[1].totalKbps, 1.5);
+        api.disconnect();
+    }
+
+    // 3. sendInitialSetupMessages() WebRTC wantsVideo: length, has, and slot-0 supersession stop safeArrayItems().
+    for (const stage of ["length", "has0", "slot0", "slot0Throw"]) {
+        for (const trigger of ["disconnect", "swapWs", "swapRtc"]) {
+            const { api } = makeApi();
+            api.transportMode = "webrtc";
+            let initiateCalls = 0;
+            const rtc1 = {
+                initiateSession: async () => {
+                    initiateCalls++;
+                    return "v=0";
+                },
+            };
+            const rtc2 = {
+                initiateSession: async () => {
+                    initiateCalls++;
+                    return "v=0";
+                },
+            };
+            api.webRtcManager = rtc1;
+            let sent = 0;
+            const ws = {
+                readyState: 1,
+                send() {
+                    sent++;
+                },
+            };
+            api.webSocket = ws;
+            let slot0Reads = 0;
+            let slot1Reads = 0;
+            let fired = false;
+            const fire = () => {
+                if (fired) return;
+                fired = true;
+                if (trigger === "disconnect") {
+                    api.disconnect();
+                } else if (trigger === "swapWs") {
+                    api.webSocket = { readyState: 1, send() {} };
+                } else {
+                    api.webRtcManager = rtc2;
+                }
+            };
+            const target = ["AUDIO", "VIDEO"];
+            const proxy = new Proxy(target, {
+                get(t, prop, recv) {
+                    if (prop === "length") {
+                        if (stage === "length") fire();
+                        return 2;
+                    }
+                    if (prop === "0") {
+                        slot0Reads++;
+                        if (stage === "slot0" || stage === "slot0Throw") {
+                            fire();
+                            if (stage === "slot0Throw") throw new Error("mod0 boom");
+                        }
+                        return "AUDIO";
+                    }
+                    if (prop === "1") {
+                        slot1Reads++;
+                        return "VIDEO";
+                    }
+                    return Reflect.get(t, prop, recv);
+                },
+                has(t, prop) {
+                    if (prop === "0" && stage === "has0") {
+                        fire();
+                    }
+                    return Reflect.has(t, prop);
+                },
+            });
+            api._responseModalities = () => proxy;
+            api._buildGenerationConfig = () => ({ response_modalities: ["AUDIO"] });
+            api._buildAvatarConfig = () => null;
+            api._buildToolsConfig = () => null;
+            api._buildSystemInstructionConfig = () => null;
+            api._buildSessionResumptionConfig = () => null;
+            api._buildRealtimeInputConfig = () => null;
+            api._buildProactivityConfig = () => null;
+            await api.sendInitialSetupMessages(ws);
+            const label = `sendInitialSetupMessages ${stage}/${trigger}`;
+            assert.equal(fired, true, `${label}: trigger fired`);
+            assert.equal(
+                slot0Reads,
+                stage === "length" || stage === "has0" ? 0 : 1,
+                `${label}: slot 0 read count`
+            );
+            assert.equal(slot1Reads, 0, `${label}: slot 1 not read after supersession`);
+            assert.equal(initiateCalls, 0, `${label}: initiateSession skipped`);
+            assert.equal(sent, 0, `${label}: setup not sent`);
+        }
+    }
+    {
+        // Sticky bounce-back test for sendInitialSetupMessages() wantsVideo:
+        // a Proxy wrapping `api` whose `webRtcManager` own-data descriptor transiently changes during
+        // `safeArrayItems()`'s post-length `shouldStop()` check and bounces back to `rtc1` afterward
+        // must still abort `sendInitialSetupMessages()` without calling `initiateSession()`.
+        const { api } = makeApi();
+        api.transportMode = "webrtc";
+        let initiateCalls = 0;
+        const rtc1 = {
+            initiateSession: async () => {
+                initiateCalls++;
+                return "v=0";
+            },
+        };
+        const rtc2 = { initiateSession: async () => "v=0" };
+        api.webRtcManager = rtc1;
+        let sent = 0;
+        const ws = { readyState: 1, send() { sent++; } };
+        api.webSocket = ws;
+        let lengthRead = false;
+        let bounced = false;
+        let slot0Reads = 0;
+        const proxy = new Proxy(["AUDIO", "VIDEO"], {
+            get(t, prop, recv) {
+                if (prop === "length") {
+                    lengthRead = true;
+                    return 2;
+                }
+                if (prop === "0") slot0Reads++;
+                return Reflect.get(t, prop, recv);
+            },
+        });
+        api._responseModalities = () => proxy;
+        api._buildGenerationConfig = () => ({ response_modalities: ["AUDIO"] });
+        api._buildAvatarConfig = () => null;
+        api._buildToolsConfig = () => null;
+        api._buildSystemInstructionConfig = () => null;
+        api._buildSessionResumptionConfig = () => null;
+        api._buildRealtimeInputConfig = () => null;
+        api._buildProactivityConfig = () => null;
+        const bouncingApi = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (prop === "webRtcManager" && lengthRead && !bounced) {
+                    bounced = true;
+                    return { configurable: true, enumerable: true, writable: true, value: rtc2 };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        await api.sendInitialSetupMessages.call(bouncingApi, ws);
+        assert.equal(bounced, true, "sticky wantsVideo bounce-back triggered");
+        assert.equal(slot0Reads, 0, "sticky wantsVideo stops before slot 0 on transient mismatch");
+        assert.equal(initiateCalls, 0, "sticky wantsVideo does not call initiateSession after bounce-back");
+        assert.equal(sent, 0, "sticky wantsVideo does not send setup after bounce-back");
+    }
+    {
+        // Positive control for sendInitialSetupMessages() WebRTC wantsVideo.
+        const { api } = makeApi();
+        api.transportMode = "webrtc";
+        let gotWantsVideo = null;
+        api.webRtcManager = {
+            initiateSession: async ({ wantsVideo }) => {
+                gotWantsVideo = wantsVideo;
+                return "v=0-offer";
+            },
+        };
+        const sent = [];
+        const ws = { readyState: 1, send(data) { sent.push(JSON.parse(data)); } };
+        api.webSocket = ws;
+        api.responseModalities = ["AUDIO", "VIDEO"];
+        api._buildGenerationConfig = () => ({ response_modalities: ["AUDIO", "VIDEO"] });
+        api._buildAvatarConfig = () => null;
+        api._buildToolsConfig = () => null;
+        api._buildSystemInstructionConfig = () => null;
+        api._buildSessionResumptionConfig = () => null;
+        api._buildRealtimeInputConfig = () => null;
+        api._buildProactivityConfig = () => null;
+        await api.sendInitialSetupMessages(ws);
+        assert.equal(gotWantsVideo, true);
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].setup.rtc_setup.offer_sdp, "v=0-offer");
+    }
+
+    // 4. _responseModalities(): property, length, has, and slot-0 supersession (incl. own-data & cancelPrepare).
+    for (const stage of ["prop", "length", "has0", "slot0", "slot0Throw"]) {
+        for (const trigger of ["disconnect", "cancelPrepare", "abandon", "connectAttempt", "webSocket"]) {
+            const { api } = makeApi();
+            api.connectAttempt = 1;
+            api.webSocket = null;
+            let lengthReads = 0;
+            let slot0Reads = 0;
+            let slot1Reads = 0;
+            let fired = false;
+            const fire = () => {
+                if (fired) return;
+                fired = true;
+                if (trigger === "disconnect") api.disconnect();
+                else if (trigger === "cancelPrepare") api.cancelPrepare();
+                else if (trigger === "abandon") api.abandonSession("s1");
+                else if (trigger === "connectAttempt") api.connectAttempt = 2;
+                else api.webSocket = { readyState: 1, close() {}, send() {} };
+            };
+            const target = ["AUDIO", "VIDEO"];
+            const proxy = new Proxy(target, {
+                get(t, prop, recv) {
+                    if (prop === "length") {
+                        lengthReads++;
+                        if (stage === "length") fire();
+                        return 2;
+                    }
+                    if (prop === "0") {
+                        slot0Reads++;
+                        if (stage === "slot0" || stage === "slot0Throw") {
+                            fire();
+                            if (stage === "slot0Throw") throw new Error("m0 boom");
+                        }
+                        return "AUDIO";
+                    }
+                    if (prop === "1") {
+                        slot1Reads++;
+                        return "VIDEO";
+                    }
+                    return Reflect.get(t, prop, recv);
+                },
+                has(t, prop) {
+                    if (prop === "0" && stage === "has0") fire();
+                    return Reflect.has(t, prop);
+                },
+            });
+            Object.defineProperty(api, "responseModalities", {
+                configurable: true,
+                get() {
+                    if (stage === "prop") fire();
+                    return proxy;
+                },
+            });
+            const out = api._responseModalities();
+            const label = `_responseModalities ${stage}/${trigger}`;
+            assert.equal(fired, true, `${label}: trigger fired`);
+            assert.deepEqual(JSON.parse(JSON.stringify(out)), [], `${label}: returns [] when superseded`);
+            assert.equal(lengthReads, stage === "prop" ? 0 : 1, `${label}: length read count`);
+            assert.equal(
+                slot0Reads,
+                stage === "prop" || stage === "length" || stage === "has0" ? 0 : 1,
+                `${label}: slot 0 read count`
+            );
+            assert.equal(slot1Reads, 0, `${label}: slot 1 not read`);
+        }
+    }
+    {
+        // Sticky own-data bounce-back inside _responseModalities() + positive control.
+        const { api } = makeApi();
+        api.connectAttempt = 1;
+        api.responseModalities = ["AUDIO", "VIDEO"];
+        let descReads = 0;
+        const bouncingApi = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (prop === "connectAttempt") {
+                    descReads++;
+                    // Call 1 (entry snapshot): 1; Call 2 (after prop read): 1; Call 3 (after length read): 2 (latches superseded);
+                    // Call 4 (post-safeArrayItems return check): bounces back to 1 -> must still return [].
+                    return {
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                        value: descReads === 3 ? 2 : 1,
+                    };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        const out = api._responseModalities.call(bouncingApi);
+        assert.deepEqual(JSON.parse(JSON.stringify(out)), []);
+        assert.equal(descReads, 3, "sticky checker stops querying descriptor once superseded");
+
+        const { api: apiCtrl } = makeApi();
+        apiCtrl.responseModalities = ["AUDIO", "VIDEO"];
+        assert.deepEqual(JSON.parse(JSON.stringify(apiCtrl._responseModalities())), ["AUDIO", "VIDEO"]);
+    }
+
+    // 5. _functionDeclarations(): property, length, has, slot-0, and entry.name supersession.
+    for (const stage of ["prop", "length", "has0", "slot0", "slot0Throw", "name0", "name0Throw", "singleName"]) {
+        for (const trigger of ["disconnect", "cancelPrepare", "abandon", "connectAttempt", "webSocket"]) {
+            const { api } = makeApi();
+            api.connectAttempt = 1;
+            api.webSocket = null;
+            let lengthReads = 0;
+            let slot0Reads = 0;
+            let slot1Reads = 0;
+            let name0Reads = 0;
+            let name1Reads = 0;
+            let fired = false;
+            const fire = () => {
+                if (fired) return;
+                fired = true;
+                if (trigger === "disconnect") api.disconnect();
+                else if (trigger === "cancelPrepare") api.cancelPrepare();
+                else if (trigger === "abandon") api.abandonSession("s1");
+                else if (trigger === "connectAttempt") api.connectAttempt = 2;
+                else api.webSocket = { readyState: 1, close() {}, send() {} };
+            };
+            const entry0 = {
+                get name() {
+                    name0Reads++;
+                    if (stage === "name0" || stage === "name0Throw" || stage === "singleName") {
+                        fire();
+                        if (stage === "name0Throw") throw new Error("name0 boom");
+                    }
+                    return "fn_a";
+                },
+            };
+            const entry1 = {
+                get name() {
+                    name1Reads++;
+                    return "fn_b";
+                },
+            };
+            const target = [entry0, entry1];
+            const proxy = new Proxy(target, {
+                get(t, prop, recv) {
+                    if (prop === "length") {
+                        lengthReads++;
+                        if (stage === "length") fire();
+                        return 2;
+                    }
+                    if (prop === "0") {
+                        slot0Reads++;
+                        if (stage === "slot0" || stage === "slot0Throw") {
+                            fire();
+                            if (stage === "slot0Throw") throw new Error("def0 boom");
+                        }
+                        return entry0;
+                    }
+                    if (prop === "1") {
+                        slot1Reads++;
+                        return entry1;
+                    }
+                    return Reflect.get(t, prop, recv);
+                },
+                has(t, prop) {
+                    if (prop === "0" && stage === "has0") fire();
+                    return Reflect.has(t, prop);
+                },
+            });
+            Object.defineProperty(api, "functionCallDefinition", {
+                configurable: true,
+                get() {
+                    if (stage === "prop") fire();
+                    return stage === "singleName" ? entry0 : proxy;
+                },
+            });
+            const out = api._functionDeclarations();
+            const label = `_functionDeclarations ${stage}/${trigger}`;
+            assert.equal(fired, true, `${label}: trigger fired`);
+            assert.deepEqual(JSON.parse(JSON.stringify(out)), [], `${label}: returns [] when superseded`);
+            if (stage !== "singleName") {
+                assert.equal(lengthReads, stage === "prop" ? 0 : 1, `${label}: length read count`);
+                assert.equal(
+                    slot0Reads,
+                    stage === "prop" || stage === "length" || stage === "has0" ? 0 : 1,
+                    `${label}: slot 0 read count`
+                );
+                assert.equal(
+                    slot1Reads,
+                    stage === "name0" || stage === "name0Throw" ? 1 : 0,
+                    `${label}: slot 1 read count`
+                );
+            }
+            assert.equal(
+                name0Reads,
+                stage === "name0" || stage === "name0Throw" || stage === "singleName" ? 1 : 0,
+                `${label}: name0 read count`
+            );
+            assert.equal(name1Reads, 0, `${label}: name1 not read after supersession`);
+        }
+    }
+    {
+        // Positive controls for _functionDeclarations() (array with invalid entries & single object).
+        const { api } = makeApi();
+        api.functionCallDefinition = [null, [], { name: "  " }, { name: "ok_fn" }, { name: 123 }];
+        const arrOut = api._functionDeclarations();
+        assert.equal(arrOut.length, 1);
+        assert.equal(arrOut[0].name, "ok_fn");
+
+        api.functionCallDefinition = { name: "solo_fn" };
+        const soloOut = api._functionDeclarations();
+        assert.equal(soloOut.length, 1);
+        assert.equal(soloOut[0].name, "solo_fn");
+    }
+});

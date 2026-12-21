@@ -2157,16 +2157,25 @@ function createSetupConfigSupersededChecker(instance) {
     const cancelBefore = getApiCounter(cancelPrepareCounts, instance);
     const abandonBefore = getApiCounter(abandonSessionCounts, instance);
     const isEntryOwnDataChanged = createEntryOwnDataChangeChecker(instance);
-    return () =>
-        getApiCounter(sessionTeardownCounts, instance) !== teardownBefore ||
-        getApiCounter(disconnectCounts, instance) !== disconnectBefore ||
-        getApiCounter(sessionStartCounts, instance) !== startBefore ||
-        getApiCounter(setupWsAttemptCounts, instance) !== setupWsBefore ||
-        getApiCounter(wsCloseCounts, instance) !== wsCloseBefore ||
-        getApiCounter(prepareAttemptCounts, instance) !== prepareBefore ||
-        getApiCounter(cancelPrepareCounts, instance) !== cancelBefore ||
-        getApiCounter(abandonSessionCounts, instance) !== abandonBefore ||
-        isEntryOwnDataChanged();
+    let superseded = false;
+    return () => {
+        if (superseded) return true;
+        if (
+            getApiCounter(sessionTeardownCounts, instance) !== teardownBefore ||
+            getApiCounter(disconnectCounts, instance) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, instance) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, instance) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, instance) !== wsCloseBefore ||
+            getApiCounter(prepareAttemptCounts, instance) !== prepareBefore ||
+            getApiCounter(cancelPrepareCounts, instance) !== cancelBefore ||
+            getApiCounter(abandonSessionCounts, instance) !== abandonBefore ||
+            isEntryOwnDataChanged()
+        ) {
+            superseded = true;
+            return true;
+        }
+        return false;
+    };
 }
 
 /**
@@ -4583,7 +4592,7 @@ class GeminiLiveAPI {
         }
         const rawTimes = readErrorProp(this, "autoResumeTimes");
         if (isSuperseded()) return false;
-        const times = isSafeArray(rawTimes) ? safeArrayItems(rawTimes) : [];
+        const times = isSafeArray(rawTimes) ? safeArrayItems(rawTimes, isSuperseded) : [];
         if (isSuperseded()) return false;
         const recent = times.filter(
             (t) => typeof t === "number" && Number.isFinite(t) && now - t < 60000
@@ -7727,7 +7736,10 @@ class GeminiLiveAPI {
                     }
                     if (isIntervalSuperseded()) return;
                     if (!historyUpdated) {
-                        const nextHistory = historyIsArray && !historyLengthInvalid ? safeArrayItems(rawHistory) : [];
+                        const nextHistory =
+                            historyIsArray && !historyLengthInvalid
+                                ? safeArrayItems(rawHistory, isIntervalSuperseded)
+                                : [];
                         if (isIntervalSuperseded()) return;
                         if (!pushed || nextHistory[nextHistory.length - 1] !== stats) {
                             nextHistory.push(stats);
@@ -8067,10 +8079,19 @@ class GeminiLiveAPI {
                 };
                 isOwned = isWebRtcManagerStillOwned;
                 if (!isOwned()) return;
+                let wantsVideoSuperseded = false;
+                const isWantsVideoSuperseded = () => {
+                    if (wantsVideoSuperseded) return true;
+                    if (!isOwned()) {
+                        wantsVideoSuperseded = true;
+                        return true;
+                    }
+                    return false;
+                };
                 const wantsVideo =
                     isSafeArray(responseModalities) &&
-                    safeArrayItems(responseModalities).includes("VIDEO");
-                if (!isOwned()) return;
+                    safeArrayItems(responseModalities, isWantsVideoSuperseded).includes("VIDEO");
+                if (isWantsVideoSuperseded()) return;
                 logApiQuietly(
                     `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
                 );
@@ -8186,8 +8207,13 @@ class GeminiLiveAPI {
      * @returns {string[]}
      */
     _responseModalities() {
+        const isSuperseded = createSetupConfigSupersededChecker(this);
         const modalities = this.responseModalities;
-        return isSafeArray(modalities) ? safeArrayItems(modalities) : [];
+        if (isSuperseded()) {
+            return [];
+        }
+        const items = isSafeArray(modalities) ? safeArrayItems(modalities, isSuperseded) : [];
+        return isSuperseded() ? [] : items;
     }
 
     /**
@@ -8353,18 +8379,33 @@ class GeminiLiveAPI {
      * @returns {Object[]}
      */
     _functionDeclarations() {
+        const isSuperseded = createSetupConfigSupersededChecker(this);
         const definition = this.functionCallDefinition;
-        if (!definition) {
+        if (isSuperseded() || !definition) {
             return [];
         }
-        const entries = isSafeArray(definition) ? safeArrayItems(definition) : [definition];
-        return entries.filter((entry) => {
+        const entries = isSafeArray(definition)
+            ? safeArrayItems(definition, isSuperseded)
+            : [definition];
+        if (isSuperseded()) {
+            return [];
+        }
+        /** @type {Object[]} */
+        const out = [];
+        for (let i = 0; i < entries.length; i += 1) {
+            const entry = entries[i];
             if (!isNonArrayObject(entry)) {
-                return false;
+                continue;
             }
             const name = readErrorProp(entry, "name");
-            return typeof name === "string" && name.trim().length > 0;
-        });
+            if (isSuperseded()) {
+                return [];
+            }
+            if (typeof name === "string" && name.trim().length > 0) {
+                out.push(entry);
+            }
+        }
+        return out;
     }
 
     _buildToolsConfig() {
