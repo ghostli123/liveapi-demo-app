@@ -97142,3 +97142,706 @@ test("LiveAudioOutputManager.close(), LiveAudioInputManager.disconnectMicrophone
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("MicLevelMeter.stop(), LiveVideoManager.stopWebcam(), and LiveScreenManager.stopCapture() guard sticky own-data generation mutations", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const mutateOwnField = (obj, field, mode) => {
+        if (mode === "increment") {
+            obj[field] += 1;
+        } else if (mode === "delete") {
+            delete obj[field];
+        } else if (mode === "setter-only") {
+            Object.defineProperty(obj, field, {
+                configurable: true,
+                set() {},
+            });
+        }
+    };
+
+    const makeMediaEnv = (extra = {}) => {
+        const errors = [];
+        const warns = [];
+        const cancelledFrames = [];
+        const clearedIntervals = [];
+        const lmm = loadScript("live-media-manager.js", ["MicLevelMeter", "LiveVideoManager", "LiveScreenManager"], {
+            console: {
+                error: (...args) => errors.push(args.join(" ")),
+                warn: (...args) => warns.push(args.join(" ")),
+                log: () => {},
+            },
+            cancelAnimationFrame: (id) => cancelledFrames.push(id),
+            clearInterval: (id) => clearedIntervals.push(id),
+            ...extra,
+        });
+        return { lmm, errors, warns, cancelledFrames, clearedIntervals };
+    };
+
+    const makeTrackStream = (onStop) => ({
+        getTracks: () => [
+            {
+                stop() {
+                    onStop();
+                },
+            },
+        ],
+    });
+
+    const modes = ["increment", "delete", "setter-only"];
+
+    try {
+        // 1. MicLevelMeter.stop(): own-data generation mutation across getters, setters, hooks, and error paths.
+        for (const mode of modes) {
+            // 1a. Mutation inside this.frame getter stops before clearing frame, cancelling, closing context, or emitting 0.
+            {
+                const { lmm, cancelledFrames } = makeMediaEnv();
+                let emitted = 0;
+                let frameSets = 0;
+                let ctxReads = 0;
+                let ctxClosed = 0;
+                const meter = new lmm.MicLevelMeter(() => {
+                    emitted++;
+                });
+                let frameVal = 7;
+                Object.defineProperty(meter, "frame", {
+                    configurable: true,
+                    get() {
+                        mutateOwnField(meter, "generation", mode);
+                        return frameVal;
+                    },
+                    set(v) {
+                        frameSets++;
+                        frameVal = v;
+                    },
+                });
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        ctxReads++;
+                        return {
+                            close() {
+                                ctxClosed++;
+                            },
+                        };
+                    },
+                    set() {
+                        ctxReads++;
+                    },
+                });
+                meter.stop();
+                assert.equal(frameSets, 0, `1a(${mode}): skipped clearing frame`);
+                assert.deepEqual(cancelledFrames, [], `1a(${mode}): skipped cancelAnimationFrame`);
+                assert.equal(ctxReads, 0, `1a(${mode}): skipped reading/clearing context`);
+                assert.equal(ctxClosed, 0, `1a(${mode}): skipped closing context`);
+                assert.equal(emitted, 0, `1a(${mode}): skipped onLevel(0)`);
+            }
+
+            // 1b. Mutation inside this.frame setter still cancels already-captured old frame, then aborts before context/emit.
+            {
+                const { lmm, cancelledFrames } = makeMediaEnv();
+                let emitted = 0;
+                let ctxReads = 0;
+                const meter = new lmm.MicLevelMeter(() => {
+                    emitted++;
+                });
+                let frameVal = 0;
+                Object.defineProperty(meter, "frame", {
+                    configurable: true,
+                    get() {
+                        return frameVal;
+                    },
+                    set(v) {
+                        frameVal = v;
+                        mutateOwnField(meter, "generation", mode);
+                    },
+                });
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        ctxReads++;
+                        return null;
+                    },
+                });
+                meter.stop();
+                assert.deepEqual(cancelledFrames, [0], `1b(${mode}): cancelled captured frame ID 0`);
+                assert.equal(ctxReads, 0, `1b(${mode}): skipped reading context`);
+                assert.equal(emitted, 0, `1b(${mode}): skipped onLevel(0)`);
+            }
+
+            // 1c. Mutation inside cancelAnimationFrame aborts before context/emit.
+            {
+                let meterRef = null;
+                const { lmm } = makeMediaEnv({
+                    cancelAnimationFrame() {
+                        mutateOwnField(meterRef, "generation", mode);
+                    },
+                });
+                let emitted = 0;
+                let ctxReads = 0;
+                const meter = new lmm.MicLevelMeter(() => {
+                    emitted++;
+                });
+                meterRef = meter;
+                meter.frame = 3;
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        ctxReads++;
+                        return null;
+                    },
+                });
+                meter.stop();
+                assert.equal(ctxReads, 0, `1c(${mode}): skipped context after cancelAnimationFrame mutation`);
+                assert.equal(emitted, 0, `1c(${mode}): skipped onLevel(0)`);
+            }
+
+            // 1d. Mutation inside this.context getter (returning or throwing) skips clearing/closing context and emit.
+            for (const shouldThrow of [false, true]) {
+                const { lmm } = makeMediaEnv();
+                let emitted = 0;
+                let ctxSets = 0;
+                let ctxClosed = 0;
+                const meter = new lmm.MicLevelMeter(() => {
+                    emitted++;
+                });
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        mutateOwnField(meter, "generation", mode);
+                        if (shouldThrow) throw new Error("context getter boom");
+                        return {
+                            close() {
+                                ctxClosed++;
+                            },
+                        };
+                    },
+                    set() {
+                        ctxSets++;
+                    },
+                });
+                meter.stop();
+                assert.equal(ctxSets, 0, `1d(${mode}, throw=${shouldThrow}): skipped clearing context`);
+                assert.equal(ctxClosed, 0, `1d(${mode}, throw=${shouldThrow}): skipped closing context`);
+                assert.equal(emitted, 0, `1d(${mode}, throw=${shouldThrow}): skipped onLevel(0)`);
+            }
+
+            // 1e. Mutation inside this.context setter still closes old captured context, skips custom thenable & emit.
+            {
+                const { lmm } = makeMediaEnv();
+                let emitted = 0;
+                let ctxClosed = 0;
+                let thenableCatchReads = 0;
+                let stoppingReads = 0;
+                const meter = new lmm.MicLevelMeter(() => {
+                    emitted++;
+                });
+                let ctxVal = {
+                    state: "running",
+                    close() {
+                        ctxClosed++;
+                        return {
+                            get catch() {
+                                thenableCatchReads++;
+                                return () => {};
+                            },
+                        };
+                    },
+                };
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        return ctxVal;
+                    },
+                    set(v) {
+                        ctxVal = v;
+                        mutateOwnField(meter, "generation", mode);
+                    },
+                });
+                Object.defineProperty(meter, "stopping", {
+                    configurable: true,
+                    get() {
+                        stoppingReads++;
+                        return false;
+                    },
+                    set() {
+                        stoppingReads++;
+                    },
+                });
+                meter.stop();
+                assert.equal(ctxClosed, 1, `1e(${mode}): closed already-captured old context`);
+                assert.equal(thenableCatchReads, 0, `1e(${mode}): skipped superseded custom thenable`);
+                assert.equal(stoppingReads, 0, `1e(${mode}): skipped stopping and emit`);
+                assert.equal(emitted, 0, `1e(${mode}): skipped onLevel(0)`);
+            }
+
+            // 1f. Mutation inside this.stopping getter or setter skips _emitLevel and onLevel(0).
+            for (const phase of ["getter", "setter"]) {
+                const { lmm } = makeMediaEnv();
+                let emitted = 0;
+                let emitLevelReads = 0;
+                let stoppingSets = 0;
+                const meter = new lmm.MicLevelMeter(() => {
+                    emitted++;
+                });
+                let stoppingVal = false;
+                Object.defineProperty(meter, "stopping", {
+                    configurable: true,
+                    get() {
+                        if (phase === "getter") mutateOwnField(meter, "generation", mode);
+                        return stoppingVal;
+                    },
+                    set(v) {
+                        stoppingSets++;
+                        stoppingVal = v;
+                        if (phase === "setter" && v === true) {
+                            mutateOwnField(meter, "generation", mode);
+                        }
+                    },
+                });
+                Object.defineProperty(meter, "_emitLevel", {
+                    configurable: true,
+                    get() {
+                        emitLevelReads++;
+                        return lmm.MicLevelMeter.prototype._emitLevel;
+                    },
+                });
+                meter.stop();
+                assert.equal(emitLevelReads, 0, `1f(${mode}, ${phase}): skipped _emitLevel`);
+                assert.equal(emitted, 0, `1f(${mode}, ${phase}): skipped onLevel(0)`);
+                if (phase === "getter") {
+                    assert.equal(stoppingSets, 0, `1f(${mode}, getter): did not write stopping`);
+                } else {
+                    assert.equal(stoppingVal, false, `1f(${mode}, setter): finally restored stopping=false`);
+                }
+            }
+
+            // 1g. Mutation inside this._emitLevel getter (fn / non-fn / throw) or throwing custom _emitLevel override.
+            for (const variant of ["getter-fn", "getter-nonfn", "getter-throw", "override-throw"]) {
+                const { lmm, errors } = makeMediaEnv();
+                let emitted = 0;
+                let overrideCalls = 0;
+                const meter = new lmm.MicLevelMeter(() => {
+                    emitted++;
+                });
+                if (variant === "override-throw") {
+                    meter._emitLevel = function () {
+                        overrideCalls++;
+                        mutateOwnField(meter, "generation", mode);
+                        throw new Error("superseded override boom");
+                    };
+                } else {
+                    Object.defineProperty(meter, "_emitLevel", {
+                        configurable: true,
+                        get() {
+                            mutateOwnField(meter, "generation", mode);
+                            if (variant === "getter-throw") throw new Error("superseded getter boom");
+                            if (variant === "getter-nonfn") return "not-a-fn";
+                            return () => {
+                                overrideCalls++;
+                            };
+                        },
+                    });
+                }
+                meter.stop();
+                assert.equal(
+                    overrideCalls,
+                    variant === "override-throw" ? 1 : 0,
+                    `1g(${mode}, ${variant}): override call count`
+                );
+                assert.equal(emitted, 0, `1g(${mode}, ${variant}): skipped fallback onLevel(0)`);
+                assert.deepEqual(errors, [], `1g(${mode}, ${variant}): suppressed stale error log`);
+            }
+
+            // 1h. Mutation inside this.onLevel getter (returning or throwing) or inside console.error after throwing override.
+            for (const variant of ["onLevel-return", "onLevel-throw", "console-error"]) {
+                let meterRef = null;
+                const { lmm, errors } = makeMediaEnv(
+                    variant === "console-error"
+                        ? {
+                              console: {
+                                  error: (...args) => {
+                                      errors.push(args.join(" "));
+                                      mutateOwnField(meterRef, "generation", mode);
+                                  },
+                                  warn: () => {},
+                                  log: () => {},
+                              },
+                          }
+                        : {}
+                );
+                let emitted = 0;
+                const meter = new lmm.MicLevelMeter(() => {
+                    emitted++;
+                });
+                meterRef = meter;
+                if (variant === "console-error") {
+                    meter._emitLevel = () => {
+                        throw new Error("genuine override error");
+                    };
+                } else {
+                    Object.defineProperty(meter, "onLevel", {
+                        configurable: true,
+                        get() {
+                            mutateOwnField(meter, "generation", mode);
+                            if (variant === "onLevel-throw") throw new Error("superseded onLevel getter");
+                            return () => {
+                                emitted++;
+                            };
+                        },
+                    });
+                }
+                meter.stop();
+                assert.equal(emitted, 0, `1h(${mode}, ${variant}): skipped onLevel(0)`);
+                if (variant === "console-error") {
+                    assert.equal(errors.length, 1, `1h(${mode}, console-error): logged initial error before mutation`);
+                } else {
+                    assert.deepEqual(errors, [], `1h(${mode}, ${variant}): suppressed stale error log`);
+                }
+            }
+        }
+
+        // 2. MicLevelMeter.stop(): sticky bounce-back latches across frame setter, context setter, context.close, and emit.
+        {
+            // 2a. frame setter bumps generation, cancelAnimationFrame bounces it back -> still skips context & emit.
+            let meterRef = null;
+            const { lmm } = makeMediaEnv({
+                cancelAnimationFrame() {
+                    meterRef.generation = 0;
+                },
+            });
+            let emitted = 0;
+            let ctxReads = 0;
+            const meter = new lmm.MicLevelMeter(() => {
+                emitted++;
+            });
+            meterRef = meter;
+            let frameVal = 9;
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get() {
+                    return frameVal;
+                },
+                set(v) {
+                    frameVal = v;
+                    meter.generation = 1;
+                },
+            });
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get() {
+                    ctxReads++;
+                    return null;
+                },
+            });
+            meter.stop();
+            assert.equal(ctxReads, 0, "2a: sticky latch survived cancelAnimationFrame bounce-back");
+            assert.equal(emitted, 0, "2a: skipped onLevel(0) after bounce-back");
+        }
+        {
+            // 2b. context setter bumps generation, context.state bounces it back -> still skips custom thenable & emit.
+            const { lmm } = makeMediaEnv();
+            let emitted = 0;
+            let catchReads = 0;
+            const meter = new lmm.MicLevelMeter(() => {
+                emitted++;
+            });
+            let ctxVal = {
+                get state() {
+                    meter.generation = 0;
+                    return "running";
+                },
+                close() {
+                    return {
+                        get catch() {
+                            catchReads++;
+                            return () => {};
+                        },
+                    };
+                },
+            };
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get() {
+                    return ctxVal;
+                },
+                set(v) {
+                    ctxVal = v;
+                    meter.generation = 1;
+                },
+            });
+            meter.stop();
+            assert.equal(catchReads, 0, "2b: sticky latch survived context.state bounce-back");
+            assert.equal(emitted, 0, "2b: skipped onLevel(0) after bounce-back");
+        }
+        {
+            // 2c. context.close() bumps generation and returns custom thenable whose .catch would bounce back.
+            const { lmm } = makeMediaEnv();
+            let emitted = 0;
+            let catchReads = 0;
+            const meter = new lmm.MicLevelMeter(() => {
+                emitted++;
+            });
+            meter.context = {
+                state: "running",
+                close() {
+                    meter.generation = 1;
+                    return {
+                        get catch() {
+                            catchReads++;
+                            meter.generation = 0;
+                            return () => {};
+                        },
+                    };
+                },
+            };
+            meter.stop();
+            assert.equal(catchReads, 0, "2c: suppressPromiseRejection latched before reading .catch");
+            assert.equal(emitted, 0, "2c: skipped onLevel(0)");
+        }
+        {
+            // 2d. Proxy getOwnPropertyDescriptor bouncing generation back after first superseded check stays latched.
+            const { lmm, errors } = makeMediaEnv();
+            let emitted = 0;
+            const raw = new lmm.MicLevelMeter(() => {
+                emitted++;
+            });
+            let sawBumped = false;
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                    if (prop === "generation" && sawBumped) {
+                        target.generation = 0;
+                        return Reflect.getOwnPropertyDescriptor(target, prop);
+                    }
+                    if (prop === "generation" && desc && desc.value === 1) {
+                        sawBumped = true;
+                    }
+                    return desc;
+                },
+            });
+            proxy._emitLevel = function () {
+                raw.generation = 1;
+                throw new Error("superseded proxy override");
+            };
+            proxy.stop();
+            assert.equal(sawBumped, true, "2d: first check observed bumped generation");
+            assert.deepEqual(errors, [], "2d: suppressed error log");
+            assert.equal(emitted, 0, "2d: sticky latch survived Proxy bounce-back before fallback emit");
+        }
+
+        // 3. LiveVideoManager.stopWebcam() & LiveScreenManager.stopCapture(): post-bump own-data generation mutations.
+        for (const [clsName, stopMethod] of [
+            ["LiveVideoManager", "stopWebcam"],
+            ["LiveScreenManager", "stopCapture"],
+        ]) {
+            for (const mode of modes) {
+                // 3a. Mutation inside this._detach getter (proto / non-fn / throw) skips _detach and fallback.
+                for (const variant of ["getter-proto", "getter-nonfn", "getter-throw"]) {
+                    const { lmm } = makeMediaEnv();
+                    const Cls = lmm[clsName];
+                    let stopped = 0;
+                    const mgr = new Cls(null, null);
+                    mgr.stream = makeTrackStream(() => {
+                        stopped++;
+                    });
+                    const origDetach = Cls.prototype._detach;
+                    Object.defineProperty(mgr, "_detach", {
+                        configurable: true,
+                        get() {
+                            mutateOwnField(mgr, "generation", mode);
+                            if (variant === "getter-throw") throw new Error("superseded _detach getter");
+                            if (variant === "getter-nonfn") return 42;
+                            return origDetach;
+                        },
+                    });
+                    mgr[stopMethod]();
+                    assert.equal(stopped, 0, `3a(${clsName}, ${mode}, ${variant}): did not stop replacement stream`);
+                    assert.notEqual(mgr.stream, null, `3a(${clsName}, ${mode}, ${variant}): preserved stream`);
+                }
+
+                // 3b. Mutation inside custom _detach override (throwing -> skips fallback; returning -> skips synthetic detach).
+                for (const shouldThrow of [true, false]) {
+                    const { lmm } = makeMediaEnv();
+                    const Cls = lmm[clsName];
+                    let stopped = 0;
+                    let overrideCalls = 0;
+                    const mgr = new Cls(null, null);
+                    const stream = makeTrackStream(() => {
+                        stopped++;
+                    });
+                    mgr.stream = stream;
+                    mgr._detach = function () {
+                        overrideCalls++;
+                        mutateOwnField(mgr, "generation", mode);
+                        if (shouldThrow) throw new Error("superseded _detach override");
+                    };
+                    mgr[stopMethod]();
+                    assert.equal(overrideCalls, 1, `3b(${clsName}, ${mode}, throw=${shouldThrow}): override ran once`);
+                    assert.equal(stopped, 0, `3b(${clsName}, ${mode}, throw=${shouldThrow}): skipped proto fallback`);
+                    assert.equal(mgr.stream, stream, `3b(${clsName}, ${mode}, throw=${shouldThrow}): kept stream`);
+                }
+            }
+
+            // 3c. Pre-bump Proxy get trap mutates backing generation during bumpMediaGeneration():
+            //     skips overwriting generation and keeps sticky supersession across re-snapshot.
+            {
+                const { lmm } = makeMediaEnv();
+                const Cls = lmm[clsName];
+                let stopped = 0;
+                const raw = new Cls(null, null);
+                raw.stream = makeTrackStream(() => {
+                    stopped++;
+                });
+                let trapTriggered = false;
+                const proxy = new Proxy(raw, {
+                    get(target, prop, receiver) {
+                        if (prop === "generation" && !trapTriggered) {
+                            trapTriggered = true;
+                            target.generation = 99;
+                        }
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+                proxy[stopMethod]();
+                assert.equal(trapTriggered, true, `3c(${clsName}): Proxy get trap ran`);
+                assert.equal(raw.generation, 99, `3c(${clsName}): preserved mutated generation`);
+                assert.equal(stopped, 0, `3c(${clsName}): skipped _detach after pre-bump supersession`);
+            }
+
+            // 3d. Sticky bounce-back via Proxy getOwnPropertyDescriptor after _detach getter mutates generation.
+            {
+                const { lmm } = makeMediaEnv();
+                const Cls = lmm[clsName];
+                let stopped = 0;
+                const raw = new Cls(null, null);
+                raw.stream = makeTrackStream(() => {
+                    stopped++;
+                });
+                let bounced = false;
+                let expectedPostBump = null;
+                const proxy = new Proxy(raw, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (
+                            prop === "generation" &&
+                            expectedPostBump !== null &&
+                            desc &&
+                            desc.value !== expectedPostBump &&
+                            !bounced
+                        ) {
+                            bounced = true;
+                            return desc;
+                        }
+                        if (prop === "generation" && bounced) {
+                            target.generation = expectedPostBump;
+                            return Reflect.getOwnPropertyDescriptor(target, prop);
+                        }
+                        return desc;
+                    },
+                });
+                Object.defineProperty(raw, "_detach", {
+                    configurable: true,
+                    get() {
+                        expectedPostBump = raw.generation;
+                        raw.generation = expectedPostBump + 1;
+                        throw new Error("getter bounce-back");
+                    },
+                });
+                proxy[stopMethod]();
+                assert.equal(bounced, true, `3d(${clsName}): first check observed post-bump change`);
+                assert.equal(stopped, 0, `3d(${clsName}): sticky latch blocked prototype fallback`);
+            }
+        }
+
+        // 4. Positive controls: normal, frozen-nan, and accessor-generation instances still tear down cleanly.
+        for (const mode of ["normal", "frozen-nan", "accessor"]) {
+            // 4a. MicLevelMeter.stop()
+            {
+                const { lmm, errors, cancelledFrames } = makeMediaEnv();
+                const levels = [];
+                const meter = new lmm.MicLevelMeter((lvl) => {
+                    levels.push(lvl);
+                    throw new Error("genuine onLevel error");
+                });
+                if (mode === "frozen-nan") {
+                    Object.defineProperty(meter, "generation", {
+                        configurable: true,
+                        writable: false,
+                        value: Number.NaN,
+                    });
+                } else if (mode === "accessor") {
+                    let g = 0;
+                    Object.defineProperty(meter, "generation", {
+                        configurable: true,
+                        get: () => g,
+                        set: (v) => {
+                            g = v;
+                        },
+                    });
+                }
+                let closed = 0;
+                meter.frame = 0;
+                meter.context = {
+                    state: "running",
+                    close() {
+                        closed++;
+                        return Promise.resolve();
+                    },
+                };
+                meter.stop();
+                assert.equal(meter.frame, null, `4a(${mode}): cleared frame`);
+                assert.deepEqual(cancelledFrames, [0], `4a(${mode}): cancelled frame ID 0`);
+                assert.equal(meter.context, null, `4a(${mode}): cleared context`);
+                assert.equal(closed, 1, `4a(${mode}): closed context`);
+                assert.deepEqual(levels, [0], `4a(${mode}): emitted level 0`);
+                assert.equal(errors.length, 1, `4a(${mode}): logged genuine onLevel error`);
+            }
+
+            // 4b. LiveVideoManager.stopWebcam() & LiveScreenManager.stopCapture()
+            for (const [clsName, stopMethod] of [
+                ["LiveVideoManager", "stopWebcam"],
+                ["LiveScreenManager", "stopCapture"],
+            ]) {
+                const { lmm, clearedIntervals } = makeMediaEnv();
+                const Cls = lmm[clsName];
+                let stopped = 0;
+                const mgr = new Cls(null, null);
+                if (mode === "frozen-nan") {
+                    Object.defineProperty(mgr, "generation", {
+                        configurable: true,
+                        writable: false,
+                        value: Number.NaN,
+                    });
+                } else if (mode === "accessor") {
+                    let g = 0;
+                    Object.defineProperty(mgr, "generation", {
+                        configurable: true,
+                        get: () => g,
+                        set: (v) => {
+                            g = v;
+                        },
+                    });
+                }
+                mgr.interval = 0;
+                mgr.stream = makeTrackStream(() => {
+                    stopped++;
+                });
+                mgr[stopMethod]();
+                assert.equal(mgr.interval, null, `4b(${clsName}, ${mode}): cleared interval`);
+                assert.deepEqual(clearedIntervals, [0], `4b(${clsName}, ${mode}): cleared timer ID 0`);
+                assert.equal(mgr.stream, null, `4b(${clsName}, ${mode}): cleared stream`);
+                assert.equal(stopped, 1, `4b(${clsName}, ${mode}): stopped track`);
+                if (mode === "normal") {
+                    assert.equal(mgr.generation, 1, `4b(${clsName}, normal): bumped generation`);
+                }
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -6818,9 +6818,18 @@ class MicLevelMeter {
         micLevelMeterStopCounts.set(this, nextStopCount);
         const startCount = micLevelMeterStartCounts.get(this) || 0;
         const frameArmCount = micLevelMeterFrameArmCounts.get(this) || 0;
+        const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isRestarted = () =>
             (micLevelMeterStartCounts.get(this) || 0) !== startCount ||
-            (micLevelMeterFrameArmCounts.get(this) || 0) !== frameArmCount;
+            (micLevelMeterFrameArmCounts.get(this) || 0) !== frameArmCount ||
+            isGenerationSuperseded();
         const isSuperseded = () =>
             (micLevelMeterStopCounts.get(this) || 0) !== nextStopCount || isRestarted();
         /** @type {unknown} */
@@ -6835,6 +6844,7 @@ class MicLevelMeter {
             writeTeardownField(() => {
                 this.frame = null;
             });
+            isGenerationSuperseded();
         }
         if (frame !== null && frame !== undefined) {
             for (const arm of activeMicLevelFrameArms) {
@@ -6858,6 +6868,7 @@ class MicLevelMeter {
             writeTeardownField(() => {
                 this.context = null;
             });
+            isGenerationSuperseded();
         }
         if (context && (!isWeakKey(context) || !closedMicLevelContexts.has(context))) {
             if (isWeakKey(context)) closedMicLevelContexts.add(context);
@@ -8154,17 +8165,28 @@ class LiveVideoManager extends LiveFrameSource {
         const attachCount = frameSourceAttachCounts.get(this) || 0;
         const detachCount = frameSourceDetachCounts.get(this) || 0;
         const realDetachCount = readFrameSourceRealDetachCount(this);
+        let isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isStopCurrent = () =>
             (frameSourceStopCounts.get(this) || 0) === stopCount &&
             (frameSourceStartCounts.get(this) || 0) === startCount &&
             (frameSourceAttachCounts.get(this) || 0) === attachCount &&
-            (frameSourceDetachCounts.get(this) || 0) === detachCount;
+            (frameSourceDetachCounts.get(this) || 0) === detachCount &&
+            !isGenerationSuperseded();
         const canRunStopDetach = () =>
             (frameSourceStopCounts.get(this) || 0) === stopCount &&
             (frameSourceStartCounts.get(this) || 0) === startCount &&
             (frameSourceAttachCounts.get(this) || 0) === attachCount &&
-            readFrameSourceRealDetachCount(this) === realDetachCount;
+            readFrameSourceRealDetachCount(this) === realDetachCount &&
+            !isGenerationSuperseded();
         bumpMediaGeneration(this, "generation", isStopCurrent);
+        isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         if (isStopCurrent()) {
             runFrameSourceDetach(this, null, canRunStopDetach);
         }
@@ -8381,17 +8403,28 @@ class LiveScreenManager extends LiveFrameSource {
         const attachCount = frameSourceAttachCounts.get(this) || 0;
         const detachCount = frameSourceDetachCounts.get(this) || 0;
         const realDetachCount = readFrameSourceRealDetachCount(this);
+        let isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isStopCurrent = () =>
             (frameSourceStopCounts.get(this) || 0) === stopCount &&
             (frameSourceStartCounts.get(this) || 0) === startCount &&
             (frameSourceAttachCounts.get(this) || 0) === attachCount &&
-            (frameSourceDetachCounts.get(this) || 0) === detachCount;
+            (frameSourceDetachCounts.get(this) || 0) === detachCount &&
+            !isGenerationSuperseded();
         const canRunStopDetach = () =>
             (frameSourceStopCounts.get(this) || 0) === stopCount &&
             (frameSourceStartCounts.get(this) || 0) === startCount &&
             (frameSourceAttachCounts.get(this) || 0) === attachCount &&
-            readFrameSourceRealDetachCount(this) === realDetachCount;
+            readFrameSourceRealDetachCount(this) === realDetachCount &&
+            !isGenerationSuperseded();
         bumpMediaGeneration(this, "generation", isStopCurrent);
+        isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         if (isStopCurrent()) {
             runFrameSourceDetach(this, null, canRunStopDetach);
         }
