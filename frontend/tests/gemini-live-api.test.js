@@ -55244,3 +55244,483 @@ test("noteActivity(), _noteActivityQuietly(), takeAutoResume(), goAwayAction(), 
         ]);
     }
 });
+
+test("GeminiLiveAPI.send*() methods use createSetupConfigSupersededChecker() and sticky webSocket supersession", () => {
+    const triggers = [
+        [
+            "prepare",
+            (api) => {
+                const p = api.prepare();
+                if (p && typeof p.catch === "function") p.catch(() => {});
+            },
+        ],
+        ["cancelPrepare", (api) => api.cancelPrepare()],
+        ["abandonSession", (api) => api.abandonSession("sess-1")],
+    ];
+
+    function loadApi(extraGlobals = {}) {
+        const warns = [];
+        const errors = [];
+        class FakeWs {
+            static OPEN = 1;
+            static CONNECTING = 0;
+            static CLOSED = 3;
+            close() {}
+            send() {}
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            WebSocket: FakeWs,
+            AbortController,
+            fetch: () => new Promise(() => {}),
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            performance: { now: () => 12345 },
+            console: {
+                log() {},
+                warn(...args) {
+                    warns.push(args.join(" "));
+                },
+                error(...args) {
+                    errors.push(args.join(" "));
+                },
+            },
+            ...extraGlobals,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+        api.isSetupComplete = true;
+        api.connectAttempt = 1;
+        api.webSocket = { readyState: 1, close() {}, send() {} };
+        return { ctx, api, warns, errors };
+    }
+
+    // 1. sendMessage(): prepare(), cancelPrepare(), and abandonSession() inside every getter/hook
+    //    (normal, non-sendable/warn, and throwing/error paths) abort sending and suppress stale logs.
+    for (const [triggerName, trigger] of triggers) {
+        for (const hook of [
+            "ws-getter-open",
+            "ws-getter-null",
+            "ws-getter-throw",
+            "ws-global-open",
+            "ws-global-throw",
+            "open-getter-open",
+            "open-getter-throw",
+            "readyState-getter-open",
+            "readyState-getter-closed",
+            "readyState-getter-throw",
+            "toJSON-object",
+            "toJSON-undefined",
+            "toJSON-throw",
+            "send-getter-fn",
+            "send-getter-null",
+            "send-getter-throw",
+            "send-call-throw",
+        ]) {
+            const label = `sendMessage/${triggerName}/${hook}`;
+            const { ctx, api, warns, errors } = loadApi();
+            let fired = 0;
+            let sent = 0;
+            let toJsonCalls = 0;
+            const ws = {
+                close() {},
+                get readyState() {
+                    if (hook.startsWith("readyState-getter-")) {
+                        fired++;
+                        trigger(api);
+                        if (hook === "readyState-getter-throw") throw new Error("readyState boom");
+                        if (hook === "readyState-getter-closed") return 3;
+                    }
+                    return 1;
+                },
+                get send() {
+                    if (hook.startsWith("send-getter-")) {
+                        fired++;
+                        trigger(api);
+                        if (hook === "send-getter-throw") throw new Error("send getter boom");
+                        if (hook === "send-getter-null") return null;
+                    }
+                    return () => {
+                        if (hook === "send-call-throw") {
+                            fired++;
+                            trigger(api);
+                            throw new Error("send call boom");
+                        }
+                        sent++;
+                    };
+                },
+            };
+            if (hook.startsWith("ws-getter-")) {
+                Object.defineProperty(api, "webSocket", {
+                    configurable: true,
+                    get() {
+                        fired++;
+                        trigger(api);
+                        if (hook === "ws-getter-throw") throw new Error("ws getter boom");
+                        if (hook === "ws-getter-null") return null;
+                        return ws;
+                    },
+                });
+            } else {
+                api.webSocket = ws;
+            }
+            if (hook.startsWith("ws-global-")) {
+                const origWs = ctx.globalThis.WebSocket;
+                Object.defineProperty(ctx.globalThis, "WebSocket", {
+                    configurable: true,
+                    get() {
+                        fired++;
+                        trigger(api);
+                        if (hook === "ws-global-throw") throw new Error("global WebSocket boom");
+                        return origWs;
+                    },
+                });
+            } else if (hook.startsWith("open-getter-")) {
+                Object.defineProperty(ctx.globalThis.WebSocket, "OPEN", {
+                    configurable: true,
+                    get() {
+                        fired++;
+                        trigger(api);
+                        if (hook === "open-getter-throw") throw new Error("OPEN boom");
+                        return 1;
+                    },
+                });
+            }
+            const msg = {
+                toJSON() {
+                    toJsonCalls++;
+                    if (hook.startsWith("toJSON-")) {
+                        fired++;
+                        trigger(api);
+                        if (hook === "toJSON-throw") throw new Error("toJSON boom");
+                        if (hook === "toJSON-undefined") return undefined;
+                    }
+                    return { ok: 1 };
+                },
+            };
+            assert.equal(api.sendMessage(msg), false, `${label}: returned false`);
+            if (hook === "ws-global-throw") {
+                assert.ok(fired >= 1, `${label}: trigger fired`);
+            } else {
+                assert.equal(fired, 1, `${label}: trigger fired once`);
+            }
+            assert.equal(sent, 0, `${label}: never sent`);
+            assert.deepEqual(warns, [], `${label}: suppressed stale warn`);
+            assert.deepEqual(errors, [], `${label}: suppressed stale error`);
+            if (
+                hook.startsWith("ws-getter-") ||
+                hook.startsWith("ws-global-") ||
+                hook.startsWith("open-getter-") ||
+                hook.startsWith("readyState-getter-")
+            ) {
+                assert.equal(toJsonCalls, 0, `${label}: skipped JSON.stringify`);
+            }
+        }
+    }
+
+    // 1b. sendMessage(): sticky latch when redefined webSocket descriptor or Proxy getOwnPropertyDescriptor
+    //     fails once and reverts to the original socket before subsequent checks.
+    for (const mode of ["redefined-getter-bounce", "proxy-descriptor-throw-bounce"]) {
+        const { api, warns, errors } = loadApi();
+        let sent = 0;
+        let toJsonCalls = 0;
+        const ws1 = {
+            readyState: 1,
+            close() {},
+            send() {
+                sent++;
+            },
+        };
+        const ws2 = { readyState: 1, close() {}, send() { sent++; } };
+        if (mode === "redefined-getter-bounce") {
+            let g2Calls = 0;
+            const g1 = () => ws1;
+            const g2 = () => {
+                g2Calls++;
+                Object.defineProperty(api, "webSocket", { configurable: true, get: g1 });
+                return ws2;
+            };
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    Object.defineProperty(api, "webSocket", { configurable: true, get: g2 });
+                    return ws1;
+                },
+            });
+            const ok = api.sendMessage({
+                toJSON() {
+                    toJsonCalls++;
+                    return { ok: 1 };
+                },
+            });
+            assert.equal(ok, false, `${mode}: returned false`);
+            assert.equal(g2Calls, 1, `${mode}: redefined getter observed`);
+            assert.equal(toJsonCalls, 0, `${mode}: stopped before JSON.stringify`);
+            assert.equal(sent, 0, `${mode}: never sent`);
+            assert.deepEqual(warns, [], `${mode}: no stale warn`);
+            assert.deepEqual(errors, [], `${mode}: no stale error`);
+        } else {
+            api.webSocket = ws1;
+            let phase = "entry";
+            let trapThrows = 0;
+            const proxyApi = new Proxy(api, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (phase === "throw-once" && prop === "webSocket") {
+                        trapThrows++;
+                        phase = "normal";
+                        throw new Error("transient descriptor boom");
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            Object.defineProperty(ws1, "readyState", {
+                configurable: true,
+                get() {
+                    phase = "throw-once";
+                    return 1;
+                },
+            });
+            const ok = api.sendMessage.call(proxyApi, {
+                toJSON() {
+                    toJsonCalls++;
+                    return { ok: 1 };
+                },
+            });
+            assert.equal(ok, false, `${mode}: returned false`);
+            assert.equal(trapThrows, 1, `${mode}: descriptor throw observed once`);
+            assert.equal(toJsonCalls, 0, `${mode}: stopped before JSON.stringify`);
+            assert.equal(sent, 0, `${mode}: never sent`);
+            assert.deepEqual(warns, [], `${mode}: no stale warn`);
+            assert.deepEqual(errors, [], `${mode}: no stale error`);
+        }
+    }
+
+    // 1c. sendMessage(): positive controls (normal send, unchanged NaN connectAttempt, owned error/warn logs).
+    {
+        const { api, warns, errors } = loadApi();
+        const sentPayloads = [];
+        api.connectAttempt = Number.NaN;
+        api.webSocket = {
+            readyState: 1,
+            close() {},
+            send(p) {
+                sentPayloads.push(p);
+            },
+        };
+        assert.equal(api.sendMessage({ ok: true }), true, "sendMessage positive control with NaN connectAttempt");
+        assert.deepEqual(sentPayloads, ['{"ok":true}']);
+        assert.deepEqual(warns, []);
+        assert.deepEqual(errors, []);
+
+        api.webSocket = {
+            readyState: 1,
+            close() {},
+            send() {
+                throw new Error("owned send failure");
+            },
+        };
+        assert.equal(api.sendMessage({ ok: true }), false, "sendMessage owned throw returns false");
+        assert.equal(errors.length, 1, "sendMessage owned throw still logs error");
+    }
+
+    // 2. sendTextMessage() and sendVoiceActivityMessage(): prepare(), cancelPrepare(), and
+    //    abandonSession() inside isSetupComplete, sendMessage getter, sendMessage() call, or
+    //    _noteActivityQuietly getter abort sending and skip activity tracking.
+    for (const method of ["sendTextMessage", "sendVoiceActivityMessage"]) {
+        for (const [triggerName, trigger] of triggers) {
+            for (const hook of [
+                "isSetupComplete-getter",
+                "sendMessage-getter",
+                "sendMessage-call",
+                "noteActivityQuietly-getter",
+            ]) {
+                const label = `${method}/${triggerName}/${hook}`;
+                const { api } = loadApi();
+                let fired = 0;
+                let sendGetterReads = 0;
+                let sendCalls = 0;
+                let noteGetterReads = 0;
+                let noteCalls = 0;
+                api.lastActivityAt = 100;
+                Object.defineProperty(api, "isSetupComplete", {
+                    configurable: true,
+                    get() {
+                        if (hook === "isSetupComplete-getter") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return true;
+                    },
+                });
+                Object.defineProperty(api, "sendMessage", {
+                    configurable: true,
+                    get() {
+                        sendGetterReads++;
+                        if (hook === "sendMessage-getter") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return () => {
+                            sendCalls++;
+                            if (hook === "sendMessage-call") {
+                                fired++;
+                                trigger(api);
+                            }
+                            return true;
+                        };
+                    },
+                });
+                Object.defineProperty(api, "_noteActivityQuietly", {
+                    configurable: true,
+                    get() {
+                        noteGetterReads++;
+                        if (hook === "noteActivityQuietly-getter") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return () => {
+                            noteCalls++;
+                            api.lastActivityAt = 99999;
+                        };
+                    },
+                });
+                const ok =
+                    method === "sendTextMessage"
+                        ? api.sendTextMessage("hello")
+                        : api.sendVoiceActivityMessage(true);
+                assert.equal(fired, 1, `${label}: trigger fired once`);
+                if (hook === "isSetupComplete-getter" || hook === "sendMessage-getter") {
+                    assert.equal(ok, false, `${label}: returned false`);
+                    assert.equal(sendCalls, 0, `${label}: never sent`);
+                    if (hook === "isSetupComplete-getter") {
+                        assert.equal(sendGetterReads, 0, `${label}: skipped sendMessage getter`);
+                    }
+                    assert.equal(noteGetterReads, 0, `${label}: skipped _noteActivityQuietly getter`);
+                } else {
+                    assert.equal(ok, true, `${label}: returned true after frame sent`);
+                    assert.equal(sendCalls, 1, `${label}: frame sent once`);
+                    if (hook === "sendMessage-call") {
+                        assert.equal(noteGetterReads, 0, `${label}: skipped _noteActivityQuietly getter`);
+                    }
+                }
+                assert.equal(noteCalls, 0, `${label}: did not call _noteActivityQuietly`);
+                assert.equal(api.lastActivityAt, 100, `${label}: preserved lastActivityAt`);
+            }
+        }
+    }
+
+    // 2b. sendTextMessage() / sendVoiceActivityMessage(): positive controls with NaN connectAttempt.
+    {
+        const { api } = loadApi();
+        const sent = [];
+        api.connectAttempt = Number.NaN;
+        api.webSocket = {
+            readyState: 1,
+            close() {},
+            send(p) {
+                sent.push(JSON.parse(p));
+            },
+        };
+        assert.equal(api.sendTextMessage("hello"), true, "sendTextMessage positive control");
+        assert.equal(api.lastActivityAt, 12345, "sendTextMessage updated lastActivityAt");
+        api.lastActivityAt = null;
+        assert.equal(api.sendVoiceActivityMessage(false), true, "sendVoiceActivityMessage positive control");
+        assert.equal(api.lastActivityAt, 12345, "sendVoiceActivityMessage updated lastActivityAt");
+        assert.equal(sent.length, 2);
+    }
+
+    // 3. sendAudioStreamEnd() and sendRealtimeInputMessage() (audio & video): prepare(),
+    //    cancelPrepare(), and abandonSession() inside isSetupComplete or sendMessage getter abort.
+    for (const method of ["sendAudioStreamEnd", "sendRealtimeAudio", "sendRealtimeVideo"]) {
+        for (const [triggerName, trigger] of triggers) {
+            for (const hook of ["isSetupComplete-getter", "sendMessage-getter"]) {
+                const label = `${method}/${triggerName}/${hook}`;
+                const { api } = loadApi();
+                let fired = 0;
+                let sendGetterReads = 0;
+                let sendCalls = 0;
+                Object.defineProperty(api, "isSetupComplete", {
+                    configurable: true,
+                    get() {
+                        if (hook === "isSetupComplete-getter") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return true;
+                    },
+                });
+                Object.defineProperty(api, "sendMessage", {
+                    configurable: true,
+                    get() {
+                        sendGetterReads++;
+                        if (hook === "sendMessage-getter") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return () => {
+                            sendCalls++;
+                            return true;
+                        };
+                    },
+                });
+                const ok =
+                    method === "sendAudioStreamEnd"
+                        ? api.sendAudioStreamEnd()
+                        : method === "sendRealtimeAudio"
+                          ? api.sendRealtimeInputMessage("AAAA", "audio/pcm;rate=16000", false)
+                          : api.sendRealtimeInputMessage("BBBB", "image/jpeg", true);
+                assert.equal(ok, false, `${label}: returned false`);
+                assert.equal(fired, 1, `${label}: trigger fired once`);
+                assert.equal(sendCalls, 0, `${label}: never sent`);
+                if (hook === "isSetupComplete-getter") {
+                    assert.equal(sendGetterReads, 0, `${label}: skipped sendMessage getter`);
+                }
+            }
+        }
+    }
+
+    // 4. sendAudioMessage() and sendImageMessage(): prepare(), cancelPrepare(), and
+    //    abandonSession() inside sendRealtimeInputMessage getter abort delegation.
+    for (const method of ["sendAudioMessage", "sendImageMessage"]) {
+        for (const [triggerName, trigger] of triggers) {
+            const label = `${method}/${triggerName}`;
+            const { api } = loadApi();
+            let fired = 0;
+            let delegateCalls = 0;
+            Object.defineProperty(api, "sendRealtimeInputMessage", {
+                configurable: true,
+                get() {
+                    fired++;
+                    trigger(api);
+                    return () => {
+                        delegateCalls++;
+                        return true;
+                    };
+                },
+            });
+            const ok = method === "sendAudioMessage" ? api.sendAudioMessage("AAAA") : api.sendImageMessage("BBBB");
+            assert.equal(ok, false, `${label}: returned false`);
+            assert.equal(fired, 1, `${label}: trigger fired once`);
+            assert.equal(delegateCalls, 0, `${label}: never delegated`);
+        }
+    }
+
+    // 4b. sendAudioStreamEnd(), sendRealtimeInputMessage(), sendAudioMessage(), sendImageMessage() positive controls.
+    {
+        const { api } = loadApi();
+        const sent = [];
+        api.connectAttempt = Number.NaN;
+        api.webSocket = {
+            readyState: 1,
+            close() {},
+            send(p) {
+                sent.push(JSON.parse(p));
+            },
+        };
+        assert.equal(api.sendAudioStreamEnd(), true);
+        assert.equal(api.sendRealtimeInputMessage("AAAA", "audio/pcm;rate=16000"), true);
+        assert.equal(api.sendAudioMessage("BBBB"), true);
+        assert.equal(api.sendImageMessage("CCCC", "image/png"), true);
+        assert.equal(sent.length, 4);
+    }
+});
