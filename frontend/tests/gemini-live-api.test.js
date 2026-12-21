@@ -53910,3 +53910,490 @@ test("takeAutoResume(), updateBandwidthUsage(), sendInitialSetupMessages(), _res
         assert.equal(soloOut[0].name, "solo_fn");
     }
 });
+
+test("sendInitialSetupMessages() and fallBackToWebSocketMedia() enforce sticky own-data connectAttempt/webSocket and lifecycle supersession", async () => {
+    const makeApi = (globals = {}) => {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: { OPEN: 1 },
+            ...globals,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "http://localhost/ctrl", "http://localhost/fr");
+        api.model = "gemini-2.0-flash-exp";
+        api.projectId = "proj";
+        api.location = "us-central1";
+        return { api, ctx };
+    };
+
+    // 1. sendInitialSetupMessages(): own-data connectAttempt changes & cancelPrepare/abandonSession
+    //    inside systemInstructions abort before trailing builders and never transmit a truncated setup.
+    for (const trigger of [
+        "bump",
+        "delete",
+        "redefineAccessor",
+        "addWhenAbsent",
+        "cancelPrepare",
+        "abandonSession",
+    ]) {
+        const { api } = makeApi();
+        api.transportMode = "websocket";
+        api.enableSessionResumption = true;
+        if (trigger === "addWhenAbsent") {
+            delete api.connectAttempt;
+        }
+        const sent = [];
+        const ws = {
+            readyState: 1,
+            send(payload) {
+                sent.push(JSON.parse(payload));
+            },
+        };
+        api.webSocket = ws;
+        let sysGetterRan = 0;
+        let resumptionGetterRan = 0;
+        Object.defineProperty(api, "systemInstructions", {
+            configurable: true,
+            get() {
+                sysGetterRan++;
+                if (trigger === "bump") api.connectAttempt += 1;
+                else if (trigger === "delete") delete api.connectAttempt;
+                else if (trigger === "redefineAccessor") {
+                    Object.defineProperty(api, "connectAttempt", {
+                        configurable: true,
+                        get: () => 0,
+                    });
+                } else if (trigger === "addWhenAbsent") api.connectAttempt = 1;
+                else if (trigger === "cancelPrepare") api.cancelPrepare();
+                else api.abandonSession("s-old");
+                return "You are a strict assistant.";
+            },
+        });
+        Object.defineProperty(api, "resumptionHandle", {
+            configurable: true,
+            get() {
+                resumptionGetterRan++;
+                return "h-123";
+            },
+        });
+
+        await api.sendInitialSetupMessages(ws);
+        assert.equal(sysGetterRan, 1, `sendInitialSetupMessages(${trigger}): systemInstructions getter ran`);
+        assert.equal(resumptionGetterRan, 0, `sendInitialSetupMessages(${trigger}): trailing builder skipped`);
+        assert.equal(sent.length, 0, `sendInitialSetupMessages(${trigger}): no truncated setup sent`);
+    }
+
+    // 2. sendInitialSetupMessages() no-arg: connectAttempt bump inside this.webSocket getter aborts immediately.
+    {
+        const { api } = makeApi();
+        const ws = { readyState: 1, send() {} };
+        let wsReads = 0;
+        let endPointReads = 0;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                wsReads++;
+                api.connectAttempt += 1;
+                return ws;
+            },
+        });
+        Object.defineProperty(api, "endPoint", {
+            configurable: true,
+            get() {
+                endPointReads++;
+                return "";
+            },
+        });
+        await api.sendInitialSetupMessages();
+        assert.equal(wsReads, 1, "no-arg sendInitialSetupMessages: webSocket getter ran once");
+        assert.equal(endPointReads, 0, "no-arg sendInitialSetupMessages: aborted before reading endPoint");
+    }
+
+    // 3. sendInitialSetupMessages() WebRTC: connectAttempt bump during initiateSession() resolution
+    //    or rejection aborts quietly without sending setup or propagating the stale error.
+    for (const outcome of ["resolve", "reject"]) {
+        const { api } = makeApi();
+        api.transportMode = "webrtc";
+        const sent = [];
+        const ws = {
+            readyState: 1,
+            send(payload) {
+                sent.push(JSON.parse(payload));
+            },
+        };
+        api.webSocket = ws;
+        let initRan = 0;
+        api.webRtcManager = {
+            close() {},
+            async initiateSession() {
+                initRan++;
+                api.connectAttempt += 1;
+                if (outcome === "reject") throw new Error("stale ice fail");
+                return "v=0\r\n";
+            },
+        };
+        await assert.doesNotReject(
+            () => api.sendInitialSetupMessages(ws),
+            `sendInitialSetupMessages WebRTC (${outcome}): resolves quietly when connectAttempt bumped`
+        );
+        assert.equal(initRan, 1, `sendInitialSetupMessages WebRTC (${outcome}): initiateSession ran`);
+        assert.equal(sent.length, 0, `sendInitialSetupMessages WebRTC (${outcome}): no setup sent`);
+    }
+
+    // 4. sendInitialSetupMessages(): sticky bounce-back across Proxy getOwnPropertyDescriptor for
+    //    connectAttempt, webSocket, and webRtcManager, plus setter-only webSocket redefinition.
+    for (const bounceKey of ["connectAttempt", "webSocket", "webRtcManager"]) {
+        const { api } = makeApi();
+        api.transportMode = "webrtc";
+        const ws1 = { readyState: 1, send() {} };
+        const ws2 = { readyState: 1, send() {} };
+        let sendCalls = 0;
+        const sent = [];
+        ws1.send = (p) => {
+            sendCalls++;
+            sent.push(JSON.parse(p));
+        };
+        api.webSocket = ws1;
+        let initCalls = 0;
+        const rtc1 = {
+            close() {},
+            async initiateSession() {
+                initCalls++;
+                // Trigger transient supersession that is checked on awaitOwnedApiValue() then bounces back.
+                phase = "transient";
+                return "v=0\r\n";
+            },
+        };
+        const rtc2 = { close() {}, async initiateSession() { return "v=0\r\n"; } };
+        api.webRtcManager = rtc1;
+        let phase = "entry";
+        let transientObserved = 0;
+        const proxy = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (phase === "transient" && prop === bounceKey) {
+                    transientObserved++;
+                    phase = "reverted";
+                    const val =
+                        bounceKey === "connectAttempt"
+                            ? 99
+                            : bounceKey === "webSocket"
+                              ? ws2
+                              : rtc2;
+                    return { configurable: true, enumerable: true, writable: true, value: val };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        await api.sendInitialSetupMessages.call(proxy, ws1);
+        assert.equal(initCalls, 1, `bounce-back (${bounceKey}): initiateSession ran`);
+        assert.equal(transientObserved, 1, `bounce-back (${bounceKey}): transient swap observed once`);
+        assert.equal(sendCalls, 0, `bounce-back (${bounceKey}): sticky latch blocked send after revert`);
+        assert.equal(sent.length, 0);
+    }
+    for (const bounceKey of ["webSocket", "connectAttempt"]) {
+        // WebSocket-mode bounce-back via runSetupBuilder(): check #1 inside runSetupBuilder observes the
+        // transient swap and reverts; check #2 after runSetupBuilder returns must still abort via sticky latch.
+        const { api, ctx } = makeApi();
+        api.transportMode = "websocket";
+        const ws1 = { readyState: 1, send() {} };
+        const ws2 = { readyState: 1, send() {} };
+        let sendCalls = 0;
+        ws1.send = () => {
+            sendCalls++;
+        };
+        api.webSocket = ws1;
+        let phase = "entry";
+        let transientObserved = 0;
+        let builderGetterRan = 0;
+        let trailingBuilderRan = 0;
+        Object.defineProperty(api, "_buildSystemInstructionConfig", {
+            configurable: true,
+            get() {
+                builderGetterRan++;
+                phase = "transient";
+                return ctx.GeminiLiveAPI.prototype._buildSystemInstructionConfig;
+            },
+        });
+        Object.defineProperty(api, "_buildSessionResumptionConfig", {
+            configurable: true,
+            get() {
+                trailingBuilderRan++;
+                return ctx.GeminiLiveAPI.prototype._buildSessionResumptionConfig;
+            },
+        });
+        const proxy = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (phase === "transient" && prop === bounceKey) {
+                    transientObserved++;
+                    phase = "reverted";
+                    return {
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                        value: bounceKey === "webSocket" ? ws2 : 99,
+                    };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        await api.sendInitialSetupMessages.call(proxy, ws1);
+        assert.equal(builderGetterRan, 1, `ws-mode bounce-back (${bounceKey}): builder getter ran`);
+        assert.equal(transientObserved, 1, `ws-mode bounce-back (${bounceKey}): transient swap observed once`);
+        assert.equal(trailingBuilderRan, 0, `ws-mode bounce-back (${bounceKey}): trailing builder skipped after revert`);
+        assert.equal(sendCalls, 0, `ws-mode bounce-back (${bounceKey}): sticky latch blocked send after revert`);
+    }
+    {
+        // Setter-only webSocket redefinition when webSocket was undefined at entry is treated as superseded.
+        const { api } = makeApi();
+        api.transportMode = "websocket";
+        api.webSocket = undefined;
+        let sendCalls = 0;
+        api.sendMessage = () => {
+            sendCalls++;
+            return true;
+        };
+        let sysRan = 0;
+        Object.defineProperty(api, "systemInstructions", {
+            configurable: true,
+            get() {
+                sysRan++;
+                Object.defineProperty(api, "webSocket", {
+                    configurable: true,
+                    set() {},
+                });
+                return "prompt";
+            },
+        });
+        await api.sendInitialSetupMessages();
+        assert.equal(sysRan, 1, "setter-only webSocket: systemInstructions ran");
+        assert.equal(sendCalls, 0, "setter-only webSocket: sendMessage skipped");
+    }
+
+    // 5. Positive control for sendInitialSetupMessages() (including NaN connectAttempt preserved via SameValueZero).
+    {
+        const { api } = makeApi();
+        api.transportMode = "websocket";
+        api.connectAttempt = Number.NaN;
+        api.systemInstructions = "Be concise.";
+        api.enableSessionResumption = true;
+        api.resumptionHandle = "h-ok";
+        const sent = [];
+        const ws = {
+            readyState: 1,
+            send(payload) {
+                sent.push(JSON.parse(payload));
+            },
+        };
+        api.webSocket = ws;
+        await api.sendInitialSetupMessages(ws);
+        assert.equal(sent.length, 1, "positive control: setup message transmitted");
+        assert.equal(sent[0].setup.system_instruction.parts[0].text, "Be concise.");
+        assert.equal(sent[0].setup.session_resumption.handle, "h-ok");
+    }
+
+    // 6. fallBackToWebSocketMedia(): own-data webSocket swap, connectAttempt bump/delete,
+    //    cancelPrepare, and abandonSession across every stage.
+    for (const stage of [
+        "warn",
+        "transportMode",
+        "transportModeThrow",
+        "closeWebRtc",
+        "bandwidthGetter",
+        "bandwidthCall",
+        "bandwidthThrow",
+        "callbackGetter",
+    ]) {
+        for (const trigger of ["webSocket", "connectAttempt", "deleteAttempt", "cancelPrepare", "abandonSession"]) {
+            const warnings = [];
+            const { api } = makeApi({
+                console: {
+                    warn(...args) {
+                        warnings.push(args.join(" "));
+                        if (stage === "warn") fire();
+                    },
+                },
+            });
+            const ws1 = { readyState: 1, send() {} };
+            const ws2 = { readyState: 1, send() {} };
+            api.webSocket = ws1;
+            let fired = false;
+            const fire = () => {
+                if (fired) return;
+                fired = true;
+                if (trigger === "webSocket") api.webSocket = ws2;
+                else if (trigger === "connectAttempt") api.connectAttempt += 1;
+                else if (trigger === "deleteAttempt") delete api.connectAttempt;
+                else if (trigger === "cancelPrepare") api.cancelPrepare();
+                else api.abandonSession("s-old");
+            };
+            let modeSetCalls = 0;
+            let storedMode = "webrtc";
+            Object.defineProperty(api, "transportMode", {
+                configurable: true,
+                get: () => storedMode,
+                set(v) {
+                    modeSetCalls++;
+                    storedMode = v;
+                    if (stage === "transportMode" || stage === "transportModeThrow") {
+                        fire();
+                        if (stage === "transportModeThrow") throw new Error("mode setter boom");
+                    }
+                },
+            });
+            let closeRtcCalls = 0;
+            api._closeWebRtcManager = () => {
+                closeRtcCalls++;
+                if (stage === "closeWebRtc") fire();
+            };
+            let bandwidthGetterCalls = 0;
+            let bandwidthCalls = 0;
+            Object.defineProperty(api, "updateBandwidthUsage", {
+                configurable: true,
+                get() {
+                    bandwidthGetterCalls++;
+                    if (stage === "bandwidthGetter") fire();
+                    return () => {
+                        bandwidthCalls++;
+                        if (stage === "bandwidthCall" || stage === "bandwidthThrow") {
+                            fire();
+                            if (stage === "bandwidthThrow") throw new Error("bw boom");
+                        }
+                    };
+                },
+            });
+            let fallbackGetterCalls = 0;
+            let fallbackCalls = 0;
+            Object.defineProperty(api, "onTransportFallback", {
+                configurable: true,
+                get() {
+                    fallbackGetterCalls++;
+                    if (stage === "callbackGetter") fire();
+                    return () => {
+                        fallbackCalls++;
+                        return "fallback-ran";
+                    };
+                },
+            });
+
+            const label = `fallBackToWebSocketMedia(${stage}/${trigger})`;
+            if (stage === "transportModeThrow") {
+                assert.throws(() => api.fallBackToWebSocketMedia(), /mode setter boom/, label);
+            } else {
+                assert.equal(api.fallBackToWebSocketMedia(), undefined, label);
+            }
+            assert.equal(fired, true, `${label}: trigger fired`);
+            assert.equal(modeSetCalls, stage === "warn" ? 0 : 1, `${label}: transportMode setter count`);
+            assert.equal(
+                closeRtcCalls,
+                stage === "warn" || stage === "transportMode" || stage === "transportModeThrow" ? 0 : 1,
+                `${label}: _closeWebRtcManager count`
+            );
+            assert.equal(
+                bandwidthGetterCalls,
+                stage === "bandwidthGetter" ||
+                    stage === "bandwidthCall" ||
+                    stage === "bandwidthThrow" ||
+                    stage === "callbackGetter"
+                    ? 1
+                    : 0,
+                `${label}: updateBandwidthUsage getter count`
+            );
+            assert.equal(
+                bandwidthCalls,
+                stage === "bandwidthCall" || stage === "bandwidthThrow" || stage === "callbackGetter" ? 1 : 0,
+                `${label}: updateBandwidthUsage call count`
+            );
+            if (stage === "bandwidthThrow") {
+                assert.equal(
+                    warnings.length,
+                    1,
+                    `${label}: suppressed stale bandwidth catch warning (only initial fallback warn logged)`
+                );
+            }
+            assert.equal(
+                fallbackGetterCalls,
+                stage === "callbackGetter" ? 1 : 0,
+                `${label}: onTransportFallback getter count`
+            );
+            assert.equal(fallbackCalls, 0, `${label}: onTransportFallback skipped`);
+        }
+    }
+
+    // 7. fallBackToWebSocketMedia(): sticky bounce-back across Proxy getOwnPropertyDescriptor
+    //    (observed once in bandwidthThrow catch, reverted before the trailing onTransportFallback check)
+    //    and positive control (including NaN connectAttempt).
+    for (const bounceKey of ["webSocket", "connectAttempt"]) {
+        const warnings = [];
+        const { api } = makeApi({
+            console: {
+                warn(...args) {
+                    warnings.push(args.join(" "));
+                },
+            },
+        });
+        const ws1 = { readyState: 1, send() {} };
+        const ws2 = { readyState: 1, send() {} };
+        api.webSocket = ws1;
+        api.transportMode = "webrtc";
+        let phase = "entry";
+        let transientObserved = 0;
+        let closeRtcCalls = 0;
+        let bandwidthCalls = 0;
+        let fallbackCalls = 0;
+        api._closeWebRtcManager = () => {
+            closeRtcCalls++;
+        };
+        api.updateBandwidthUsage = () => {
+            bandwidthCalls++;
+            phase = "transient";
+            throw new Error("bw bounce boom");
+        };
+        api.onTransportFallback = () => {
+            fallbackCalls++;
+            return "ran";
+        };
+        const proxy = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (phase === "transient" && prop === bounceKey) {
+                    transientObserved++;
+                    phase = "reverted";
+                    return {
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                        value: bounceKey === "webSocket" ? ws2 : 99,
+                    };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        assert.equal(api.fallBackToWebSocketMedia.call(proxy), undefined, `fallback bounce (${bounceKey})`);
+        assert.equal(closeRtcCalls, 1, `fallback bounce (${bounceKey}): _closeWebRtcManager ran before throw`);
+        assert.equal(bandwidthCalls, 1, `fallback bounce (${bounceKey}): updateBandwidthUsage threw`);
+        assert.equal(transientObserved, 1, `fallback bounce (${bounceKey}): observed transient change once in catch`);
+        assert.equal(warnings.length, 1, `fallback bounce (${bounceKey}): catch warning suppressed`);
+        assert.equal(fallbackCalls, 0, `fallback bounce (${bounceKey}): sticky latch blocked onTransportFallback after revert`);
+    }
+    {
+        // Positive control for fallBackToWebSocketMedia() with NaN connectAttempt.
+        const { api } = makeApi();
+        api.connectAttempt = Number.NaN;
+        api.transportMode = "webrtc";
+        let closeRtcCalls = 0;
+        let bandwidthCalls = 0;
+        let fallbackCalls = 0;
+        api._closeWebRtcManager = () => {
+            closeRtcCalls++;
+        };
+        api.updateBandwidthUsage = () => {
+            bandwidthCalls++;
+        };
+        api.onTransportFallback = () => {
+            fallbackCalls++;
+            return "ok";
+        };
+        assert.equal(api.fallBackToWebSocketMedia(), "ok", "fallback positive control returns callback value");
+        assert.equal(api.transportMode, "websocket");
+        assert.equal(closeRtcCalls, 1);
+        assert.equal(bandwidthCalls, 1);
+        assert.equal(fallbackCalls, 1);
+    }
+});
