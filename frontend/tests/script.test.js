@@ -75736,3 +75736,470 @@ test("stopSendingVideoTrack(), cameraBtnClick(), and newCameraSelected() snapsho
         assert.deepEqual(errors, [], "3b: no errors logged");
     }
 });
+
+test("startCameraCapture() and startScreenCapture() snapshot resumeAttempt around WebRTC attach and detach", async () => {
+    const setupResumableCaptureSession = (errors = [], modals = []) => {
+        const app = loadSession({
+            console: {
+                error: (...args) => errors.push(args.map(String).join(" ")),
+                warn: () => {},
+                log: () => {},
+            },
+        });
+        const { context, element, api } = app;
+        api.isSetupComplete = true;
+        api.transportMode = "webrtc";
+        api.latestResumptionHandle = "resume-handle-capture-953";
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        element("dialog").show = () => {
+            modals.push(element("dialogMessage").textContent);
+        };
+        return { ...app, getResumeCalls: () => resumeCalls };
+    };
+
+    // 1. Pre-prompt/pre-picker sendFrames: re-entrant resumption inside webRtcManagerIfActive()
+    //    passes sendFrames: false instead of prematurely arming WebSocket JPEG frame loops.
+    for (const kind of ["camera", "screen"]) {
+        const errors = [];
+        const modals = [];
+        const { context, api, getResumeCalls } = setupResumableCaptureSession(errors, modals);
+        let rtcReads = 0;
+        let receivedOptions = null;
+        let sendFramesCalls = 0;
+        let attachCalls = 0;
+        const rtc = {
+            attachVideoStream() {
+                attachCalls++;
+                return Promise.resolve();
+            },
+            detachVideoStream() {},
+        };
+        Object.defineProperty(api, "webRtcManager", {
+            configurable: true,
+            get() {
+                rtcReads++;
+                if (rtcReads === 1) {
+                    void context.handleSessionResumptionReconnect();
+                }
+                return rtc;
+            },
+        });
+        context.AppState.liveVideoManager = {
+            startWebcam: async (opts) => {
+                receivedOptions = opts;
+                return true;
+            },
+            stopWebcam() {},
+            startSendingFrames() {
+                sendFramesCalls++;
+            },
+            stream: { getVideoTracks: () => [] },
+        };
+        context.AppState.liveScreenManager = {
+            startCapture: async (opts) => {
+                receivedOptions = opts;
+                return true;
+            },
+            stopCapture() {},
+            startSendingFrames() {
+                sendFramesCalls++;
+            },
+            stream: { getVideoTracks: () => [] },
+        };
+        if (kind === "camera") {
+            await context.startCameraCapture();
+        } else {
+            await context.startScreenCapture();
+        }
+        assert.equal(getResumeCalls(), 1, `1 (${kind}): resumption ran during pre-start webRtcManager read`);
+        assert.equal(receivedOptions && receivedOptions.sendFrames, false, `1 (${kind}): sendFrames stayed false`);
+        assert.equal(attachCalls, 1, `1 (${kind}): post-start attached to post-resumption WebRTC manager`);
+        assert.equal(sendFramesCalls, 0, `1 (${kind}): WebSocket frames not armed`);
+        assert.deepEqual(errors, [], `1 (${kind}): no errors logged`);
+        assert.deepEqual(modals, [], `1 (${kind}): no modal shown`);
+    }
+
+    // 2. startCameraCapture() post-start WebRTC attach: re-entrant resumption across
+    //    webRtcManagerIfActive(), camera.stream, attachVideoStream getter, sync/async
+    //    attachVideoStream() failure, or custom thenable skips stale attach and frame sending
+    //    while keeping local camera capture alive without stale errors or dialogs.
+    for (const site of [
+        "postRtcGetter",
+        "streamGetter",
+        "streamGetterThrow",
+        "attachGetter",
+        "attachGetterThrow",
+        "attachSyncResolve",
+        "attachSyncThrow",
+        "attachAsyncReject",
+        "attachThenable",
+    ]) {
+        const errors = [];
+        const modals = [];
+        const { context, api, getResumeCalls } = setupResumableCaptureSession(errors, modals);
+        let triggerCount = 0;
+        let attachGetterReads = 0;
+        let attachCalls = 0;
+        let detachCalls = 0;
+        let stopWebcamCalls = 0;
+        let sendFramesCalls = 0;
+        let staleThenInvoked = 0;
+        let rtcReads = 0;
+        const rtc = {
+            get attachVideoStream() {
+                attachGetterReads++;
+                if ((site === "attachGetter" || site === "attachGetterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "attachGetterThrow") {
+                        throw new Error("stale cam attach getter boom");
+                    }
+                }
+                return () => {
+                    attachCalls++;
+                    if (site === "attachSyncResolve") {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        return Promise.resolve();
+                    }
+                    if (site === "attachSyncThrow") {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        throw new Error("stale cam attach sync boom");
+                    }
+                    if (site === "attachAsyncReject") {
+                        const deferred = Promise.withResolvers();
+                        queueMicrotask(() => {
+                            triggerCount++;
+                            void context.handleSessionResumptionReconnect();
+                            deferred.reject(new Error("stale cam attach async boom"));
+                        });
+                        return deferred.promise;
+                    }
+                    if (site === "attachThenable") {
+                        return {
+                            get then() {
+                                triggerCount++;
+                                void context.handleSessionResumptionReconnect();
+                                return () => {
+                                    staleThenInvoked++;
+                                    throw new Error("stale thenable must not be invoked");
+                                };
+                            },
+                        };
+                    }
+                    return Promise.resolve();
+                };
+            },
+            detachVideoStream() {
+                detachCalls++;
+            },
+        };
+        Object.defineProperty(api, "webRtcManager", {
+            configurable: true,
+            get() {
+                rtcReads++;
+                // Read 1 is pre-prompt sendFrames; read 2 is post-start attach.
+                if (site === "postRtcGetter" && rtcReads === 2 && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                }
+                return rtc;
+            },
+        });
+        context.AppState.liveVideoManager = {
+            startWebcam: async () => true,
+            stopWebcam() {
+                stopWebcamCalls++;
+            },
+            startSendingFrames() {
+                sendFramesCalls++;
+            },
+            get stream() {
+                if ((site === "streamGetter" || site === "streamGetterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "streamGetterThrow") {
+                        throw new Error("stale cam stream getter boom");
+                    }
+                }
+                return { getVideoTracks: () => [] };
+            },
+        };
+        context.AppState.liveScreenManager = { stopCapture() {} };
+
+        await context.startCameraCapture();
+        await settle();
+
+        assert.equal(triggerCount, 1, `2 (${site}): trigger ran`);
+        assert.equal(getResumeCalls(), 1, `2 (${site}): resumption ran`);
+        if (site === "postRtcGetter" || site === "streamGetter" || site === "streamGetterThrow") {
+            assert.equal(attachGetterReads, 0, `2 (${site}): pre-resume attachVideoStream getter skipped`);
+        }
+        if (
+            site === "postRtcGetter" ||
+            site === "streamGetter" ||
+            site === "streamGetterThrow" ||
+            site === "attachGetter" ||
+            site === "attachGetterThrow"
+        ) {
+            assert.equal(attachCalls, 0, `2 (${site}): pre-resume attachVideoStream skipped`);
+        } else {
+            assert.equal(attachCalls, 1, `2 (${site}): attachVideoStream invoked once`);
+        }
+        assert.equal(stopWebcamCalls, 1, `2 (${site}): only pre-start stopWebcam ran; local camera kept alive`);
+        assert.equal(detachCalls, 0, `2 (${site}): detachVideoStream not called`);
+        assert.equal(sendFramesCalls, 0, `2 (${site}): sendFramesIfWebSocket skipped across resumption`);
+        assert.equal(staleThenInvoked, 0, `2 (${site}): superseded attach thenable not invoked`);
+        assert.equal(context.AppState.videoOwner, "camera", `2 (${site}): videoOwner preserved`);
+        assert.deepEqual(errors, [], `2 (${site}): no stale errors logged`);
+        assert.deepEqual(modals, [], `2 (${site}): no stale modal shown`);
+    }
+
+    // 3. startScreenCapture() post-picker WebRTC attach: same resumption guards while keeping
+    //    local screen capture alive.
+    for (const site of [
+        "postRtcGetter",
+        "streamGetter",
+        "streamGetterThrow",
+        "attachGetter",
+        "attachGetterThrow",
+        "attachSyncResolve",
+        "attachSyncThrow",
+        "attachAsyncReject",
+        "attachThenable",
+    ]) {
+        const errors = [];
+        const modals = [];
+        const { context, api, getResumeCalls } = setupResumableCaptureSession(errors, modals);
+        let triggerCount = 0;
+        let attachGetterReads = 0;
+        let attachCalls = 0;
+        let detachCalls = 0;
+        let stopCaptureCalls = 0;
+        let sendFramesCalls = 0;
+        let staleThenInvoked = 0;
+        let rtcReads = 0;
+        const rtc = {
+            get attachVideoStream() {
+                attachGetterReads++;
+                if ((site === "attachGetter" || site === "attachGetterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "attachGetterThrow") {
+                        throw new Error("stale screen attach getter boom");
+                    }
+                }
+                return () => {
+                    attachCalls++;
+                    if (site === "attachSyncResolve") {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        return Promise.resolve();
+                    }
+                    if (site === "attachSyncThrow") {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        throw new Error("stale screen attach sync boom");
+                    }
+                    if (site === "attachAsyncReject") {
+                        const deferred = Promise.withResolvers();
+                        queueMicrotask(() => {
+                            triggerCount++;
+                            void context.handleSessionResumptionReconnect();
+                            deferred.reject(new Error("stale screen attach async boom"));
+                        });
+                        return deferred.promise;
+                    }
+                    if (site === "attachThenable") {
+                        return {
+                            get then() {
+                                triggerCount++;
+                                void context.handleSessionResumptionReconnect();
+                                return () => {
+                                    staleThenInvoked++;
+                                    throw new Error("stale thenable must not be invoked");
+                                };
+                            },
+                        };
+                    }
+                    return Promise.resolve();
+                };
+            },
+            detachVideoStream() {
+                detachCalls++;
+            },
+        };
+        Object.defineProperty(api, "webRtcManager", {
+            configurable: true,
+            get() {
+                rtcReads++;
+                // Read 1 is pre-picker sendFrames; read 2 is post-picker attach.
+                if (site === "postRtcGetter" && rtcReads === 2 && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                }
+                return rtc;
+            },
+        });
+        context.AppState.liveVideoManager = { stopWebcam() {} };
+        context.AppState.liveScreenManager = {
+            startCapture: async () => true,
+            stopCapture() {
+                stopCaptureCalls++;
+            },
+            startSendingFrames() {
+                sendFramesCalls++;
+            },
+            get stream() {
+                if ((site === "streamGetter" || site === "streamGetterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "streamGetterThrow") {
+                        throw new Error("stale screen stream getter boom");
+                    }
+                }
+                return { getVideoTracks: () => [] };
+            },
+        };
+
+        await context.startScreenCapture();
+        await settle();
+
+        assert.equal(triggerCount, 1, `3 (${site}): trigger ran`);
+        assert.equal(getResumeCalls(), 1, `3 (${site}): resumption ran`);
+        if (site === "postRtcGetter" || site === "streamGetter" || site === "streamGetterThrow") {
+            assert.equal(attachGetterReads, 0, `3 (${site}): pre-resume attachVideoStream getter skipped`);
+        }
+        if (
+            site === "postRtcGetter" ||
+            site === "streamGetter" ||
+            site === "streamGetterThrow" ||
+            site === "attachGetter" ||
+            site === "attachGetterThrow"
+        ) {
+            assert.equal(attachCalls, 0, `3 (${site}): pre-resume attachVideoStream skipped`);
+        } else {
+            assert.equal(attachCalls, 1, `3 (${site}): attachVideoStream invoked once`);
+        }
+        assert.equal(stopCaptureCalls, 0, `3 (${site}): local screen capture kept alive`);
+        assert.equal(detachCalls, 0, `3 (${site}): detachVideoStream not called`);
+        assert.equal(sendFramesCalls, 0, `3 (${site}): sendFramesIfWebSocket skipped across resumption`);
+        assert.equal(staleThenInvoked, 0, `3 (${site}): superseded attach thenable not invoked`);
+        assert.equal(context.AppState.videoOwner, "screen", `3 (${site}): videoOwner preserved`);
+        assert.deepEqual(errors, [], `3 (${site}): no stale errors logged`);
+        assert.deepEqual(modals, [], `3 (${site}): no stale modal shown`);
+    }
+
+    // 4. Rollback detachVideoStream() paths in startCameraCapture() (started === false and catch)
+    //    and startScreenCapture() (catch): re-entrant resumption skips stale detachVideoStream()
+    //    and suppresses stale cleanup error logs.
+    for (const flow of ["cameraFalse", "cameraCatch", "screenCatch"]) {
+        for (const site of ["detachGetter", "detachGetterThrow", "detachCallThrow"]) {
+            const errors = [];
+            const modals = [];
+            const { context, api, getResumeCalls } = setupResumableCaptureSession(errors, modals);
+            let triggerCount = 0;
+            let detachCalls = 0;
+            api.webRtcManager = {
+                attachVideoStream() {
+                    return Promise.reject(new Error("attach fail for screenCatch"));
+                },
+                get detachVideoStream() {
+                    if ((site === "detachGetter" || site === "detachGetterThrow") && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "detachGetterThrow") {
+                            throw new Error("stale rollback detach getter boom");
+                        }
+                    }
+                    return () => {
+                        detachCalls++;
+                        if (site === "detachCallThrow" && triggerCount === 0) {
+                            triggerCount++;
+                            void context.handleSessionResumptionReconnect();
+                            throw new Error("stale rollback detach call boom");
+                        }
+                    };
+                },
+            };
+            context.AppState.liveVideoManager = {
+                startWebcam: async () => {
+                    if (flow === "cameraCatch") {
+                        throw new Error("cam start boom");
+                    }
+                    return false;
+                },
+                stopWebcam() {},
+                stream: { getVideoTracks: () => [] },
+            };
+            context.AppState.liveScreenManager = {
+                startCapture: async () => true,
+                stopCapture() {},
+                stream: { getVideoTracks: () => [] },
+            };
+
+            if (flow === "screenCatch") {
+                await context.startScreenCapture();
+            } else {
+                await context.startCameraCapture();
+            }
+            await settle();
+
+            assert.equal(triggerCount, 1, `4 (${flow}/${site}): trigger ran`);
+            assert.equal(getResumeCalls(), 1, `4 (${flow}/${site}): resumption ran`);
+            if (site === "detachCallThrow") {
+                assert.equal(detachCalls, 1, `4 (${flow}/${site}): detach ran once before throwing`);
+            } else {
+                assert.equal(detachCalls, 0, `4 (${flow}/${site}): pre-resume detachVideoStream skipped`);
+            }
+            const cleanupErrors = errors.filter((line) => line.includes("webRtcManager.detachVideoStream"));
+            assert.deepEqual(cleanupErrors, [], `4 (${flow}/${site}): stale detach cleanup log suppressed`);
+        }
+    }
+
+    // 5. Control cases without resumption: normal WebRTC attach failure still rolls back and shows modal.
+    for (const kind of ["camera", "screen"]) {
+        const errors = [];
+        const modals = [];
+        const { context, api } = setupResumableCaptureSession(errors, modals);
+        let detachCalls = 0;
+        let stopCalls = 0;
+        api.webRtcManager = {
+            attachVideoStream: () => Promise.reject(new Error("real attach boom")),
+            detachVideoStream() {
+                detachCalls++;
+            },
+        };
+        context.AppState.liveVideoManager = {
+            startWebcam: async () => true,
+            stopWebcam() {
+                if (kind === "camera") stopCalls++;
+            },
+            stream: { getVideoTracks: () => [] },
+        };
+        context.AppState.liveScreenManager = {
+            startCapture: async () => true,
+            stopCapture() {
+                if (kind === "screen") stopCalls++;
+            },
+            stream: { getVideoTracks: () => [] },
+        };
+        if (kind === "camera") {
+            await context.startCameraCapture();
+        } else {
+            await context.startScreenCapture();
+        }
+        await settle();
+        assert.equal(detachCalls, 1, `5 (${kind}): detachVideoStream ran on real attach error`);
+        assert.equal(context.AppState.videoOwner, null, `5 (${kind}): videoOwner cleared on real attach error`);
+        assert.ok(stopCalls >= 1, `5 (${kind}): capture stopped on real attach error`);
+        assert.equal(modals.length, 1, `5 (${kind}): modal shown on real attach error`);
+        assert.ok(errors.length >= 1, `5 (${kind}): error logged on real attach error`);
+    }
+});

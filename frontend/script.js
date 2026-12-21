@@ -7879,7 +7879,8 @@ async function startCameraCapture() {
         camera.intervalMs = intervalMs;
         if (isStale()) return;
         // WebRTC sends the camera track itself; WebSocket sends JPEG frames.
-        const sendFrames = !webRtcManagerIfActive();
+        const resumeAtSendFrames = resumeAttempt;
+        const sendFrames = !webRtcManagerIfActive() && resumeAttempt === resumeAtSendFrames;
         if (isStale()) return;
         startPromise = startWebcam.call(camera, { sendFrames });
         if (isStale()) {
@@ -7932,52 +7933,77 @@ async function startCameraCapture() {
             if (isSuperseded()) return;
             runCleanupStep("showCameraState", () => showCameraState(false), isOwned);
             if (isSuperseded()) return;
+            const resumeAtRtc = resumeAttempt;
+            const isSameRtcOwned = () =>
+                resumeAttempt === resumeAtRtc && isOwned() && resumeAttempt === resumeAtRtc;
             runCleanupStep(
                 "webRtcManager.detachVideoStream",
                 () => {
                     const webRtcManager = webRtcManagerIfActive();
-                    if (isSuperseded()) return;
+                    if (!isSameRtcOwned()) return;
                     const detachVideoStream = webRtcManager?.detachVideoStream;
-                    if (isSuperseded()) return;
+                    if (!isSameRtcOwned()) return;
                     if (webRtcManager && typeof detachVideoStream === "function") {
                         detachVideoStream.call(webRtcManager);
                     }
                 },
-                isOwned
+                isSameRtcOwned
             );
             return;
         }
         cameraStarted = true;
         // Re-check after the prompt: media may have fallen back to WebSocket
         // while the user answered it, so don't attach to a closed manager.
+        const resumeAtRtc = resumeAttempt;
+        const isSameRtcNotStale = () =>
+            resumeAttempt === resumeAtRtc && isNotStale() && resumeAttempt === resumeAtRtc;
         const webRtcManager = webRtcManagerIfActive();
         if (isStale()) {
             stopStaleCameraCapture();
             return;
         }
-        if (webRtcManager) {
-            const stream = camera.stream;
-            if (isStale()) {
-                stopStaleCameraCapture();
-                return;
+        if (resumeAttempt === resumeAtRtc) {
+            try {
+                if (webRtcManager) {
+                    const stream = camera.stream;
+                    if (isStale()) {
+                        stopStaleCameraCapture();
+                        return;
+                    }
+                    if (resumeAttempt === resumeAtRtc) {
+                        const attachVideoStream = webRtcManager.attachVideoStream;
+                        if (isStale()) {
+                            stopStaleCameraCapture();
+                            return;
+                        }
+                        if (resumeAttempt === resumeAtRtc) {
+                            if (typeof attachVideoStream !== "function") {
+                                throw new Error("WebRTC video attachment is not available");
+                            }
+                            attachPromise = attachVideoStream.call(webRtcManager, stream);
+                            await awaitOwnedValue(attachPromise, isSameRtcNotStale, { fallbackNativePromise: true });
+                            if (isStale()) {
+                                stopStaleCameraCapture();
+                                return;
+                            }
+                            if (resumeAttempt === resumeAtRtc) {
+                                sendFramesIfWebSocket(camera);
+                            }
+                        }
+                    }
+                } else {
+                    sendFramesIfWebSocket(camera, null);
+                }
+            } catch (attachErr) {
+                suppressScriptNativePromiseRejection(attachPromise);
+                if (isSuperseded()) {
+                    stopStaleCameraCapture(true);
+                    return;
+                }
+                if (resumeAttempt === resumeAtRtc) {
+                    throw attachErr;
+                }
             }
-            const attachVideoStream = webRtcManager.attachVideoStream;
-            if (isStale()) {
-                stopStaleCameraCapture();
-                return;
-            }
-            if (typeof attachVideoStream !== "function") {
-                throw new Error("WebRTC video attachment is not available");
-            }
-            attachPromise = attachVideoStream.call(webRtcManager, stream);
-            await awaitOwnedValue(attachPromise, isNotStale, { fallbackNativePromise: true });
-            if (isStale()) {
-                stopStaleCameraCapture();
-                return;
-            }
-            sendFramesIfWebSocket(camera);
-        } else {
-            sendFramesIfWebSocket(camera, null);
         }
         if (isStale()) {
             stopStaleCameraCapture();
@@ -8023,18 +8049,21 @@ async function startCameraCapture() {
         if (isSuperseded()) return;
         // The screen share or previous camera was stopped above; the WebRTC
         // sender still holds its ended track, and no "ended" event will come.
+        const resumeAtRtc = resumeAttempt;
+        const isSameRtcOwned = () =>
+            resumeAttempt === resumeAtRtc && isOwned() && resumeAttempt === resumeAtRtc;
         runCleanupStep(
             "webRtcManager.detachVideoStream",
             () => {
                 const webRtcManager = webRtcManagerIfActive();
-                if (isSuperseded()) return;
+                if (!isSameRtcOwned()) return;
                 const detachVideoStream = webRtcManager?.detachVideoStream;
-                if (isSuperseded()) return;
+                if (!isSameRtcOwned()) return;
                 if (webRtcManager && typeof detachVideoStream === "function") {
                     detachVideoStream.call(webRtcManager);
                 }
             },
-            isOwned
+            isSameRtcOwned
         );
         if (
             isSuperseded() ||
@@ -8105,7 +8134,8 @@ async function startScreenCapture() {
         if (isPrePickerStale()) return;
         screen.intervalMs = intervalMs;
         if (isPrePickerStale()) return;
-        const sendFrames = !webRtcManagerIfActive();
+        const resumeAtSendFrames = resumeAttempt;
+        const sendFrames = !webRtcManagerIfActive() && resumeAttempt === resumeAtSendFrames;
         if (isPrePickerStale()) return;
         // False: the session ended or the camera started while the picker
         // was open, and the pick was dropped.
@@ -8240,34 +8270,56 @@ async function startScreenCapture() {
         }
         // Re-check after the picker: media may have fallen back to WebSocket while
         // it was open, so don't attach to a closed manager.
+        const resumeAtRtc = resumeAttempt;
+        const isSameRtcNotStale = () =>
+            resumeAttempt === resumeAtRtc && isNotStale() && resumeAttempt === resumeAtRtc;
         const webRtcManager = webRtcManagerIfActive();
         if (isStale()) {
             stopStaleScreenCapture();
             return;
         }
-        if (webRtcManager) {
-            const stream = screen.stream;
-            if (isStale()) {
-                stopStaleScreenCapture();
-                return;
+        if (resumeAttempt === resumeAtRtc) {
+            try {
+                if (webRtcManager) {
+                    const stream = screen.stream;
+                    if (isStale()) {
+                        stopStaleScreenCapture();
+                        return;
+                    }
+                    if (resumeAttempt === resumeAtRtc) {
+                        const attachVideoStream = webRtcManager.attachVideoStream;
+                        if (isStale()) {
+                            stopStaleScreenCapture();
+                            return;
+                        }
+                        if (resumeAttempt === resumeAtRtc) {
+                            if (typeof attachVideoStream !== "function") {
+                                throw new Error("WebRTC video attachment is not available");
+                            }
+                            attachPromise = attachVideoStream.call(webRtcManager, stream);
+                            await awaitOwnedValue(attachPromise, isSameRtcNotStale, { fallbackNativePromise: true });
+                            if (isStale()) {
+                                stopStaleScreenCapture();
+                                return;
+                            }
+                            if (resumeAttempt === resumeAtRtc) {
+                                sendFramesIfWebSocket(screen);
+                            }
+                        }
+                    }
+                } else {
+                    sendFramesIfWebSocket(screen, null);
+                }
+            } catch (attachErr) {
+                suppressScriptNativePromiseRejection(attachPromise);
+                if (isSuperseded()) {
+                    stopStaleScreenCapture(true);
+                    return;
+                }
+                if (resumeAttempt === resumeAtRtc) {
+                    throw attachErr;
+                }
             }
-            const attachVideoStream = webRtcManager.attachVideoStream;
-            if (isStale()) {
-                stopStaleScreenCapture();
-                return;
-            }
-            if (typeof attachVideoStream !== "function") {
-                throw new Error("WebRTC video attachment is not available");
-            }
-            attachPromise = attachVideoStream.call(webRtcManager, stream);
-            await awaitOwnedValue(attachPromise, isNotStale, { fallbackNativePromise: true });
-            if (isStale()) {
-                stopStaleScreenCapture();
-                return;
-            }
-            sendFramesIfWebSocket(screen);
-        } else {
-            sendFramesIfWebSocket(screen, null);
         }
     } catch (err) {
         suppressScriptNativePromiseRejection(attachPromise);
@@ -8300,18 +8352,21 @@ async function startScreenCapture() {
         );
         if (isSuperseded()) return;
         // The camera stopped above may still sit on the WebRTC sender.
+        const resumeAtRtc = resumeAttempt;
+        const isSameRtcOwned = () =>
+            resumeAttempt === resumeAtRtc && isOwned() && resumeAttempt === resumeAtRtc;
         runCleanupStep(
             "webRtcManager.detachVideoStream",
             () => {
                 const activeWebRtc = webRtcManagerIfActive();
-                if (isSuperseded()) return;
+                if (!isSameRtcOwned()) return;
                 const detachVideoStream = activeWebRtc?.detachVideoStream;
-                if (isSuperseded()) return;
+                if (!isSameRtcOwned()) return;
                 if (activeWebRtc && typeof detachVideoStream === "function") {
                     detachVideoStream.call(activeWebRtc);
                 }
             },
-            isOwned
+            isSameRtcOwned
         );
         if (
             isSuperseded() ||
