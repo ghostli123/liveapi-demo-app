@@ -2812,18 +2812,28 @@ class LiveAudioOutputManager {
         const initCount = audioOutputInitCounts.get(this) || 0;
         const crashCount = audioOutputCrashCounts.get(this) || 0;
         const backOffCount = audioOutputBackOffCounts.get(this) || 0;
+        let isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isSuperseded = () =>
             (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
             (audioOutputCloseCounts.get(this) || 0) !== expectedCloseCount ||
             (audioOutputInitCounts.get(this) || 0) !== initCount ||
             (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
-            (audioOutputBackOffCounts.get(this) || 0) !== backOffCount;
+            (audioOutputBackOffCounts.get(this) || 0) !== backOffCount ||
+            isGenerationSuperseded();
         const canRunClose = () =>
             (audioOutputResumeCounts.get(this) || 0) === resumeCount &&
             readAudioOutputRealCloseCount(this) === expectedRealCloseCount &&
             (audioOutputInitCounts.get(this) || 0) === initCount &&
             (audioOutputCrashCounts.get(this) || 0) === crashCount &&
-            (audioOutputBackOffCounts.get(this) || 0) === backOffCount;
+            (audioOutputBackOffCounts.get(this) || 0) === backOffCount &&
+            !isGenerationSuperseded();
         // A new Connect retries a player that failed to start right away, and
         // abandons an in-flight worklet load or externally closed context from
         // a prior connection so it starts cleanly.
@@ -2844,6 +2854,7 @@ class LiveAudioOutputManager {
         ) {
             if (!runAudioOutputMethodIf(this, "close", canRunClose, audioContext, workletNode, ready)) return;
             expectedCloseCount += 1;
+            isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
             if (isSuperseded()) return;
             audioContext = null;
             ready = null;
@@ -2855,6 +2866,7 @@ class LiveAudioOutputManager {
                 expectedCloseCount += 1;
                 audioOutputCloseCounts.set(this, expectedCloseCount);
                 bumpMediaGeneration(this, "generation", () => !isSuperseded());
+                isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
                 if (isSuperseded()) return;
             }
             writeTeardownField(() => {
@@ -3892,6 +3904,14 @@ class LiveAudioOutputManager {
         const resumeBefore = audioOutputResumeCounts.get(this) || 0;
         const initBefore = audioOutputInitCounts.get(this) || 0;
         const backOffBefore = audioOutputBackOffCounts.get(this) || 0;
+        let isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         let currentWorkletNode;
         try {
             currentWorkletNode = this.workletNode;
@@ -3904,6 +3924,7 @@ class LiveAudioOutputManager {
             (audioOutputResumeCounts.get(this) || 0) !== resumeBefore ||
             (audioOutputInitCounts.get(this) || 0) !== initBefore ||
             (audioOutputBackOffCounts.get(this) || 0) !== backOffBefore ||
+            isGenerationSuperseded() ||
             currentWorkletNode !== workletNode
         ) {
             return; // Already replaced or superseded.
@@ -3920,7 +3941,8 @@ class LiveAudioOutputManager {
             (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
             (audioOutputInitCounts.get(this) || 0) !== initCount ||
-            (audioOutputBackOffCounts.get(this) || 0) !== backOffCount;
+            (audioOutputBackOffCounts.get(this) || 0) !== backOffCount ||
+            isGenerationSuperseded();
         const wasResetByCloseOrResume = () =>
             (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeCount;
@@ -3931,6 +3953,7 @@ class LiveAudioOutputManager {
         errorMediaQuietly("The audio player stopped:", event);
         if (isSuperseded()) return;
         bumpMediaGeneration(this, "generation", () => !isSuperseded());
+        isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         if (isSuperseded()) return;
         const audioContext = readTeardownField(() => this.audioContext);
         if (isSuperseded()) return;
@@ -4048,12 +4071,21 @@ class LiveAudioOutputManager {
         const resumeCount = audioOutputResumeCounts.get(this) || 0;
         const initCount = audioOutputInitCounts.get(this) || 0;
         const backOffCount = audioOutputBackOffCounts.get(this) || 0;
+        const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isSuperseded = () =>
             (audioOutputReportCounts.get(this) || 0) !== reportCount ||
             (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
             (audioOutputInitCounts.get(this) || 0) !== initCount ||
-            (audioOutputBackOffCounts.get(this) || 0) !== backOffCount;
+            (audioOutputBackOffCounts.get(this) || 0) !== backOffCount ||
+            isGenerationSuperseded();
         if (readTeardownField(() => this.crashReported)) return;
         if (isSuperseded()) return;
         let normalizedReason = defaultReason;
@@ -4095,12 +4127,21 @@ class LiveAudioOutputManager {
         const crashCount = audioOutputCrashCounts.get(this) || 0;
         const resumeCount = audioOutputResumeCounts.get(this) || 0;
         const initCount = audioOutputInitCounts.get(this) || 0;
+        const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isSuperseded = () =>
             (audioOutputBackOffCounts.get(this) || 0) !== backOffCount ||
             (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
             (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
-            (audioOutputInitCounts.get(this) || 0) !== initCount;
+            (audioOutputInitCounts.get(this) || 0) !== initCount ||
+            isGenerationSuperseded();
         const wasResetByCloseOrResume = () =>
             (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeCount;

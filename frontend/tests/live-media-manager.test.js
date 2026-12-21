@@ -93693,3 +93693,820 @@ test("LiveAudioOutputManager playAudioChunk(), clear(), resumeContext(), and _re
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager resume(), processorFailed(), reportFailure(), and backOff() guard own-data generation mutations", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+        }
+    };
+
+    const makeHarness = (opts = {}) => {
+        const errors = [];
+        const warns = [];
+        let nowMs = opts.nowMs ?? 1000;
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            Promise,
+            performance: {
+                now: () => {
+                    if (typeof opts.onNow === "function") opts.onNow();
+                    return nowMs;
+                },
+            },
+            console: {
+                log() {},
+                warn: (...args) => {
+                    warns.push(args);
+                    if (typeof opts.onWarn === "function") opts.onWarn(args);
+                },
+                error: (...args) => {
+                    errors.push(args);
+                    if (typeof opts.onError === "function") opts.onError(args);
+                },
+            },
+        });
+        return { lmm, errors, warns, setNow: (v) => { nowMs = v; } };
+    };
+
+    const mutateGeneration = (target, mode) => {
+        if (mode === "increment") {
+            target.generation = (typeof target.generation === "number" ? target.generation : 0) + 1;
+        } else if (mode === "delete") {
+            delete target.generation;
+        } else if (mode === "setter-only") {
+            Object.defineProperty(target, "generation", {
+                configurable: true,
+                set() {},
+            });
+        }
+    };
+
+    const modes = ["increment", "delete", "setter-only"];
+
+    try {
+        for (const mode of modes) {
+            // 1. reportFailure()
+            {
+                const { lmm, errors } = makeHarness();
+
+                // 1a. crashReported getter mutating generation skips reason formatting, crashReported write, and callback.
+                const aoGet = new lmm.LiveAudioOutputManager();
+                let crashReportedVal = false;
+                let crashReportedWrites = 0;
+                let reasonToStringCalls = 0;
+                let onErrCalls = 0;
+                aoGet.onPlayerError = () => {
+                    onErrCalls++;
+                };
+                Object.defineProperty(aoGet, "crashReported", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(aoGet, mode);
+                        return crashReportedVal;
+                    },
+                    set(v) {
+                        crashReportedWrites++;
+                        crashReportedVal = v;
+                    },
+                });
+                aoGet.reportFailure({
+                    toString() {
+                        reasonToStringCalls++;
+                        return "boom";
+                    },
+                });
+                assert.equal(reasonToStringCalls, 0, `reportFailure/${mode}/crashReported-get: skipped reason format`);
+                assert.equal(crashReportedWrites, 0, `reportFailure/${mode}/crashReported-get: skipped crashReported write`);
+                assert.equal(onErrCalls, 0, `reportFailure/${mode}/crashReported-get: skipped onPlayerError`);
+
+                // 1b. reason formatting mutating generation skips crashReported write and callback.
+                const aoReason = new lmm.LiveAudioOutputManager();
+                let reasonErrCalls = 0;
+                aoReason.onPlayerError = () => {
+                    reasonErrCalls++;
+                };
+                aoReason.reportFailure({
+                    get message() {
+                        mutateGeneration(aoReason, mode);
+                        return "hostile-reason";
+                    },
+                });
+                assert.equal(aoReason.crashReported, false, `reportFailure/${mode}/reason: preserved crashReported`);
+                assert.equal(reasonErrCalls, 0, `reportFailure/${mode}/reason: skipped onPlayerError`);
+
+                // 1c. crashReported setter mutating generation skips onPlayerError.
+                const aoSet = new lmm.LiveAudioOutputManager();
+                let setErrCalls = 0;
+                aoSet.onPlayerError = () => {
+                    setErrCalls++;
+                };
+                let stored = false;
+                Object.defineProperty(aoSet, "crashReported", {
+                    configurable: true,
+                    get() {
+                        return stored;
+                    },
+                    set(v) {
+                        stored = v;
+                        mutateGeneration(aoSet, mode);
+                    },
+                });
+                aoSet.reportFailure("setter-reason");
+                assert.equal(setErrCalls, 0, `reportFailure/${mode}/crashReported-set: skipped onPlayerError`);
+
+                // 1d. onPlayerError getter mutating generation (returning fn or throwing) skips callback & error log.
+                for (const shouldThrow of [false, true]) {
+                    const aoCbGet = new lmm.LiveAudioOutputManager();
+                    let cbInvoked = 0;
+                    Object.defineProperty(aoCbGet, "onPlayerError", {
+                        configurable: true,
+                        get() {
+                            mutateGeneration(aoCbGet, mode);
+                            if (shouldThrow) throw new Error(`onPlayerError-get-${mode}`);
+                            return () => {
+                                cbInvoked++;
+                            };
+                        },
+                    });
+                    aoCbGet.reportFailure("cb-getter-reason");
+                    assert.equal(cbInvoked, 0, `reportFailure/${mode}/onPlayerError-get(throw=${shouldThrow}): skipped cb`);
+                }
+                assert.deepEqual(errors, [], `reportFailure/${mode}/onPlayerError-get: suppressed getter error logs`);
+
+                // 1e. onPlayerError returning a rejecting Promise suppresses stale async error after generation mutation.
+                const aoAsync = new lmm.LiveAudioOutputManager();
+                let rejectCb;
+                aoAsync.onPlayerError = () =>
+                    new Promise((_, reject) => {
+                        rejectCb = reject;
+                    });
+                aoAsync.reportFailure("async-reason");
+                mutateGeneration(aoAsync, mode);
+                rejectCb(new Error(`async-cb-err-${mode}`));
+                await settle();
+                assert.deepEqual(errors, [], `reportFailure/${mode}/async-cb: suppressed stale rejection log`);
+            }
+
+            // 2. resume()
+            {
+                const { lmm } = makeHarness();
+
+                // 2a. Pre-branch getters (audioContext, audioContext.state, ready, workletNode) mutating generation abort resume().
+                for (const field of ["audioContext", "contextState", "ready", "workletNode"]) {
+                    const ao = new lmm.LiveAudioOutputManager();
+                    let closeCalls = 0;
+                    let resumeCtxCalls = 0;
+                    ao.close = () => {
+                        closeCalls++;
+                    };
+                    ao.resumeContext = () => {
+                        resumeCtxCalls++;
+                    };
+                    ao.retryAt = 999;
+                    if (field === "contextState") {
+                        ao.audioContext = {
+                            get state() {
+                                mutateGeneration(ao, mode);
+                                return "closed";
+                            },
+                        };
+                    } else {
+                        Object.defineProperty(ao, field, {
+                            configurable: true,
+                            get() {
+                                mutateGeneration(ao, mode);
+                                return field === "audioContext" ? { state: "closed" } : null;
+                            },
+                        });
+                    }
+                    ao.resume();
+                    assert.equal(closeCalls, 0, `resume/${mode}/${field}: skipped close()`);
+                    assert.equal(resumeCtxCalls, 0, `resume/${mode}/${field}: skipped resumeContext()`);
+                    assert.equal(ao.retryAt, 999, `resume/${mode}/${field}: preserved retryAt`);
+                }
+
+                // 2b. Branch A (stale running context with ready === null): close getter (return/throw) and non-delegating
+                //     close override (return/throw) mutating generation abort resume() without prototype fallback or resumeContext().
+                for (const shouldThrow of [false, true]) {
+                    const aoCloseGet = new lmm.LiveAudioOutputManager();
+                    let ctxCloseCalls = 0;
+                    let resumeCtxCalls = 0;
+                    aoCloseGet.audioContext = {
+                        state: "running",
+                        close() {
+                            ctxCloseCalls++;
+                        },
+                    };
+                    aoCloseGet.resumeContext = () => {
+                        resumeCtxCalls++;
+                    };
+                    Object.defineProperty(aoCloseGet, "close", {
+                        configurable: true,
+                        get() {
+                            mutateGeneration(aoCloseGet, mode);
+                            if (shouldThrow) throw new Error(`close-get-${mode}`);
+                            return lmm.LiveAudioOutputManager.prototype.close;
+                        },
+                    });
+                    aoCloseGet.resume();
+                    assert.equal(ctxCloseCalls, 0, `resume/${mode}/close-get(throw=${shouldThrow}): skipped close`);
+                    assert.equal(resumeCtxCalls, 0, `resume/${mode}/close-get(throw=${shouldThrow}): skipped resumeContext`);
+
+                    const aoCloseOverride = new lmm.LiveAudioOutputManager();
+                    let overrideCtxCloseCalls = 0;
+                    let overrideResumeCtxCalls = 0;
+                    aoCloseOverride.audioContext = {
+                        state: "running",
+                        close() {
+                            overrideCtxCloseCalls++;
+                        },
+                    };
+                    aoCloseOverride.resumeContext = () => {
+                        overrideResumeCtxCalls++;
+                    };
+                    aoCloseOverride.close = () => {
+                        mutateGeneration(aoCloseOverride, mode);
+                        if (shouldThrow) throw new Error(`close-override-${mode}`);
+                    };
+                    aoCloseOverride.resume();
+                    assert.equal(
+                        overrideCtxCloseCalls,
+                        0,
+                        `resume/${mode}/close-override(throw=${shouldThrow}): skipped prototype.close fallback`
+                    );
+                    assert.equal(
+                        overrideResumeCtxCalls,
+                        0,
+                        `resume/${mode}/close-override(throw=${shouldThrow}): skipped resumeContext`
+                    );
+                }
+
+                // 2c. Branch A post-close re-snapshot: legitimate prototype.close() succeeds, then resumeContext getter
+                //     mutating generation away from the post-close value aborts resumeContext().
+                const aoPostClose = new lmm.LiveAudioOutputManager();
+                let postCloseCtxClosed = 0;
+                let postCloseResumeCtxCalls = 0;
+                aoPostClose.audioContext = {
+                    state: "running",
+                    close() {
+                        postCloseCtxClosed++;
+                    },
+                };
+                Object.defineProperty(aoPostClose, "resumeContext", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(aoPostClose, mode);
+                        return () => {
+                            postCloseResumeCtxCalls++;
+                        };
+                    },
+                });
+                aoPostClose.resume();
+                assert.equal(postCloseCtxClosed, 1, `resume/${mode}/post-close: prototype.close ran`);
+                assert.equal(aoPostClose.audioContext, null, `resume/${mode}/post-close: cleared audioContext`);
+                assert.equal(postCloseResumeCtxCalls, 0, `resume/${mode}/post-close: post-close mutation skipped resumeContext`);
+
+                // 2d. Branch B: failed getter mutating generation skips bumpMediaGeneration, clears, and resumeContext().
+                const aoFailedGet = new lmm.LiveAudioOutputManager();
+                let failedGetResumeCtxCalls = 0;
+                aoFailedGet.resumeContext = () => {
+                    failedGetResumeCtxCalls++;
+                };
+                aoFailedGet.retryAt = 777;
+                Object.defineProperty(aoFailedGet, "failed", {
+                    configurable: true,
+                    get() {
+                        mutateGeneration(aoFailedGet, mode);
+                        return Promise.resolve();
+                    },
+                });
+                aoFailedGet.resume();
+                assert.equal(aoFailedGet.retryAt, 777, `resume/${mode}/failed-get: preserved retryAt`);
+                assert.equal(failedGetResumeCtxCalls, 0, `resume/${mode}/failed-get: skipped resumeContext`);
+
+                // 2e. Branch B with existingFailed (legitimate bumpMediaGeneration) AND without existingFailed:
+                //     post-bump setter (retryAt) and resumeContext getter mutating generation abort trailing writes & resumeContext().
+                for (const withFailed of [false, true]) {
+                    const aoSet = new lmm.LiveAudioOutputManager();
+                    let setResumeCtxCalls = 0;
+                    aoSet.resumeContext = () => {
+                        setResumeCtxCalls++;
+                    };
+                    if (withFailed) {
+                        const failedP = Promise.reject(new Error("prior-fail"));
+                        failedP.catch(() => {});
+                        aoSet.failed = failedP;
+                    }
+                    aoSet.retryDelayMs = 4000;
+                    aoSet.crashReported = true;
+                    let retryAtVal = 5000;
+                    Object.defineProperty(aoSet, "retryAt", {
+                        configurable: true,
+                        get() {
+                            return retryAtVal;
+                        },
+                        set(v) {
+                            retryAtVal = v;
+                            mutateGeneration(aoSet, mode);
+                        },
+                    });
+                    aoSet.resume();
+                    assert.equal(
+                        aoSet.retryDelayMs,
+                        4000,
+                        `resume/${mode}/retryAt-set(withFailed=${withFailed}): stopped before retryDelayMs`
+                    );
+                    assert.equal(
+                        aoSet.crashReported,
+                        true,
+                        `resume/${mode}/retryAt-set(withFailed=${withFailed}): stopped before crashReported`
+                    );
+                    assert.equal(
+                        setResumeCtxCalls,
+                        0,
+                        `resume/${mode}/retryAt-set(withFailed=${withFailed}): skipped resumeContext`
+                    );
+
+                    const aoRcGet = new lmm.LiveAudioOutputManager();
+                    let rcInvoked = 0;
+                    if (withFailed) {
+                        const failedP = Promise.reject(new Error("prior-fail-2"));
+                        failedP.catch(() => {});
+                        aoRcGet.failed = failedP;
+                    }
+                    Object.defineProperty(aoRcGet, "resumeContext", {
+                        configurable: true,
+                        get() {
+                            mutateGeneration(aoRcGet, mode);
+                            return () => {
+                                rcInvoked++;
+                            };
+                        },
+                    });
+                    aoRcGet.resume();
+                    assert.equal(
+                        rcInvoked,
+                        0,
+                        `resume/${mode}/resumeContext-get(withFailed=${withFailed}): skipped resumeContext`
+                    );
+                }
+
+                // 2f. Branch B with existingFailed on a Proxy whose generation get trap mutates own-data generation:
+                //     shouldWrite() latches sticky supersession so post-bump re-snapshot still aborts resume().
+                const rawProxyTarget = new lmm.LiveAudioOutputManager();
+                const failedProxy = Promise.reject(new Error("proxy-fail"));
+                failedProxy.catch(() => {});
+                rawProxyTarget.failed = failedProxy;
+                rawProxyTarget.retryAt = 888;
+                let proxyResumeCtxCalls = 0;
+                rawProxyTarget.resumeContext = () => {
+                    proxyResumeCtxCalls++;
+                };
+                let proxyGenReads = 0;
+                const aoProxy = new Proxy(rawProxyTarget, {
+                    get(target, prop, receiver) {
+                        if (prop === "generation") {
+                            proxyGenReads++;
+                            mutateGeneration(target, mode);
+                        }
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+                aoProxy.resume();
+                assert.equal(proxyGenReads, 1, `resume/${mode}/proxy-bump: read generation once inside bumpMediaGeneration`);
+                assert.equal(rawProxyTarget.retryAt, 888, `resume/${mode}/proxy-bump: sticky supersession preserved retryAt`);
+                assert.equal(proxyResumeCtxCalls, 0, `resume/${mode}/proxy-bump: sticky supersession skipped resumeContext`);
+            }
+
+            // 3. processorFailed()
+            {
+                // 3a. workletNode getter mutating generation aborts before logging, disconnecting, or reportFailure().
+                {
+                    const { lmm, errors } = makeHarness();
+                    const ao = new lmm.LiveAudioOutputManager();
+                    let disconnected = 0;
+                    let reports = 0;
+                    const node = {
+                        disconnect() {
+                            disconnected++;
+                        },
+                    };
+                    ao.reportFailure = () => {
+                        reports++;
+                    };
+                    Object.defineProperty(ao, "workletNode", {
+                        configurable: true,
+                        get() {
+                            mutateGeneration(ao, mode);
+                            return node;
+                        },
+                        set() {},
+                    });
+                    ao.processorFailed(node, new Error("crash"));
+                    assert.deepEqual(errors, [], `processorFailed/${mode}/worklet-get: skipped error log`);
+                    assert.equal(disconnected, 0, `processorFailed/${mode}/worklet-get: skipped disconnect`);
+                    assert.equal(reports, 0, `processorFailed/${mode}/worklet-get: skipped reportFailure`);
+                }
+
+                // 3b. console.error mutating generation aborts before bumpMediaGeneration, teardown, and reportFailure().
+                {
+                    let aoRef = null;
+                    const { lmm } = makeHarness({
+                        onError: () => {
+                            if (aoRef) mutateGeneration(aoRef, mode);
+                        },
+                    });
+                    const ao = new lmm.LiveAudioOutputManager();
+                    aoRef = ao;
+                    let disconnected = 0;
+                    let reports = 0;
+                    const node = {
+                        disconnect() {
+                            disconnected++;
+                        },
+                    };
+                    ao.workletNode = node;
+                    ao.reportFailure = () => {
+                        reports++;
+                    };
+                    ao.processorFailed(node, new Error("crash-log"));
+                    assert.equal(disconnected, 0, `processorFailed/${mode}/console-error: skipped disconnect`);
+                    assert.equal(ao.workletNode, node, `processorFailed/${mode}/console-error: preserved workletNode`);
+                    assert.equal(reports, 0, `processorFailed/${mode}/console-error: skipped reportFailure`);
+                }
+
+                // 3c. Post-bump audioContext getter mutating generation aborts before teardown and reportFailure().
+                {
+                    const { lmm } = makeHarness();
+                    const ao = new lmm.LiveAudioOutputManager();
+                    let disconnected = 0;
+                    let reports = 0;
+                    const node = {
+                        disconnect() {
+                            disconnected++;
+                        },
+                    };
+                    ao.workletNode = node;
+                    ao.reportFailure = () => {
+                        reports++;
+                    };
+                    Object.defineProperty(ao, "audioContext", {
+                        configurable: true,
+                        get() {
+                            mutateGeneration(ao, mode);
+                            return { close() {} };
+                        },
+                    });
+                    ao.processorFailed(node, new Error("crash-ctx-get"));
+                    assert.equal(disconnected, 0, `processorFailed/${mode}/ctx-get: skipped disconnect`);
+                    assert.equal(reports, 0, `processorFailed/${mode}/ctx-get: skipped reportFailure`);
+                }
+
+                // 3d. Post-bump workletNode setter mutating generation (plus sticky bounce-back in disconnect()):
+                //     skips clearing replacement audioContext/ready, suppresses disconnect/close errors,
+                //     and still aborts before crashDelayMs/failed/retryAt/reportFailure().
+                {
+                    const { lmm, errors } = makeHarness();
+                    const ao = new lmm.LiveAudioOutputManager();
+                    let bounced = false;
+                    let ctxClosed = 0;
+                    let reports = 0;
+                    let savedGen = null;
+                    const node = {
+                        disconnect() {
+                            if (savedGen !== null && mode === "increment") {
+                                ao.generation = savedGen;
+                                bounced = true;
+                            }
+                            throw new Error("stale-disconnect-err");
+                        },
+                    };
+                    const ctx = {
+                        close() {
+                            ctxClosed++;
+                            throw new Error("stale-close-err");
+                        },
+                    };
+                    let currentNode = node;
+                    Object.defineProperty(ao, "workletNode", {
+                        configurable: true,
+                        get() {
+                            return currentNode;
+                        },
+                        set(v) {
+                            currentNode = v;
+                            savedGen = ao.generation;
+                            mutateGeneration(ao, mode);
+                        },
+                    });
+                    ao.audioContext = ctx;
+                    ao.ready = Promise.resolve(node);
+                    ao.reportFailure = () => {
+                        reports++;
+                    };
+                    ao.processorFailed(node, new Error("crash-wn-set"));
+                    assert.equal(ao.audioContext, ctx, `processorFailed/${mode}/wn-set: preserved audioContext`);
+                    assert.equal(ctxClosed, 1, `processorFailed/${mode}/wn-set: still closed captured ctx`);
+                    assert.equal(errors.length, 1, `processorFailed/${mode}/wn-set: only entry error logged (suppressed teardown errs)`);
+                    assert.equal(ao.failed, null, `processorFailed/${mode}/wn-set: skipped failed write`);
+                    assert.equal(ao.retryAt, 0, `processorFailed/${mode}/wn-set: skipped retryAt write`);
+                    assert.equal(reports, 0, `processorFailed/${mode}/wn-set: skipped reportFailure`);
+                    if (mode === "increment") {
+                        assert.equal(bounced, true, "processorFailed/increment/wn-set: sticky supersession survived bounce-back");
+                    }
+                }
+
+                // 3e. Post-bump startedAt getter, performance.now(), crashDelayMs getter, crashDelayMs/failed/retryAt setters,
+                //     and reportFailure getter (return/throw) mutating generation abort subsequent steps.
+                for (const point of [
+                    "startedAt-get",
+                    "now",
+                    "crashDelayMs-get",
+                    "crashDelayMs-set",
+                    "failed-set",
+                    "retryAt-set",
+                    "reportFailure-get",
+                    "reportFailure-get-throw",
+                ]) {
+                    let aoRef = null;
+                    const { lmm } = makeHarness({
+                        onNow: () => {
+                            if (point === "now" && aoRef) mutateGeneration(aoRef, mode);
+                        },
+                    });
+                    const ao = new lmm.LiveAudioOutputManager();
+                    aoRef = ao;
+                    const node = { disconnect() {} };
+                    ao.workletNode = node;
+                    ao.audioContext = { close() {} };
+                    let reports = 0;
+                    ao.reportFailure = () => {
+                        reports++;
+                    };
+                    if (point === "startedAt-get") {
+                        Object.defineProperty(ao, "startedAt", {
+                            configurable: true,
+                            get() {
+                                mutateGeneration(ao, mode);
+                                return 900;
+                            },
+                        });
+                    } else if (point === "crashDelayMs-get") {
+                        Object.defineProperty(ao, "crashDelayMs", {
+                            configurable: true,
+                            get() {
+                                mutateGeneration(ao, mode);
+                                return 0;
+                            },
+                            set() {},
+                        });
+                    } else if (point === "crashDelayMs-set") {
+                        let v = 0;
+                        Object.defineProperty(ao, "crashDelayMs", {
+                            configurable: true,
+                            get() {
+                                return v;
+                            },
+                            set(nv) {
+                                v = nv;
+                                mutateGeneration(ao, mode);
+                            },
+                        });
+                    } else if (point === "failed-set") {
+                        let v = null;
+                        Object.defineProperty(ao, "failed", {
+                            configurable: true,
+                            get() {
+                                return v;
+                            },
+                            set(nv) {
+                                v = nv;
+                                mutateGeneration(ao, mode);
+                            },
+                        });
+                    } else if (point === "retryAt-set") {
+                        let v = 0;
+                        Object.defineProperty(ao, "retryAt", {
+                            configurable: true,
+                            get() {
+                                return v;
+                            },
+                            set(nv) {
+                                v = nv;
+                                mutateGeneration(ao, mode);
+                            },
+                        });
+                    } else if (point === "reportFailure-get" || point === "reportFailure-get-throw") {
+                        ao.onPlayerError = () => {
+                            reports++;
+                        };
+                        Object.defineProperty(ao, "reportFailure", {
+                            configurable: true,
+                            get() {
+                                mutateGeneration(ao, mode);
+                                if (point === "reportFailure-get-throw") throw new Error("rf-get-throw");
+                                return () => {
+                                    reports++;
+                                };
+                            },
+                        });
+                    }
+                    ao.processorFailed(node, new Error(`crash-${point}`));
+                    assert.equal(reports, 0, `processorFailed/${mode}/${point}: skipped reportFailure`);
+                    if (
+                        point === "startedAt-get" ||
+                        point === "now" ||
+                        point === "crashDelayMs-get" ||
+                        point === "crashDelayMs-set"
+                    ) {
+                        assert.equal(ao.failed, null, `processorFailed/${mode}/${point}: skipped failed write`);
+                    }
+                    if (
+                        point === "startedAt-get" ||
+                        point === "now" ||
+                        point === "crashDelayMs-get" ||
+                        point === "crashDelayMs-set" ||
+                        point === "failed-set"
+                    ) {
+                        assert.equal(ao.retryAt, 0, `processorFailed/${mode}/${point}: skipped retryAt write`);
+                    }
+                }
+            }
+
+            // 4. backOff()
+            {
+                for (const point of ["retryDelayMs-get", "now", "retryDelayMs-set", "retryAt-set"]) {
+                    let aoRef = null;
+                    let nowCalls = 0;
+                    const { lmm } = makeHarness({
+                        onNow: () => {
+                            nowCalls++;
+                            if (point === "now" && aoRef) mutateGeneration(aoRef, mode);
+                        },
+                    });
+                    const ao = new lmm.LiveAudioOutputManager();
+                    aoRef = ao;
+                    if (point === "retryDelayMs-get") {
+                        Object.defineProperty(ao, "retryDelayMs", {
+                            configurable: true,
+                            get() {
+                                mutateGeneration(ao, mode);
+                                return 0;
+                            },
+                            set() {},
+                        });
+                    } else if (point === "retryDelayMs-set") {
+                        let v = 0;
+                        Object.defineProperty(ao, "retryDelayMs", {
+                            configurable: true,
+                            get() {
+                                return v;
+                            },
+                            set(nv) {
+                                v = nv;
+                                mutateGeneration(ao, mode);
+                            },
+                        });
+                    } else if (point === "retryAt-set") {
+                        let v = 0;
+                        Object.defineProperty(ao, "retryAt", {
+                            configurable: true,
+                            get() {
+                                return v;
+                            },
+                            set(nv) {
+                                v = nv;
+                                mutateGeneration(ao, mode);
+                            },
+                        });
+                    }
+                    const failed = Promise.reject(new Error(`backoff-${point}`));
+                    failed.catch(() => {});
+                    ao.backOff(failed);
+                    if (point === "retryDelayMs-get") {
+                        assert.equal(nowCalls, 0, `backOff/${mode}/${point}: skipped performance.now()`);
+                    }
+                    if (point === "retryDelayMs-get" || point === "now") {
+                        assert.equal(ao.retryDelayMs, 0, `backOff/${mode}/${point}: skipped retryDelayMs write`);
+                    }
+                    if (point === "retryDelayMs-get" || point === "now" || point === "retryDelayMs-set") {
+                        assert.equal(ao.retryAt, 0, `backOff/${mode}/${point}: skipped retryAt write`);
+                    }
+                    assert.equal(ao.failed, null, `backOff/${mode}/${point}: skipped failed write`);
+                }
+            }
+        }
+
+        // 5. Positive controls: normal and NaN-generation paths still execute completely across all four methods.
+        for (const initialGen of [0, NaN]) {
+            const { lmm } = makeHarness({ nowMs: 5000 });
+
+            // 5a. resume() Branch A (stale context with ready === null, and externally closed context) invokes close() and resumeContext().
+            const aoResumeStale = new lmm.LiveAudioOutputManager();
+            aoResumeStale.generation = initialGen;
+            let closedCalls = 0;
+            let resumeCtxCalls = 0;
+            aoResumeStale.audioContext = {
+                state: "running",
+                close() {
+                    closedCalls++;
+                },
+            };
+            aoResumeStale.resumeContext = () => {
+                resumeCtxCalls++;
+            };
+            aoResumeStale.resume();
+            assert.equal(closedCalls, 1, `control(gen=${initialGen})/resume-stale: closed old context`);
+            assert.equal(aoResumeStale.audioContext, null, `control(gen=${initialGen})/resume-stale: cleared audioContext`);
+            assert.equal(resumeCtxCalls, 1, `control(gen=${initialGen})/resume-stale: invoked resumeContext`);
+
+            const aoResumeClosed = new lmm.LiveAudioOutputManager();
+            aoResumeClosed.generation = initialGen;
+            let resumeClosedCtxCalls = 0;
+            aoResumeClosed.audioContext = { state: "closed", close() {} };
+            aoResumeClosed.resumeContext = () => {
+                resumeClosedCtxCalls++;
+            };
+            aoResumeClosed.resume();
+            assert.equal(aoResumeClosed.audioContext, null, `control(gen=${initialGen})/resume-closed: cleared audioContext`);
+            assert.equal(resumeClosedCtxCalls, 1, `control(gen=${initialGen})/resume-closed: invoked resumeContext`);
+
+            // 5b. resume() Branch B (existingFailed) bumps generation, clears backoff state, and invokes resumeContext().
+            const aoResumeFailed = new lmm.LiveAudioOutputManager();
+            aoResumeFailed.generation = initialGen;
+            const prevFailed = Promise.reject(new Error("old-fail"));
+            prevFailed.catch(() => {});
+            aoResumeFailed.failed = prevFailed;
+            aoResumeFailed.retryAt = 9999;
+            aoResumeFailed.retryDelayMs = 2000;
+            aoResumeFailed.crashDelayMs = 4000;
+            aoResumeFailed.crashReported = true;
+            let resumeFailedCtxCalls = 0;
+            aoResumeFailed.resumeContext = () => {
+                resumeFailedCtxCalls++;
+            };
+            aoResumeFailed.resume();
+            assert.equal(aoResumeFailed.failed, null, `control(gen=${initialGen})/resume-failed: cleared failed`);
+            assert.equal(aoResumeFailed.retryAt, 0, `control(gen=${initialGen})/resume-failed: cleared retryAt`);
+            assert.equal(aoResumeFailed.retryDelayMs, 0, `control(gen=${initialGen})/resume-failed: cleared retryDelayMs`);
+            assert.equal(aoResumeFailed.crashDelayMs, 0, `control(gen=${initialGen})/resume-failed: cleared crashDelayMs`);
+            assert.equal(aoResumeFailed.crashReported, false, `control(gen=${initialGen})/resume-failed: cleared crashReported`);
+            assert.equal(resumeFailedCtxCalls, 1, `control(gen=${initialGen})/resume-failed: invoked resumeContext`);
+
+            // 5c. processorFailed() bumps generation, tears down, stores backoff state, and invokes reportFailure -> onPlayerError.
+            const aoCrash = new lmm.LiveAudioOutputManager();
+            aoCrash.generation = initialGen;
+            let crashNodeDisc = 0;
+            let crashCtxClosed = 0;
+            const crashMessages = [];
+            const crashNode = {
+                disconnect() {
+                    crashNodeDisc++;
+                },
+            };
+            aoCrash.workletNode = crashNode;
+            aoCrash.audioContext = {
+                close() {
+                    crashCtxClosed++;
+                },
+            };
+            aoCrash.onPlayerError = (msg) => crashMessages.push(msg);
+            aoCrash.processorFailed(crashNode, new Error("real-crash"));
+            assert.equal(crashNodeDisc, 1, `control(gen=${initialGen})/processorFailed: disconnected node`);
+            assert.equal(crashCtxClosed, 1, `control(gen=${initialGen})/processorFailed: closed context`);
+            assert.equal(aoCrash.crashDelayMs, 1000, `control(gen=${initialGen})/processorFailed: stored crashDelayMs`);
+            assert.equal(aoCrash.retryAt, 6000, `control(gen=${initialGen})/processorFailed: stored retryAt`);
+            assert.ok(aoCrash.failed instanceof Promise, `control(gen=${initialGen})/processorFailed: stored failed`);
+            assert.equal(aoCrash.crashReported, true, `control(gen=${initialGen})/processorFailed: set crashReported`);
+            assert.equal(crashMessages.length, 1, `control(gen=${initialGen})/processorFailed: notified onPlayerError`);
+
+            // 5d. reportFailure() directly invokes onPlayerError once.
+            const aoReport = new lmm.LiveAudioOutputManager();
+            aoReport.generation = initialGen;
+            const reportMsgs = [];
+            aoReport.onPlayerError = (msg) => reportMsgs.push(msg);
+            aoReport.reportFailure("direct-reason");
+            assert.equal(aoReport.crashReported, true, `control(gen=${initialGen})/reportFailure: set crashReported`);
+            assert.equal(reportMsgs.length, 1, `control(gen=${initialGen})/reportFailure: invoked onPlayerError`);
+
+            // 5e. backOff() stores retryDelayMs, retryAt, and failed.
+            const aoBackOff = new lmm.LiveAudioOutputManager();
+            aoBackOff.generation = initialGen;
+            const boFailed = Promise.reject(new Error("real-backoff"));
+            boFailed.catch(() => {});
+            aoBackOff.backOff(boFailed);
+            assert.equal(aoBackOff.retryDelayMs, 1000, `control(gen=${initialGen})/backOff: stored retryDelayMs`);
+            assert.equal(aoBackOff.retryAt, 6000, `control(gen=${initialGen})/backOff: stored retryAt`);
+            assert.equal(aoBackOff.failed, boFailed, `control(gen=${initialGen})/backOff: stored failed`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
