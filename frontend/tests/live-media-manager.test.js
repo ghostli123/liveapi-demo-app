@@ -91706,3 +91706,228 @@ test("catch-block diagnostic formatting guards Symbol, null-proto, and hostile l
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager resume() and _initializeAudioContext() ignore nested synthetic close bumps when deciding prototype.close fallback", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHarness = () => {
+        const createdContexts = [];
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.closeCalls = 0;
+                    this.resumeCalls = 0;
+                    this.audioWorklet = { addModule: async () => {} };
+                    createdContexts.push(this);
+                }
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+                resume() {
+                    this.resumeCalls++;
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                }
+                connect() {}
+                disconnect() {}
+            },
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { lmm, createdContexts };
+    };
+
+    try {
+        // 1. Both resume() and _initializeAudioContext() fall back to prototype.close after a nested
+        //    synthetic close bump in a throwing non-delegating close() override or throwing close getter,
+        //    including when synthetic close count was already non-zero before entry.
+        for (const entryKind of ["resume", "_initializeAudioContext"]) {
+            for (const mode of ["override-throw", "getter-throw", "pre-existing-real-and-synthetic"]) {
+                const { lmm, createdContexts } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                await ao.initializeAudioContext();
+                const initialCtx = createdContexts[0];
+                if (mode === "pre-existing-real-and-synthetic") {
+                    // Bump both real and synthetic close counts prior to entry.
+                    ao.close();
+                    await ao.initializeAudioContext();
+                    const origClose = ao.close;
+                    ao.close = () => {};
+                    ao.audioContext.state = "closed";
+                    ao.resume();
+                    await settle();
+                    ao.close = origClose;
+                    await ao.initializeAudioContext();
+                }
+                const staleCtx = createdContexts[createdContexts.length - 1];
+                staleCtx.state = "closed";
+                const backedOff = Promise.reject(new Error("backoff"));
+                backedOff.catch(() => {});
+                ao.failed = backedOff;
+                ao.retryAt = Infinity;
+                let closeCtxCalls = 0;
+                ao._closeAudioContext = () => {
+                    closeCtxCalls++;
+                };
+                let resumeContextCalls = 0;
+                ao.resumeContext = () => {
+                    resumeContextCalls++;
+                };
+                let entryRan = 0;
+                const triggerInnerSynthetic = () => {
+                    // Inner _initializeAudioContext sees closed context -> calls no-op close -> synthetic bump,
+                    // then returns cached failed (retryAt = Infinity) without incrementing initCounts.
+                    ao._initializeAudioContext(staleCtx);
+                };
+                if (mode === "getter-throw") {
+                    let first = false;
+                    Object.defineProperty(ao, "close", {
+                        configurable: true,
+                        get() {
+                            if (!first) {
+                                first = true;
+                                entryRan++;
+                                triggerInnerSynthetic();
+                                throw new Error("getter boom after synthetic close");
+                            }
+                            return () => {};
+                        },
+                    });
+                } else {
+                    let first = false;
+                    ao.close = function () {
+                        if (!first) {
+                            first = true;
+                            entryRan++;
+                            triggerInnerSynthetic();
+                            throw new Error("non-delegating close boom");
+                        }
+                    };
+                }
+
+                const beforeCount = createdContexts.length;
+                if (entryKind === "resume") {
+                    assert.doesNotThrow(() => ao.resume(), `${entryKind}/${mode}: resume() does not throw`);
+                    assert.equal(resumeContextCalls, 0, `${entryKind}/${mode}: extra close bump suppresses resumeContext()`);
+                } else {
+                    const init = ao._initializeAudioContext();
+                    await assert.rejects(
+                        () => init.ready,
+                        /Audio player initialization superseded/,
+                        `${entryKind}/${mode}: rejects superseded`
+                    );
+                    assert.equal(init.audioContext, null, `${entryKind}/${mode}: returns null audioContext`);
+                }
+                assert.equal(entryRan, 1, `${entryKind}/${mode}: throwing override/getter ran once`);
+                assert.equal(closeCtxCalls, 1, `${entryKind}/${mode}: prototype.close fallback ran once`);
+                assert.equal(ao.audioContext, null, `${entryKind}/${mode}: stale audioContext cleared`);
+                assert.equal(
+                    createdContexts.length,
+                    beforeCount,
+                    `${entryKind}/${mode}: no duplicate AudioContext created`
+                );
+                assert.ok(initialCtx, `${entryKind}/${mode}: initial context created`);
+            }
+        }
+
+        // 2. Real prototype.close delegation before throwing (alone or after a nested synthetic bump)
+        //    never double-runs prototype.close in either resume() or _initializeAudioContext().
+        for (const entryKind of ["resume", "_initializeAudioContext"]) {
+            for (const withInnerSynthetic of [false, true]) {
+                const { lmm, createdContexts } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                await ao.initializeAudioContext();
+                const staleCtx = createdContexts[0];
+                staleCtx.state = "closed";
+                const backedOff = Promise.reject(new Error("backoff"));
+                backedOff.catch(() => {});
+                ao.failed = backedOff;
+                ao.retryAt = Infinity;
+                let closeCtxCalls = 0;
+                ao._closeAudioContext = () => {
+                    closeCtxCalls++;
+                };
+                let first = false;
+                ao.close = function (...args) {
+                    if (!first) {
+                        first = true;
+                        if (withInnerSynthetic) {
+                            this._initializeAudioContext(staleCtx);
+                        }
+                        lmm.LiveAudioOutputManager.prototype.close.apply(this, args);
+                        throw new Error("boom after real delegation");
+                    }
+                };
+                if (entryKind === "resume") {
+                    ao.resume();
+                } else {
+                    const init = ao._initializeAudioContext();
+                    init.ready.catch(() => {});
+                }
+                assert.equal(
+                    closeCtxCalls,
+                    1,
+                    `${entryKind}/innerSynthetic=${withInnerSynthetic}: prototype.close ran only once`
+                );
+            }
+        }
+
+        // 3. Nested synthetic close bump + re-entrant backOff() before throwing suppresses prototype.close
+        //    fallback and preserves backoff state in both resume() and _initializeAudioContext().
+        for (const entryKind of ["resume", "_initializeAudioContext"]) {
+            const { lmm, createdContexts } = makeHarness();
+            const ao = new lmm.LiveAudioOutputManager();
+            await ao.initializeAudioContext();
+            const staleCtx = createdContexts[0];
+            staleCtx.state = "closed";
+            const existingBackedOff = Promise.reject(new Error("old backoff"));
+            existingBackedOff.catch(() => {});
+            ao.failed = existingBackedOff;
+            ao.retryAt = Infinity;
+            const freshBackedOff = Promise.reject(new Error("fresh backoff"));
+            freshBackedOff.catch(() => {});
+            let closeCtxCalls = 0;
+            ao._closeAudioContext = () => {
+                closeCtxCalls++;
+            };
+            let resumeContextCalls = 0;
+            ao.resumeContext = () => {
+                resumeContextCalls++;
+            };
+            let first = false;
+            ao.close = function () {
+                if (!first) {
+                    first = true;
+                    this._initializeAudioContext(staleCtx);
+                    this.backOff(freshBackedOff);
+                    throw new Error("boom after synthetic close + backOff");
+                }
+            };
+            if (entryKind === "resume") {
+                ao.resume();
+                assert.equal(resumeContextCalls, 0, `${entryKind}: resumeContext() suppressed after backOff`);
+            } else {
+                const init = ao._initializeAudioContext();
+                await assert.rejects(() => init.ready, /Audio player initialization superseded/);
+            }
+            assert.equal(closeCtxCalls, 0, `${entryKind}: prototype.close fallback skipped after backOff`);
+            assert.equal(ao.failed, freshBackedOff, `${entryKind}: fresh backOff failed preserved`);
+            assert.equal(ao.retryAt, 2000, `${entryKind}: fresh backOff retryAt preserved`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

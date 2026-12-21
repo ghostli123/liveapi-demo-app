@@ -1520,6 +1520,18 @@ const audioOutputCloseCounts = new WeakMap();
 const audioOutputSyntheticCloseCounts = new WeakMap();
 
 /**
+ * Returns the count of non-synthetic close bumps on a LiveAudioOutputManager so
+ * `runAudioOutputMethodIf(manager, "close", ...)` predicates still fall back to
+ * `LiveAudioOutputManager.prototype.close` after an inner synthetic close bump
+ * while skipping fallback when a real close ran.
+ * @param {object} manager
+ * @returns {number}
+ */
+function readAudioOutputRealCloseCount(manager) {
+    return (audioOutputCloseCounts.get(manager) || 0) - (audioOutputSyntheticCloseCounts.get(manager) || 0);
+}
+
+/**
  * Counts resume() runs per LiveAudioOutputManager so processorFailed(),
  * backOff(), and reportFailure() detect re-entrant resume() calls even when
  * resume() does not call close() or start a new initialization.
@@ -2738,6 +2750,7 @@ class LiveAudioOutputManager {
         const resumeCount = (audioOutputResumeCounts.get(this) || 0) + 1;
         audioOutputResumeCounts.set(this, resumeCount);
         let expectedCloseCount = audioOutputCloseCounts.get(this) || 0;
+        const expectedRealCloseCount = readAudioOutputRealCloseCount(this);
         const initCount = audioOutputInitCounts.get(this) || 0;
         const crashCount = audioOutputCrashCounts.get(this) || 0;
         const backOffCount = audioOutputBackOffCounts.get(this) || 0;
@@ -2747,6 +2760,12 @@ class LiveAudioOutputManager {
             (audioOutputInitCounts.get(this) || 0) !== initCount ||
             (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
             (audioOutputBackOffCounts.get(this) || 0) !== backOffCount;
+        const canRunClose = () =>
+            (audioOutputResumeCounts.get(this) || 0) === resumeCount &&
+            readAudioOutputRealCloseCount(this) === expectedRealCloseCount &&
+            (audioOutputInitCounts.get(this) || 0) === initCount &&
+            (audioOutputCrashCounts.get(this) || 0) === crashCount &&
+            (audioOutputBackOffCounts.get(this) || 0) === backOffCount;
         // A new Connect retries a player that failed to start right away, and
         // abandons an in-flight worklet load or externally closed context from
         // a prior connection so it starts cleanly.
@@ -2765,7 +2784,7 @@ class LiveAudioOutputManager {
             (ready && !workletNode) ||
             (!ready && (audioContext || workletNode))
         ) {
-            if (!runAudioOutputMethodIf(this, "close", () => !isSuperseded(), audioContext, workletNode, ready)) return;
+            if (!runAudioOutputMethodIf(this, "close", canRunClose, audioContext, workletNode, ready)) return;
             expectedCloseCount += 1;
             if (isSuperseded()) return;
             audioContext = null;
@@ -3051,6 +3070,7 @@ class LiveAudioOutputManager {
             return rejected;
         };
         let expectedCloseCount = audioOutputCloseCounts.get(this) || 0;
+        const expectedRealCloseCount = readAudioOutputRealCloseCount(this);
         const resumeBeforeEntry = audioOutputResumeCounts.get(this) || 0;
         const initBeforeEntry = audioOutputInitCounts.get(this) || 0;
         const crashBeforeEntry = audioOutputCrashCounts.get(this) || 0;
@@ -3061,6 +3081,12 @@ class LiveAudioOutputManager {
             (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry ||
             (audioOutputCrashCounts.get(this) || 0) !== crashBeforeEntry ||
             (audioOutputBackOffCounts.get(this) || 0) !== backOffBeforeEntry;
+        const canRunEntryClose = () =>
+            readAudioOutputRealCloseCount(this) === expectedRealCloseCount &&
+            (audioOutputResumeCounts.get(this) || 0) === resumeBeforeEntry &&
+            (audioOutputInitCounts.get(this) || 0) === initBeforeEntry &&
+            (audioOutputCrashCounts.get(this) || 0) === crashBeforeEntry &&
+            (audioOutputBackOffCounts.get(this) || 0) === backOffBeforeEntry;
         let currentAudioContext = arguments.length >= 1 ? cachedAudioContext || null : this.audioContext;
         if (isEntrySuperseded()) {
             return { ready: rejectedSuperseded(), audioContext: null };
@@ -3085,7 +3111,7 @@ class LiveAudioOutputManager {
             const ranClose = runAudioOutputMethodIf(
                 this,
                 "close",
-                () => !isEntrySuperseded(),
+                canRunEntryClose,
                 currentAudioContext,
                 hasCachedWorkletNode ? staleWorkletNode || null : undefined,
                 existingReady || null
