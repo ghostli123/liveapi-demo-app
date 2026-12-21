@@ -75231,3 +75231,508 @@ test("stopRecording() treats synchronous onstop as owned even when recorder.stop
         );
     }
 });
+
+test("stopSendingVideoTrack(), cameraBtnClick(), and newCameraSelected() snapshot resumeAttempt across session resumption", async () => {
+    const setupResumableVideoSession = (errors = []) => {
+        const app = loadSession({
+            console: {
+                error: (...args) => errors.push(args.map(String).join(" ")),
+                warn: () => {},
+                log: () => {},
+            },
+        });
+        const { context, element, api } = app;
+        api.isSetupComplete = true;
+        api.transportMode = "webrtc";
+        api.latestResumptionHandle = "resume-handle-video-951";
+        let resumeCalls = 0;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        element("cameraBtn").hidden = false;
+        element("cameraOffBtn").hidden = true;
+        element("cameraSource").value = "cam-2";
+        context.AppState.videoOwner = "camera";
+        return { ...app, getResumeCalls: () => resumeCalls };
+    };
+
+    // 1. stopSendingVideoTrack(): re-entrant handleSessionResumptionReconnect() across entry,
+    //    videoOwner, bumpAttempt, webRtcManager, videoTrack, readyState, and detachVideoStream
+    //    getters/setters stops further cleanup, preserves ownership, and suppresses stale logs.
+    for (const site of [
+        "entryVideoAttemptGetter",
+        "videoOwnerGetter",
+        "bumpVideoAttemptGetter",
+        "bumpVideoAttemptThrow",
+        "videoOwnerSetterThrow",
+        "apiGetter",
+        "webRtcGetter",
+        "webRtcGetterThrow",
+        "videoTrackGetter",
+        "readyStateGetter",
+        "detachGetter",
+        "detachGetterThrow",
+    ]) {
+        const errors = [];
+        const { context, api, getResumeCalls } = setupResumableVideoSession(errors);
+        const track = {
+            get readyState() {
+                if (site === "readyStateGetter" && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                }
+                return "ended";
+            },
+        };
+        let triggerCount = 0;
+        let detachCalls = 0;
+        const rtc = {
+            get videoTrack() {
+                if (site === "videoTrackGetter" && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                }
+                // For readyStateGetter, return a distinct track so videoTrack.readyState is read.
+                return site === "readyStateGetter" ? {
+                    get readyState() {
+                        if (triggerCount === 0) {
+                            triggerCount++;
+                            void context.handleSessionResumptionReconnect();
+                        }
+                        return "ended";
+                    },
+                } : track;
+            },
+            get detachVideoStream() {
+                if ((site === "detachGetter" || site === "detachGetterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "detachGetterThrow") {
+                        throw new Error("stale detach getter boom");
+                    }
+                }
+                return () => {
+                    detachCalls++;
+                };
+            },
+        };
+        if (site === "webRtcGetter" || site === "webRtcGetterThrow") {
+            Object.defineProperty(api, "webRtcManager", {
+                configurable: true,
+                get() {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "webRtcGetterThrow") {
+                            throw new Error("stale webRtcManager boom");
+                        }
+                    }
+                    return rtc;
+                },
+            });
+        } else {
+            api.webRtcManager = rtc;
+        }
+        if (site === "apiGetter") {
+            let apiReads = 0;
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    apiReads++;
+                    if (apiReads === 1 && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                    }
+                    return api;
+                },
+                set() {},
+            });
+        }
+        let videoAttemptVal = 5;
+        let videoAttemptWrites = 0;
+        let videoAttemptReads = 0;
+        if (
+            site === "entryVideoAttemptGetter" ||
+            site === "bumpVideoAttemptGetter" ||
+            site === "bumpVideoAttemptThrow"
+        ) {
+            Object.defineProperty(context.AppState, "videoAttempt", {
+                configurable: true,
+                get() {
+                    videoAttemptReads++;
+                    if (site === "entryVideoAttemptGetter" && videoAttemptReads === 1 && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                    } else if (
+                        (site === "bumpVideoAttemptGetter" || site === "bumpVideoAttemptThrow") &&
+                        videoAttemptReads === 4 &&
+                        triggerCount === 0
+                    ) {
+                        // Reads 1..3 are snapshotAttempt + entry isStillOwned + pre-bump isStillOwned;
+                        // read 4 is inside bumpAttempt("videoAttempt", ...).
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "bumpVideoAttemptThrow") {
+                            throw new Error("stale videoAttempt boom");
+                        }
+                    }
+                    return videoAttemptVal;
+                },
+                set(v) {
+                    videoAttemptWrites++;
+                    videoAttemptVal = v;
+                },
+            });
+        }
+        let videoOwnerVal = "camera";
+        let videoOwnerWrites = 0;
+        if (site === "videoOwnerGetter" || site === "videoOwnerSetterThrow") {
+            Object.defineProperty(context.AppState, "videoOwner", {
+                configurable: true,
+                get() {
+                    if (site === "videoOwnerGetter" && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                    }
+                    return videoOwnerVal;
+                },
+                set(v) {
+                    videoOwnerWrites++;
+                    if (site === "videoOwnerSetterThrow" && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        throw new Error("stale videoOwner setter boom");
+                    }
+                    videoOwnerVal = v;
+                },
+            });
+        }
+
+        context.stopSendingVideoTrack(track, "camera");
+        await settle();
+
+        assert.equal(triggerCount, 1, `stopSendingVideoTrack (${site}): entry trigger ran`);
+        assert.equal(getResumeCalls(), 1, `stopSendingVideoTrack (${site}): resumption ran`);
+        assert.equal(detachCalls, 0, `stopSendingVideoTrack (${site}): detachVideoStream skipped after resumption`);
+        assert.deepEqual(errors, [], `stopSendingVideoTrack (${site}): stale cleanup logs suppressed`);
+        if (site === "entryVideoAttemptGetter" || site === "videoOwnerGetter") {
+            assert.equal(videoOwnerWrites, 0, `stopSendingVideoTrack (${site}): videoOwner preserved`);
+            assert.equal(videoAttemptWrites, 0, `stopSendingVideoTrack (${site}): videoAttempt not bumped`);
+        }
+        if (site === "bumpVideoAttemptGetter" || site === "bumpVideoAttemptThrow") {
+            assert.equal(videoAttemptWrites, 0, `stopSendingVideoTrack (${site}): videoAttempt write skipped`);
+            assert.equal(context.AppState.videoOwner, "camera", `stopSendingVideoTrack (${site}): videoOwner preserved`);
+        }
+    }
+
+    // 1b. Control case: stopSendingVideoTrack() without resumption bumps videoAttempt,
+    //     clears videoOwner, and calls webRtcManager.detachVideoStream().
+    {
+        const errors = [];
+        const { context, api } = setupResumableVideoSession(errors);
+        const attemptBefore = context.AppState.videoAttempt;
+        const track = { readyState: "ended" };
+        let detachCalls = 0;
+        api.webRtcManager = {
+            videoTrack: track,
+            detachVideoStream() {
+                detachCalls++;
+            },
+        };
+        context.stopSendingVideoTrack(track, "camera");
+        assert.equal(context.AppState.videoAttempt, attemptBefore + 1, "1b: videoAttempt bumped");
+        assert.equal(context.AppState.videoOwner, null, "1b: videoOwner cleared");
+        assert.equal(detachCalls, 1, "1b: detachVideoStream called");
+        assert.deepEqual(errors, [], "1b: no errors logged");
+    }
+
+    // 2. cameraBtnClick(): re-entrant handleSessionResumptionReconnect() across bumpAttempt,
+    //    videoOwner setter, webRtcManager.detachVideoStream, liveVideoManager, stopWebcam, and
+    //    showCameraState skips remaining teardown/UI writes and suppresses stale error logs.
+    for (const site of [
+        "bumpVideoAttemptGetter",
+        "bumpVideoAttemptThrow",
+        "videoOwnerSetterThrow",
+        "detachGetter",
+        "detachGetterThrow",
+        "videoManagerGetter",
+        "videoManagerGetterThrow",
+        "stopWebcamGetter",
+        "stopWebcamGetterThrow",
+        "showCameraStateThrow",
+    ]) {
+        const errors = [];
+        const { context, element, api, getResumeCalls } = setupResumableVideoSession(errors);
+        let triggerCount = 0;
+        let detachCalls = 0;
+        let stopWebcamCalls = 0;
+        api.webRtcManager = {
+            get detachVideoStream() {
+                if ((site === "detachGetter" || site === "detachGetterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "detachGetterThrow") {
+                        throw new Error("stale camera detach boom");
+                    }
+                }
+                return () => {
+                    detachCalls++;
+                };
+            },
+        };
+        const vm = {
+            get stopWebcam() {
+                if ((site === "stopWebcamGetter" || site === "stopWebcamGetterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "stopWebcamGetterThrow") {
+                        throw new Error("stale stopWebcam boom");
+                    }
+                }
+                return () => {
+                    stopWebcamCalls++;
+                };
+            },
+        };
+        if (site === "videoManagerGetter" || site === "videoManagerGetterThrow") {
+            Object.defineProperty(context.AppState, "liveVideoManager", {
+                configurable: true,
+                get() {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "videoManagerGetterThrow") {
+                            throw new Error("stale videoManager boom");
+                        }
+                    }
+                    return vm;
+                },
+                set() {},
+            });
+        } else {
+            context.AppState.liveVideoManager = vm;
+        }
+        let videoAttemptVal = 7;
+        let videoAttemptWrites = 0;
+        if (site === "bumpVideoAttemptGetter" || site === "bumpVideoAttemptThrow") {
+            Object.defineProperty(context.AppState, "videoAttempt", {
+                configurable: true,
+                get() {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        if (site === "bumpVideoAttemptThrow") {
+                            throw new Error("stale cameraBtn videoAttempt boom");
+                        }
+                    }
+                    return videoAttemptVal;
+                },
+                set(v) {
+                    videoAttemptWrites++;
+                    videoAttemptVal = v;
+                },
+            });
+        }
+        if (site === "videoOwnerSetterThrow") {
+            let ownerVal = "camera";
+            Object.defineProperty(context.AppState, "videoOwner", {
+                configurable: true,
+                get() {
+                    return ownerVal;
+                },
+                set(v) {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                        throw new Error("stale cameraBtn videoOwner boom");
+                    }
+                    ownerVal = v;
+                },
+            });
+        }
+        if (site === "showCameraStateThrow") {
+            context.showCameraState = () => {
+                if (triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    throw new Error("stale showCameraState boom");
+                }
+            };
+        }
+
+        context.cameraBtnClick();
+        await settle();
+
+        assert.equal(triggerCount, 1, `cameraBtnClick (${site}): entry trigger ran`);
+        assert.equal(getResumeCalls(), 1, `cameraBtnClick (${site}): resumption ran`);
+        if (site !== "showCameraStateThrow") {
+            assert.equal(stopWebcamCalls, 0, `cameraBtnClick (${site}): stopWebcam skipped after resumption`);
+        }
+        assert.equal(element("cameraBtn").hidden, false, `cameraBtnClick (${site}): #cameraBtn stayed visible`);
+        assert.equal(element("cameraOffBtn").hidden, true, `cameraBtnClick (${site}): #cameraOffBtn stayed hidden`);
+        assert.deepEqual(errors, [], `cameraBtnClick (${site}): stale cleanup logs suppressed`);
+        if (site === "bumpVideoAttemptGetter" || site === "bumpVideoAttemptThrow") {
+            assert.equal(videoAttemptWrites, 0, `cameraBtnClick (${site}): videoAttempt write skipped`);
+            assert.equal(context.AppState.videoOwner, "camera", `cameraBtnClick (${site}): videoOwner preserved`);
+            assert.equal(detachCalls, 0, `cameraBtnClick (${site}): detachVideoStream skipped`);
+        }
+        if (site === "videoOwnerSetterThrow" || site === "detachGetter" || site === "detachGetterThrow") {
+            assert.equal(detachCalls, 0, `cameraBtnClick (${site}): detachVideoStream skipped`);
+        }
+    }
+
+    // 2b. Control case: cameraBtnClick() without resumption detaches WebRTC video,
+    //     stops webcam, clears videoOwner, and toggles camera buttons.
+    {
+        const errors = [];
+        const { context, element, api } = setupResumableVideoSession(errors);
+        const attemptBefore = context.AppState.videoAttempt;
+        let detachCalls = 0;
+        let stopWebcamCalls = 0;
+        api.webRtcManager = {
+            detachVideoStream() {
+                detachCalls++;
+            },
+        };
+        context.AppState.liveVideoManager = {
+            stopWebcam() {
+                stopWebcamCalls++;
+            },
+        };
+        context.cameraBtnClick();
+        assert.equal(context.AppState.videoAttempt, attemptBefore + 1, "2b: videoAttempt bumped");
+        assert.equal(context.AppState.videoOwner, null, "2b: videoOwner cleared");
+        assert.equal(detachCalls, 1, "2b: detachVideoStream called");
+        assert.equal(stopWebcamCalls, 1, "2b: stopWebcam called");
+        assert.equal(element("cameraBtn").hidden, true, "2b: #cameraBtn hidden");
+        assert.equal(element("cameraOffBtn").hidden, false, "2b: #cameraOffBtn shown");
+        assert.deepEqual(errors, [], "2b: no errors logged");
+    }
+
+    // 3. newCameraSelected(): re-entrant handleSessionResumptionReconnect() across entry
+    //    videoAttempt getter, liveVideoManager getter, cameraSource.value getter, deviceId
+    //    setter (non-throwing & throwing), and cameraBtn.hidden getter skips deviceId writes,
+    //    startCameraCapture(), and stale cleanup logs.
+    for (const site of [
+        "entryVideoAttemptGetter",
+        "videoManagerGetter",
+        "cameraSourceGetter",
+        "deviceIdSetter",
+        "deviceIdSetterThrow",
+        "isCameraOnGetter",
+    ]) {
+        const errors = [];
+        const { context, element, getResumeCalls } = setupResumableVideoSession(errors);
+        let triggerCount = 0;
+        let deviceIdSetCount = 0;
+        let startWebcamCalls = 0;
+        const vm = {
+            set deviceId(_v) {
+                deviceIdSetCount++;
+                if ((site === "deviceIdSetter" || site === "deviceIdSetterThrow") && triggerCount === 0) {
+                    triggerCount++;
+                    void context.handleSessionResumptionReconnect();
+                    if (site === "deviceIdSetterThrow") {
+                        throw new Error("stale deviceId setter boom");
+                    }
+                }
+            },
+            startWebcam() {
+                startWebcamCalls++;
+                return Promise.resolve(true);
+            },
+        };
+        if (site === "entryVideoAttemptGetter") {
+            let reads = 0;
+            Object.defineProperty(context.AppState, "videoAttempt", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1 && triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                    }
+                    return 3;
+                },
+                set() {},
+            });
+        }
+        if (site === "videoManagerGetter") {
+            Object.defineProperty(context.AppState, "liveVideoManager", {
+                configurable: true,
+                get() {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                    }
+                    return vm;
+                },
+                set() {},
+            });
+        } else {
+            context.AppState.liveVideoManager = vm;
+        }
+        if (site === "cameraSourceGetter") {
+            const camSelect = element("cameraSource");
+            Object.defineProperty(camSelect, "value", {
+                configurable: true,
+                get() {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                    }
+                    return "cam-2";
+                },
+            });
+        }
+        if (site === "isCameraOnGetter") {
+            const cameraBtn = element("cameraBtn");
+            Object.defineProperty(cameraBtn, "hidden", {
+                configurable: true,
+                get() {
+                    if (triggerCount === 0) {
+                        triggerCount++;
+                        void context.handleSessionResumptionReconnect();
+                    }
+                    return false;
+                },
+            });
+        }
+
+        context.newCameraSelected();
+        await settle();
+
+        assert.equal(triggerCount, 1, `newCameraSelected (${site}): entry trigger ran`);
+        assert.equal(getResumeCalls(), 1, `newCameraSelected (${site}): resumption ran`);
+        assert.equal(startWebcamCalls, 0, `newCameraSelected (${site}): startCameraCapture skipped after resumption`);
+        assert.deepEqual(errors, [], `newCameraSelected (${site}): stale cleanup logs suppressed`);
+        if (site === "entryVideoAttemptGetter" || site === "videoManagerGetter" || site === "cameraSourceGetter") {
+            assert.equal(deviceIdSetCount, 0, `newCameraSelected (${site}): deviceId setter skipped`);
+        }
+    }
+
+    // 3b. Control case: newCameraSelected() without resumption sets deviceId and starts camera capture.
+    {
+        const errors = [];
+        const { context } = setupResumableVideoSession(errors);
+        let assignedDeviceId = null;
+        let startWebcamCalls = 0;
+        context.AppState.liveVideoManager = {
+            set deviceId(v) {
+                assignedDeviceId = v;
+            },
+            startWebcam() {
+                startWebcamCalls++;
+                return Promise.resolve(true);
+            },
+            stream: { getVideoTracks: () => [] },
+        };
+        context.newCameraSelected();
+        await settle();
+        assert.equal(assignedDeviceId, "cam-2", "3b: deviceId updated");
+        assert.equal(startWebcamCalls, 1, "3b: startCameraCapture invoked");
+        assert.deepEqual(errors, [], "3b: no errors logged");
+    }
+});

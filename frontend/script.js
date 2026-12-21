@@ -7077,23 +7077,27 @@ function nextAttempt(key) {
  * best-effort strict increment of `AppState[key]` inside `runCleanupStep`.
  * @param {AttemptKey} key
  * @param {string} [label]
+ * @param {(() => boolean) | undefined} [isStillOwned]
  * @returns {{ count: number, attempt: number | undefined }}
  */
-function bumpAttempt(key, label = `bump ${formatScriptLabel(key)}`) {
+function bumpAttempt(key, label = `bump ${formatScriptLabel(key)}`, isStillOwned) {
     const count = ++AppStateAttemptCounts[key];
     /** @type {number | undefined} */
     let attempt;
+    const isBumpOwned = () =>
+        AppStateAttemptCounts[key] === count &&
+        (!isStillOwned || (Boolean(isStillOwned()) && AppStateAttemptCounts[key] === count));
     runCleanupStep(
         label,
         () => {
             "use strict";
             const raw = AppState[key];
-            if (AppStateAttemptCounts[key] !== count) return;
+            if (!isBumpOwned()) return;
             const next = nextAttemptValue(raw, count);
             AppState[key] = next;
             attempt = next;
         },
-        () => AppStateAttemptCounts[key] === count
+        isBumpOwned
     );
     const record = { count, attempt };
     if (AppStateAttemptCounts[key] === count) {
@@ -8375,21 +8379,24 @@ let lastStopVideoTrackOwnership = null;
  */
 function stopSendingVideoTrack(track, source) {
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
     const callToken = ++stopVideoTrackCallCount;
     let videoRecord = snapshotAttempt("videoAttempt");
-    const isStillOwned = () =>
+    const hasScalarOwnership = () =>
         endSessionCount === sessionAtStart &&
-        stopVideoTrackCallCount === callToken &&
-        !isAttemptRecordSuperseded("videoAttempt", videoRecord) &&
-        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart &&
         stopVideoTrackCallCount === callToken;
+    const isStillOwned = () =>
+        hasScalarOwnership() &&
+        !isAttemptRecordSuperseded("videoAttempt", videoRecord) &&
+        hasScalarOwnership();
     if (!isStillOwned()) return;
     // Only invalidate the current videoAttempt if this source actually claimed
     // ownership: an already-ended screen pick before startScreenCapture()
     // claims videoAttempt must not cancel a camera start in flight.
     if (!source || readAppStateWithFallback("videoOwner", null) === source) {
         if (!isStillOwned()) return;
-        videoRecord = bumpAttempt("videoAttempt", "increment videoAttempt");
+        videoRecord = bumpAttempt("videoAttempt", "increment videoAttempt", hasScalarOwnership);
         if (!isStillOwned()) return;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isStillOwned);
     }
@@ -8419,11 +8426,11 @@ function stopSendingVideoTrack(track, source) {
 
 function cameraBtnClick() {
     const sessionAtStart = endSessionCount;
-    const videoBump = bumpAttempt("videoAttempt", "increment videoAttempt");
+    const resumeAtStart = resumeAttempt;
+    const isSameConnection = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
+    const videoBump = bumpAttempt("videoAttempt", "increment videoAttempt", isSameConnection);
     const isStillOwned = () =>
-        endSessionCount === sessionAtStart &&
-        !isAttemptRecordSuperseded("videoAttempt", videoBump) &&
-        endSessionCount === sessionAtStart;
+        isSameConnection() && !isAttemptRecordSuperseded("videoAttempt", videoBump) && isSameConnection();
     if (!isStillOwned()) return;
     writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isStillOwned);
     if (!isStillOwned()) return;
@@ -8494,10 +8501,13 @@ let cameraSelectionGeneration = 0;
 
 function newCameraSelected() {
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
     const selectionGen = ++cameraSelectionGeneration;
     const videoRecord = snapshotAttempt("videoAttempt");
     const hasScalarOwnership = () =>
-        endSessionCount === sessionAtStart && cameraSelectionGeneration === selectionGen;
+        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart &&
+        cameraSelectionGeneration === selectionGen;
     const isStillOwned = () =>
         hasScalarOwnership() &&
         !isAttemptRecordSuperseded("videoAttempt", videoRecord) &&
