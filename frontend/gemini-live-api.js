@@ -3119,13 +3119,24 @@ class GeminiLiveAPI {
         try {
             if (!hasAttempt) {
                 targetAttempt = this.connectAttempt;
+                if (isCancelledByCounter()) {
+                    return false;
+                }
                 hasAttempt = true;
                 connectAttemptHadOwnData = hasOwnApiDataProperty(this, "connectAttempt");
             }
             const nextController = new AbortController();
             controller = nextController;
             signal = nextController.signal;
+            if (isCancelledByCounter()) {
+                abortNextController();
+                return false;
+            }
             sessionId = this.sessionId;
+            if (isCancelledByCounter()) {
+                abortNextController();
+                return false;
+            }
             const currentAttempt = hasAttempt ? readConnectAttempt() : { ok: false, value: undefined };
             if (isCancelledByCounter() || (currentAttempt.ok && !isSameApiAttempt(currentAttempt.value, targetAttempt))) {
                 abortNextController();
@@ -4601,16 +4612,20 @@ class GeminiLiveAPI {
         const cancelAtEntry = getApiCounter(cancelPrepareCounts, this);
         const prepareAtEntry = getApiCounter(prepareAttemptCounts, this);
         const setupWsAtEntry = getApiCounter(setupWsAttemptCounts, this);
-        const oldSessionId = readErrorProp(this, "sessionId");
-        const oldWebSocket = readErrorProp(this, "webSocket");
-        if (
+        const isEntrySuperseded = () =>
             getApiCounter(sessionStartCounts, this) !== startGen ||
             getApiCounter(sessionTeardownCounts, this) !== teardownAtEntry ||
             getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
             getApiCounter(cancelPrepareCounts, this) !== cancelAtEntry ||
             getApiCounter(prepareAttemptCounts, this) !== prepareAtEntry ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsAtEntry
-        ) {
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsAtEntry;
+        const oldSessionId = readErrorProp(this, "sessionId");
+        if (isEntrySuperseded()) {
+            recordResumeHandled(this);
+            return;
+        }
+        const oldWebSocket = readErrorProp(this, "webSocket");
+        if (isEntrySuperseded()) {
             recordResumeHandled(this);
             return;
         }
@@ -6925,6 +6940,9 @@ class GeminiLiveAPI {
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
         const prepareBefore = getApiCounter(prepareAttemptCounts, this);
+        const rawClearSetupBeforeEntry = getApiCounter(setupTimerClearCounts, this);
+        const clearSetupBeforeEntry = getRealApiCounter(setupTimerClearCounts, this);
+        const armSetupBeforeEntry = getApiCounter(setupTimerArmCounts, this);
         const isSetupSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
@@ -7038,69 +7056,75 @@ class GeminiLiveAPI {
                 rollbackWebSocket();
                 return;
             }
-            const clearSetupBeforeEntry = getRealApiCounter(setupTimerClearCounts, this);
-            const armSetupBeforeEntry = getApiCounter(setupTimerArmCounts, this);
-            runGeminiTeardownMethodIf(
-                this,
-                "clearSetupTimer",
-                () =>
+            let entryClearSuperseded = false;
+            runGeminiTeardownMethodIf(this, "clearSetupTimer", {
+                shouldRun: () =>
                     !isSetupSuperseded() &&
                     getRealApiCounter(setupTimerClearCounts, this) === clearSetupBeforeEntry &&
-                    getApiCounter(setupTimerArmCounts, this) === armSetupBeforeEntry
-            );
+                    getApiCounter(setupTimerArmCounts, this) === armSetupBeforeEntry,
+                onSuperseded: () => {
+                    entryClearSuperseded = true;
+                },
+            });
             if (isSetupSuperseded()) {
                 rollbackWebSocket();
                 return;
             }
             const clearSetupBefore = getApiCounter(setupTimerClearCounts, this);
-            setupTimerArmGen = bumpApiCounter(setupTimerArmCounts, this);
-            const isSetupTimerSuperseded = () =>
-                setupTimerDisarmed ||
-                isSetupSuperseded() ||
-                getApiCounter(setupTimerClearCounts, this) !== clearSetupBefore ||
-                getApiCounter(setupTimerArmCounts, this) !== setupTimerArmGen;
-            setupTimerFired = false;
-            setupTimerDisarmed = false;
-            const armedSetupTimer = setTimeout(() => {
-                if (setupTimerDisarmed) return;
-                setupTimerFired = true;
-                if (isSetupTimerSuperseded()) return;
-                if (setupTimerAttempted) {
-                    clearOwnedSetupTimer(setupTimer);
+            const shouldArmSetupTimer =
+                !entryClearSuperseded &&
+                clearSetupBefore <= rawClearSetupBeforeEntry + 1 &&
+                getApiCounter(setupTimerArmCounts, this) === armSetupBeforeEntry;
+            if (shouldArmSetupTimer) {
+                setupTimerArmGen = bumpApiCounter(setupTimerArmCounts, this);
+                const isSetupTimerSuperseded = () =>
+                    setupTimerDisarmed ||
+                    isSetupSuperseded() ||
+                    getApiCounter(setupTimerClearCounts, this) !== clearSetupBefore ||
+                    getApiCounter(setupTimerArmCounts, this) !== setupTimerArmGen;
+                setupTimerFired = false;
+                setupTimerDisarmed = false;
+                const armedSetupTimer = setTimeout(() => {
+                    if (setupTimerDisarmed) return;
+                    setupTimerFired = true;
                     if (isSetupTimerSuperseded()) return;
-                }
-                const currentWs = readErrorProp(this, "webSocket");
-                if (isSetupTimerSuperseded() || currentWs !== webSocket) return;
-                const setupDone = readErrorProp(this, "isSetupComplete");
-                if (isSetupTimerSuperseded() || setupDone) return;
-                runGeminiErrorTeardownAndReport(
-                    this,
-                    "Timed out waiting for the server to set up the session."
-                );
-            }, SETUP_TIMEOUT_MS);
-            if (!setupTimerFired) {
-                setupTimer = armedSetupTimer;
-            } else {
-                setupTimerDisarmed = true;
-            }
-            if (isSetupSuperseded()) {
-                rollbackSetupTimer();
-                rollbackWebSocket();
-                return;
-            }
-            if (!setupTimerFired) {
-                if (isSetupTimerSuperseded()) {
-                    rollbackSetupTimer();
-                } else {
-                    setupTimerAttempted = true;
-                    this.setupTimer = setupTimer;
-                    if (isSetupSuperseded()) {
-                        rollbackSetupTimer();
-                        rollbackWebSocket();
-                        return;
+                    if (setupTimerAttempted) {
+                        clearOwnedSetupTimer(setupTimer);
+                        if (isSetupTimerSuperseded()) return;
                     }
-                    if (setupTimerFired || isSetupTimerSuperseded()) {
+                    const currentWs = readErrorProp(this, "webSocket");
+                    if (isSetupTimerSuperseded() || currentWs !== webSocket) return;
+                    const setupDone = readErrorProp(this, "isSetupComplete");
+                    if (isSetupTimerSuperseded() || setupDone) return;
+                    runGeminiErrorTeardownAndReport(
+                        this,
+                        "Timed out waiting for the server to set up the session."
+                    );
+                }, SETUP_TIMEOUT_MS);
+                if (!setupTimerFired) {
+                    setupTimer = armedSetupTimer;
+                } else {
+                    setupTimerDisarmed = true;
+                }
+                if (isSetupSuperseded()) {
+                    rollbackSetupTimer();
+                    rollbackWebSocket();
+                    return;
+                }
+                if (!setupTimerFired) {
+                    if (isSetupTimerSuperseded()) {
                         rollbackSetupTimer();
+                    } else {
+                        setupTimerAttempted = true;
+                        this.setupTimer = setupTimer;
+                        if (isSetupSuperseded()) {
+                            rollbackSetupTimer();
+                            rollbackWebSocket();
+                            return;
+                        }
+                        if (setupTimerFired || isSetupTimerSuperseded()) {
+                            rollbackSetupTimer();
+                        }
                     }
                 }
             }

@@ -51187,3 +51187,624 @@ test("runGeminiTeardownMethodIf() caller shouldRun predicates ignore nested synt
         assert.equal(closeCalls, 2, "1001 catch _closeWebRtcManager: prototype fallback closed WebRTC");
     }
 });
+
+test("setupWebSocketToService() guards entry clearSetupTimer() supersession while preserving valid controls and WebSocket wiring (954-F3)", () => {
+    const makeHarness = ({ onClearTimeout = null } = {}) => {
+        const sockets = [];
+        class TrackingWs extends FakeWebSocket {
+            constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                this.closeCalls = 0;
+                sockets.push(this);
+            }
+            close() {
+                this.closeCalls++;
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const timers = new Map();
+        const clearedTimers = [];
+        let setTimeoutCalls = 0;
+        let nextTimerId = 100;
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "runGeminiTeardownMethod", "setupTimerArmCounts"],
+            {
+                WebSocket: TrackingWs,
+                AbortController,
+                setTimeout: (fn, ms) => {
+                    setTimeoutCalls++;
+                    const id = nextTimerId++;
+                    timers.set(id, { fn, ms });
+                    return id;
+                },
+                clearTimeout: (id) => {
+                    clearedTimers.push(id);
+                    timers.delete(id);
+                    if (onClearTimeout) {
+                        onClearTimeout(id, api, ctx);
+                    }
+                },
+                setInterval: () => 500,
+                clearInterval: () => {},
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+        api.transportMode = "websocket";
+        api.updateBandwidthUsage = () => {};
+        return {
+            ctx,
+            api,
+            sockets,
+            timers,
+            clearedTimers,
+            getSetTimeoutCalls: () => setTimeoutCalls,
+        };
+    };
+
+    // 1. Re-entrant clearSetupTimer() inside clearTimeout() suppresses arming a new setupTimer
+    //    while keeping the opened WebSocket and its handlers wired.
+    {
+        let clearTimeoutCalls = 0;
+        let reentrantCalls = 0;
+        const h = makeHarness({
+            onClearTimeout: (_id, api) => {
+                clearTimeoutCalls++;
+                if (clearTimeoutCalls === 1) {
+                    reentrantCalls++;
+                    api.clearSetupTimer();
+                }
+            },
+        });
+        h.api.setupTimer = 77;
+        h.timers.set(77, { fn: () => {}, ms: 30000 });
+        h.api.setupWebSocketToService();
+        assert.equal(clearTimeoutCalls, 1);
+        assert.equal(reentrantCalls, 1);
+        assert.equal(h.timers.has(77), false, "prior setupTimer was cleared");
+        assert.equal(h.getSetTimeoutCalls(), 0, "no new setupTimer armed after re-entrant clearSetupTimer()");
+        assert.equal(h.api.setupTimer, null);
+        assert.equal(h.sockets.length, 1);
+        assert.equal(h.api.webSocket, h.sockets[0], "WebSocket stays attached");
+        assert.equal(typeof h.sockets[0].onopen, "function", "WebSocket handlers still bound");
+        assert.equal(typeof h.sockets[0].onclose, "function");
+        assert.equal(typeof h.sockets[0].onmessage, "function");
+        h.api.disconnect();
+    }
+
+    // 2. Re-entrant clearSetupTimer() inside this.setupTimer getter suppresses arming a new setupTimer.
+    {
+        const h = makeHarness();
+        let storedTimer = 78;
+        h.timers.set(78, { fn: () => {}, ms: 30000 });
+        let reads = 0;
+        Object.defineProperty(h.api, "setupTimer", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) {
+                    h.api.clearSetupTimer();
+                }
+                return storedTimer;
+            },
+            set(v) {
+                storedTimer = v;
+            },
+        });
+        h.api.setupWebSocketToService();
+        assert.equal(reads, 2);
+        assert.equal(h.timers.has(78), false);
+        assert.equal(h.getSetTimeoutCalls(), 0, "re-entrant clearSetupTimer() in setupTimer getter suppresses arming");
+        assert.equal(storedTimer, null);
+        assert.equal(typeof h.sockets[0].onopen, "function");
+        h.api.disconnect();
+    }
+
+    // 3. this.clearSetupTimer getter calling prototype.clearSetupTimer (returning prototype or throwing)
+    //    triggers onSuperseded and suppresses arming a new setupTimer.
+    for (const throwInGetter of [false, true]) {
+        const h = makeHarness();
+        h.api.setupTimer = 79;
+        h.timers.set(79, { fn: () => {}, ms: 30000 });
+        let getterCalls = 0;
+        Object.defineProperty(h.api, "clearSetupTimer", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                if (getterCalls === 1) {
+                    h.ctx.GeminiLiveAPI.prototype.clearSetupTimer.call(this);
+                    if (throwInGetter) {
+                        throw new Error("clearSetupTimer getter boom after delegation");
+                    }
+                }
+                return h.ctx.GeminiLiveAPI.prototype.clearSetupTimer;
+            },
+        });
+        h.api.setupWebSocketToService();
+        assert.equal(getterCalls, 1, `getter(throw=${throwInGetter}): getter read once`);
+        assert.equal(h.timers.has(79), false, `getter(throw=${throwInGetter}): prior timer cleared`);
+        assert.equal(h.getSetTimeoutCalls(), 0, `getter(throw=${throwInGetter}): no new setupTimer armed`);
+        assert.equal(h.api.setupTimer, null);
+        assert.equal(typeof h.sockets[0].onopen, "function");
+        h.ctx.GeminiLiveAPI.prototype.disconnect.call(h.api);
+    }
+
+    // 4. Pre-entry api.clearSetupTimer() inside this.webSocket setter suppresses re-reading
+    //    this.clearSetupTimer and suppresses arming a new setupTimer.
+    {
+        const h = makeHarness();
+        h.api.setupTimer = 80;
+        h.timers.set(80, { fn: () => {}, ms: 30000 });
+        let wsVal = null;
+        let wsSetCalls = 0;
+        let clearGetterReads = 0;
+        Object.defineProperty(h.api, "clearSetupTimer", {
+            configurable: true,
+            get() {
+                clearGetterReads++;
+                return h.ctx.GeminiLiveAPI.prototype.clearSetupTimer;
+            },
+        });
+        Object.defineProperty(h.api, "webSocket", {
+            configurable: true,
+            get() {
+                return wsVal;
+            },
+            set(v) {
+                wsVal = v;
+                wsSetCalls++;
+                if (wsSetCalls === 1) {
+                    h.ctx.GeminiLiveAPI.prototype.clearSetupTimer.call(h.api);
+                }
+            },
+        });
+        h.api.setupWebSocketToService();
+        assert.equal(wsSetCalls, 1);
+        assert.equal(clearGetterReads, 0, "pre-entry clearSetupTimer skips reading this.clearSetupTimer getter");
+        assert.equal(h.timers.has(80), false);
+        assert.equal(h.getSetTimeoutCalls(), 0, "pre-entry clearSetupTimer suppresses arming a new setupTimer");
+        assert.equal(typeof h.sockets[0].onopen, "function");
+        h.ctx.GeminiLiveAPI.prototype.disconnect.call(h.api);
+    }
+
+    // 5. Override delegating to prototype.clearSetupTimer twice suppresses arming a new setupTimer.
+    {
+        const h = makeHarness();
+        h.api.setupTimer = 81;
+        h.timers.set(81, { fn: () => {}, ms: 30000 });
+        h.api.clearSetupTimer = function () {
+            h.ctx.GeminiLiveAPI.prototype.clearSetupTimer.call(this);
+            h.ctx.GeminiLiveAPI.prototype.clearSetupTimer.call(this);
+        };
+        h.api.setupWebSocketToService();
+        assert.equal(h.timers.has(81), false);
+        assert.equal(h.getSetTimeoutCalls(), 0, "double delegation suppresses arming a new setupTimer");
+        assert.equal(typeof h.sockets[0].onopen, "function");
+        h.api.disconnect();
+    }
+
+    // 6. Inner synthetic clearSetupTimer bump + throw still falls back to prototype to clear prior timer
+    //    AND suppresses arming a new setupTimer because raw clearSetupBefore > rawClearSetupBeforeEntry + 1.
+    {
+        const h = makeHarness();
+        h.api.setupTimer = 82;
+        h.timers.set(82, { fn: () => {}, ms: 30000 });
+        let reads = 0;
+        Object.defineProperty(h.api, "clearSetupTimer", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) {
+                    h.ctx.runGeminiTeardownMethod(h.api, "clearSetupTimer");
+                    throw new Error("outer clearSetupTimer getter boom");
+                }
+                return () => {};
+            },
+        });
+        h.api.setupWebSocketToService();
+        assert.equal(reads, 2);
+        assert.equal(h.timers.has(82), false, "prototype fallback cleared old setupTimer");
+        assert.equal(h.getSetTimeoutCalls(), 0, "no new setupTimer armed after inner synthetic + fallback clear");
+        assert.equal(typeof h.sockets[0].onopen, "function");
+        h.ctx.GeminiLiveAPI.prototype.disconnect.call(h.api);
+    }
+
+    // 7. Concurrent setupTimerArmCounts bump during entry clearSetupTimer suppresses arming.
+    {
+        const h = makeHarness();
+        h.api.setupTimer = 83;
+        h.timers.set(83, { fn: () => {}, ms: 30000 });
+        h.api.clearSetupTimer = function () {
+            h.ctx.GeminiLiveAPI.prototype.clearSetupTimer.call(this);
+            h.ctx.setupTimerArmCounts.set(this, (h.ctx.setupTimerArmCounts.get(this) || 0) + 1);
+        };
+        h.api.setupWebSocketToService();
+        assert.equal(h.timers.has(83), false);
+        assert.equal(h.getSetTimeoutCalls(), 0, "setupTimerArmCounts change suppresses arming");
+        assert.equal(typeof h.sockets[0].onopen, "function");
+        h.api.disconnect();
+    }
+
+    // 8. disconnect() inside this.clearSetupTimer getter rolls back the WebSocket and arms no timer.
+    {
+        const h = makeHarness();
+        let reads = 0;
+        Object.defineProperty(h.api, "clearSetupTimer", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) {
+                    h.ctx.GeminiLiveAPI.prototype.disconnect.call(this);
+                }
+                return h.ctx.GeminiLiveAPI.prototype.clearSetupTimer;
+            },
+        });
+        h.api.setupWebSocketToService();
+        assert.equal(reads, 2);
+        assert.equal(h.getSetTimeoutCalls(), 0);
+        assert.equal(h.sockets[0].closeCalls, 1, "disconnect() in getter rolls back WebSocket");
+        assert.equal(h.api.webSocket, null);
+        assert.equal(h.sockets[0].onopen, null, "WebSocket handlers not bound after disconnect()");
+    }
+
+    // 9. Valid controls: plain prototype, single-delegating, non-delegating, throwing non-delegating,
+    //    and post-delegation-throw overrides MUST all continue arming the new 30 s setupTimer.
+    for (const control of [
+        "prototype",
+        "single-delegating",
+        "non-delegating",
+        "throwing-non-delegating",
+        "post-delegation-throw",
+    ]) {
+        const h = makeHarness();
+        h.api.setupTimer = 90;
+        h.timers.set(90, { fn: () => {}, ms: 30000 });
+        if (control === "single-delegating") {
+            h.api.clearSetupTimer = function () {
+                h.ctx.GeminiLiveAPI.prototype.clearSetupTimer.call(this);
+            };
+        } else if (control === "non-delegating") {
+            h.api.clearSetupTimer = () => {};
+        } else if (control === "throwing-non-delegating") {
+            h.api.clearSetupTimer = () => {
+                throw new Error("override boom");
+            };
+        } else if (control === "post-delegation-throw") {
+            h.api.clearSetupTimer = function () {
+                h.ctx.GeminiLiveAPI.prototype.clearSetupTimer.call(this);
+                throw new Error("post-delegation boom");
+            };
+        }
+        h.api.setupWebSocketToService();
+        if (control !== "non-delegating") {
+            assert.equal(h.timers.has(90), false, `control/${control}: old setupTimer cleared`);
+        }
+        assert.equal(h.getSetTimeoutCalls(), 1, `control/${control}: new setupTimer armed`);
+        assert.notEqual(h.api.setupTimer, null, `control/${control}: api.setupTimer set`);
+        assert.equal(h.timers.has(h.api.setupTimer), true, `control/${control}: new timer active`);
+        h.ctx.GeminiLiveAPI.prototype.clearSetupTimer.call(h.api);
+        h.ctx.GeminiLiveAPI.prototype.disconnect.call(h.api);
+    }
+});
+
+test("prepare() and resume() short-circuit WeakMap lifecycle counters before post-supersession property getters (954-F5)", async () => {
+    const makeHarness = ({ AbortControllerCtor = AbortController } = {}) => {
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "resumeHandledCounts"],
+            {
+                WebSocket: FakeWebSocket,
+                AbortController: AbortControllerCtor,
+                setTimeout,
+                clearTimeout,
+                setInterval: () => 500,
+                clearInterval: () => {},
+                fetch: async () => ({
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "proj-test", idle_timeout_s: 0 }),
+                }),
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+        return { ctx, api };
+    };
+
+    // 1. prepare(attempt): disconnect() or cancelPrepare() inside this.sessionId getter
+    //    short-circuits before reading this.connectAttempt or this.prepareController and aborts nextController.
+    for (const trigger of ["disconnect", "cancelPrepare"]) {
+        const createdControllers = [];
+        class TrackingAC extends AbortController {
+            constructor() {
+                super();
+                createdControllers.push(this);
+            }
+        }
+        const h = makeHarness({ AbortControllerCtor: TrackingAC });
+        let attemptVal = 1;
+        let superseded = false;
+        let connectAttemptReadsAfter = 0;
+        let prepareControllerReads = 0;
+        Object.defineProperty(h.api, "connectAttempt", {
+            configurable: true,
+            get() {
+                if (superseded) connectAttemptReadsAfter++;
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        Object.defineProperty(h.api, "prepareController", {
+            configurable: true,
+            get() {
+                if (superseded) prepareControllerReads++;
+                return null;
+            },
+            set() {},
+        });
+        Object.defineProperty(h.api, "sessionId", {
+            configurable: true,
+            get() {
+                h.api[trigger]();
+                superseded = true;
+                return "s-prep-f5";
+            },
+        });
+
+        const ready = await h.api.prepare(1);
+        assert.equal(ready, false, `prepare(${trigger}): returns false`);
+        assert.equal(superseded, true);
+        assert.equal(
+            connectAttemptReadsAfter,
+            0,
+            `prepare(${trigger}): connectAttempt getter not invoked after supersession`
+        );
+        assert.equal(prepareControllerReads, 0, `prepare(${trigger}): prepareController getter not invoked`);
+        assert.equal(createdControllers.length, 1);
+        assert.equal(createdControllers[0].signal.aborted, true, `prepare(${trigger}): nextController aborted`);
+    }
+
+    // 2. prepare() without attempt arg: disconnect() inside initial this.connectAttempt getter
+    //    short-circuits before constructing AbortController or reading this.sessionId.
+    {
+        let acCtorCalls = 0;
+        class TrackingAC extends AbortController {
+            constructor() {
+                super();
+                acCtorCalls++;
+            }
+        }
+        const h = makeHarness({ AbortControllerCtor: TrackingAC });
+        let sessionIdReads = 0;
+        let connectAttemptReads = 0;
+        Object.defineProperty(h.api, "connectAttempt", {
+            configurable: true,
+            get() {
+                connectAttemptReads++;
+                if (connectAttemptReads === 1) {
+                    h.api.disconnect();
+                }
+                return 3;
+            },
+            set() {},
+        });
+        Object.defineProperty(h.api, "sessionId", {
+            configurable: true,
+            get() {
+                sessionIdReads++;
+                return "s-prep-no-arg";
+            },
+        });
+
+        const ready = await h.api.prepare();
+        assert.equal(ready, false);
+        assert.equal(acCtorCalls, 0, "AbortController not constructed after disconnect() in initial connectAttempt");
+        assert.equal(sessionIdReads, 0, "sessionId getter not invoked after disconnect() in initial connectAttempt");
+    }
+
+    // 3. prepare(attempt): disconnect() inside AbortController constructor or signal getter
+    //    short-circuits before reading this.sessionId or this.connectAttempt.
+    for (const where of ["ctor", "signal"]) {
+        const createdControllers = [];
+        let apiRef = null;
+        let disconnected = false;
+        class SupersedingAC extends AbortController {
+            constructor() {
+                super();
+                createdControllers.push(this);
+                if (where === "ctor") {
+                    apiRef.disconnect();
+                    disconnected = true;
+                }
+            }
+            get signal() {
+                if (where === "signal") {
+                    apiRef.disconnect();
+                    disconnected = true;
+                }
+                return super.signal;
+            }
+        }
+        const h = makeHarness({ AbortControllerCtor: SupersedingAC });
+        apiRef = h.api;
+        let sessionIdReads = 0;
+        let connectAttemptReadsAfter = 0;
+        Object.defineProperty(h.api, "sessionId", {
+            configurable: true,
+            get() {
+                sessionIdReads++;
+                return "s-prep-ac";
+            },
+        });
+        Object.defineProperty(h.api, "connectAttempt", {
+            configurable: true,
+            get() {
+                if (disconnected) connectAttemptReadsAfter++;
+                return 1;
+            },
+            set() {},
+        });
+
+        const ready = await h.api.prepare(1);
+        assert.equal(ready, false, `prepare(ac/${where}): returns false`);
+        assert.equal(disconnected, true);
+        assert.equal(sessionIdReads, 0, `prepare(ac/${where}): sessionId getter skipped`);
+        assert.equal(connectAttemptReadsAfter, 0, `prepare(ac/${where}): connectAttempt getter skipped`);
+        assert.equal(createdControllers[0].signal.aborted, true, `prepare(ac/${where}): nextController aborted`);
+    }
+
+    // 4. prepare(attempt) valid control: direct connectAttempt mutation inside this.sessionId
+    //    (without bumping counters) still reads connectAttempt and aborts on mismatch.
+    {
+        const createdControllers = [];
+        class TrackingAC extends AbortController {
+            constructor() {
+                super();
+                createdControllers.push(this);
+            }
+        }
+        const h = makeHarness({ AbortControllerCtor: TrackingAC });
+        let attemptVal = 1;
+        let connectAttemptReads = 0;
+        Object.defineProperty(h.api, "connectAttempt", {
+            configurable: true,
+            get() {
+                connectAttemptReads++;
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        Object.defineProperty(h.api, "sessionId", {
+            configurable: true,
+            get() {
+                attemptVal = 99;
+                return "s-prep-mismatch";
+            },
+        });
+
+        const ready = await h.api.prepare(1);
+        assert.equal(ready, false);
+        assert.equal(connectAttemptReads, 1, "valid control: connectAttempt read once to detect mismatch");
+        assert.equal(createdControllers[0].signal.aborted, true);
+    }
+
+    // 5. prepare(attempt) valid control: disconnect() inside connectAttempt getter itself
+    //    still cancels before reading prepareController.
+    {
+        const h = makeHarness();
+        let connectAttemptReads = 0;
+        let disconnected = false;
+        let prepareControllerReadsAfter = 0;
+        Object.defineProperty(h.api, "connectAttempt", {
+            configurable: true,
+            get() {
+                connectAttemptReads++;
+                if (connectAttemptReads === 1) {
+                    h.api.disconnect();
+                    disconnected = true;
+                }
+                return 1;
+            },
+            set() {},
+        });
+        Object.defineProperty(h.api, "prepareController", {
+            configurable: true,
+            get() {
+                if (disconnected) prepareControllerReadsAfter++;
+                return null;
+            },
+            set() {},
+        });
+
+        const ready = await h.api.prepare(1);
+        assert.equal(ready, false);
+        assert.equal(disconnected, true);
+        assert.equal(connectAttemptReads, 2); // 1 by prepare() + 1 inside disconnect()'s claimApiConnectAttempt()
+        assert.equal(prepareControllerReadsAfter, 0);
+    }
+
+    // 6. resume(): disconnect(), cancelPrepare(), or disconnect()+throw inside this.sessionId getter
+    //    short-circuits before reading this.webSocket and records resumeHandledCounts.
+    for (const mode of ["disconnect", "cancelPrepare", "disconnect-and-throw"]) {
+        const h = makeHarness();
+        let superseded = false;
+        let wsReadsAfter = 0;
+        const handledBefore = h.ctx.resumeHandledCounts.get(h.api) || 0;
+        Object.defineProperty(h.api, "sessionId", {
+            configurable: true,
+            get() {
+                if (mode === "cancelPrepare") {
+                    h.api.cancelPrepare();
+                } else {
+                    h.api.disconnect();
+                }
+                superseded = true;
+                if (mode === "disconnect-and-throw") {
+                    throw new Error("sessionId getter boom after disconnect");
+                }
+                return "s-resume-f5";
+            },
+        });
+        Object.defineProperty(h.api, "webSocket", {
+            configurable: true,
+            get() {
+                if (superseded) wsReadsAfter++;
+                return null;
+            },
+            set() {},
+        });
+
+        await h.api.resume("h-f5");
+        assert.equal(superseded, true, `resume(${mode}): superseded in sessionId`);
+        assert.equal(wsReadsAfter, 0, `resume(${mode}): webSocket getter not invoked after supersession`);
+        assert.equal(
+            h.ctx.resumeHandledCounts.get(h.api) || 0,
+            handledBefore + 1,
+            `resume(${mode}): resumeHandledCounts bumped`
+        );
+    }
+
+    // 7. resume() valid control: normal sessionId read, then disconnect() inside this.webSocket getter
+    //    stops cleanly without running prepare() or opening a socket.
+    {
+        const h = makeHarness();
+        let wsReads = 0;
+        let disconnected = false;
+        let wsReadsAfter = 0;
+        let prepareCalls = 0;
+        h.api.prepare = async () => {
+            prepareCalls++;
+            return true;
+        };
+        const handledBefore = h.ctx.resumeHandledCounts.get(h.api) || 0;
+        Object.defineProperty(h.api, "webSocket", {
+            configurable: true,
+            get() {
+                wsReads++;
+                if (disconnected) wsReadsAfter++;
+                if (wsReads === 1) {
+                    h.api.disconnect();
+                    disconnected = true;
+                }
+                return null;
+            },
+            set() {},
+        });
+
+        await h.api.resume("h-f5-ws");
+        assert.equal(disconnected, true);
+        assert.equal(wsReads, 2); // 1 by resume() + 1 inside disconnect()'s _teardownSession()
+        assert.equal(wsReadsAfter, 0);
+        assert.equal(prepareCalls, 0, "valid control: resume() stopped after disconnect() in webSocket getter");
+        assert.equal(h.ctx.resumeHandledCounts.get(h.api) || 0, handledBefore + 1);
+    }
+});
