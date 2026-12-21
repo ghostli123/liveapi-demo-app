@@ -51808,3 +51808,355 @@ test("prepare() and resume() short-circuit WeakMap lifecycle counters before pos
         assert.equal(h.ctx.resumeHandledCounts.get(h.api) || 0, handledBefore + 1);
     }
 });
+
+test("_buildGenerationConfig(), _buildAvatarConfig(), and _buildToolsConfig() re-check isSuperseded() across getters/spreads and filter non-object declarations", () => {
+    const emptyGenConfig = {
+        response_modalities: [],
+        speech_config: {
+            voice_config: { prebuilt_voice_config: { voice_name: "" } },
+            language_code: "",
+        },
+    };
+    const makeApi = () => {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 2,
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+    };
+
+    // 1. _buildGenerationConfig(): disconnect() in responseModalities Proxy length/slot, enableS2ST,
+    //    customVoiceSample (empty or populated), voiceName, voiceLocale, or s2stTargetLanguage
+    //    short-circuits subsequent getters and returns the empty generation config.
+    {
+        const api = makeApi();
+        let slot0Checks = 0;
+        const proxyLen = new Proxy(["AUDIO"], {
+            get(target, prop, receiver) {
+                if (prop === "length") {
+                    api.disconnect();
+                    return 1;
+                }
+                if (prop === "0") slot0Checks++;
+                return Reflect.get(target, prop, receiver);
+            },
+            has(target, prop) {
+                if (prop === "0") slot0Checks++;
+                return Reflect.has(target, prop);
+            },
+        });
+        assert.deepEqual(plain(api._buildGenerationConfig(proxyLen)), emptyGenConfig);
+        assert.equal(slot0Checks, 0, "gen Proxy slot[0] not checked after length getter disconnect()");
+    }
+    {
+        const api = makeApi();
+        let slot1Checks = 0;
+        let enableReads = 0;
+        const proxyModalities = new Proxy(["AUDIO", "TEXT"], {
+            get(target, prop, receiver) {
+                if (prop === "0") {
+                    api.disconnect();
+                    return "AUDIO";
+                }
+                if (prop === "1") slot1Checks++;
+                return Reflect.get(target, prop, receiver);
+            },
+            has(target, prop) {
+                if (prop === "1") slot1Checks++;
+                return Reflect.has(target, prop);
+            },
+        });
+        Object.defineProperty(api, "enableS2ST", {
+            configurable: true,
+            get() {
+                enableReads++;
+                return false;
+            },
+        });
+        const built = api._buildGenerationConfig(proxyModalities);
+        assert.equal(slot1Checks, 0, "gen Proxy slot[1] skipped after slot[0] disconnect()");
+        assert.equal(enableReads, 0, "gen enableS2ST skipped after Proxy slot[0] disconnect()");
+        assert.deepEqual(plain(built), emptyGenConfig);
+    }
+
+    for (const [stopAt, s2stArg, customSampleValue] of [
+        ["enableS2ST", undefined, ""],
+        ["customVoiceSample", false, ""],
+        ["customVoiceSample", false, "AAAA"],
+        ["voiceName", false, ""],
+        ["voiceLocale", false, ""],
+        ["s2stTargetLanguage", true, ""],
+    ]) {
+        const api = makeApi();
+        let triggered = false;
+        const reads = {
+            enableS2ST: 0,
+            customVoiceSample: 0,
+            voiceName: 0,
+            voiceLocale: 0,
+            s2stTargetLanguage: 0,
+        };
+        const install = (prop, value) => {
+            Object.defineProperty(api, prop, {
+                configurable: true,
+                get() {
+                    reads[prop]++;
+                    if (prop === stopAt) {
+                        triggered = true;
+                        api.disconnect();
+                    }
+                    return value;
+                },
+            });
+        };
+        install("enableS2ST", false);
+        install("customVoiceSample", customSampleValue);
+        install("voiceName", "Aoede");
+        install("voiceLocale", "en-US");
+        install("s2stTargetLanguage", "ja-JP");
+
+        const built = api._buildGenerationConfig(["AUDIO"], s2stArg);
+        assert.equal(triggered, true, `gen(${stopAt}): disconnect() triggered`);
+        assert.deepEqual(plain(built), emptyGenConfig, `gen(${stopAt}): returns empty config`);
+        if (stopAt === "enableS2ST") {
+            assert.equal(reads.customVoiceSample, 0);
+            assert.equal(reads.voiceName, 0);
+            assert.equal(reads.voiceLocale, 0);
+            assert.equal(reads.s2stTargetLanguage, 0);
+        } else if (stopAt === "customVoiceSample") {
+            assert.equal(reads.voiceName, 0);
+            assert.equal(reads.voiceLocale, 0);
+            assert.equal(reads.s2stTargetLanguage, 0);
+        } else if (stopAt === "voiceName") {
+            assert.equal(reads.voiceLocale, 0);
+            assert.equal(reads.s2stTargetLanguage, 0);
+        }
+    }
+
+    // 1b. _buildGenerationConfig() normal controls (prebuilt voice + voiceLocale, replicated voice + S2ST).
+    {
+        const api = makeApi();
+        api.voiceName = "Puck";
+        api.voiceLocale = "en-US";
+        assert.deepEqual(plain(api._buildGenerationConfig(["AUDIO"], false)), {
+            response_modalities: ["AUDIO"],
+            speech_config: {
+                voice_config: { prebuilt_voice_config: { voice_name: "Puck" } },
+                language_code: "en-US",
+            },
+        });
+        api.customVoiceSample = "AAAA";
+        api.s2stTargetLanguage = "fr-FR";
+        assert.deepEqual(plain(api._buildGenerationConfig(["AUDIO"], true)), {
+            response_modalities: ["AUDIO"],
+            speech_config: {
+                voice_config: {
+                    replicated_voice_config: {
+                        voice_sample_audio: "AAAA",
+                        mime_type: "audio/pcm;rate=24000",
+                    },
+                },
+                language_code: "fr-FR",
+            },
+        });
+    }
+
+    // 2. _buildAvatarConfig(): disconnect() in responseModalities Proxy slot, customizedAvatarData,
+    //    customizedAvatarMimeType, audioBitrate, or videoBitrate skips trailing reads and returns null.
+    {
+        const api = makeApi();
+        let slot1Reads = 0;
+        let dataReads = 0;
+        const proxyModalities = new Proxy(["VIDEO", "AUDIO"], {
+            get(target, prop, receiver) {
+                if (prop === "0") {
+                    api.disconnect();
+                    return "VIDEO";
+                }
+                if (prop === "1") slot1Reads++;
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        Object.defineProperty(api, "customizedAvatarData", {
+            configurable: true,
+            get() {
+                dataReads++;
+                return "AAAA";
+            },
+        });
+        assert.equal(api._buildAvatarConfig(proxyModalities), null);
+        assert.equal(slot1Reads, 0);
+        assert.equal(dataReads, 0);
+    }
+
+    for (const [stopAt, avatarDataValue] of [
+        ["customizedAvatarData", "AAAA"],
+        ["customizedAvatarData", ""],
+        ["customizedAvatarMimeType", "AAAA"],
+        ["audioBitrate", "AAAA"],
+        ["videoBitrate", "AAAA"],
+    ]) {
+        const api = makeApi();
+        let triggered = false;
+        const reads = {
+            customizedAvatarData: 0,
+            customizedAvatarMimeType: 0,
+            audioBitrate: 0,
+            videoBitrate: 0,
+        };
+        const install = (prop, value) => {
+            Object.defineProperty(api, prop, {
+                configurable: true,
+                get() {
+                    reads[prop]++;
+                    if (prop === stopAt) {
+                        triggered = true;
+                        api.disconnect();
+                    }
+                    return value;
+                },
+            });
+        };
+        install("customizedAvatarData", avatarDataValue);
+        install("customizedAvatarMimeType", "image/jpeg");
+        install("audioBitrate", 32000);
+        install("videoBitrate", 500000);
+
+        const cfg = api._buildAvatarConfig(["VIDEO"]);
+        assert.equal(triggered, true, `avatar(${stopAt}): disconnect() triggered`);
+        assert.equal(cfg, null, `avatar(${stopAt}): returns null when superseded`);
+        if (stopAt === "customizedAvatarData") {
+            assert.equal(reads.customizedAvatarMimeType, 0);
+            assert.equal(reads.audioBitrate, 0);
+            assert.equal(reads.videoBitrate, 0);
+        } else if (stopAt === "customizedAvatarMimeType") {
+            assert.equal(reads.audioBitrate, 0);
+            assert.equal(reads.videoBitrate, 0);
+        } else if (stopAt === "audioBitrate") {
+            assert.equal(reads.videoBitrate, 0);
+        }
+    }
+
+    // 2b. _buildAvatarConfig() normal control.
+    {
+        const api = makeApi();
+        api.customizedAvatarData = "AAAA";
+        api.customizedAvatarMimeType = "image/jpeg";
+        api.audioBitrate = 32000;
+        api.videoBitrate = 500000;
+        assert.deepEqual(plain(api._buildAvatarConfig(["VIDEO"])), {
+            customized_avatar: {
+                image_mime_type: "image/jpeg",
+                image_data: "AAAA",
+            },
+            audio_bitrate_bps: 32000,
+            video_bitrate_bps: 500000,
+        });
+    }
+
+    // 3. _buildToolsConfig(): disconnect() in _functionDeclarations() Proxy array slot or inside
+    //    NON_BLOCKING declaration spread (both normal return and throwing) skips subsequent items
+    //    and returns null (even when googleSearchEnabled is true).
+    {
+        const api = makeApi();
+        api.googleSearchEnabled = true;
+        let slot1Reads = 0;
+        let behaviorReads = 0;
+        const proxyDecls = new Proxy([{ name: "first" }, { name: "second" }], {
+            get(target, prop, receiver) {
+                if (prop === "0") {
+                    api.disconnect();
+                    return target[0];
+                }
+                if (prop === "1") slot1Reads++;
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        Object.defineProperty(api, "toolBehavior", {
+            configurable: true,
+            get() {
+                behaviorReads++;
+                return "NON_BLOCKING";
+            },
+        });
+        api._functionDeclarations = () => proxyDecls;
+        assert.equal(api._buildToolsConfig(), null);
+        assert.equal(slot1Reads, 0);
+        assert.equal(behaviorReads, 0);
+    }
+
+    for (const throwAfterDisconnect of [false, true]) {
+        const api = makeApi();
+        api.googleSearchEnabled = true;
+        api.toolBehavior = "NON_BLOCKING";
+        let d1Triggered = false;
+        let d2Reads = 0;
+        const d1 = {
+            name: "first",
+            get param() {
+                d1Triggered = true;
+                api.disconnect();
+                if (throwAfterDisconnect) throw new Error("boom after disconnect");
+                return 1;
+            },
+        };
+        const d2 = {
+            name: "second",
+            get param() {
+                d2Reads++;
+                return 2;
+            },
+        };
+        api._functionDeclarations = () => [d1, d2];
+        assert.equal(api._buildToolsConfig(), null, `tools(throw=${throwAfterDisconnect}): returns null`);
+        assert.equal(d1Triggered, true);
+        assert.equal(d2Reads, 0, `tools(throw=${throwAfterDisconnect}): d2 not spread after d1 disconnect`);
+    }
+
+    // 3b. _buildToolsConfig() filters non-object, array, and revoked-Proxy entries from an
+    //     overridden _functionDeclarations() in both NON_BLOCKING and BLOCKING modes.
+    for (const behavior of ["NON_BLOCKING", "BLOCKING"]) {
+        const api = makeApi();
+        api.toolBehavior = behavior;
+        const revoked = Proxy.revocable({ name: "revoked" }, {});
+        revoked.revoke();
+        api._functionDeclarations = () => [
+            null,
+            undefined,
+            "bad",
+            42,
+            true,
+            ["array-entry"],
+            revoked.proxy,
+            { name: "ok" },
+        ];
+        const expected =
+            behavior === "NON_BLOCKING"
+                ? [{ function_declarations: [{ name: "ok", behavior: "NON_BLOCKING" }] }]
+                : [{ function_declarations: [{ name: "ok" }] }];
+        assert.deepEqual(plain(api._buildToolsConfig()), expected, `tools(${behavior}): skips non-objects`);
+    }
+
+    {
+        const api = makeApi();
+        let behaviorReads = 0;
+        Object.defineProperty(api, "toolBehavior", {
+            configurable: true,
+            get() {
+                behaviorReads++;
+                return "NON_BLOCKING";
+            },
+        });
+        api._functionDeclarations = () => [null, "bad", ["arr"]];
+        assert.equal(api._buildToolsConfig(), null, "all non-object declarations yield null");
+        assert.equal(behaviorReads, 0, "toolBehavior skipped when no valid object declarations remain");
+
+        api.googleSearchEnabled = true;
+        assert.deepEqual(plain(api._buildToolsConfig()), [{ googleSearch: {} }]);
+        assert.equal(behaviorReads, 0);
+    }
+});

@@ -589,23 +589,28 @@ function isNonArrayObject(value) {
 /**
  * Copies readable elements from an array (or array-like Proxy) into a plain
  * array, guarding throwing `.length`, `in`, and index getters and skipping
- * holes. Non-finite or non-positive lengths yield `[]`.
+ * holes. Non-finite or non-positive lengths yield `[]`. When `shouldStop` is
+ * provided, stops immediately once it returns `true`.
  * @param {any} arr
+ * @param {(() => boolean) | undefined} [shouldStop]
  * @returns {any[]}
  */
-function safeArrayItems(arr) {
+function safeArrayItems(arr, shouldStop) {
     /** @type {any[]} */
     const items = [];
     const rawLen = readErrorProp(arr, "length");
+    if (shouldStop && shouldStop()) return items;
     const len = typeof rawLen === "number" && Number.isFinite(rawLen) && rawLen > 0 ? Math.floor(rawLen) : 0;
     for (let i = 0; i < len; i++) {
         try {
             if (i in arr) {
+                if (shouldStop && shouldStop()) return items;
                 items.push(arr[i]);
             }
         } catch {
             // Skip unreadable array slot.
         }
+        if (shouldStop && shouldStop()) return items;
     }
     return items;
 }
@@ -8154,53 +8159,67 @@ class GeminiLiveAPI {
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const emptyGenerationConfig = () => ({
+            response_modalities: [],
+            speech_config: {
+                voice_config: { prebuilt_voice_config: { voice_name: "" } },
+                language_code: "",
+            },
+        });
         let modalities;
         if (responseModalities === undefined) {
             const readModalities = this._responseModalities;
             if (isSuperseded()) {
-                return {
-                    response_modalities: [],
-                    speech_config: {
-                        voice_config: { prebuilt_voice_config: { voice_name: "" } },
-                        language_code: "",
-                    },
-                };
+                return emptyGenerationConfig();
             }
             if (typeof readModalities !== "function") {
                 throw new TypeError("_responseModalities is not a function");
             }
             const resolved = readModalities.call(this);
             if (isSuperseded()) {
-                return {
-                    response_modalities: [],
-                    speech_config: {
-                        voice_config: { prebuilt_voice_config: { voice_name: "" } },
-                        language_code: "",
-                    },
-                };
+                return emptyGenerationConfig();
             }
-            modalities = isSafeArray(resolved) ? safeArrayItems(resolved) : [];
+            modalities = isSafeArray(resolved) ? safeArrayItems(resolved, isSuperseded) : [];
         } else {
-            modalities = isSafeArray(responseModalities) ? safeArrayItems(responseModalities) : [];
+            modalities = isSafeArray(responseModalities) ? safeArrayItems(responseModalities, isSuperseded) : [];
+        }
+        if (isSuperseded()) {
+            return emptyGenerationConfig();
         }
         const s2stEnabled = enableS2ST === undefined ? Boolean(this.enableS2ST) : Boolean(enableS2ST);
+        if (isSuperseded()) {
+            return emptyGenerationConfig();
+        }
         const customVoiceSample = normalizeTrimmedString(this.customVoiceSample);
-        const voiceConfig = customVoiceSample
-            ? {
+        if (isSuperseded()) {
+            return emptyGenerationConfig();
+        }
+        let voiceConfig;
+        if (customVoiceSample) {
+            voiceConfig = {
                 replicated_voice_config: {
                     voice_sample_audio: customVoiceSample,
                     mime_type: "audio/pcm;rate=24000",
                 },
+            };
+        } else {
+            const voiceName = normalizeTrimmedString(this.voiceName);
+            if (isSuperseded()) {
+                return emptyGenerationConfig();
             }
-            : {
+            voiceConfig = {
                 prebuilt_voice_config: {
-                    voice_name: normalizeTrimmedString(this.voiceName),
+                    voice_name: voiceName,
                 },
             };
+        }
 
         const languageCode = s2stEnabled
             ? normalizeTrimmedString(this.s2stTargetLanguage)
             : normalizeTrimmedString(this.voiceLocale);
+        if (isSuperseded()) {
+            return emptyGenerationConfig();
+        }
 
         return {
             response_modalities: modalities,
@@ -8239,28 +8258,41 @@ class GeminiLiveAPI {
             if (isSuperseded()) {
                 return null;
             }
-            modalities = isSafeArray(resolved) ? safeArrayItems(resolved) : [];
+            modalities = isSafeArray(resolved) ? safeArrayItems(resolved, isSuperseded) : [];
         } else {
-            modalities = isSafeArray(responseModalities) ? safeArrayItems(responseModalities) : [];
+            modalities = isSafeArray(responseModalities) ? safeArrayItems(responseModalities, isSuperseded) : [];
         }
-        if (!modalities.includes("VIDEO")) {
+        if (isSuperseded() || !modalities.includes("VIDEO")) {
             return null;
         }
         const config = {};
         const customizedAvatarData = normalizeTrimmedString(this.customizedAvatarData);
+        if (isSuperseded()) {
+            return null;
+        }
         if (customizedAvatarData) {
+            const imageMimeType = normalizeAvatarMimeType(this.customizedAvatarMimeType);
+            if (isSuperseded()) {
+                return null;
+            }
             config.customized_avatar = {
-                image_mime_type: normalizeAvatarMimeType(this.customizedAvatarMimeType),
+                image_mime_type: imageMimeType,
                 image_data: customizedAvatarData,
             };
         } else {
             config.avatar_name = "Piper";
         }
         const audioBitrate = parseBitrateBps(this.audioBitrate);
+        if (isSuperseded()) {
+            return null;
+        }
         if (audioBitrate > 0) {
             config.audio_bitrate_bps = audioBitrate;
         }
         const videoBitrate = parseBitrateBps(this.videoBitrate);
+        if (isSuperseded()) {
+            return null;
+        }
         if (videoBitrate > 0) {
             config.video_bitrate_bps = videoBitrate;
         }
@@ -8317,7 +8349,9 @@ class GeminiLiveAPI {
         }
         const rawDeclarations = readDeclarations.call(this);
         if (isSuperseded()) return null;
-        const declarations = isSafeArray(rawDeclarations) ? safeArrayItems(rawDeclarations) : [];
+        const rawItems = isSafeArray(rawDeclarations) ? safeArrayItems(rawDeclarations, isSuperseded) : [];
+        if (isSuperseded()) return null;
+        const declarations = rawItems.filter(isNonArrayObject);
         if (declarations.length) {
             // `behavior` belongs to each FunctionDeclaration, not the Tool.
             // BLOCKING is the default, so it is only sent for NON_BLOCKING.
@@ -8331,6 +8365,7 @@ class GeminiLiveAPI {
                     } catch {
                         // Skip declarations with throwing enumerable property getters.
                     }
+                    if (isSuperseded()) return null;
                 }
             } else if (isSuperseded()) {
                 return null;
