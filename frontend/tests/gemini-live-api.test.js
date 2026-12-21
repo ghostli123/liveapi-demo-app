@@ -52160,3 +52160,413 @@ test("_buildGenerationConfig(), _buildAvatarConfig(), and _buildToolsConfig() re
         assert.equal(behaviorReads, 0);
     }
 });
+
+test("runGeminiTeardownMethodIf() guards post-getter and post-call non-delegating normal returns against nested synthetic counter bumps", () => {
+    const makeHarness = () => {
+        let nextTimerId = 41;
+        const armedTimers = [];
+        const clearedTimers = [];
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            [
+                "GeminiLiveAPI",
+                "runGeminiTeardownMethodIf",
+                "setupTimerClearCounts",
+                "idleTimerClearCounts",
+                "sessionTeardownCounts",
+                "disconnectCounts",
+                "getRealApiCounter",
+                "getSyntheticApiCounterMap",
+            ],
+            {
+                setTimeout: (fn, ms) => {
+                    const id = ++nextTimerId;
+                    armedTimers.push({ id, fn, ms });
+                    return id;
+                },
+                clearTimeout: (id) => {
+                    clearedTimers.push(id);
+                },
+                performance: { now: () => 1000 },
+                WebSocket: class {
+                    constructor() {
+                        this.readyState = 1;
+                    }
+                    close() {}
+                    send() {}
+                },
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+        const api = new ctx.GeminiLiveAPI("http://localhost:8080", "proj", "gemini-3.8-live", "us-central1");
+        api.sessionId = "s-synth-normal";
+        return { ctx, api, armedTimers, clearedTimers };
+    };
+
+    // 1. setupWebSocketToService(): clearSetupTimer getter triggers an inner synthetic bump
+    //    and returns a function normally -> skips stale function, fires onSuperseded, and
+    //    does not arm setupTimer (while keeping WebSocket wiring intact).
+    {
+        const { ctx, api, armedTimers } = makeHarness();
+        let reads = 0;
+        let staleCalled = 0;
+        Object.defineProperty(api, "clearSetupTimer", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) {
+                    ctx.runGeminiTeardownMethodIf(api, "clearSetupTimer", null);
+                    return () => {
+                        staleCalled++;
+                    };
+                }
+                return () => {};
+            },
+        });
+        api.setupWebSocketToService();
+        assert.equal(reads, 2, "setup getter: outer + inner reads ran");
+        assert.equal(staleCalled, 0, "setup getter: stale returned function must not be invoked");
+        assert.equal(api.setupTimer, null, "setup getter: setupTimer must not be armed");
+        assert.equal(armedTimers.length, 0, "setup getter: setTimeout must not be called");
+        assert.ok(api.webSocket && typeof api.webSocket.onopen === "function", "WebSocket wiring preserved");
+    }
+
+    // 2. setupWebSocketToService(): non-delegating clearSetupTimer override triggers an inner
+    //    synthetic bump and returns normally -> fires onSuperseded and does not arm setupTimer.
+    {
+        const { ctx, api, armedTimers } = makeHarness();
+        let calls = 0;
+        api.clearSetupTimer = function () {
+            calls++;
+            if (calls === 1) {
+                ctx.runGeminiTeardownMethodIf(this, "clearSetupTimer", null);
+            }
+        };
+        api.setupWebSocketToService();
+        assert.equal(calls, 2, "setup override: outer + inner calls ran");
+        assert.equal(api.setupTimer, null, "setup override: setupTimer must not be armed");
+        assert.equal(armedTimers.length, 0, "setup override: setTimeout must not be called");
+    }
+
+    // 3. startIdleTimer(): clearIdleTimer getter and non-delegating override trigger an inner
+    //    synthetic bump and return normally -> skip stale function / fire onSuperseded and do
+    //    not arm idleTimer.
+    {
+        const { ctx, api, armedTimers } = makeHarness();
+        api.idleTimeoutMs = 5000;
+        api.lastActivityAt = 1000;
+        let reads = 0;
+        let staleCalled = 0;
+        Object.defineProperty(api, "clearIdleTimer", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) {
+                    ctx.runGeminiTeardownMethodIf(api, "clearIdleTimer", null);
+                    return () => {
+                        staleCalled++;
+                    };
+                }
+                return () => {};
+            },
+        });
+        api.startIdleTimer();
+        assert.equal(reads, 2, "idle getter: outer + inner reads ran");
+        assert.equal(staleCalled, 0, "idle getter: stale returned function must not be invoked");
+        assert.equal(api.idleTimer, null, "idle getter: idleTimer must not be armed");
+        assert.equal(armedTimers.length, 0, "idle getter: setTimeout must not be called");
+    }
+    {
+        const { ctx, api, armedTimers } = makeHarness();
+        api.idleTimeoutMs = 5000;
+        api.lastActivityAt = 1000;
+        let calls = 0;
+        api.clearIdleTimer = function () {
+            calls++;
+            if (calls === 1) {
+                ctx.runGeminiTeardownMethodIf(this, "clearIdleTimer", null);
+            }
+        };
+        api.startIdleTimer();
+        assert.equal(calls, 2, "idle override: outer + inner calls ran");
+        assert.equal(api.idleTimer, null, "idle override: idleTimer must not be armed");
+        assert.equal(armedTimers.length, 0, "idle override: setTimeout must not be called");
+    }
+
+    // 4. disconnect: post-getter and post-call non-delegating normal returns detect both
+    //    sessionTeardownCounts and disconnectCounts synthetic bumps and skip redundant
+    //    disconnectCounts synthesis.
+    for (const mode of [
+        "getter-teardown",
+        "override-teardown",
+        "override-disconnect",
+        "getter-disconnect-only",
+        "override-disconnect-only",
+    ]) {
+        const { ctx, api } = makeHarness();
+        let reads = 0;
+        let calls = 0;
+        let staleCalled = 0;
+        let superseded = 0;
+        api._teardownSessionQuietly = () => {};
+        const bumpSyntheticDisconnectOnly = () => {
+            const synthDisconnect = ctx.getSyntheticApiCounterMap(ctx.disconnectCounts);
+            ctx.disconnectCounts.set(api, (ctx.disconnectCounts.get(api) || 0) + 1);
+            synthDisconnect.set(api, (synthDisconnect.get(api) || 0) + 1);
+        };
+        if (mode === "getter-teardown" || mode === "getter-disconnect-only") {
+            Object.defineProperty(api, "disconnect", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1) {
+                        if (mode === "getter-teardown") {
+                            ctx.runGeminiTeardownMethodIf(api, "_teardownSessionQuietly", null);
+                        } else {
+                            bumpSyntheticDisconnectOnly();
+                        }
+                        return () => {
+                            staleCalled++;
+                        };
+                    }
+                    return () => {};
+                },
+            });
+        } else {
+            api.disconnect = function () {
+                calls++;
+                if (calls === 1) {
+                    if (mode === "override-teardown") {
+                        ctx.runGeminiTeardownMethodIf(this, "_teardownSessionQuietly", null);
+                    } else if (mode === "override-disconnect-only") {
+                        bumpSyntheticDisconnectOnly();
+                    } else {
+                        ctx.runGeminiTeardownMethodIf(this, "disconnect", null);
+                    }
+                }
+            };
+        }
+        const dcBefore = ctx.disconnectCounts.get(api) || 0;
+        const ok = ctx.runGeminiTeardownMethodIf(api, "disconnect", {
+            shouldRun: () => true,
+            onSuperseded: () => {
+                superseded++;
+            },
+        });
+        assert.equal(ok, false, `disconnect(${mode}): returns false when superseded`);
+        assert.equal(superseded, 1, `disconnect(${mode}): invokes onSuperseded once`);
+        assert.equal(staleCalled, 0, `disconnect(${mode}): stale returned function not called`);
+        if (mode === "getter-teardown" || mode === "override-teardown") {
+            assert.equal(
+                ctx.disconnectCounts.get(api) || 0,
+                dcBefore,
+                `disconnect(${mode}): skips synthetic disconnectCounts bump`
+            );
+        } else {
+            assert.equal(
+                ctx.disconnectCounts.get(api) || 0,
+                dcBefore + 1,
+                `disconnect(${mode}): does not double-bump disconnectCounts`
+            );
+        }
+    }
+
+    // 5. Pre-existing real + synthetic counts controls: normal non-delegating override still
+    //    succeeds and arms timers, while nested synthetic bump on top still supersedes.
+    {
+        const { ctx, api, armedTimers } = makeHarness();
+        // Pre-seed 1 real + 1 synthetic clearSetupTimer and clearIdleTimer bump.
+        ctx.GeminiLiveAPI.prototype.clearSetupTimer.call(api);
+        ctx.GeminiLiveAPI.prototype.clearIdleTimer.call(api);
+        api.clearSetupTimer = () => {};
+        api.clearIdleTimer = () => {};
+        ctx.runGeminiTeardownMethodIf(api, "clearSetupTimer", null);
+        ctx.runGeminiTeardownMethodIf(api, "clearIdleTimer", null);
+
+        api.idleTimeoutMs = 5000;
+        api.lastActivityAt = 1000;
+        api.setupWebSocketToService();
+        api.startIdleTimer();
+        assert.equal(api.setupTimer, 42, "pre-seeded control: normal non-delegating clearSetupTimer arms setupTimer");
+        assert.equal(api.idleTimer, 43, "pre-seeded control: normal non-delegating clearIdleTimer arms idleTimer");
+        assert.equal(armedTimers.length, 2);
+
+        // Now trigger a nested synthetic bump on top of pre-seeded counts.
+        let nestedIdle = false;
+        api.idleTimer = null;
+        api.clearIdleTimer = function () {
+            if (!nestedIdle) {
+                nestedIdle = true;
+                ctx.runGeminiTeardownMethodIf(this, "clearIdleTimer", null);
+            }
+        };
+        api.startIdleTimer();
+        assert.equal(api.idleTimer, null, "pre-seeded nested synthetic bump still supersedes startIdleTimer");
+        assert.equal(armedTimers.length, 2);
+    }
+
+    // 6. Throwing controls: catch stays on real counts, so throwing getters and non-delegating
+    //    overrides after an inner synthetic bump still fall back to the prototype implementation.
+    for (const kind of ["getter", "override"]) {
+        const { ctx, api, clearedTimers, armedTimers } = makeHarness();
+        api.setupTimer = 901;
+        let step = 0;
+        if (kind === "getter") {
+            Object.defineProperty(api, "clearSetupTimer", {
+                configurable: true,
+                get() {
+                    step++;
+                    if (step === 1) {
+                        ctx.runGeminiTeardownMethodIf(api, "clearSetupTimer", null);
+                        throw new Error("boom after inner synthetic clearSetupTimer");
+                    }
+                    return () => {};
+                },
+            });
+        } else {
+            api.clearSetupTimer = function () {
+                step++;
+                if (step === 1) {
+                    ctx.runGeminiTeardownMethodIf(this, "clearSetupTimer", null);
+                    throw new Error("boom after inner synthetic clearSetupTimer");
+                }
+            };
+        }
+        api.setupWebSocketToService();
+        assert.deepEqual(clearedTimers, [901], `setup throwing ${kind}: prototype fallback cleared prior setupTimer`);
+        assert.equal(api.setupTimer, null, `setup throwing ${kind}: did not arm new setupTimer`);
+        assert.equal(armedTimers.length, 0);
+    }
+    for (const kind of ["getter", "override"]) {
+        const { ctx, api, clearedTimers, armedTimers } = makeHarness();
+        api.idleTimeoutMs = 5000;
+        api.lastActivityAt = 1000;
+        api.idleTimer = 902;
+        let step = 0;
+        if (kind === "getter") {
+            Object.defineProperty(api, "clearIdleTimer", {
+                configurable: true,
+                get() {
+                    step++;
+                    if (step === 1) {
+                        ctx.runGeminiTeardownMethodIf(api, "clearIdleTimer", null);
+                        throw new Error("boom after inner synthetic clearIdleTimer");
+                    }
+                    return () => {};
+                },
+            });
+        } else {
+            api.clearIdleTimer = function () {
+                step++;
+                if (step === 1) {
+                    ctx.runGeminiTeardownMethodIf(this, "clearIdleTimer", null);
+                    throw new Error("boom after inner synthetic clearIdleTimer");
+                }
+            };
+        }
+        api.startIdleTimer();
+        assert.deepEqual(clearedTimers, [902], `idle throwing ${kind}: prototype fallback cleared prior idleTimer`);
+        assert.equal(api.idleTimer, null, `idle throwing ${kind}: did not arm new idleTimer`);
+        assert.equal(armedTimers.length, 0);
+    }
+    for (const kind of ["getter", "override"]) {
+        const { ctx, api } = makeHarness();
+        const realDisconnectBefore = ctx.getRealApiCounter(ctx.disconnectCounts, api);
+        const realTeardownBefore = ctx.getRealApiCounter(ctx.sessionTeardownCounts, api);
+        let step = 0;
+        if (kind === "getter") {
+            Object.defineProperty(api, "disconnect", {
+                configurable: true,
+                get() {
+                    step++;
+                    if (step === 1) {
+                        ctx.runGeminiTeardownMethodIf(api, "disconnect", null);
+                        throw new Error("boom after inner synthetic disconnect");
+                    }
+                    return () => {};
+                },
+            });
+        } else {
+            api.disconnect = function () {
+                step++;
+                if (step === 1) {
+                    ctx.runGeminiTeardownMethodIf(this, "disconnect", null);
+                    throw new Error("boom after inner synthetic disconnect");
+                }
+            };
+        }
+        const ok = ctx.runGeminiTeardownMethodIf(
+            api,
+            "disconnect",
+            () =>
+                ctx.getRealApiCounter(ctx.disconnectCounts, api) === realDisconnectBefore &&
+                ctx.getRealApiCounter(ctx.sessionTeardownCounts, api) === realTeardownBefore
+        );
+        assert.equal(ok, true, `disconnect throwing ${kind}: prototype fallback ran`);
+        assert.equal(
+            ctx.getRealApiCounter(ctx.disconnectCounts, api),
+            realDisconnectBefore + 1,
+            `disconnect throwing ${kind}: real disconnectCounts bumped by fallback`
+        );
+    }
+
+    // 7. Unconditional (shouldRun === null), delegating, and false-return controls.
+    {
+        const { ctx, api } = makeHarness();
+        let reads = 0;
+        let called = 0;
+        let superseded = 0;
+        Object.defineProperty(api, "clearSetupTimer", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) {
+                    ctx.runGeminiTeardownMethodIf(api, "clearSetupTimer", null);
+                    return () => {
+                        called++;
+                    };
+                }
+                return () => {};
+            },
+        });
+        const ok = ctx.runGeminiTeardownMethodIf(api, "clearSetupTimer", {
+            shouldRun: null,
+            onSuperseded: () => {
+                superseded++;
+            },
+        });
+        assert.equal(ok, true, "unconditional control: returns true");
+        assert.equal(called, 1, "unconditional control: returned function still runs");
+        assert.equal(superseded, 0, "unconditional control: onSuperseded not invoked");
+    }
+    {
+        const { ctx, api } = makeHarness();
+        let superseded = 0;
+        api.disconnect = function () {
+            return ctx.GeminiLiveAPI.prototype.disconnect.call(this);
+        };
+        const ok = ctx.runGeminiTeardownMethodIf(api, "disconnect", {
+            shouldRun: () => true,
+            onSuperseded: () => {
+                superseded++;
+            },
+        });
+        assert.equal(ok, true, "delegating disconnect control: returns true");
+        assert.equal(superseded, 0, "delegating disconnect control: onSuperseded not invoked");
+    }
+    {
+        const { ctx, api } = makeHarness();
+        let superseded = 0;
+        const before = ctx.idleTimerClearCounts.get(api) || 0;
+        api.clearIdleTimer = () => false;
+        const ok = ctx.runGeminiTeardownMethodIf(api, "clearIdleTimer", {
+            shouldRun: () => true,
+            onSuperseded: () => {
+                superseded++;
+            },
+        });
+        assert.equal(ok, false, "false-return control: preserves false return");
+        assert.equal(superseded, 0, "false-return control: onSuperseded not invoked without nested bump");
+        assert.equal(ctx.idleTimerClearCounts.get(api) || 0, before + 1, "false-return control: synthetic bump applied");
+    }
+});

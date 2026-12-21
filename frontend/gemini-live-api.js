@@ -2439,7 +2439,10 @@ function getRealApiCounter(counterMap, instance) {
  * remains true, falling back to the prototype implementation if the property
  * has a throwing getter, is not a function, or throws, unless `shouldRun()`
  * flipped false or the override already delegated to the prototype during the
- * lookup or call.
+ * lookup or call. When `shouldRun` is provided, also treats a nested raw
+ * self-counter bump (including a synthetic one) during a non-throwing lookup
+ * or non-delegating return as supersession while keeping `catch` fallback on
+ * real prototype counts.
  * @param {GeminiLiveAPI} instance
  * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "_teardownSessionQuietly" | "disconnect" | "abandonSession" | "_reportError" | "_reportIdleTimeout"} methodName
  * @param {(() => boolean) | { shouldRun?: (() => boolean) | null, onSuperseded?: (() => void) | null } | null} shouldRunOrOptions
@@ -2491,11 +2494,17 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRunOrOptions, ...
             (delegationSyntheticMap
                 ? getApiCounter(delegationSyntheticMap, instance) - beforeDelegationSyntheticCount
                 : 0);
+    const selfCounterChanged = () =>
+        (Boolean(counterMap) &&
+            getApiCounter(/** @type {WeakMap<object, number>} */ (counterMap), instance) !==
+                beforeCount) ||
+        (methodName === "disconnect" &&
+            getApiCounter(disconnectCounts, instance) !== beforeDisconnectCount);
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {any} */ (instance)[methodName];
-        if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+        if (delegatedToPrototype() || (shouldRun && (selfCounterChanged() || !shouldRun()))) {
             if (onSuperseded) onSuperseded();
             return false;
         }
@@ -2507,7 +2516,7 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRunOrOptions, ...
         if (delegatedToPrototype()) {
             return ok;
         }
-        if (shouldRun && !shouldRun()) {
+        if (shouldRun && (selfCounterChanged() || !shouldRun())) {
             if (onSuperseded) onSuperseded();
             return false;
         }
