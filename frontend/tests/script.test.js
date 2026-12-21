@@ -77540,3 +77540,351 @@ test("startAudioInput() snapshots resumeAttempt around webRtcManagerIfActive() a
         assert.ok(modals[0].includes("Could not start the microphone:"), `4c (${mode}): modal text matches`);
     }
 });
+
+test("stopRecording() cleans up superseded recorder when cleanupRecording or cancelRecording getters supersede isSameTake() (966-F2)", async () => {
+    // 1. AppState.cleanupRecording getter superseding recordingAttempt (returning a replacement hook
+    //    or throwing) stops the already-captured old recorder's live mic tracks without invoking the
+    //    replacement cleanup hook, calling stop(), reading cancelRecording, or clobbering replacement slots.
+    for (const mode of ["returnReplacementHook", "throwAfterSupersede"]) {
+        const errors = [];
+        const { context } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        let oldTrackStops = 0;
+        let oldStopCalls = 0;
+        let replacementStopCalls = 0;
+        let replacementCleanupCalls = 0;
+        let replacementCancelCalls = 0;
+        let cleanupGetterCalls = 0;
+        let cancelGetterCalls = 0;
+
+        const oldRecorder = {
+            state: "recording",
+            stream: {
+                getTracks: () => [
+                    {
+                        kind: "audio",
+                        readyState: "live",
+                        stop() {
+                            oldTrackStops++;
+                        },
+                    },
+                ],
+            },
+            stop() {
+                oldStopCalls++;
+            },
+        };
+        const replacementRecorder = {
+            state: "recording",
+            stop() {
+                replacementStopCalls++;
+            },
+        };
+        const replacementCleanup = () => {
+            replacementCleanupCalls++;
+        };
+        const replacementCancel = () => {
+            replacementCancelCalls++;
+        };
+
+        context.AppState.mediaRecorder = oldRecorder;
+        context.AppState.isRecording = true;
+
+        Object.defineProperty(context.AppState, "cancelRecording", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                cancelGetterCalls++;
+                return replacementCancel;
+            },
+            set() {},
+        });
+        let cleanupSlot = null;
+        Object.defineProperty(context.AppState, "cleanupRecording", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                cleanupGetterCalls++;
+                if (cleanupGetterCalls === 1) {
+                    context.AppState.recordingAttempt += 1;
+                    context.AppState.mediaRecorder = replacementRecorder;
+                    cleanupSlot = replacementCleanup;
+                    if (mode === "throwAfterSupersede") {
+                        throw new Error("cleanupRecording getter boom");
+                    }
+                    return replacementCleanup;
+                }
+                return cleanupSlot;
+            },
+            set(v) {
+                cleanupSlot = v;
+            },
+        });
+
+        assert.doesNotThrow(() => context.stopRecording(), `1 (${mode}): must not throw`);
+        assert.equal(cleanupGetterCalls, 1, `1 (${mode}): cleanupRecording getter ran once`);
+        assert.equal(cancelGetterCalls, 0, `1 (${mode}): cancelRecording getter not read after supersession`);
+        assert.equal(oldTrackStops, 1, `1 (${mode}): old recorder live mic track stopped`);
+        assert.equal(replacementCleanupCalls, 0, `1 (${mode}): replacement cleanup hook not invoked`);
+        assert.equal(replacementCancelCalls, 0, `1 (${mode}): replacement cancel hook not invoked`);
+        assert.equal(oldStopCalls, 0, `1 (${mode}): old recorder.stop() skipped`);
+        assert.equal(replacementStopCalls, 0, `1 (${mode}): replacement recorder.stop() skipped`);
+        assert.equal(context.AppState.mediaRecorder, replacementRecorder, `1 (${mode}): replacement recorder preserved`);
+        assert.equal(cleanupSlot, replacementCleanup, `1 (${mode}): replacement cleanup preserved`);
+        assert.equal(context.AppState.isRecording, true, `1 (${mode}): replacement isRecording preserved`);
+        assert.deepEqual(errors, [], `1 (${mode}): no stale error logs`);
+    }
+
+    // 2. AppState.cancelRecording getter superseding recordingAttempt (returning or throwing) runs
+    //    the already-verified old cleanupRecording hook (or falls back to stopping old mic tracks if
+    //    there was no hook or the old hook threw) while preserving all replacement take slots.
+    for (const mode of ["returnHook", "throwHook", "throwingCleanupHook", "noHook"]) {
+        const errors = [];
+        const { context } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        let oldCleanupCalls = 0;
+        let oldTrackStops = 0;
+        let oldStopCalls = 0;
+        let replacementStopCalls = 0;
+        let replacementCleanupReads = 0;
+        let replacementCleanupCalls = 0;
+        let cancelGetterCalls = 0;
+
+        const oldRecorder = {
+            state: "recording",
+            stream: {
+                getTracks: () => [
+                    {
+                        kind: "audio",
+                        readyState: "live",
+                        stop() {
+                            oldTrackStops++;
+                        },
+                    },
+                ],
+            },
+            stop() {
+                oldStopCalls++;
+            },
+        };
+        const replacementRecorder = {
+            state: "recording",
+            stop() {
+                replacementStopCalls++;
+            },
+        };
+        const replacementCancel = () => {};
+
+        context.AppState.mediaRecorder = oldRecorder;
+        context.AppState.isRecording = true;
+        if (mode === "noHook") {
+            context.AppState.cleanupRecording = null;
+        } else if (mode === "throwingCleanupHook") {
+            context.AppState.cleanupRecording = () => {
+                oldCleanupCalls++;
+                throw new Error("old cleanup hook boom");
+            };
+        } else {
+            context.AppState.cleanupRecording = () => {
+                oldCleanupCalls++;
+                oldRecorder.stream.getTracks().forEach((tr) => tr.stop());
+            };
+        }
+
+        let cancelSlot = null;
+        Object.defineProperty(context.AppState, "cancelRecording", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                cancelGetterCalls++;
+                if (cancelGetterCalls === 1) {
+                    context.AppState.recordingAttempt += 1;
+                    context.AppState.mediaRecorder = replacementRecorder;
+                    cancelSlot = replacementCancel;
+                    Object.defineProperty(context.AppState, "cleanupRecording", {
+                        configurable: true,
+                        enumerable: true,
+                        get() {
+                            replacementCleanupReads++;
+                            return () => {
+                                replacementCleanupCalls++;
+                            };
+                        },
+                        set() {},
+                    });
+                    if (mode === "throwHook") {
+                        throw new Error("cancelRecording getter boom");
+                    }
+                    return replacementCancel;
+                }
+                return cancelSlot;
+            },
+            set(v) {
+                cancelSlot = v;
+            },
+        });
+
+        assert.doesNotThrow(() => context.stopRecording(), `2 (${mode}): must not throw`);
+        assert.equal(cancelGetterCalls, 1, `2 (${mode}): cancelRecording getter ran once`);
+        assert.equal(replacementCleanupReads, 0, `2 (${mode}): replacement cleanupRecording not read`);
+        assert.equal(replacementCleanupCalls, 0, `2 (${mode}): replacement cleanupRecording not invoked`);
+        assert.equal(oldStopCalls, 0, `2 (${mode}): old recorder.stop() skipped`);
+        assert.equal(replacementStopCalls, 0, `2 (${mode}): replacement recorder.stop() skipped`);
+        assert.equal(oldTrackStops, 1, `2 (${mode}): old recorder live mic track stopped`);
+        if (mode === "noHook") {
+            assert.equal(oldCleanupCalls, 0, `2 (${mode}): no old cleanup hook to invoke`);
+        } else {
+            assert.equal(oldCleanupCalls, 1, `2 (${mode}): old cleanupRecording hook ran once`);
+        }
+        assert.equal(context.AppState.mediaRecorder, replacementRecorder, `2 (${mode}): replacement recorder preserved`);
+        assert.equal(cancelSlot, replacementCancel, `2 (${mode}): replacement cancel preserved`);
+        assert.equal(context.AppState.isRecording, true, `2 (${mode}): replacement isRecording preserved`);
+        assert.deepEqual(errors, [], `2 (${mode}): no stale error logs`);
+    }
+
+    // 3. Re-entrant same-take stopRecording() inside AppState.cleanupRecording or AppState.cancelRecording
+    //    getter must NOT prematurely run cleanupRecording or stop live tracks while the inner stopRecording()
+    //    owns the take and awaits recorder.onstop.
+    for (const site of ["cleanupRecording", "cancelRecording"]) {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        let cleanupCalls = 0;
+        let trackStops = 0;
+        let stopCalls = 0;
+        let reentered = false;
+        const recorder = {
+            state: "recording",
+            stream: {
+                getTracks: () => [
+                    {
+                        kind: "audio",
+                        readyState: "live",
+                        stop() {
+                            trackStops++;
+                        },
+                    },
+                ],
+            },
+            stop() {
+                stopCalls++;
+            },
+        };
+        const hook = () => {
+            cleanupCalls++;
+        };
+        context.AppState.mediaRecorder = recorder;
+        context.AppState.isRecording = true;
+        context.AppState.cleanupRecording = hook;
+        context.AppState.cancelRecording = null;
+
+        Object.defineProperty(context.AppState, site, {
+            configurable: true,
+            enumerable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    context.stopRecording();
+                }
+                return site === "cleanupRecording" ? hook : null;
+            },
+            set() {},
+        });
+
+        assert.doesNotThrow(() => context.stopRecording(), `3 (${site}): must not throw`);
+        assert.equal(reentered, true, `3 (${site}): nested stopRecording() triggered`);
+        assert.equal(stopCalls, 1, `3 (${site}): inner stopRecording() called recorder.stop() once`);
+        assert.equal(cleanupCalls, 0, `3 (${site}): outer stopRecording() did not run cleanupRecording prematurely`);
+        assert.equal(trackStops, 0, `3 (${site}): outer stopRecording() did not stop live tracks prematurely`);
+        assert.equal(element("recordButton").disabled, true, `3 (${site}): UI entered Processing...`);
+        assert.deepEqual(errors, [], `3 (${site}): no errors`);
+    }
+
+    // 4. Idle/no-recorder supersession via AppState.recordingAttempt getter after mediaRecorder === null
+    //    exits cleanly without touching AppState or logging errors.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        let attemptReads = 0;
+        let attemptValue = 5;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                attemptReads++;
+                // Read 1: attemptReadAtStart; Read 2: entry isSameTake(); Read 3: post-mediaRecorder isSameTake();
+                // Read 4: post-cleanupReadBeforeStop isSameTake() -> supersede here with recorder === null.
+                if (attemptReads === 4) {
+                    attemptValue = 6;
+                }
+                return attemptValue;
+            },
+            set(v) {
+                attemptValue = v;
+            },
+        });
+        context.AppState.mediaRecorder = null;
+        context.AppState.cleanupRecording = null;
+        context.AppState.cancelRecording = null;
+        context.AppState.isRecording = false;
+
+        assert.doesNotThrow(() => context.stopRecording(), "4: idle supersession must not throw");
+        assert.ok(attemptReads >= 4, "4: reached post-cleanupReadBeforeStop isSameTake()");
+        assert.deepEqual(errors, [], "4: no errors");
+    }
+
+    // 5. Positive control: normal stopRecording() with custom non-superseding cleanupRecording and
+    //    cancelRecording getters calls recorder.stop() once and enters Processing... without running cleanup.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        let cleanupReads = 0;
+        let cancelReads = 0;
+        let cleanupCalls = 0;
+        let stopCalls = 0;
+        const hook = () => {
+            cleanupCalls++;
+        };
+        const recorder = {
+            state: "recording",
+            stop() {
+                stopCalls++;
+            },
+        };
+        context.AppState.mediaRecorder = recorder;
+        context.AppState.isRecording = true;
+        Object.defineProperty(context.AppState, "cleanupRecording", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                cleanupReads++;
+                return hook;
+            },
+            set() {},
+        });
+        Object.defineProperty(context.AppState, "cancelRecording", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                cancelReads++;
+                return null;
+            },
+            set() {},
+        });
+
+        assert.doesNotThrow(() => context.stopRecording(), "5: normal stopRecording() must not throw");
+        assert.equal(cleanupReads, 1, "5: cleanupRecording read once");
+        assert.equal(cancelReads, 1, "5: cancelRecording read once");
+        assert.equal(stopCalls, 1, "5: recorder.stop() called once");
+        assert.equal(cleanupCalls, 0, "5: cleanup not run while awaiting onstop");
+        assert.equal(element("recordButton").disabled, true, "5: UI entered Processing...");
+        assert.deepEqual(errors, [], "5: no errors");
+    }
+});

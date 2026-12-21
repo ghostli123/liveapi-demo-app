@@ -11569,25 +11569,36 @@ function stopRecording() {
     }
     if (!isSameTake()) return;
 
-    const cleanupReadBeforeStop =
-        !hasStopError && recorder ? tryReadProp(AppState, "cleanupRecording") : null;
-    if (!isSameTake()) return;
-    const cancelReadBeforeStop =
-        !hasStopError && recorder ? tryReadProp(AppState, "cancelRecording") : null;
-    if (!isSameTake()) return;
-
-    const cleanupSupersededBeforeStop = () => {
-        if (!isTakeSupersededBeyondStop()) return;
-        const staleCleanup =
-            cleanupReadBeforeStop && cleanupReadBeforeStop.ok
-                ? /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeStop.value)
-                : null;
-        cleanupActiveRecording(recorder, staleCleanup, {
+    /** @type {(() => void) | null | undefined} */
+    let staleCleanupBeforeStop = null;
+    /**
+     * @param {(() => void) | null | undefined} [cleanupHook=staleCleanupBeforeStop]
+     */
+    const cleanupSupersededBeforeStop = (cleanupHook = staleCleanupBeforeStop) => {
+        if (!recorder || !isTakeSupersededBeyondStop()) return;
+        cleanupActiveRecording(recorder, cleanupHook, {
             isSameTake: () => false,
             cleanupAlreadyCleared: true,
             cancelAlreadyCleared: true,
         });
     };
+
+    const cleanupReadBeforeStop =
+        !hasStopError && recorder ? tryReadProp(AppState, "cleanupRecording") : null;
+    if (!isSameTake()) {
+        cleanupSupersededBeforeStop(null);
+        return;
+    }
+    staleCleanupBeforeStop =
+        cleanupReadBeforeStop && cleanupReadBeforeStop.ok
+            ? /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeStop.value)
+            : null;
+    const cancelReadBeforeStop =
+        !hasStopError && recorder ? tryReadProp(AppState, "cancelRecording") : null;
+    if (!isSameTake()) {
+        cleanupSupersededBeforeStop(staleCleanupBeforeStop);
+        return;
+    }
 
     let stopped = false;
     let inactiveStopped = false;
@@ -11686,11 +11697,7 @@ function stopRecording() {
     };
 
     if (isRecorderReplacedOrSuperseded(isSameTake)) {
-        const staleCleanup =
-            cleanupReadBeforeStop && cleanupReadBeforeStop.ok
-                ? /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeStop.value)
-                : null;
-        cleanupSupersededRecorder(staleCleanup);
+        cleanupSupersededRecorder(staleCleanupBeforeStop);
         return;
     }
 
