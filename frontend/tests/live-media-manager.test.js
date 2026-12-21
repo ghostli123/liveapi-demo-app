@@ -99536,3 +99536,866 @@ test("LiveAudioInputManager connectMicrophone, updateAudioInterval, newAudioReco
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("startWebcam, startCapture, startMicrophone, and attachVideoStream latch sticky own-data generation supersession", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+
+    const mutateField = (obj, field, kind) => {
+        const cur = obj[field];
+        if (kind === "bump") {
+            obj[field] = (typeof cur === "number" ? cur : 0) + 1;
+        } else if (kind === "delete") {
+            delete obj[field];
+        } else if (kind === "setter-only") {
+            Object.defineProperty(obj, field, {
+                configurable: true,
+                enumerable: true,
+                set() {},
+            });
+        }
+    };
+    const restoreField = (obj, field, value) => {
+        Object.defineProperty(obj, field, {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value,
+        });
+    };
+    const makeSpeciesBounceRejection = (obj, field, kind, initialVal, label) => {
+        let bounceCount = 0;
+        let speciesReads = 0;
+        const { promise: base, reject } = Promise.withResolvers();
+        base.catch(() => {});
+        const ctor = function BouncePromise(exec) {
+            return new Promise(exec);
+        };
+        Object.defineProperty(ctor, Symbol.species, {
+            get() {
+                speciesReads++;
+                // speciesReads 1: awaitOwnedMediaValue() attach,
+                // 2: caller catch's suppressNativePromiseRejection(streamPromise).
+                if (speciesReads === 2) {
+                    bounceCount++;
+                    restoreField(obj, field, initialVal);
+                }
+                return Promise;
+            },
+        });
+        Object.defineProperty(base, "constructor", {
+            configurable: true,
+            value: ctor,
+        });
+        queueMicrotask(() => {
+            mutateField(obj, field, kind);
+            reject(new Error(`${label}:${kind}:rejected`));
+        });
+        return { promise: base, getBounceCount: () => bounceCount };
+    };
+
+    try {
+        // 1. LiveVideoManager.startWebcam()
+        for (const kind of ["bump", "delete", "setter-only"]) {
+            // 1a. Entry-phase own-data generation mutation + bounce-back via Proxy descriptor -> aborts cleanly.
+            {
+                let getUserMediaCalls = 0;
+                let descReadsAfterThrow = 0;
+                let threwStream = false;
+                const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                getUserMediaCalls++;
+                                return Promise.resolve({ getTracks: () => [] });
+                            },
+                        },
+                    },
+                    setInterval: () => 1,
+                    clearInterval: () => {},
+                });
+                const vm = new LiveVideoManager(null, null);
+                const gen0 = vm.generation;
+                Object.defineProperty(vm, "stream", {
+                    configurable: true,
+                    get() {
+                        threwStream = true;
+                        mutateField(vm, "generation", kind);
+                        throw new Error("stream getter fail");
+                    },
+                });
+                const vmProxy = new Proxy(vm, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "generation" && threwStream) {
+                            descReadsAfterThrow++;
+                            if (descReadsAfterThrow === 1) restoreField(target, "generation", gen0);
+                        }
+                        return desc;
+                    },
+                });
+                const ok = await LiveVideoManager.prototype.startWebcam.call(vmProxy);
+                assert.equal(ok, false, `1a/${kind}: startWebcam entry bounce-back returned false`);
+                assert.equal(getUserMediaCalls, 0, `1a/${kind}: never called getUserMedia`);
+                assert.equal(descReadsAfterThrow, 1, `1a/${kind}: observed generation once then bounced`);
+            }
+
+            // 1b. getUserMedia() returns non-thenable stream whose getTracks() bounces generation back
+            //     inside onSupersededValue -> sticky latch aborts without calling _attach(undefined).
+            {
+                let attachCalls = 0;
+                let stopCalls = 0;
+                let vm;
+                const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                const g0 = vm.generation;
+                                mutateField(vm, "generation", kind);
+                                return {
+                                    getTracks() {
+                                        restoreField(vm, "generation", g0);
+                                        return [{ stop: () => stopCalls++ }];
+                                    },
+                                };
+                            },
+                        },
+                    },
+                    setInterval: () => 1,
+                    clearInterval: () => {},
+                });
+                vm = new LiveVideoManager(null, null);
+                vm._attach = () => {
+                    attachCalls++;
+                    return true;
+                };
+                const ok = await vm.startWebcam();
+                assert.equal(ok, false, `1b/${kind}: startWebcam returned false after onSupersededValue bounce-back`);
+                assert.equal(attachCalls, 0, `1b/${kind}: never called _attach`);
+                assert.equal(stopCalls, 1, `1b/${kind}: stopped late stream track`);
+            }
+
+            // 1c. getUserMedia() rejects after generation mutation, Symbol.species bounces back inside
+            //     suppressNativePromiseRejection -> sticky latch swallows stale rejection quietly.
+            {
+                let bounce = null;
+                let vm;
+                const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                bounce = makeSpeciesBounceRejection(vm, "generation", kind, vm.generation, "webcam");
+                                return bounce.promise;
+                            },
+                        },
+                    },
+                    setInterval: () => 1,
+                    clearInterval: () => {},
+                });
+                vm = new LiveVideoManager(null, null);
+                const ok = await vm.startWebcam();
+                assert.equal(ok, false, `1c/${kind}: startWebcam swallowed superseded rejection after bounce-back`);
+                assert.ok(bounce && bounce.getBounceCount() >= 1, `1c/${kind}: Symbol.species bounced generation back`);
+            }
+
+            // 1d. runFrameSourceAttach _attach getter mutates generation and throws while Proxy bounces back.
+            {
+                let stopCalls = 0;
+                let descReadsAfterThrow = 0;
+                let attachThrew = false;
+                const fakeTrack = { readyState: "live", stop: () => stopCalls++ };
+                const fakeStream = {
+                    getTracks: () => [fakeTrack],
+                    getVideoTracks: () => [fakeTrack],
+                };
+                const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => Promise.resolve(fakeStream),
+                        },
+                    },
+                    setInterval: () => 1,
+                    clearInterval: () => {},
+                });
+                const vm = new LiveVideoManager(null, null);
+                let gAfterClaim = 0;
+                Object.defineProperty(vm, "_attach", {
+                    configurable: true,
+                    get() {
+                        gAfterClaim = vm.generation;
+                        attachThrew = true;
+                        mutateField(vm, "generation", kind);
+                        throw new Error("_attach getter failed");
+                    },
+                });
+                const vmProxy = new Proxy(vm, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "generation" && attachThrew) {
+                            descReadsAfterThrow++;
+                            if (descReadsAfterThrow === 1) restoreField(target, "generation", gAfterClaim);
+                        }
+                        return desc;
+                    },
+                });
+                const ok = await LiveVideoManager.prototype.startWebcam.call(vmProxy);
+                assert.equal(ok, false, `1d/${kind}: startWebcam returned false when _attach getter bounced generation`);
+                assert.equal(stopCalls, 1, `1d/${kind}: stopped stream track`);
+                assert.equal(descReadsAfterThrow, 1, `1d/${kind}: observed generation once before bounce-back`);
+            }
+        }
+
+        // 2. LiveScreenManager.startCapture()
+        for (const kind of ["bump", "delete", "setter-only"]) {
+            // 2a. Entry-phase options.sendFrames getter mutates generation -> aborts without calling getDisplayMedia.
+            {
+                let getDisplayMediaCalls = 0;
+                const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getDisplayMedia() {
+                                getDisplayMediaCalls++;
+                                return Promise.resolve({ getTracks: () => [] });
+                            },
+                        },
+                    },
+                    setInterval: () => 1,
+                    clearInterval: () => {},
+                });
+                const sm = new LiveScreenManager(null, null);
+                const opts = {
+                    get sendFrames() {
+                        mutateField(sm, "generation", kind);
+                        return true;
+                    },
+                };
+                const ok = await sm.startCapture(opts);
+                assert.equal(ok, false, `2a/${kind}: startCapture entry generation mutation returned false`);
+                assert.equal(getDisplayMediaCalls, 0, `2a/${kind}: never called getDisplayMedia`);
+            }
+
+            // 2b. getDisplayMedia() non-thenable stream bounce-back inside onSupersededValue -> returns false,
+            //     never calls _detach or _attach.
+            {
+                let attachCalls = 0;
+                let detachCalls = 0;
+                let stopCalls = 0;
+                let sm;
+                const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getDisplayMedia() {
+                                const g0 = sm.generation;
+                                mutateField(sm, "generation", kind);
+                                return {
+                                    getTracks() {
+                                        restoreField(sm, "generation", g0);
+                                        return [{ stop: () => stopCalls++ }];
+                                    },
+                                };
+                            },
+                        },
+                    },
+                    setInterval: () => 1,
+                    clearInterval: () => {},
+                });
+                sm = new LiveScreenManager(null, null);
+                sm._detach = () => detachCalls++;
+                sm._attach = () => {
+                    attachCalls++;
+                    return true;
+                };
+                const ok = await sm.startCapture();
+                assert.equal(ok, false, `2b/${kind}: startCapture returned false after onSupersededValue bounce-back`);
+                assert.equal(detachCalls, 0, `2b/${kind}: never called _detach`);
+                assert.equal(attachCalls, 0, `2b/${kind}: never called _attach`);
+                assert.equal(stopCalls, 1, `2b/${kind}: stopped late stream track`);
+            }
+
+            // 2c. getDisplayMedia() rejects with Symbol.species bounce-back -> returns false quietly.
+            {
+                let bounce = null;
+                let sm;
+                const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getDisplayMedia() {
+                                bounce = makeSpeciesBounceRejection(sm, "generation", kind, sm.generation, "screen");
+                                return bounce.promise;
+                            },
+                        },
+                    },
+                    setInterval: () => 1,
+                    clearInterval: () => {},
+                });
+                sm = new LiveScreenManager(null, null);
+                const ok = await sm.startCapture();
+                assert.equal(ok, false, `2c/${kind}: startCapture swallowed superseded rejection after bounce-back`);
+                assert.ok(bounce && bounce.getBounceCount() >= 1, `2c/${kind}: Symbol.species bounced generation back`);
+            }
+
+            // 2d. _detach override throws -> fallbackDetach mutates generation -> stopStreamTracks bounces back
+            //     and throws -> sticky latch returns false and suppresses stale error log.
+            {
+                const errors = [];
+                let sm;
+                let gAfterClaim = 0;
+                const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getDisplayMedia: () =>
+                                Promise.resolve({
+                                    getTracks() {
+                                        restoreField(sm, "generation", gAfterClaim);
+                                        throw new Error("tracks boom");
+                                    },
+                                }),
+                        },
+                    },
+                    setInterval: () => 1,
+                    clearInterval: () => {},
+                    console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+                });
+                sm = new LiveScreenManager(null, null);
+                sm._detach = () => {
+                    throw new Error("custom detach failed");
+                };
+                Object.defineProperty(sm, "stream", {
+                    configurable: true,
+                    get() {
+                        gAfterClaim = sm.generation;
+                        mutateField(sm, "generation", kind);
+                        return null;
+                    },
+                    set() {},
+                });
+                const ok = await sm.startCapture();
+                assert.equal(ok, false, `2d/${kind}: startCapture returned false after fallbackDetach bounce-back`);
+                assert.equal(errors.length, 0, `2d/${kind}: sticky latch suppressed stale stopStreamTracks error log`);
+            }
+        }
+
+        // 3. G3RtcWebRtcManager.startMicrophone()
+        for (const kind of ["bump", "delete", "setter-only"]) {
+            // 3a. getUserMedia() non-thenable stream bounce-back inside onSupersededValue -> returns cleanly,
+            //     does not throw TypeError on undefined stream or set micStream.
+            {
+                let stopCalls = 0;
+                let rtc;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                const g0 = rtc.micGeneration;
+                                mutateField(rtc, "micGeneration", kind);
+                                return {
+                                    getTracks() {
+                                        restoreField(rtc, "micGeneration", g0);
+                                        return [{ stop: () => stopCalls++ }];
+                                    },
+                                };
+                            },
+                        },
+                    },
+                });
+                rtc = new G3RtcWebRtcManager(null);
+                rtc.audioSender = { replaceTrack: () => Promise.resolve() };
+                await rtc.startMicrophone();
+                assert.equal(rtc.micStream, null, `3a/${kind}: micStream stayed null`);
+                assert.equal(stopCalls, 1, `3a/${kind}: stopped late stream track`);
+            }
+
+            // 3b. getUserMedia() rejects with Symbol.species bounce-back -> swallows superseded rejection quietly.
+            {
+                let bounce = null;
+                let rtc;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                bounce = makeSpeciesBounceRejection(
+                                    rtc,
+                                    "micGeneration",
+                                    kind,
+                                    rtc.micGeneration,
+                                    "mic"
+                                );
+                                return bounce.promise;
+                            },
+                        },
+                    },
+                });
+                rtc = new G3RtcWebRtcManager(null);
+                await rtc.startMicrophone();
+                assert.equal(rtc.micStream, null, `3b/${kind}: micStream stayed null`);
+                assert.ok(bounce && bounce.getBounceCount() >= 1, `3b/${kind}: Symbol.species bounced micGeneration back`);
+            }
+
+            // 3c. _replaceTrack returns custom thenable whose .then getter mutates micGeneration (so
+            //     awaitOwnedMediaValue skips .then()), then a microtask bounces micGeneration back before
+            //     post-await checks -> clears micStream, stops track, clears audioSender, and skips throwing
+            //     post-replace micGeneration getter.
+            {
+                let thenInvoked = 0;
+                let trackStops = 0;
+                let clearSenderCalls = 0;
+                let bounced = false;
+                const fakeTrack = {
+                    readyState: "live",
+                    stop: () => trackStops++,
+                    addEventListener() {},
+                    removeEventListener() {},
+                };
+                const fakeStream = {
+                    getTracks: () => [fakeTrack],
+                    getAudioTracks: () => [fakeTrack],
+                };
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => Promise.resolve(fakeStream),
+                        },
+                    },
+                });
+                const rtc = new G3RtcWebRtcManager(null);
+                let g0 = 0;
+                rtc.audioSender = {
+                    replaceTrack(t) {
+                        if (t === null) clearSenderCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                rtc._replaceTrack = () => {
+                    clearSenderCalls = 0;
+                    g0 = rtc.micGeneration;
+                    return {
+                        get then() {
+                            mutateField(rtc, "micGeneration", kind);
+                            queueMicrotask(() => {
+                                bounced = true;
+                                restoreField(rtc, "micGeneration", g0);
+                            });
+                            return () => {
+                                thenInvoked++;
+                            };
+                        },
+                    };
+                };
+                await rtc.startMicrophone();
+                assert.equal(bounced, true, `3c/${kind}: bounced micGeneration back before post-await check`);
+                assert.equal(thenInvoked, 0, `3c/${kind}: awaitOwnedMediaValue skipped superseded .then()`);
+                assert.equal(rtc.micStream, null, `3c/${kind}: cleared micStream after sticky bounce-back`);
+                assert.equal(trackStops, 1, `3c/${kind}: stopped stream track`);
+                assert.equal(clearSenderCalls, 1, `3c/${kind}: cleared audioSender track`);
+            }
+
+            // 3c-ii. Post-replace throwing micGeneration getter is skipped when already latched superseded.
+            {
+                let postGetterReads = 0;
+                let trackStops = 0;
+                const fakeTrack = {
+                    readyState: "live",
+                    stop: () => trackStops++,
+                    addEventListener() {},
+                    removeEventListener() {},
+                };
+                const fakeStream = {
+                    getTracks: () => [fakeTrack],
+                    getAudioTracks: () => [fakeTrack],
+                };
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => Promise.resolve(fakeStream),
+                        },
+                    },
+                });
+                const rtc = new G3RtcWebRtcManager(null);
+                rtc.audioSender = { replaceTrack: () => Promise.resolve() };
+                rtc._replaceTrack = () => ({
+                    get then() {
+                        mutateField(rtc, "micGeneration", kind);
+                        queueMicrotask(() => {
+                            Object.defineProperty(rtc, "micGeneration", {
+                                configurable: true,
+                                get() {
+                                    postGetterReads++;
+                                    throw new Error("post-replace micGeneration boom");
+                                },
+                            });
+                        });
+                        return () => {};
+                    },
+                });
+                await rtc.startMicrophone();
+                assert.equal(postGetterReads, 0, `3c-ii/${kind}: skipped throwing post-replace micGeneration getter`);
+                assert.equal(rtc.micStream, null, `3c-ii/${kind}: cleared micStream`);
+                assert.equal(trackStops, 1, `3c-ii/${kind}: stopped stream track`);
+            }
+
+            // 3d. onTrackEnded stays stickily superseded after micGeneration mutation and bounce-back.
+            {
+                let endedListener = null;
+                let endedReports = 0;
+                const fakeTrack = {
+                    readyState: "live",
+                    stop() {},
+                    addEventListener(type, fn) {
+                        if (type === "ended") endedListener = fn;
+                    },
+                    removeEventListener() {},
+                };
+                const fakeStream = {
+                    getTracks: () => [fakeTrack],
+                    getAudioTracks: () => [fakeTrack],
+                };
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => Promise.resolve(fakeStream),
+                        },
+                    },
+                });
+                const rtc = new G3RtcWebRtcManager(null);
+                rtc.audioSender = { replaceTrack: () => Promise.resolve() };
+                rtc.onMicrophoneEnded = () => endedReports++;
+                await rtc.startMicrophone();
+                assert.equal(typeof endedListener, "function", `3d/${kind}: installed ended listener`);
+                const g0 = rtc.micGeneration;
+                mutateField(rtc, "micGeneration", kind);
+                endedListener();
+                assert.equal(endedReports, 0, `3d/${kind}: suppressed ended while mutated`);
+                restoreField(rtc, "micGeneration", g0);
+                endedListener();
+                assert.equal(endedReports, 0, `3d/${kind}: sticky latch kept onTrackEnded suppressed after bounce-back`);
+            }
+        }
+
+        // 4. G3RtcWebRtcManager.attachVideoStream()
+        for (const kind of ["bump", "delete", "setter-only"]) {
+            // 4a. Entry-phase getVideoTracks() mutates videoGeneration and throws while Proxy bounces back ->
+            //     returns cleanly without rethrowing.
+            {
+                let descReadsAfterThrow = 0;
+                let tracksThrew = false;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"]);
+                const rtc = new G3RtcWebRtcManager(null);
+                const g0 = rtc.videoGeneration;
+                const rtcProxy = new Proxy(rtc, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "videoGeneration" && tracksThrew) {
+                            descReadsAfterThrow++;
+                            if (descReadsAfterThrow === 1) restoreField(target, "videoGeneration", g0);
+                        }
+                        return desc;
+                    },
+                });
+                await G3RtcWebRtcManager.prototype.attachVideoStream.call(rtcProxy, {
+                    getVideoTracks() {
+                        tracksThrew = true;
+                        mutateField(rtc, "videoGeneration", kind);
+                        throw new Error("getVideoTracks boom");
+                    },
+                });
+                assert.equal(rtc.videoTrack, null, `4a/${kind}: videoTrack stayed null`);
+                assert.equal(descReadsAfterThrow, 1, `4a/${kind}: observed generation once before bounce-back`);
+            }
+
+            // 4b. _replaceTrack() returns custom thenable whose .then getter mutates videoGeneration (so
+            //     awaitOwnedMediaValue skips .then()), then a microtask bounces videoGeneration back before
+            //     post-await checks -> clears videoTrack, clears videoSender track, and skips
+            //     _applyVideoSenderMaxFramerate.
+            {
+                let thenInvoked = 0;
+                let clearSenderCalls = 0;
+                let getParamsCalls = 0;
+                let bounced = false;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    setTimeout: () => 1,
+                    clearTimeout: () => {},
+                });
+                const rtc = new G3RtcWebRtcManager(null);
+                let g0 = 0;
+                rtc.videoSender = {
+                    replaceTrack(t) {
+                        if (t === null) clearSenderCalls++;
+                        return Promise.resolve();
+                    },
+                    getParameters() {
+                        getParamsCalls++;
+                        return { encodings: [{}] };
+                    },
+                    setParameters: () => Promise.resolve(),
+                };
+                rtc._replaceTrack = () => {
+                    g0 = rtc.videoGeneration;
+                    return {
+                        get then() {
+                            mutateField(rtc, "videoGeneration", kind);
+                            queueMicrotask(() => {
+                                bounced = true;
+                                restoreField(rtc, "videoGeneration", g0);
+                            });
+                            return () => {
+                                thenInvoked++;
+                            };
+                        },
+                    };
+                };
+                const fakeTrack = { readyState: "live", stop() {} };
+                await rtc.attachVideoStream({ getVideoTracks: () => [fakeTrack] });
+                assert.equal(bounced, true, `4b/${kind}: bounced videoGeneration back before post-await check`);
+                assert.equal(thenInvoked, 0, `4b/${kind}: awaitOwnedMediaValue skipped superseded .then()`);
+                assert.equal(rtc.videoTrack, null, `4b/${kind}: cleared videoTrack after sticky bounce-back`);
+                assert.equal(clearSenderCalls, 1, `4b/${kind}: cleared videoSender track`);
+                assert.equal(getParamsCalls, 0, `4b/${kind}: skipped _applyVideoSenderMaxFramerate`);
+            }
+
+            // 4b-ii. Post-replace throwing videoGeneration getter is skipped when already latched superseded.
+            {
+                let postGetterReads = 0;
+                let clearSenderCalls = 0;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"]);
+                const rtc = new G3RtcWebRtcManager(null);
+                rtc.videoSender = {
+                    replaceTrack(t) {
+                        if (t === null) clearSenderCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                rtc._replaceTrack = () => ({
+                    get then() {
+                        mutateField(rtc, "videoGeneration", kind);
+                        queueMicrotask(() => {
+                            Object.defineProperty(rtc, "videoGeneration", {
+                                configurable: true,
+                                get() {
+                                    postGetterReads++;
+                                    throw new Error("post-replace videoGeneration boom");
+                                },
+                            });
+                        });
+                        return () => {};
+                    },
+                });
+                const fakeTrack = { readyState: "live", stop() {} };
+                await rtc.attachVideoStream({ getVideoTracks: () => [fakeTrack] });
+                assert.equal(postGetterReads, 0, `4b-ii/${kind}: skipped throwing post-replace videoGeneration getter`);
+                assert.equal(rtc.videoTrack, null, `4b-ii/${kind}: cleared videoTrack`);
+                assert.equal(clearSenderCalls, 1, `4b-ii/${kind}: cleared videoSender track`);
+            }
+
+            // 4c. _replaceTrack() throws after mutating videoGeneration and _videoAttachToken getter bounces back ->
+            //     swallows superseded error and clears videoTrack.
+            {
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"]);
+                const rtc = new G3RtcWebRtcManager(null);
+                let storedToken = 0;
+                let shouldBounce = false;
+                let g0 = 0;
+                Object.defineProperty(rtc, "_videoAttachToken", {
+                    configurable: true,
+                    get() {
+                        if (shouldBounce) {
+                            shouldBounce = false;
+                            restoreField(rtc, "videoGeneration", g0);
+                        }
+                        return storedToken;
+                    },
+                    set(v) {
+                        storedToken = v;
+                    },
+                });
+                rtc.videoSender = { replaceTrack: () => Promise.resolve() };
+                rtc._replaceTrack = () => {
+                    g0 = rtc.videoGeneration;
+                    mutateField(rtc, "videoGeneration", kind);
+                    shouldBounce = true;
+                    throw new Error("replaceTrack boom");
+                };
+                const fakeTrack = { readyState: "live", stop() {} };
+                await rtc.attachVideoStream({ getVideoTracks: () => [fakeTrack] });
+                assert.equal(rtc.videoTrack, null, `4c/${kind}: cleared videoTrack and swallowed superseded throw`);
+            }
+
+            // 4d. _applyVideoSenderMaxFramerate getParameters() mutates videoGeneration and bounces back ->
+            //     sticky latch aborts before setParameters().
+            {
+                let setParamsCalls = 0;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"]);
+                const rtc = new G3RtcWebRtcManager(null);
+                let g0 = 0;
+                let descReadsAfterParams = 0;
+                let paramsCalled = false;
+                rtc.videoSender = {
+                    replaceTrack: () => Promise.resolve(),
+                    getParameters() {
+                        g0 = rtc.videoGeneration;
+                        paramsCalled = true;
+                        mutateField(rtc, "videoGeneration", kind);
+                        return { encodings: [{}] };
+                    },
+                    setParameters() {
+                        setParamsCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                const rtcProxy = new Proxy(rtc, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "videoGeneration" && paramsCalled) {
+                            descReadsAfterParams++;
+                            if (descReadsAfterParams === 1) restoreField(target, "videoGeneration", g0);
+                        }
+                        return desc;
+                    },
+                });
+                const fakeTrack = { readyState: "live", stop() {} };
+                await G3RtcWebRtcManager.prototype.attachVideoStream.call(rtcProxy, {
+                    getVideoTracks: () => [fakeTrack],
+                });
+                assert.equal(paramsCalled, true, `4d/${kind}: getParameters ran`);
+                assert.equal(descReadsAfterParams, 1, `4d/${kind}: observed generation once then bounced`);
+                assert.equal(setParamsCalls, 0, `4d/${kind}: sticky latch aborted before setParameters`);
+            }
+        }
+
+        // 5. Positive controls: normal, NaN, and accessor generations still complete startWebcam,
+        //    startCapture, startMicrophone, and attachVideoStream.
+        for (const mode of ["normal", "accessor"]) {
+            const makeTrack = () => {
+                let ended = null;
+                return {
+                    readyState: "live",
+                    stop() {},
+                    addEventListener(type, fn) {
+                        if (type === "ended") ended = fn;
+                    },
+                    removeEventListener() {},
+                    fireEnded() {
+                        if (ended) ended();
+                    },
+                };
+            };
+            const camTrack = makeTrack();
+            const scrTrack = makeTrack();
+            const micTrack = makeTrack();
+            const vidTrack = makeTrack();
+            const { LiveVideoManager, LiveScreenManager, G3RtcWebRtcManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoManager", "LiveScreenManager", "G3RtcWebRtcManager"],
+                {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: (c) =>
+                                Promise.resolve(
+                                    c && c.video
+                                        ? { getTracks: () => [camTrack], getVideoTracks: () => [camTrack] }
+                                        : { getTracks: () => [micTrack], getAudioTracks: () => [micTrack] }
+                                ),
+                            getDisplayMedia: () =>
+                                Promise.resolve({ getTracks: () => [scrTrack], getVideoTracks: () => [scrTrack] }),
+                        },
+                    },
+                    setInterval: () => 1,
+                    clearInterval: () => {},
+                    setTimeout: () => 1,
+                    clearTimeout: () => {},
+                }
+            );
+            const defineAccessor = (obj, field, startVal) => {
+                let v = startVal;
+                Object.defineProperty(obj, field, {
+                    configurable: true,
+                    enumerable: true,
+                    get: () => v,
+                    set(next) {
+                        v = next;
+                    },
+                });
+            };
+            const vm = new LiveVideoManager(null, null);
+            const sm = new LiveScreenManager(null, null);
+            const rtc = new G3RtcWebRtcManager(null);
+            if (mode === "accessor") {
+                defineAccessor(vm, "generation", 3);
+                defineAccessor(sm, "generation", 5);
+                defineAccessor(rtc, "micGeneration", 7);
+                defineAccessor(rtc, "videoGeneration", 9);
+            }
+            let audioReplaced = null;
+            let videoReplaced = null;
+            let maxFramerateSet = null;
+            let micEndedCount = 0;
+            rtc.onMicrophoneEnded = () => micEndedCount++;
+            rtc.audioSender = {
+                replaceTrack(t) {
+                    audioReplaced = t;
+                    return Promise.resolve();
+                },
+            };
+            rtc.videoSender = {
+                replaceTrack(t) {
+                    videoReplaced = t;
+                    return Promise.resolve();
+                },
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters(p) {
+                    maxFramerateSet = p.encodings[0].maxFramerate;
+                    return Promise.resolve();
+                },
+            };
+
+            assert.equal(await vm.startWebcam({ sendFrames: false }), true, `5/${mode}: startWebcam succeeded`);
+            assert.equal(await sm.startCapture({ sendFrames: false }), true, `5/${mode}: startCapture succeeded`);
+            await rtc.startMicrophone();
+            assert.equal(audioReplaced, micTrack, `5/${mode}: startMicrophone replaced audio track`);
+            micTrack.fireEnded();
+            assert.equal(micEndedCount, 1, `5/${mode}: genuine mic ended reported`);
+            await rtc.attachVideoStream({ getVideoTracks: () => [vidTrack] });
+            assert.equal(videoReplaced, vidTrack, `5/${mode}: attachVideoStream replaced video track`);
+            assert.equal(maxFramerateSet, 1, `5/${mode}: applied WEBRTC_MAX_VIDEO_FRAMERATE`);
+            vm.stopWebcam();
+            sm.stopCapture();
+            rtc.close();
+        }
+
+        // 5b. NaN micGeneration positive control in startMicrophone().
+        {
+            const micTrack = {
+                readyState: "live",
+                stop() {},
+                addEventListener() {},
+                removeEventListener() {},
+            };
+            let audioReplaced = null;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () =>
+                            Promise.resolve({ getTracks: () => [micTrack], getAudioTracks: () => [micTrack] }),
+                    },
+                },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.micGeneration = Number.NaN;
+            rtc.audioSender = {
+                replaceTrack(t) {
+                    audioReplaced = t;
+                    return Promise.resolve();
+                },
+            };
+            await rtc.startMicrophone();
+            assert.equal(audioReplaced, micTrack, "5b/nan: startMicrophone succeeded with NaN micGeneration");
+            rtc.close();
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
