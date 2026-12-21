@@ -93088,3 +93088,608 @@ test("runAudioOutputMethodIf(close) aborts post-call non-delegating normal retur
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager playAudioChunk(), clear(), resumeContext(), and _resumeAudioContext() guard own-data generation mutations (960-F2, 960-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 15));
+    const AUDIO_CHUNK = Buffer.from(new Int16Array([1000, -1000]).buffer).toString("base64");
+
+    const mutateGeneration = (target, mode) => {
+        if (mode === "increment") {
+            target.generation += 1;
+        } else if (mode === "delete") {
+            delete target.generation;
+        } else if (mode === "setter-only") {
+            Object.defineProperty(target, "generation", {
+                configurable: true,
+                set() {},
+            });
+        }
+    };
+
+    const makeHarness = (overrides = {}) => {
+        const errors = [];
+        const warns = [];
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            Promise,
+            atob,
+            performance: { now: () => 1000 },
+            console: {
+                log() {},
+                warn: (...args) => warns.push(args.join(" ")),
+                error: (...args) => errors.push(args.join(" ")),
+            },
+            ...overrides,
+        });
+        return { lmm, errors, warns };
+    };
+
+    try {
+        for (const mode of ["increment", "delete", "setter-only"]) {
+            // 1. playAudioChunk(): pre-init decode, _initializeAudioContext getter/throw, post-init getters,
+            //    shouldRetry on ready.constructor (960-F2a), custom ready.then -> chained.catch (960-F2c),
+            //    throwing ready.then -> catch reportFailure (960-F2d), catch console.error, and chained.catch.
+            {
+                // 1a. Pre-init atob mutation skips _initializeAudioContext (and decode throw suppresses log).
+                let aoRef = null;
+                let initCalls = 0;
+                const { lmm, errors } = makeHarness({
+                    atob: (s) => {
+                        if (aoRef) mutateGeneration(aoRef, mode);
+                        return atob(s);
+                    },
+                });
+                const ao = new lmm.LiveAudioOutputManager();
+                aoRef = ao;
+                ao._initializeAudioContext = () => {
+                    initCalls++;
+                    return { ready: Promise.resolve({ port: { postMessage() {} } }), audioContext: { state: "running" } };
+                };
+                ao.playAudioChunk(AUDIO_CHUNK);
+                assert.equal(initCalls, 0, `playAudioChunk/${mode}/atob: skipped _initializeAudioContext`);
+                assert.deepEqual(errors, [], `playAudioChunk/${mode}/atob: no error logs`);
+
+                let aoErrRef = null;
+                const hDecodeThrow = makeHarness({
+                    atob: () => {
+                        if (aoErrRef) mutateGeneration(aoErrRef, mode);
+                        throw new Error("atob boom");
+                    },
+                });
+                const aoErr = new hDecodeThrow.lmm.LiveAudioOutputManager();
+                aoErrRef = aoErr;
+                aoErr.playAudioChunk(AUDIO_CHUNK);
+                assert.deepEqual(hDecodeThrow.errors, [], `playAudioChunk/${mode}/atob-throw: suppressed decode error`);
+            }
+
+            {
+                // 1b. Non-self-transition throwing _initializeAudioContext override bumping generation suppresses log & reportFailure.
+                const { lmm, errors } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                let reports = 0;
+                ao.reportFailure = () => {
+                    reports++;
+                };
+                ao._initializeAudioContext = () => {
+                    mutateGeneration(ao, mode);
+                    throw new Error("init override boom");
+                };
+                ao.playAudioChunk(AUDIO_CHUNK);
+                assert.deepEqual(errors, [], `playAudioChunk/${mode}/init-throw: suppressed error log`);
+                assert.equal(reports, 0, `playAudioChunk/${mode}/init-throw: skipped reportFailure`);
+            }
+
+            {
+                // 1c. init.ready getter mutation suppresses rejected native ready and skips init.audioContext & _resumeAudioContext.
+                const { lmm, errors } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                let acReads = 0;
+                let resumeCalls = 0;
+                ao._resumeAudioContext = () => {
+                    resumeCalls++;
+                };
+                ao._initializeAudioContext = () => ({
+                    get ready() {
+                        mutateGeneration(ao, mode);
+                        return Promise.reject(new Error(`ready-rej-${mode}`));
+                    },
+                    get audioContext() {
+                        acReads++;
+                        return { state: "suspended" };
+                    },
+                });
+                ao.playAudioChunk(AUDIO_CHUNK);
+                assert.equal(acReads, 0, `playAudioChunk/${mode}/init.ready: skipped init.audioContext`);
+                assert.equal(resumeCalls, 0, `playAudioChunk/${mode}/init.ready: skipped _resumeAudioContext`);
+                assert.deepEqual(errors, [], `playAudioChunk/${mode}/init.ready: no error logs`);
+            }
+
+            {
+                // 1d. 960-F2a: one-shot throwing ready.constructor bumping generation skips retry,
+                //     chained.catch, postMessage, and _resumeAudioContext while suppressing rejected ready.
+                const { lmm, errors } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                let ctorReads = 0;
+                let speciesCatchReads = 0;
+                let resumeCalls = 0;
+                let posted = 0;
+                let reports = 0;
+                ao.reportFailure = () => {
+                    reports++;
+                };
+                ao._resumeAudioContext = () => {
+                    resumeCalls++;
+                };
+                class TrackedSpeciesPromise extends Promise {
+                    get catch() {
+                        speciesCatchReads++;
+                        return Promise.prototype.catch;
+                    }
+                }
+                const ready = Promise.resolve({ port: { postMessage: () => posted++ } });
+                Object.defineProperty(ready, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        if (ctorReads === 1) {
+                            mutateGeneration(ao, mode);
+                            throw new Error(`one-shot-ctor-${mode}`);
+                        }
+                        return TrackedSpeciesPromise;
+                    },
+                });
+                ao._initializeAudioContext = () => ({ ready, audioContext: { state: "suspended" } });
+                ao.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(speciesCatchReads, 0, `playAudioChunk/${mode}/960-F2a-1shot: skipped retry & chained.catch`);
+                assert.equal(posted, 0, `playAudioChunk/${mode}/960-F2a-1shot: skipped postMessage`);
+                assert.equal(resumeCalls, 0, `playAudioChunk/${mode}/960-F2a-1shot: skipped _resumeAudioContext`);
+                assert.equal(reports, 0, `playAudioChunk/${mode}/960-F2a-1shot: skipped reportFailure`);
+                assert.deepEqual(errors, [], `playAudioChunk/${mode}/960-F2a-1shot: no error logs`);
+
+                // Persistent throwing ready.constructor bumping generation: 3 reads (1 attach + 2 suppress), not 4; 0 logs/reports.
+                const aoPersist = new lmm.LiveAudioOutputManager();
+                let persistReads = 0;
+                let persistReports = 0;
+                aoPersist.reportFailure = () => {
+                    persistReports++;
+                };
+                const readyPersist = Promise.resolve({ port: { postMessage() {} } });
+                Object.defineProperty(readyPersist, "constructor", {
+                    configurable: true,
+                    get() {
+                        persistReads++;
+                        if (persistReads === 1) mutateGeneration(aoPersist, mode);
+                        throw new Error(`persist-ctor-${mode}`);
+                    },
+                });
+                aoPersist._initializeAudioContext = () => ({ ready: readyPersist, audioContext: { state: "running" } });
+                aoPersist.playAudioChunk(AUDIO_CHUNK);
+                assert.equal(persistReads, 3, `playAudioChunk/${mode}/960-F2a-persist: skipped attach retry (3 reads, not 4)`);
+                assert.equal(persistReports, 0, `playAudioChunk/${mode}/960-F2a-persist: skipped reportFailure`);
+                assert.deepEqual(errors, [], `playAudioChunk/${mode}/960-F2a-persist: no error logs`);
+
+                // Rejected native ready with one-shot throwing .constructor bumping generation: 0 reports, 0 unhandledRejection.
+                const aoRej = new lmm.LiveAudioOutputManager();
+                let rejCtorReads = 0;
+                let rejReports = 0;
+                let rejResumeCalls = 0;
+                aoRej.reportFailure = () => {
+                    rejReports++;
+                };
+                aoRej._resumeAudioContext = () => {
+                    rejResumeCalls++;
+                };
+                const readyRej = Promise.reject(new Error(`ready-ctor-rej-${mode}`));
+                Object.defineProperty(readyRej, "constructor", {
+                    configurable: true,
+                    get() {
+                        rejCtorReads++;
+                        if (rejCtorReads === 1) {
+                            mutateGeneration(aoRej, mode);
+                            throw new Error(`rej-ctor-${mode}`);
+                        }
+                        return Promise;
+                    },
+                });
+                aoRej._initializeAudioContext = () => ({ ready: readyRej, audioContext: { state: "suspended" } });
+                aoRej.playAudioChunk(AUDIO_CHUNK);
+                await settle();
+                assert.equal(rejCtorReads, 2, `playAudioChunk/${mode}/960-F2a-rej: 1 attach attempt + 1 suppress`);
+                assert.equal(rejReports, 0, `playAudioChunk/${mode}/960-F2a-rej: skipped reportFailure`);
+                assert.equal(rejResumeCalls, 0, `playAudioChunk/${mode}/960-F2a-rej: skipped _resumeAudioContext`);
+            }
+
+            {
+                // 1e. 960-F2c: custom ready.then bumping generation skips chained.catch and _resumeAudioContext.
+                const { lmm, errors } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                let chainedCatchReads = 0;
+                let resumeCalls = 0;
+                ao._resumeAudioContext = () => {
+                    resumeCalls++;
+                };
+                const ready = {
+                    then() {
+                        mutateGeneration(ao, mode);
+                        return {
+                            get catch() {
+                                chainedCatchReads++;
+                                return () => {};
+                            },
+                        };
+                    },
+                };
+                ao._initializeAudioContext = () => ({ ready, audioContext: { state: "suspended" } });
+                ao.playAudioChunk(AUDIO_CHUNK);
+                assert.equal(chainedCatchReads, 0, `playAudioChunk/${mode}/960-F2c: skipped chained.catch`);
+                assert.equal(resumeCalls, 0, `playAudioChunk/${mode}/960-F2c: skipped _resumeAudioContext`);
+                assert.deepEqual(errors, [], `playAudioChunk/${mode}/960-F2c: no error logs`);
+            }
+
+            {
+                // 1f. 960-F2d: throwing ready.then bumping generation skips error log and reportFailure().
+                const { lmm, errors } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                let reports = 0;
+                ao.reportFailure = () => {
+                    reports++;
+                };
+                const ready = {
+                    then() {
+                        mutateGeneration(ao, mode);
+                        throw new Error(`then-boom-${mode}`);
+                    },
+                };
+                ao._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                ao.playAudioChunk(AUDIO_CHUNK);
+                assert.deepEqual(errors, [], `playAudioChunk/${mode}/960-F2d: suppressed error log`);
+                assert.equal(reports, 0, `playAudioChunk/${mode}/960-F2d: skipped reportFailure`);
+            }
+
+            {
+                // 1g. catch console.error bumping generation skips reportFailure().
+                let aoRef = null;
+                let errCalls = 0;
+                const { lmm } = makeHarness({
+                    console: {
+                        log() {},
+                        warn() {},
+                        error() {
+                            errCalls++;
+                            if (aoRef) mutateGeneration(aoRef, mode);
+                        },
+                    },
+                });
+                const ao = new lmm.LiveAudioOutputManager();
+                aoRef = ao;
+                let reports = 0;
+                ao.reportFailure = () => {
+                    reports++;
+                };
+                ao._initializeAudioContext = () => ({ ready: null, audioContext: null });
+                ao.playAudioChunk(AUDIO_CHUNK);
+                assert.equal(errCalls, 1, `playAudioChunk/${mode}/catch-log: logged error once`);
+                assert.equal(reports, 0, `playAudioChunk/${mode}/catch-log: skipped reportFailure after log mutation`);
+
+                // 1h. Self-close inside real _initializeAudioContext followed by throw, then catch console.error mutates generation.
+                let aoSelfRef = null;
+                let selfErrCalls = 0;
+                const hSelf = makeHarness({
+                    console: {
+                        log() {},
+                        warn() {},
+                        error() {
+                            selfErrCalls++;
+                            if (aoSelfRef) mutateGeneration(aoSelfRef, mode);
+                        },
+                    },
+                });
+                const aoSelf = new hSelf.lmm.LiveAudioOutputManager();
+                aoSelfRef = aoSelf;
+                let selfReports = 0;
+                aoSelf.reportFailure = () => {
+                    selfReports++;
+                };
+                aoSelf.audioContext = { state: "closed", close: () => Promise.resolve() };
+                Object.defineProperty(aoSelf, "failed", {
+                    configurable: true,
+                    get() {
+                        throw new Error(`self-close-failed-getter-${mode}`);
+                    },
+                });
+                aoSelf.playAudioChunk(AUDIO_CHUNK);
+                assert.equal(selfErrCalls, 1, `playAudioChunk/${mode}/self-close-catch-log: logged error once`);
+                assert.equal(selfReports, 0, `playAudioChunk/${mode}/self-close-catch-log: skipped reportFailure after log mutation`);
+            }
+
+            // 2. clear(): ready/then/audioContext getters, 960-F2b ready.constructor shouldRetry, and custom ready.then.
+            {
+                const { lmm } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                let ctorReads = 0;
+                let resultCatchReads = 0;
+                let cleared = 0;
+                const customChained = {
+                    get catch() {
+                        resultCatchReads++;
+                        return () => {};
+                    },
+                };
+                class CustomSpecies {
+                    constructor(exec) {
+                        exec(() => {}, () => {});
+                        return customChained;
+                    }
+                }
+                const ready = Promise.resolve({ port: { postMessage: () => cleared++ } });
+                Object.defineProperty(ready, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        if (ctorReads === 1) {
+                            mutateGeneration(ao, mode);
+                            throw new Error(`clear-ctor-${mode}`);
+                        }
+                        return CustomSpecies;
+                    },
+                });
+                ao.ready = ready;
+                ao.audioContext = { state: "running" };
+                ao.clear();
+                await settle();
+                assert.equal(resultCatchReads, 0, `clear/${mode}/960-F2b-1shot: skipped retry & custom result.catch`);
+                assert.equal(cleared, 0, `clear/${mode}/960-F2b-1shot: skipped posting clear`);
+
+                // Persistent throwing ready.constructor in clear(): 3 reads (1 attach + 2 suppress), not 4.
+                const aoPersist = new lmm.LiveAudioOutputManager();
+                let persistReads = 0;
+                const readyPersist = Promise.resolve({ port: { postMessage() {} } });
+                Object.defineProperty(readyPersist, "constructor", {
+                    configurable: true,
+                    get() {
+                        persistReads++;
+                        if (persistReads === 1) mutateGeneration(aoPersist, mode);
+                        throw new Error(`clear-persist-${mode}`);
+                    },
+                });
+                aoPersist.ready = readyPersist;
+                aoPersist.audioContext = { state: "running" };
+                aoPersist.clear();
+                assert.equal(persistReads, 3, `clear/${mode}/960-F2b-persist: skipped attach retry (3 reads, not 4)`);
+
+                // Custom ready.then bumping generation skips custom result.catch in suppressPromiseRejection.
+                const aoCustom = new lmm.LiveAudioOutputManager();
+                let customCatchReads = 0;
+                aoCustom.ready = {
+                    then() {
+                        mutateGeneration(aoCustom, mode);
+                        return {
+                            get catch() {
+                                customCatchReads++;
+                                return () => {};
+                            },
+                        };
+                    },
+                };
+                aoCustom.audioContext = { state: "running" };
+                aoCustom.clear();
+                assert.equal(customCatchReads, 0, `clear/${mode}/custom-then: skipped custom result.catch`);
+            }
+
+            // 3. resumeContext(): _initializeAudioContext getter/throw, init.ready (960-F3a), init.audioContext, and _resumeAudioContext getter.
+            {
+                // 3a. 960-F3a: init.ready getter mutating generation suppresses rejected ready and skips init.audioContext & _resumeAudioContext.
+                const { lmm, errors } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                let acReads = 0;
+                let resumeAudioCtxCalls = 0;
+                ao._resumeAudioContext = () => {
+                    resumeAudioCtxCalls++;
+                };
+                ao._initializeAudioContext = () => ({
+                    get ready() {
+                        mutateGeneration(ao, mode);
+                        return Promise.reject(new Error(`resumeContext-ready-rej-${mode}`));
+                    },
+                    get audioContext() {
+                        acReads++;
+                        return { state: "suspended", resume: () => Promise.resolve() };
+                    },
+                });
+                ao.resumeContext();
+                await settle();
+                assert.equal(acReads, 0, `resumeContext/${mode}/960-F3a-ready: skipped init.audioContext`);
+                assert.equal(resumeAudioCtxCalls, 0, `resumeContext/${mode}/960-F3a-ready: skipped _resumeAudioContext`);
+                assert.deepEqual(errors, [], `resumeContext/${mode}/960-F3a-ready: no error logs`);
+
+                // 3b. init.audioContext getter mutating generation skips _resumeAudioContext.
+                const aoAc = new lmm.LiveAudioOutputManager();
+                let resumeCallsAc = 0;
+                aoAc._resumeAudioContext = () => {
+                    resumeCallsAc++;
+                };
+                aoAc._initializeAudioContext = () => ({
+                    ready: Promise.resolve(),
+                    get audioContext() {
+                        mutateGeneration(aoAc, mode);
+                        return { state: "suspended", resume: () => Promise.resolve() };
+                    },
+                });
+                aoAc.resumeContext();
+                assert.equal(resumeCallsAc, 0, `resumeContext/${mode}/init.audioContext: skipped _resumeAudioContext`);
+
+                // 3c. Throwing non-self-transition _initializeAudioContext override mutating generation suppresses error log.
+                const aoThrow = new lmm.LiveAudioOutputManager();
+                aoThrow._initializeAudioContext = () => {
+                    mutateGeneration(aoThrow, mode);
+                    throw new Error(`resumeContext-init-boom-${mode}`);
+                };
+                aoThrow.resumeContext();
+                assert.deepEqual(errors, [], `resumeContext/${mode}/init-throw: suppressed error log`);
+            }
+
+            // 4. _resumeAudioContext(): state/resume getters, throwing resume() (960-F3b),
+            //    result.then getter/throw, result.constructor shouldRetry, and async rejection.
+            {
+                // 4a. 960-F3b: throwing audioContext.resume() mutating generation suppresses warning.
+                const { lmm, warns } = makeHarness();
+                const ao = new lmm.LiveAudioOutputManager();
+                const ctx = {
+                    state: "suspended",
+                    resume() {
+                        mutateGeneration(ao, mode);
+                        throw new Error(`resume-boom-${mode}`);
+                    },
+                };
+                ao.audioContext = ctx;
+                ao._resumeAudioContext(ctx);
+                assert.deepEqual(warns, [], `_resumeAudioContext/${mode}/960-F3b-throw: suppressed warning`);
+
+                // 4b. audioContext.resume() returning rejected Promise after mutating generation suppresses warning & unhandledRejection.
+                const aoRet = new lmm.LiveAudioOutputManager();
+                const ctxRet = {
+                    state: "suspended",
+                    resume() {
+                        mutateGeneration(aoRet, mode);
+                        return Promise.reject(new Error(`resume-sync-rej-${mode}`));
+                    },
+                };
+                aoRet.audioContext = ctxRet;
+                aoRet._resumeAudioContext(ctxRet);
+                await settle();
+                assert.deepEqual(warns, [], `_resumeAudioContext/${mode}/sync-return: suppressed warning`);
+
+                // 4c. Async rejection after own-data generation mutation suppresses warning.
+                const aoAsync = new lmm.LiveAudioOutputManager();
+                let rejectResume;
+                const ctxAsync = {
+                    state: "suspended",
+                    resume: () =>
+                        new Promise((_, rej) => {
+                            rejectResume = rej;
+                        }),
+                };
+                aoAsync.audioContext = ctxAsync;
+                aoAsync._resumeAudioContext(ctxAsync);
+                mutateGeneration(aoAsync, mode);
+                rejectResume(new Error(`resume-async-rej-${mode}`));
+                await settle();
+                assert.deepEqual(warns, [], `_resumeAudioContext/${mode}/async-rej: suppressed warning`);
+
+                // 4d. Persistent throwing result.constructor mutating generation: 3 reads (1 attach + 2 suppress), not 4; 0 warnings.
+                const aoCtor = new lmm.LiveAudioOutputManager();
+                let ctorReads = 0;
+                const resP = Promise.resolve();
+                Object.defineProperty(resP, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        if (ctorReads === 1) mutateGeneration(aoCtor, mode);
+                        throw new Error(`resume-ctor-${mode}`);
+                    },
+                });
+                const ctxCtor = { state: "suspended", resume: () => resP };
+                aoCtor.audioContext = ctxCtor;
+                aoCtor._resumeAudioContext(ctxCtor);
+                assert.equal(ctorReads, 3, `_resumeAudioContext/${mode}/ctor-persist: skipped retry (3 reads, not 4)`);
+                assert.deepEqual(warns, [], `_resumeAudioContext/${mode}/ctor-persist: suppressed warning`);
+
+                // 4e. audioContext.state getter mutating generation skips resume().
+                const aoState = new lmm.LiveAudioOutputManager();
+                let resumeInvoked = 0;
+                const ctxState = {
+                    get state() {
+                        mutateGeneration(aoState, mode);
+                        return "suspended";
+                    },
+                    resume() {
+                        resumeInvoked++;
+                        return Promise.resolve();
+                    },
+                };
+                aoState.audioContext = ctxState;
+                aoState._resumeAudioContext(ctxState);
+                assert.equal(resumeInvoked, 0, `_resumeAudioContext/${mode}/state-getter: skipped resume()`);
+            }
+        }
+
+        // 5. Positive controls: legitimate self-close rebuild, NaN generation, and owned warnings/playback still work.
+        {
+            const posted = [];
+            let resumeCalls = 0;
+            const { lmm, errors, warns } = makeHarness({
+                AudioContext: class {
+                    constructor() {
+                        this.state = "suspended";
+                        this.destination = {};
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    resume() {
+                        resumeCalls++;
+                        this.state = "running";
+                        return Promise.resolve();
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage: (msg) => posted.push(msg) };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+            });
+            // Externally closed context triggers legitimate self-close (bumping generation) inside playAudioChunk and resumeContext.
+            const aoRebuild = new lmm.LiveAudioOutputManager();
+            aoRebuild.audioContext = { state: "closed", close: () => Promise.resolve() };
+            aoRebuild.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.equal(posted.length, 1, "control/self-close playAudioChunk: rebuilt and posted PCM");
+            assert.equal(resumeCalls, 1, "control/self-close playAudioChunk: resumed rebuilt context");
+
+            const aoResumeRebuild = new lmm.LiveAudioOutputManager();
+            aoResumeRebuild.audioContext = { state: "closed", close: () => Promise.resolve() };
+            aoResumeRebuild.resumeContext();
+            await settle();
+            assert.equal(resumeCalls, 2, "control/self-close resumeContext: rebuilt and resumed context");
+            assert.deepEqual(errors, [], "control/self-close: no errors");
+
+            // NaN generation does not falsely self-supersede across all four methods.
+            const aoNan = new lmm.LiveAudioOutputManager();
+            aoNan.generation = NaN;
+            let nanResumeRejects = 0;
+            const nanCtx = {
+                state: "suspended",
+                resume() {
+                    nanResumeRejects++;
+                    return Promise.reject(new Error("owned-nan-resume-err"));
+                },
+            };
+            aoNan.audioContext = nanCtx;
+            aoNan._resumeAudioContext(nanCtx);
+            await settle();
+            assert.equal(nanResumeRejects, 1, "control/NaN _resumeAudioContext: invoked resume()");
+            assert.equal(warns.length, 1, "control/NaN _resumeAudioContext: kept owned warning");
+
+            const aoNanPlay = new lmm.LiveAudioOutputManager();
+            aoNanPlay.generation = NaN;
+            aoNanPlay.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.equal(posted.length, 2, "control/NaN playAudioChunk: posted PCM");
+            aoNanPlay.clear();
+            await settle();
+            assert.equal(posted[2], "clear", "control/NaN clear: posted clear");
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
