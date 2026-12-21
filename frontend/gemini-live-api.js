@@ -2175,7 +2175,7 @@ function isSupersededAfterTeardown(
 /**
  * Captures session lifecycle WeakMap counters and entry own-data
  * `webSocket`/`connectAttempt` descriptors before reading session/config
- * getters so setup config builders and `canResume()` can bail and skip
+ * getters so setup config builders and lifecycle helpers can bail and skip
  * trailing property reads if a getter re-entrantly disconnects, tears down,
  * closes, abandons, prepares/cancels, starts/resumes, or swaps
  * `webSocket`/`connectAttempt`.
@@ -4608,18 +4608,10 @@ class GeminiLiveAPI {
      */
     takeAutoResume() {
         const attemptGen = bumpApiCounter(autoResumeAttemptCounts, this);
-        const startBefore = getApiCounter(sessionStartCounts, this);
-        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-        const disconnectBefore = getApiCounter(disconnectCounts, this);
-        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
-        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSessionSuperseded = createSetupConfigSupersededChecker(this);
         const isSuperseded = () =>
             getApiCounter(autoResumeAttemptCounts, this) !== attemptGen ||
-            getApiCounter(sessionStartCounts, this) !== startBefore ||
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+            isSessionSuperseded();
         const now = readApiPerformanceNow();
         if (!Number.isFinite(now) || isSuperseded()) {
             // Cannot measure the sliding window (or superseded); fail closed against reconnect loops.
@@ -4659,18 +4651,8 @@ class GeminiLiveAPI {
      *     resumption is off, "limited" if too many resumes happened recently.
      */
     goAwayAction() {
-        const startBefore = getApiCounter(sessionStartCounts, this);
-        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-        const disconnectBefore = getApiCounter(disconnectCounts, this);
-        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
-        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = createSetupConfigSupersededChecker(this);
         const autoResumeBefore = getApiCounter(autoResumeAttemptCounts, this);
-        const isSuperseded = () =>
-            getApiCounter(sessionStartCounts, this) !== startBefore ||
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
         const canResume = this.canResume;
         if (isSuperseded()) return "unavailable";
         if (typeof canResume !== "function") {
@@ -6002,21 +5984,13 @@ class GeminiLiveAPI {
      */
     noteActivity() {
         const noteGen = bumpApiCounter(activityNoteCounts, this);
-        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-        const disconnectBefore = getApiCounter(disconnectCounts, this);
-        const startBefore = getApiCounter(sessionStartCounts, this);
-        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
-        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSessionSuperseded = createSetupConfigSupersededChecker(this);
         const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
         const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
         const now = readApiPerformanceNow();
         if (
             getApiCounter(activityNoteCounts, this) !== noteGen ||
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            isSessionSuperseded() ||
             getApiCounter(idleTimerClearCounts, this) !== idleClearBefore ||
             getApiCounter(idleTimerStartCounts, this) !== idleStartBefore
         ) {
@@ -6032,21 +6006,13 @@ class GeminiLiveAPI {
      * into a failure.
      */
     _noteActivityQuietly() {
-        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-        const disconnectBefore = getApiCounter(disconnectCounts, this);
-        const startBefore = getApiCounter(sessionStartCounts, this);
-        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
-        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSessionSuperseded = createSetupConfigSupersededChecker(this);
         const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
         const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
         try {
             const noteActivity = this.noteActivity;
             if (
-                getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-                getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-                getApiCounter(sessionStartCounts, this) !== startBefore ||
-                getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-                getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+                isSessionSuperseded() ||
                 getApiCounter(idleTimerClearCounts, this) !== idleClearBefore ||
                 getApiCounter(idleTimerStartCounts, this) !== idleStartBefore
             ) {
@@ -8298,17 +8264,7 @@ class GeminiLiveAPI {
      * @param {boolean} [enableS2ST]
      */
     _buildGenerationConfig(responseModalities, enableS2ST) {
-        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-        const disconnectBefore = getApiCounter(disconnectCounts, this);
-        const startBefore = getApiCounter(sessionStartCounts, this);
-        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
-        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
-        const isSuperseded = () =>
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const isSuperseded = createSetupConfigSupersededChecker(this);
         const emptyGenerationConfig = () => ({
             response_modalities: [],
             speech_config: {
@@ -8384,17 +8340,7 @@ class GeminiLiveAPI {
      * @param {string[]} [responseModalities]
      */
     _buildAvatarConfig(responseModalities) {
-        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-        const disconnectBefore = getApiCounter(disconnectCounts, this);
-        const startBefore = getApiCounter(sessionStartCounts, this);
-        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
-        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
-        const isSuperseded = () =>
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const isSuperseded = createSetupConfigSupersededChecker(this);
         let modalities;
         if (responseModalities === undefined) {
             const readModalities = this._responseModalities;
@@ -8486,17 +8432,7 @@ class GeminiLiveAPI {
     }
 
     _buildToolsConfig() {
-        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-        const disconnectBefore = getApiCounter(disconnectCounts, this);
-        const startBefore = getApiCounter(sessionStartCounts, this);
-        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
-        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
-        const isSuperseded = () =>
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const isSuperseded = createSetupConfigSupersededChecker(this);
         /** @type {Object[] | null} */
         let fcDef = null;
 

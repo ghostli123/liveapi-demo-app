@@ -54397,3 +54397,850 @@ test("sendInitialSetupMessages() and fallBackToWebSocketMedia() enforce sticky o
         assert.equal(fallbackCalls, 1);
     }
 });
+
+test("noteActivity(), _noteActivityQuietly(), takeAutoResume(), goAwayAction(), and _build{Generation,Avatar,Tools}Config() use createSetupConfigSupersededChecker()", () => {
+    let currentNow = () => 10000;
+    const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: class {
+            static OPEN = 1;
+            static CONNECTING = 0;
+            static CLOSED = 3;
+            close() {}
+            send() {}
+        },
+        AbortController,
+        fetch: () => new Promise(() => {}),
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        setInterval: () => 1,
+        clearInterval: () => {},
+        performance: { now: () => currentNow() },
+        console: { log() {}, warn() {}, error() {} },
+    });
+    function makeApi(nowFn = () => 10000) {
+        currentNow = nowFn;
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+        api.webSocket = { readyState: 1, close() {}, send() {} };
+        api.connectAttempt = 1;
+        return { ctx, api };
+    }
+
+    const triggers = [
+        ["prepare", (api) => {
+            const p = api.prepare();
+            if (p && typeof p.catch === "function") p.catch(() => {});
+        }],
+        ["cancelPrepare", (api) => api.cancelPrepare()],
+        ["abandonSession", (api) => api.abandonSession("sess-1")],
+        ["wsSwap", (api) => {
+            api.webSocket = { readyState: 1, close() {}, send() {} };
+        }],
+        ["wsDelete", (api) => {
+            delete api.webSocket;
+        }],
+        ["wsSetterOnly", (api) => {
+            Object.defineProperty(api, "webSocket", { configurable: true, set() {} });
+        }],
+        ["attemptBump", (api) => {
+            api.connectAttempt += 1;
+        }],
+        ["attemptDelete", (api) => {
+            delete api.connectAttempt;
+        }],
+        ["attemptSetterOnly", (api) => {
+            Object.defineProperty(api, "connectAttempt", { configurable: true, set() {} });
+        }],
+    ];
+
+    const emptyGenConfig = {
+        response_modalities: [],
+        speech_config: {
+            voice_config: { prebuilt_voice_config: { voice_name: "" } },
+            language_code: "",
+        },
+    };
+
+    // 1. noteActivity(): lifecycle and own-data supersession during performance.now() preserves lastActivityAt.
+    for (const [name, trigger] of triggers) {
+        let fired = 0;
+        let api;
+        ({ api } = makeApi(() => {
+            fired++;
+            trigger(api);
+            return 4242;
+        }));
+        api.lastActivityAt = 100;
+        api.noteActivity();
+        assert.equal(fired, 1, `noteActivity/${name}: trigger fired`);
+        assert.equal(api.lastActivityAt, 100, `noteActivity/${name}: preserved lastActivityAt`);
+    }
+    {
+        const { api } = makeApi(() => 5555);
+        api.connectAttempt = Number.NaN;
+        api.lastActivityAt = 100;
+        api.noteActivity();
+        assert.equal(api.lastActivityAt, 5555, "noteActivity positive control with NaN connectAttempt");
+    }
+
+    // 2. _noteActivityQuietly(): supersession inside this.noteActivity getter skips invoking noteActivity().
+    for (const [name, trigger] of triggers) {
+        const { api } = makeApi();
+        let fired = 0;
+        let calls = 0;
+        Object.defineProperty(api, "noteActivity", {
+            configurable: true,
+            get() {
+                fired++;
+                trigger(api);
+                return () => {
+                    calls++;
+                };
+            },
+        });
+        api._noteActivityQuietly();
+        assert.equal(fired, 1, `_noteActivityQuietly/${name}: trigger fired`);
+        assert.equal(calls, 0, `_noteActivityQuietly/${name}: skipped noteActivity call`);
+    }
+    {
+        const { api } = makeApi();
+        api.connectAttempt = Number.NaN;
+        let calls = 0;
+        api.noteActivity = () => {
+            calls++;
+        };
+        api._noteActivityQuietly();
+        assert.equal(calls, 1, "_noteActivityQuietly positive control with NaN connectAttempt");
+    }
+
+    // 3. takeAutoResume(): supersession across clock, autoResumeTimes getter, Proxy elements, and setter.
+    for (const stage of ["now", "getter", "proxyItem", "setterAllow", "setterLimit"]) {
+        for (const [name, trigger] of triggers) {
+            const label = `takeAutoResume/${stage}/${name}`;
+            let fired = 0;
+            let reads = 0;
+            let writes = 0;
+            let idx1Read = 0;
+            let api;
+            ({ api } = makeApi(() => {
+                if (stage === "now") {
+                    fired++;
+                    trigger(api);
+                }
+                return 20000;
+            }));
+            const backing =
+                stage === "setterLimit"
+                    ? [19000, 19500, 19800]
+                    : stage === "proxyItem"
+                      ? [19000, 19500]
+                      : [];
+            const proxyTimes = new Proxy(backing, {
+                get(target, prop, receiver) {
+                    if (stage === "proxyItem" && prop === "0") {
+                        fired++;
+                        trigger(api);
+                    } else if (stage === "proxyItem" && prop === "1") {
+                        idx1Read++;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            Object.defineProperty(api, "autoResumeTimes", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (stage === "getter") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return stage === "proxyItem" ? proxyTimes : backing;
+                },
+                set() {
+                    writes++;
+                    if (stage === "setterAllow" || stage === "setterLimit") {
+                        fired++;
+                        trigger(api);
+                    }
+                },
+            });
+            assert.equal(api.takeAutoResume(), false, `${label}: returned false`);
+            assert.equal(fired, 1, `${label}: trigger fired`);
+            assert.equal(reads, stage === "now" ? 0 : 1, `${label}: autoResumeTimes getter reads`);
+            assert.equal(idx1Read, 0, `${label}: skipped trailing Proxy index`);
+            assert.equal(
+                writes,
+                stage === "setterAllow" || stage === "setterLimit" ? 1 : 0,
+                `${label}: autoResumeTimes writes`
+            );
+        }
+    }
+    // takeAutoResume(): sticky bounce-back after safeArrayItems shouldStop observes transient own-data change.
+    for (const bounceKey of ["webSocket", "connectAttempt"]) {
+        const { api } = makeApi(() => 20000);
+        const ws2 = { readyState: 1, close() {}, send() {} };
+        let phase = "entry";
+        let transientObserved = 0;
+        let idx1Read = 0;
+        let writes = 0;
+        const backing = [19000, 19500];
+        const proxyTimes = new Proxy(backing, {
+            get(target, prop, receiver) {
+                if (prop === "0") phase = "transient";
+                if (prop === "1") idx1Read++;
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        Object.defineProperty(api, "autoResumeTimes", {
+            configurable: true,
+            get: () => proxyTimes,
+            set() {
+                writes++;
+            },
+        });
+        const proxyApi = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (phase === "transient" && prop === bounceKey) {
+                    transientObserved++;
+                    phase = "reverted";
+                    return {
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                        value: bounceKey === "webSocket" ? ws2 : 99,
+                    };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        assert.equal(api.takeAutoResume.call(proxyApi), false, `takeAutoResume bounce (${bounceKey})`);
+        assert.equal(transientObserved, 1, `takeAutoResume bounce (${bounceKey}): observed once`);
+        assert.equal(idx1Read, 0, `takeAutoResume bounce (${bounceKey}): stopped before index 1`);
+        assert.equal(writes, 0, `takeAutoResume bounce (${bounceKey}): sticky latch blocked write`);
+    }
+    {
+        const { api } = makeApi(() => 20000);
+        api.connectAttempt = Number.NaN;
+        assert.equal(api.takeAutoResume(), true, "takeAutoResume positive control with NaN connectAttempt");
+        assert.deepEqual(plain(api.autoResumeTimes), [20000]);
+        assert.equal(api.takeAutoResume.call(null), false, "takeAutoResume fails closed on null receiver");
+    }
+
+    // 4. goAwayAction(): supersession across canResume getter/call and takeAutoResume getter/call.
+    for (const stage of ["canResumeGetter", "canResumeCall", "takeGetter", "takeTrue", "takeFalse"]) {
+        for (const [name, trigger] of triggers) {
+            const label = `goAwayAction/${stage}/${name}`;
+            const { api } = makeApi();
+            let fired = 0;
+            let canResumeCalls = 0;
+            let takeGetterCalls = 0;
+            let takeCalls = 0;
+            Object.defineProperty(api, "canResume", {
+                configurable: true,
+                get() {
+                    if (stage === "canResumeGetter") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return () => {
+                        canResumeCalls++;
+                        if (stage === "canResumeCall") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return true;
+                    };
+                },
+            });
+            Object.defineProperty(api, "takeAutoResume", {
+                configurable: true,
+                get() {
+                    takeGetterCalls++;
+                    if (stage === "takeGetter") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return () => {
+                        takeCalls++;
+                        if (stage === "takeTrue" || stage === "takeFalse") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return stage === "takeTrue";
+                    };
+                },
+            });
+            assert.equal(api.goAwayAction(), "unavailable", `${label}: returned unavailable`);
+            assert.equal(fired, 1, `${label}: trigger fired`);
+            assert.equal(canResumeCalls, stage === "canResumeGetter" ? 0 : 1, `${label}: canResume call count`);
+            assert.equal(
+                takeGetterCalls,
+                stage === "canResumeGetter" || stage === "canResumeCall" ? 0 : 1,
+                `${label}: takeAutoResume getter count`
+            );
+            assert.equal(
+                takeCalls,
+                stage === "takeTrue" || stage === "takeFalse" ? 1 : 0,
+                `${label}: takeAutoResume call count`
+            );
+        }
+    }
+    // goAwayAction(): sticky bounce-back via Proxy getOwnPropertyDescriptor and positive controls.
+    for (const bounceKey of ["webSocket", "connectAttempt"]) {
+        const { api } = makeApi();
+        const ws2 = { readyState: 1, close() {}, send() {} };
+        let phase = "entry";
+        let transientObserved = 0;
+        let takeGetterCalls = 0;
+        api.canResume = () => {
+            phase = "transient";
+            return true;
+        };
+        Object.defineProperty(api, "takeAutoResume", {
+            configurable: true,
+            get() {
+                takeGetterCalls++;
+                return () => true;
+            },
+        });
+        const proxyApi = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (phase === "transient" && prop === bounceKey) {
+                    transientObserved++;
+                    phase = "reverted";
+                    return {
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                        value: bounceKey === "webSocket" ? ws2 : 99,
+                    };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        assert.equal(api.goAwayAction.call(proxyApi), "unavailable", `goAwayAction bounce (${bounceKey})`);
+        assert.equal(transientObserved, 1, `goAwayAction bounce (${bounceKey}): observed once`);
+        assert.equal(takeGetterCalls, 0, `goAwayAction bounce (${bounceKey}): skipped takeAutoResume getter`);
+    }
+    {
+        const { api } = makeApi(() => 20000);
+        api.connectAttempt = Number.NaN;
+        api.enableSessionResumption = true;
+        api.latestResumptionHandle = "h-ok";
+        assert.equal(api.goAwayAction(), "resume", "goAwayAction positive control with NaN connectAttempt");
+        api.autoResumeTimes = [19000, 19500, 19800];
+        assert.equal(api.goAwayAction(), "limited", "goAwayAction positive control when rate-limited");
+    }
+
+    // 5. _buildGenerationConfig(): supersession across all getters and Proxy responseModalities.
+    for (const stage of [
+        "modGetter",
+        "modCall",
+        "modProxy",
+        "enableS2ST",
+        "customVoiceSample",
+        "voiceName",
+        "voiceLocale",
+        "s2stTargetLanguage",
+    ]) {
+        for (const [name, trigger] of triggers) {
+            const label = `_buildGenerationConfig/${stage}/${name}`;
+            const { api } = makeApi();
+            let fired = 0;
+            let idx1Read = 0;
+            let s2stReads = 0;
+            let customVoiceReads = 0;
+            let voiceNameReads = 0;
+            let langReads = 0;
+            const modProxy = new Proxy(["AUDIO", "TEXT"], {
+                get(target, prop, receiver) {
+                    if (stage === "modProxy" && prop === "0") {
+                        fired++;
+                        trigger(api);
+                    } else if (stage === "modProxy" && prop === "1") {
+                        idx1Read++;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            Object.defineProperty(api, "_responseModalities", {
+                configurable: true,
+                get() {
+                    if (stage === "modGetter") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return () => {
+                        if (stage === "modCall") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return stage === "modProxy" ? modProxy : ["AUDIO"];
+                    };
+                },
+            });
+            Object.defineProperty(api, "enableS2ST", {
+                configurable: true,
+                get() {
+                    s2stReads++;
+                    if (stage === "enableS2ST") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return stage === "s2stTargetLanguage";
+                },
+            });
+            Object.defineProperty(api, "customVoiceSample", {
+                configurable: true,
+                get() {
+                    customVoiceReads++;
+                    if (stage === "customVoiceSample") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return "";
+                },
+            });
+            Object.defineProperty(api, "voiceName", {
+                configurable: true,
+                get() {
+                    voiceNameReads++;
+                    if (stage === "voiceName") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return "Puck";
+                },
+            });
+            Object.defineProperty(api, "voiceLocale", {
+                configurable: true,
+                get() {
+                    langReads++;
+                    if (stage === "voiceLocale") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return "en-US";
+                },
+            });
+            Object.defineProperty(api, "s2stTargetLanguage", {
+                configurable: true,
+                get() {
+                    langReads++;
+                    if (stage === "s2stTargetLanguage") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return "ja-JP";
+                },
+            });
+            const cfg = plain(api._buildGenerationConfig());
+            assert.deepEqual(cfg, emptyGenConfig, `${label}: returned emptyGenerationConfig`);
+            assert.equal(fired, 1, `${label}: trigger fired`);
+            assert.equal(idx1Read, 0, `${label}: skipped trailing Proxy modality`);
+            if (stage === "modGetter" || stage === "modCall" || stage === "modProxy") {
+                assert.equal(s2stReads, 0, `${label}: skipped enableS2ST`);
+            }
+            if (stage === "enableS2ST") {
+                assert.equal(customVoiceReads, 0, `${label}: skipped customVoiceSample`);
+            }
+            if (stage === "customVoiceSample") {
+                assert.equal(voiceNameReads, 0, `${label}: skipped voiceName`);
+            }
+            if (stage === "voiceName") {
+                assert.equal(langReads, 0, `${label}: skipped language getter`);
+            }
+        }
+    }
+    // _buildGenerationConfig(): sticky bounce-back and positive control.
+    for (const bounceKey of ["webSocket", "connectAttempt"]) {
+        const { api } = makeApi();
+        const ws2 = { readyState: 1, close() {}, send() {} };
+        let phase = "entry";
+        let transientObserved = 0;
+        let idx1Read = 0;
+        let s2stReads = 0;
+        const modProxy = new Proxy(["AUDIO", "TEXT"], {
+            get(target, prop, receiver) {
+                if (prop === "0") phase = "transient";
+                if (prop === "1") idx1Read++;
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        Object.defineProperty(api, "enableS2ST", {
+            configurable: true,
+            get() {
+                s2stReads++;
+                return false;
+            },
+        });
+        const proxyApi = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (phase === "transient" && prop === bounceKey) {
+                    transientObserved++;
+                    phase = "reverted";
+                    return {
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                        value: bounceKey === "webSocket" ? ws2 : 99,
+                    };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        assert.deepEqual(
+            plain(api._buildGenerationConfig.call(proxyApi, modProxy)),
+            emptyGenConfig,
+            `_buildGenerationConfig bounce (${bounceKey})`
+        );
+        assert.equal(transientObserved, 1, `_buildGenerationConfig bounce (${bounceKey}): observed once`);
+        assert.equal(idx1Read, 0, `_buildGenerationConfig bounce (${bounceKey}): stopped before index 1`);
+        assert.equal(s2stReads, 0, `_buildGenerationConfig bounce (${bounceKey}): sticky latch skipped enableS2ST`);
+    }
+    {
+        const { api } = makeApi();
+        api.connectAttempt = Number.NaN;
+        api.responseModalities = ["AUDIO"];
+        api.voiceName = "Puck";
+        api.voiceLocale = "en-US";
+        assert.deepEqual(plain(api._buildGenerationConfig()), {
+            response_modalities: ["AUDIO"],
+            speech_config: {
+                voice_config: { prebuilt_voice_config: { voice_name: "Puck" } },
+                language_code: "en-US",
+            },
+        });
+    }
+
+    // 6. _buildAvatarConfig(): supersession across all getters and Proxy responseModalities.
+    for (const stage of [
+        "modGetter",
+        "modCall",
+        "modProxy",
+        "avatarData",
+        "avatarMime",
+        "audioBitrate",
+        "videoBitrate",
+    ]) {
+        for (const [name, trigger] of triggers) {
+            const label = `_buildAvatarConfig/${stage}/${name}`;
+            const { api } = makeApi();
+            let fired = 0;
+            let idx1Read = 0;
+            let avatarDataReads = 0;
+            let avatarMimeReads = 0;
+            let audioBitrateReads = 0;
+            let videoBitrateReads = 0;
+            const modProxy = new Proxy(["VIDEO", "AUDIO"], {
+                get(target, prop, receiver) {
+                    if (stage === "modProxy" && prop === "0") {
+                        fired++;
+                        trigger(api);
+                    } else if (stage === "modProxy" && prop === "1") {
+                        idx1Read++;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            Object.defineProperty(api, "_responseModalities", {
+                configurable: true,
+                get() {
+                    if (stage === "modGetter") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return () => {
+                        if (stage === "modCall") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return stage === "modProxy" ? modProxy : ["VIDEO"];
+                    };
+                },
+            });
+            Object.defineProperty(api, "customizedAvatarData", {
+                configurable: true,
+                get() {
+                    avatarDataReads++;
+                    if (stage === "avatarData") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return stage === "avatarMime" ? "AAAA" : "";
+                },
+            });
+            Object.defineProperty(api, "customizedAvatarMimeType", {
+                configurable: true,
+                get() {
+                    avatarMimeReads++;
+                    if (stage === "avatarMime") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return "image/png";
+                },
+            });
+            Object.defineProperty(api, "audioBitrate", {
+                configurable: true,
+                get() {
+                    audioBitrateReads++;
+                    if (stage === "audioBitrate") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return 64000;
+                },
+            });
+            Object.defineProperty(api, "videoBitrate", {
+                configurable: true,
+                get() {
+                    videoBitrateReads++;
+                    if (stage === "videoBitrate") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return 512000;
+                },
+            });
+            assert.equal(api._buildAvatarConfig(), null, `${label}: returned null`);
+            assert.equal(fired, 1, `${label}: trigger fired`);
+            assert.equal(idx1Read, 0, `${label}: skipped trailing Proxy modality`);
+            if (stage === "modGetter" || stage === "modCall" || stage === "modProxy") {
+                assert.equal(avatarDataReads, 0, `${label}: skipped customizedAvatarData`);
+            }
+            if (stage === "avatarData") {
+                assert.equal(avatarMimeReads, 0, `${label}: skipped customizedAvatarMimeType`);
+                assert.equal(audioBitrateReads, 0, `${label}: skipped audioBitrate`);
+            }
+            if (stage === "avatarMime") {
+                assert.equal(audioBitrateReads, 0, `${label}: skipped audioBitrate`);
+            }
+            if (stage === "audioBitrate") {
+                assert.equal(videoBitrateReads, 0, `${label}: skipped videoBitrate`);
+            }
+        }
+    }
+    // _buildAvatarConfig(): sticky bounce-back and positive control.
+    for (const bounceKey of ["webSocket", "connectAttempt"]) {
+        const { api } = makeApi();
+        const ws2 = { readyState: 1, close() {}, send() {} };
+        let phase = "entry";
+        let transientObserved = 0;
+        let idx1Read = 0;
+        let avatarDataReads = 0;
+        const modProxy = new Proxy(["VIDEO", "AUDIO"], {
+            get(target, prop, receiver) {
+                if (prop === "0") phase = "transient";
+                if (prop === "1") idx1Read++;
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        Object.defineProperty(api, "customizedAvatarData", {
+            configurable: true,
+            get() {
+                avatarDataReads++;
+                return "";
+            },
+        });
+        const proxyApi = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (phase === "transient" && prop === bounceKey) {
+                    transientObserved++;
+                    phase = "reverted";
+                    return {
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                        value: bounceKey === "webSocket" ? ws2 : 99,
+                    };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        assert.equal(api._buildAvatarConfig.call(proxyApi, modProxy), null, `_buildAvatarConfig bounce (${bounceKey})`);
+        assert.equal(transientObserved, 1, `_buildAvatarConfig bounce (${bounceKey}): observed once`);
+        assert.equal(idx1Read, 0, `_buildAvatarConfig bounce (${bounceKey}): stopped before index 1`);
+        assert.equal(avatarDataReads, 0, `_buildAvatarConfig bounce (${bounceKey}): sticky latch skipped avatarData`);
+    }
+    {
+        const { api } = makeApi();
+        api.connectAttempt = Number.NaN;
+        api.responseModalities = ["VIDEO"];
+        api.audioBitrate = 64000;
+        api.videoBitrate = 512000;
+        assert.deepEqual(plain(api._buildAvatarConfig()), {
+            avatar_name: "Piper",
+            audio_bitrate_bps: 64000,
+            video_bitrate_bps: 512000,
+        });
+    }
+
+    // 7. _buildToolsConfig(): supersession across googleSearch, _functionDeclarations, Proxy array,
+    //    toolBehavior, and NON_BLOCKING declaration spread (normal and throwing).
+    for (const stage of [
+        "googleSearchTrue",
+        "googleSearchFalse",
+        "declGetter",
+        "declCall",
+        "declProxy",
+        "toolBehaviorNonBlocking",
+        "toolBehaviorBlocking",
+        "spreadReturn",
+        "spreadThrow",
+    ]) {
+        for (const [name, trigger] of triggers) {
+            const label = `_buildToolsConfig/${stage}/${name}`;
+            const { api } = makeApi();
+            let fired = 0;
+            let declGetterReads = 0;
+            let idx1Read = 0;
+            let behaviorReads = 0;
+            let d2Reads = 0;
+            const d1 = {
+                name: "fn1",
+                get description() {
+                    if (stage === "spreadReturn" || stage === "spreadThrow") {
+                        fired++;
+                        trigger(api);
+                        if (stage === "spreadThrow") {
+                            throw new Error("spread boom");
+                        }
+                    }
+                    return "first";
+                },
+            };
+            const d2 = {
+                name: "fn2",
+                get description() {
+                    d2Reads++;
+                    return "second";
+                },
+            };
+            const declProxy = new Proxy([d1, d2], {
+                get(target, prop, receiver) {
+                    if (stage === "declProxy" && prop === "0") {
+                        fired++;
+                        trigger(api);
+                    } else if (stage === "declProxy" && prop === "1") {
+                        idx1Read++;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            Object.defineProperty(api, "googleSearchEnabled", {
+                configurable: true,
+                get() {
+                    if (stage === "googleSearchTrue") {
+                        fired++;
+                        trigger(api);
+                        return true;
+                    }
+                    if (stage === "googleSearchFalse") {
+                        fired++;
+                        trigger(api);
+                        return false;
+                    }
+                    return false;
+                },
+            });
+            Object.defineProperty(api, "_functionDeclarations", {
+                configurable: true,
+                get() {
+                    declGetterReads++;
+                    if (stage === "declGetter") {
+                        fired++;
+                        trigger(api);
+                    }
+                    return () => {
+                        if (stage === "declCall") {
+                            fired++;
+                            trigger(api);
+                        }
+                        return stage === "declProxy" ? declProxy : [d1, d2];
+                    };
+                },
+            });
+            Object.defineProperty(api, "toolBehavior", {
+                configurable: true,
+                get() {
+                    behaviorReads++;
+                    if (stage === "toolBehaviorNonBlocking") {
+                        fired++;
+                        trigger(api);
+                        return "NON_BLOCKING";
+                    }
+                    if (stage === "toolBehaviorBlocking") {
+                        fired++;
+                        trigger(api);
+                        return "BLOCKING";
+                    }
+                    return "NON_BLOCKING";
+                },
+            });
+            assert.equal(api._buildToolsConfig(), null, `${label}: returned null`);
+            assert.equal(fired, 1, `${label}: trigger fired`);
+            if (stage === "googleSearchTrue" || stage === "googleSearchFalse") {
+                assert.equal(declGetterReads, 0, `${label}: skipped _functionDeclarations`);
+            }
+            assert.equal(idx1Read, 0, `${label}: skipped trailing Proxy declaration`);
+            if (stage === "declGetter" || stage === "declCall" || stage === "declProxy") {
+                assert.equal(behaviorReads, 0, `${label}: skipped toolBehavior`);
+            }
+            assert.equal(d2Reads, 0, `${label}: skipped spreading d2`);
+        }
+    }
+    // _buildToolsConfig(): sticky bounce-back during NON_BLOCKING spread and positive control.
+    for (const bounceKey of ["webSocket", "connectAttempt"]) {
+        const { api } = makeApi();
+        const ws2 = { readyState: 1, close() {}, send() {} };
+        let phase = "entry";
+        let transientObserved = 0;
+        let idx1Read = 0;
+        let behaviorReads = 0;
+        const declProxy = new Proxy([{ name: "fn1" }, { name: "fn2" }], {
+            get(target, prop, receiver) {
+                if (prop === "0") phase = "transient";
+                if (prop === "1") idx1Read++;
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        api._functionDeclarations = () => declProxy;
+        Object.defineProperty(api, "toolBehavior", {
+            configurable: true,
+            get() {
+                behaviorReads++;
+                return "NON_BLOCKING";
+            },
+        });
+        const proxyApi = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (phase === "transient" && prop === bounceKey) {
+                    transientObserved++;
+                    phase = "reverted";
+                    return {
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                        value: bounceKey === "webSocket" ? ws2 : 99,
+                    };
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        assert.equal(api._buildToolsConfig.call(proxyApi), null, `_buildToolsConfig bounce (${bounceKey})`);
+        assert.equal(transientObserved, 1, `_buildToolsConfig bounce (${bounceKey}): observed once`);
+        assert.equal(idx1Read, 0, `_buildToolsConfig bounce (${bounceKey}): stopped before index 1`);
+        assert.equal(behaviorReads, 0, `_buildToolsConfig bounce (${bounceKey}): sticky latch skipped toolBehavior`);
+    }
+    {
+        const { api } = makeApi();
+        api.connectAttempt = Number.NaN;
+        api.googleSearchEnabled = true;
+        api.functionCallDefinition = [{ name: "get_weather", description: "weather" }];
+        api.toolBehavior = "NON_BLOCKING";
+        assert.deepEqual(plain(api._buildToolsConfig()), [
+            { googleSearch: {} },
+            { function_declarations: [{ name: "get_weather", description: "weather", behavior: "NON_BLOCKING" }] },
+        ]);
+    }
+});
