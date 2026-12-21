@@ -96232,3 +96232,913 @@ test("LiveAudioInputManager._releaseConnectResources(), LiveAudioInputManager._c
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager.close(), LiveAudioInputManager.disconnectMicrophone(), G3RtcWebRtcManager.stopMicrophone(), detachVideoStream(), and _clearSenderTrack() guard post-bump sticky own-data generation mutations", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const mutateOwnField = (obj, field, kind) => {
+        if (kind === "increment") {
+            obj[field] += 1;
+        } else if (kind === "delete") {
+            delete obj[field];
+        } else if (kind === "setter-only") {
+            Object.defineProperty(obj, field, {
+                configurable: true,
+                enumerable: true,
+                set() {},
+            });
+        }
+    };
+
+    const restoreOwnField = (obj, field, value) => {
+        Object.defineProperty(obj, field, {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value,
+        });
+    };
+
+    const makeMediaEnv = (extraGlobals = {}) => {
+        const errors = [];
+        const warns = [];
+        const lmm = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager", "LiveAudioInputManager", "G3RtcWebRtcManager"],
+            {
+                setTimeout: () => 1,
+                clearTimeout: () => {},
+                setInterval: () => 1,
+                clearInterval: () => {},
+                performance: { now: () => 1000 },
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warns.push(args);
+                    },
+                    error(...args) {
+                        errors.push(args);
+                    },
+                },
+                ...extraGlobals,
+            }
+        );
+        return { lmm, errors, warns };
+    };
+
+    try {
+        // 1. LiveAudioOutputManager.close()
+        for (const kind of ["increment", "delete", "setter-only"]) {
+            // 1a. this.workletNode getter mutates generation -> skips audioContext read/clear,
+            //     field clears, worklet teardown, and audioContext.close().
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const out = new lmm.LiveAudioOutputManager();
+                let ctxReads = 0;
+                let ctxWrites = 0;
+                let workletWrites = 0;
+                let disconnected = 0;
+                let closed = 0;
+                const fakeCtx = {
+                    state: "running",
+                    close() {
+                        closed++;
+                        return Promise.resolve();
+                    },
+                };
+                Object.defineProperty(out, "workletNode", {
+                    configurable: true,
+                    get() {
+                        mutateOwnField(out, "generation", kind);
+                        return {
+                            disconnect() {
+                                disconnected++;
+                            },
+                            port: null,
+                        };
+                    },
+                    set() {
+                        workletWrites++;
+                    },
+                });
+                Object.defineProperty(out, "audioContext", {
+                    configurable: true,
+                    get() {
+                        ctxReads++;
+                        return fakeCtx;
+                    },
+                    set() {
+                        ctxWrites++;
+                    },
+                });
+                out.failed = "old";
+                out.retryAt = 42;
+                out.close();
+                assert.equal(ctxReads, 0, `1a(${kind}): skipped audioContext read`);
+                assert.equal(workletWrites, 0, `1a(${kind}): skipped workletNode clear`);
+                assert.equal(ctxWrites, 0, `1a(${kind}): skipped audioContext clear`);
+                assert.equal(disconnected, 0, `1a(${kind}): skipped replacement worklet disconnect`);
+                assert.equal(closed, 0, `1a(${kind}): skipped replacement audioContext close`);
+                assert.equal(out.failed, "old", `1a(${kind}): preserved failed`);
+                assert.equal(out.retryAt, 42, `1a(${kind}): preserved retryAt`);
+                assert.deepEqual(errors, [], `1a(${kind}): no stale errors`);
+            }
+
+            // 1b. this.audioContext getter mutates generation -> skips field clears and closing
+            //     the returned replacement audioContext.
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const out = new lmm.LiveAudioOutputManager();
+                let ctxWrites = 0;
+                let closed = 0;
+                const fakeCtx = {
+                    state: "running",
+                    close() {
+                        closed++;
+                        return Promise.resolve();
+                    },
+                };
+                out.workletNode = null;
+                Object.defineProperty(out, "audioContext", {
+                    configurable: true,
+                    get() {
+                        mutateOwnField(out, "generation", kind);
+                        return fakeCtx;
+                    },
+                    set() {
+                        ctxWrites++;
+                    },
+                });
+                out.ready = Promise.resolve(null);
+                out.close();
+                assert.equal(ctxWrites, 0, `1b(${kind}): skipped audioContext clear`);
+                assert.equal(closed, 0, `1b(${kind}): skipped replacement audioContext close`);
+                assert.notEqual(out.ready, null, `1b(${kind}): preserved ready`);
+                assert.deepEqual(errors, [], `1b(${kind}): no stale errors`);
+            }
+
+            // 1c. Sticky bounce-back across every teardown hook in close():
+            //     crashReported setter -> onprocessorerror -> audioContext.state ->
+            //     workletNode.port -> port.postMessage getter -> postMessage() ->
+            //     postMessage throw -> workletNode.disconnect getter -> disconnect().
+            const bouncePoints = [
+                "crashReported-setter",
+                "onprocessorerror-setter",
+                "ctx-state-getter",
+                "port-getter",
+                "postMessage-getter",
+                "postMessage-call",
+                "postMessage-throw",
+                "disconnect-getter",
+                "disconnect-call",
+            ];
+            for (const point of bouncePoints) {
+                const { lmm, errors } = makeMediaEnv();
+                const out = new lmm.LiveAudioOutputManager();
+                let closeRan = 0;
+                const fakePort = {};
+                Object.defineProperty(fakePort, "postMessage", {
+                    configurable: true,
+                    get() {
+                        if (point === "port-getter") {
+                            restoreOwnField(out, "generation", 1);
+                        }
+                        if (point === "postMessage-getter") {
+                            mutateOwnField(out, "generation", kind);
+                        }
+                        return () => {
+                            if (point === "postMessage-getter") {
+                                restoreOwnField(out, "generation", 1);
+                            }
+                            if (point === "postMessage-call") {
+                                mutateOwnField(out, "generation", kind);
+                            } else if (point === "postMessage-throw") {
+                                mutateOwnField(out, "generation", kind);
+                                throw new Error("postMessage boom");
+                            }
+                        };
+                    },
+                });
+                const fakeNode = {};
+                Object.defineProperty(fakeNode, "onprocessorerror", {
+                    configurable: true,
+                    set() {
+                        if (point === "crashReported-setter") {
+                            restoreOwnField(out, "generation", 1);
+                            throw new Error("bounced onprocessorerror error");
+                        }
+                        if (point === "onprocessorerror-setter") {
+                            mutateOwnField(out, "generation", kind);
+                        }
+                    },
+                });
+                Object.defineProperty(fakeNode, "port", {
+                    configurable: true,
+                    get() {
+                        if (point === "ctx-state-getter") {
+                            restoreOwnField(out, "generation", 1);
+                        }
+                        if (point === "port-getter") {
+                            mutateOwnField(out, "generation", kind);
+                        }
+                        return fakePort;
+                    },
+                });
+                Object.defineProperty(fakeNode, "disconnect", {
+                    configurable: true,
+                    get() {
+                        if (
+                            point === "onprocessorerror-setter" ||
+                            point === "ctx-state-getter" ||
+                            point === "port-getter" ||
+                            point === "postMessage-getter" ||
+                            point === "postMessage-call" ||
+                            point === "postMessage-throw"
+                        ) {
+                            restoreOwnField(out, "generation", 1);
+                            throw new Error(`bounced disconnect getter (${point})`);
+                        }
+                        if (point === "disconnect-getter") {
+                            mutateOwnField(out, "generation", kind);
+                        }
+                        return () => {
+                            if (point === "disconnect-getter") {
+                                restoreOwnField(out, "generation", 1);
+                                throw new Error("bounced disconnect call");
+                            }
+                            if (point === "disconnect-call") {
+                                mutateOwnField(out, "generation", kind);
+                            }
+                        };
+                    },
+                });
+                const fakeCtx = {
+                    get state() {
+                        if (point === "onprocessorerror-setter") {
+                            restoreOwnField(out, "generation", 1);
+                        }
+                        if (point === "ctx-state-getter") {
+                            mutateOwnField(out, "generation", kind);
+                        }
+                        return "running";
+                    },
+                    close() {
+                        closeRan++;
+                        if (point === "disconnect-call") {
+                            restoreOwnField(out, "generation", 1);
+                            throw new Error("bounced close error");
+                        }
+                        return Promise.resolve();
+                    },
+                };
+                out.workletNode = fakeNode;
+                out.audioContext = fakeCtx;
+                if (point === "crashReported-setter") {
+                    Object.defineProperty(out, "crashReported", {
+                        configurable: true,
+                        get() {
+                            return false;
+                        },
+                        set() {
+                            mutateOwnField(out, "generation", kind);
+                        },
+                    });
+                }
+                out.close();
+                assert.equal(closeRan, 1, `1c(${kind}/${point}): still closed captured audioContext`);
+                assert.deepEqual(errors, [], `1c(${kind}/${point}): sticky latch suppressed bounced error`);
+            }
+        }
+
+        // 2. LiveAudioInputManager.disconnectMicrophone()
+        for (const kind of ["increment", "delete", "setter-only"]) {
+            // 2a. this.stream getter mutates generation -> skips processor/audioContext/interval
+            //     reads, field clears, stopStreamTracks, and _closeAudioContext.
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const inp = new lmm.LiveAudioInputManager();
+                let stopped = 0;
+                let procReads = 0;
+                let ctxReads = 0;
+                let closeCalls = 0;
+                const fakeStream = {
+                    getTracks: () => [
+                        {
+                            stop() {
+                                stopped++;
+                            },
+                        },
+                    ],
+                };
+                Object.defineProperty(inp, "stream", {
+                    configurable: true,
+                    get() {
+                        mutateOwnField(inp, "generation", kind);
+                        return fakeStream;
+                    },
+                    set() {},
+                });
+                Object.defineProperty(inp, "processor", {
+                    configurable: true,
+                    get() {
+                        procReads++;
+                        return null;
+                    },
+                    set() {},
+                });
+                Object.defineProperty(inp, "audioContext", {
+                    configurable: true,
+                    get() {
+                        ctxReads++;
+                        return null;
+                    },
+                    set() {},
+                });
+                inp._closeAudioContext = () => {
+                    closeCalls++;
+                };
+                inp.pcmData = [1, 2];
+                inp.disconnectMicrophone();
+                assert.equal(procReads, 0, `2a(${kind}): skipped processor read`);
+                assert.equal(ctxReads, 0, `2a(${kind}): skipped audioContext read`);
+                assert.equal(stopped, 0, `2a(${kind}): skipped replacement stream stop`);
+                assert.equal(closeCalls, 0, `2a(${kind}): skipped _closeAudioContext`);
+                assert.deepEqual(inp.pcmData, [1, 2], `2a(${kind}): preserved pcmData`);
+                assert.deepEqual(errors, [], `2a(${kind}): no stale errors`);
+            }
+
+            // 2b. Sticky bounce-back across interval setter, clearInterval, processor.port,
+            //     port.onmessage, processor.disconnect getter, and processor.disconnect().
+            const inputBouncePoints = [
+                "interval-setter",
+                "clearInterval",
+                "port-getter",
+                "onmessage-setter",
+                "disconnect-getter",
+                "disconnect-call",
+            ];
+            for (const point of inputBouncePoints) {
+                let inpRef = null;
+                let clearIntervalCalls = 0;
+                const { lmm, errors } = makeMediaEnv({
+                    clearInterval() {
+                        clearIntervalCalls++;
+                        if (point === "clearInterval" && inpRef) {
+                            mutateOwnField(inpRef, "generation", kind);
+                        }
+                    },
+                });
+                const inp = new lmm.LiveAudioInputManager();
+                inpRef = inp;
+                let closeRan = 0;
+                const fakePort = {};
+                Object.defineProperty(fakePort, "onmessage", {
+                    configurable: true,
+                    set() {
+                        if (point === "port-getter") {
+                            restoreOwnField(inp, "generation", 1);
+                            throw new Error("bounced onmessage error");
+                        }
+                        if (point === "onmessage-setter") {
+                            mutateOwnField(inp, "generation", kind);
+                        }
+                    },
+                });
+                const fakeProcessor = {};
+                Object.defineProperty(fakeProcessor, "port", {
+                    configurable: true,
+                    get() {
+                        if (point === "interval-setter" || point === "clearInterval") {
+                            restoreOwnField(inp, "generation", 1);
+                            throw new Error(`bounced port getter (${point})`);
+                        }
+                        if (point === "port-getter") {
+                            mutateOwnField(inp, "generation", kind);
+                        }
+                        return fakePort;
+                    },
+                });
+                Object.defineProperty(fakeProcessor, "disconnect", {
+                    configurable: true,
+                    get() {
+                        if (point === "onmessage-setter") {
+                            restoreOwnField(inp, "generation", 1);
+                            throw new Error("bounced disconnect getter");
+                        }
+                        if (point === "disconnect-getter") {
+                            mutateOwnField(inp, "generation", kind);
+                        }
+                        return () => {
+                            if (point === "disconnect-getter") {
+                                restoreOwnField(inp, "generation", 1);
+                                throw new Error("bounced disconnect call");
+                            }
+                            if (point === "disconnect-call") {
+                                mutateOwnField(inp, "generation", kind);
+                            }
+                        };
+                    },
+                });
+                const fakeCtx = {
+                    state: "running",
+                    close() {
+                        closeRan++;
+                        if (point === "disconnect-call") {
+                            restoreOwnField(inp, "generation", 1);
+                            throw new Error("bounced input close error");
+                        }
+                        return Promise.resolve();
+                    },
+                };
+                inp.processor = fakeProcessor;
+                inp.audioContext = fakeCtx;
+                if (point === "interval-setter") {
+                    Object.defineProperty(inp, "interval", {
+                        configurable: true,
+                        get() {
+                            return null;
+                        },
+                        set() {
+                            mutateOwnField(inp, "generation", kind);
+                        },
+                    });
+                } else if (point === "clearInterval") {
+                    inp.interval = 7;
+                }
+                inp.disconnectMicrophone();
+                if (point === "clearInterval") {
+                    assert.equal(clearIntervalCalls, 1, `2b(${kind}/${point}): clearInterval ran`);
+                }
+                assert.equal(closeRan, 1, `2b(${kind}/${point}): still closed captured audioContext`);
+                assert.deepEqual(errors, [], `2b(${kind}/${point}): sticky latch suppressed bounced error`);
+            }
+        }
+
+        // 3. G3RtcWebRtcManager.stopMicrophone()
+        for (const kind of ["increment", "delete", "setter-only"]) {
+            // 3a. this.micStream getter mutates micGeneration -> skips clear, stopStreamTracks,
+            //     and _clearSenderTrack.
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const rtc = new lmm.G3RtcWebRtcManager(null);
+                let stopped = 0;
+                let micWrites = 0;
+                let senderCleared = 0;
+                const fakeStream = {
+                    getTracks: () => [
+                        {
+                            stop() {
+                                stopped++;
+                            },
+                        },
+                    ],
+                };
+                rtc.audioSender = {
+                    replaceTrack() {
+                        senderCleared++;
+                        return Promise.resolve();
+                    },
+                };
+                Object.defineProperty(rtc, "micStream", {
+                    configurable: true,
+                    get() {
+                        mutateOwnField(rtc, "micGeneration", kind);
+                        return fakeStream;
+                    },
+                    set() {
+                        micWrites++;
+                    },
+                });
+                rtc.stopMicrophone();
+                assert.equal(micWrites, 0, `3a(${kind}): skipped micStream clear`);
+                assert.equal(stopped, 0, `3a(${kind}): skipped replacement micStream stop`);
+                assert.equal(senderCleared, 0, `3a(${kind}): skipped audioSender clear`);
+                assert.deepEqual(errors, [], `3a(${kind}): no stale errors`);
+            }
+
+            // 3b. this.micStream setter mutates micGeneration, then micStream.getTracks() bounces
+            //     micGeneration back and throws -> sticky latch suppresses stale track error and
+            //     skips audioSender read/_clearSenderTrack.
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const rtc = new lmm.G3RtcWebRtcManager(null);
+                let senderReads = 0;
+                let senderCleared = 0;
+                const fakeStream = {
+                    getTracks() {
+                        restoreOwnField(rtc, "micGeneration", 1);
+                        throw new Error("bounced getTracks error");
+                    },
+                };
+                Object.defineProperty(rtc, "micStream", {
+                    configurable: true,
+                    get() {
+                        return fakeStream;
+                    },
+                    set() {
+                        mutateOwnField(rtc, "micGeneration", kind);
+                    },
+                });
+                Object.defineProperty(rtc, "audioSender", {
+                    configurable: true,
+                    get() {
+                        senderReads++;
+                        return {
+                            replaceTrack() {
+                                senderCleared++;
+                                return Promise.resolve();
+                            },
+                        };
+                    },
+                });
+                rtc.stopMicrophone();
+                assert.equal(senderReads, 0, `3b(${kind}): skipped audioSender read`);
+                assert.equal(senderCleared, 0, `3b(${kind}): skipped audioSender clear`);
+                assert.deepEqual(errors, [], `3b(${kind}): sticky latch suppressed bounced getTracks error`);
+            }
+
+            // 3c. First track.stop() mutates micGeneration and second track.stop() bounces it back
+            //     and throws -> sticky latch suppresses error and skips audioSender clear.
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const rtc = new lmm.G3RtcWebRtcManager(null);
+                let senderCleared = 0;
+                rtc.micStream = {
+                    getTracks: () => [
+                        {
+                            stop() {
+                                mutateOwnField(rtc, "micGeneration", kind);
+                            },
+                        },
+                        {
+                            stop() {
+                                restoreOwnField(rtc, "micGeneration", 1);
+                                throw new Error("bounced track stop error");
+                            },
+                        },
+                    ],
+                };
+                rtc.audioSender = {
+                    replaceTrack() {
+                        senderCleared++;
+                        return Promise.resolve();
+                    },
+                };
+                rtc.stopMicrophone();
+                assert.equal(senderCleared, 0, `3c(${kind}): skipped audioSender clear after track stop bounce`);
+                assert.deepEqual(errors, [], `3c(${kind}): suppressed bounced track stop error`);
+            }
+
+            // 3d. this.audioSender getter, this._clearSenderTrack getter/throwing override, and
+            //     audioSender.replaceTrack getter/custom-thenable mutating micGeneration.
+            for (const hook of [
+                "audioSender-getter",
+                "clear-getter",
+                "clear-throw",
+                "replaceTrack-getter",
+                "thenable",
+            ]) {
+                const { lmm } = makeMediaEnv();
+                const rtc = new lmm.G3RtcWebRtcManager(null);
+                let replaceCalls = 0;
+                let thenReads = 0;
+                const sender = {};
+                Object.defineProperty(sender, "replaceTrack", {
+                    configurable: true,
+                    get() {
+                        if (hook === "replaceTrack-getter") {
+                            mutateOwnField(rtc, "micGeneration", kind);
+                        }
+                        return () => {
+                            replaceCalls++;
+                            if (hook === "thenable") {
+                                mutateOwnField(rtc, "micGeneration", kind);
+                                return {
+                                    get then() {
+                                        thenReads++;
+                                        return () => {};
+                                    },
+                                };
+                            }
+                            return Promise.resolve();
+                        };
+                    },
+                });
+                if (hook === "audioSender-getter") {
+                    Object.defineProperty(rtc, "audioSender", {
+                        configurable: true,
+                        get() {
+                            mutateOwnField(rtc, "micGeneration", kind);
+                            return sender;
+                        },
+                    });
+                } else {
+                    rtc.audioSender = sender;
+                }
+                if (hook === "clear-getter") {
+                    Object.defineProperty(rtc, "_clearSenderTrack", {
+                        configurable: true,
+                        get() {
+                            mutateOwnField(rtc, "micGeneration", kind);
+                            return lmm.G3RtcWebRtcManager.prototype._clearSenderTrack;
+                        },
+                    });
+                } else if (hook === "clear-throw") {
+                    rtc._clearSenderTrack = () => {
+                        mutateOwnField(rtc, "micGeneration", kind);
+                        throw new Error("override boom");
+                    };
+                }
+                rtc.stopMicrophone();
+                if (hook === "thenable") {
+                    assert.equal(replaceCalls, 1, `3d(${kind}/${hook}): replaceTrack ran once`);
+                    assert.equal(thenReads, 0, `3d(${kind}/${hook}): skipped superseded thenable`);
+                } else {
+                    assert.equal(replaceCalls, 0, `3d(${kind}/${hook}): skipped replaceTrack`);
+                }
+            }
+        }
+
+        // 4. G3RtcWebRtcManager.detachVideoStream()
+        for (const kind of ["increment", "delete", "setter-only"]) {
+            for (const hook of [
+                "videoTrack-setter",
+                "videoSender-getter",
+                "clear-getter",
+                "clear-throw",
+                "replaceTrack-getter",
+                "thenable",
+            ]) {
+                const { lmm } = makeMediaEnv();
+                const rtc = new lmm.G3RtcWebRtcManager(null);
+                let replaceCalls = 0;
+                let thenReads = 0;
+                let senderReads = 0;
+                const sender = {};
+                Object.defineProperty(sender, "replaceTrack", {
+                    configurable: true,
+                    get() {
+                        if (hook === "replaceTrack-getter") {
+                            mutateOwnField(rtc, "videoGeneration", kind);
+                        }
+                        return () => {
+                            replaceCalls++;
+                            if (hook === "thenable") {
+                                mutateOwnField(rtc, "videoGeneration", kind);
+                                return {
+                                    get then() {
+                                        thenReads++;
+                                        return () => {};
+                                    },
+                                };
+                            }
+                            return Promise.resolve();
+                        };
+                    },
+                });
+                if (hook === "videoTrack-setter") {
+                    Object.defineProperty(rtc, "videoTrack", {
+                        configurable: true,
+                        get() {
+                            return {};
+                        },
+                        set() {
+                            mutateOwnField(rtc, "videoGeneration", kind);
+                        },
+                    });
+                }
+                Object.defineProperty(rtc, "videoSender", {
+                    configurable: true,
+                    get() {
+                        senderReads++;
+                        if (hook === "videoSender-getter") {
+                            mutateOwnField(rtc, "videoGeneration", kind);
+                        }
+                        return sender;
+                    },
+                });
+                if (hook === "clear-getter") {
+                    Object.defineProperty(rtc, "_clearSenderTrack", {
+                        configurable: true,
+                        get() {
+                            mutateOwnField(rtc, "videoGeneration", kind);
+                            return lmm.G3RtcWebRtcManager.prototype._clearSenderTrack;
+                        },
+                    });
+                } else if (hook === "clear-throw") {
+                    rtc._clearSenderTrack = () => {
+                        mutateOwnField(rtc, "videoGeneration", kind);
+                        throw new Error("override boom");
+                    };
+                }
+                rtc.detachVideoStream();
+                if (hook === "videoTrack-setter") {
+                    assert.equal(senderReads, 0, `4(${kind}/${hook}): skipped videoSender read`);
+                    assert.equal(replaceCalls, 0, `4(${kind}/${hook}): skipped replaceTrack`);
+                } else if (hook === "thenable") {
+                    assert.equal(replaceCalls, 1, `4(${kind}/${hook}): replaceTrack ran once`);
+                    assert.equal(thenReads, 0, `4(${kind}/${hook}): skipped superseded thenable`);
+                } else {
+                    assert.equal(replaceCalls, 0, `4(${kind}/${hook}): skipped replaceTrack`);
+                }
+            }
+        }
+
+        // 5. Direct _clearSenderTrack(): non-object `this` and sticky bounce-back across .catch -> .then
+        {
+            const { lmm } = makeMediaEnv();
+            let nullCalls = 0;
+            assert.doesNotThrow(() =>
+                lmm.G3RtcWebRtcManager.prototype._clearSenderTrack.call(null, {
+                    replaceTrack(arg) {
+                        nullCalls++;
+                        assert.equal(arg, null);
+                        return Promise.resolve();
+                    },
+                })
+            );
+            assert.equal(nullCalls, 1, "5a: non-object _clearSenderTrack still cleared sender");
+
+            for (const field of ["micGeneration", "videoGeneration"]) {
+                for (const kind of ["increment", "delete", "setter-only"]) {
+                    const rtc = new lmm.G3RtcWebRtcManager(null);
+                    let catchReads = 0;
+                    let thenReads = 0;
+                    rtc._clearSenderTrack({
+                        replaceTrack() {
+                            return {
+                                get catch() {
+                                    catchReads++;
+                                    mutateOwnField(rtc, field, kind);
+                                    return null;
+                                },
+                                get then() {
+                                    thenReads++;
+                                    restoreOwnField(rtc, field, 0);
+                                    return () => {};
+                                },
+                            };
+                        },
+                    });
+                    assert.equal(catchReads, 1, `5b(${field}/${kind}): .catch getter ran once`);
+                    assert.equal(thenReads, 0, `5b(${field}/${kind}): sticky latch skipped .then after .catch bump`);
+                }
+            }
+        }
+
+        // 6. Positive controls: normal unchanged and non-writable NaN generations still perform
+        //    full teardown and log genuine errors.
+        for (const mode of ["normal", "frozen-nan"]) {
+            // 6a. LiveAudioOutputManager.close()
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const out = new lmm.LiveAudioOutputManager();
+                if (mode === "frozen-nan") {
+                    Object.defineProperty(out, "generation", {
+                        configurable: true,
+                        writable: false,
+                        value: Number.NaN,
+                    });
+                }
+                let disconnected = 0;
+                let closed = 0;
+                out.workletNode = {
+                    onprocessorerror: () => {},
+                    port: { postMessage() {} },
+                    disconnect() {
+                        disconnected++;
+                        throw new Error("genuine output disconnect error");
+                    },
+                };
+                out.audioContext = {
+                    state: "running",
+                    close() {
+                        closed++;
+                        throw new Error("genuine output close error");
+                    },
+                };
+                out.failed = "err";
+                out.close();
+                assert.equal(out.workletNode, null, `6a(${mode}): cleared workletNode`);
+                assert.equal(out.audioContext, null, `6a(${mode}): cleared audioContext`);
+                assert.equal(out.failed, null, `6a(${mode}): cleared failed`);
+                assert.equal(disconnected, 1, `6a(${mode}): called disconnect`);
+                assert.equal(closed, 1, `6a(${mode}): called close`);
+                assert.equal(errors.length, 2, `6a(${mode}): logged both genuine errors`);
+            }
+
+            // 6b. LiveAudioInputManager.disconnectMicrophone()
+            {
+                let clearedInterval = null;
+                const { lmm, errors } = makeMediaEnv({
+                    clearInterval(id) {
+                        clearedInterval = id;
+                    },
+                });
+                const inp = new lmm.LiveAudioInputManager();
+                if (mode === "frozen-nan") {
+                    Object.defineProperty(inp, "generation", {
+                        configurable: true,
+                        writable: false,
+                        value: Number.NaN,
+                    });
+                }
+                let stopped = 0;
+                let disconnected = 0;
+                let closed = 0;
+                inp.stream = {
+                    getTracks: () => [
+                        {
+                            stop() {
+                                stopped++;
+                            },
+                        },
+                    ],
+                };
+                inp.processor = {
+                    port: { onmessage: () => {} },
+                    disconnect() {
+                        disconnected++;
+                        throw new Error("genuine input disconnect error");
+                    },
+                };
+                inp.audioContext = {
+                    state: "running",
+                    close() {
+                        closed++;
+                        throw new Error("genuine input close error");
+                    },
+                };
+                inp.interval = 0;
+                inp.disconnectMicrophone();
+                assert.equal(inp.stream, null, `6b(${mode}): cleared stream`);
+                assert.equal(inp.processor, null, `6b(${mode}): cleared processor`);
+                assert.equal(inp.audioContext, null, `6b(${mode}): cleared audioContext`);
+                assert.equal(inp.interval, null, `6b(${mode}): cleared interval`);
+                assert.equal(clearedInterval, 0, `6b(${mode}): cleared timer ID 0`);
+                assert.equal(stopped, 1, `6b(${mode}): stopped track`);
+                assert.equal(disconnected, 1, `6b(${mode}): disconnected processor`);
+                assert.equal(closed, 1, `6b(${mode}): closed audioContext`);
+                assert.equal(errors.length, 2, `6b(${mode}): logged both genuine errors`);
+            }
+
+            // 6c. G3RtcWebRtcManager.stopMicrophone() & detachVideoStream()
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const rtc = new lmm.G3RtcWebRtcManager(null);
+                if (mode === "frozen-nan") {
+                    Object.defineProperty(rtc, "micGeneration", {
+                        configurable: true,
+                        writable: false,
+                        value: Number.NaN,
+                    });
+                    Object.defineProperty(rtc, "videoGeneration", {
+                        configurable: true,
+                        writable: false,
+                        value: Number.NaN,
+                    });
+                }
+                let audioClears = 0;
+                let videoClears = 0;
+                rtc.micStream = {
+                    getTracks: () => [
+                        {
+                            stop() {
+                                throw new Error("genuine mic track error");
+                            },
+                        },
+                    ],
+                };
+                rtc.audioSender = {
+                    replaceTrack(arg) {
+                        audioClears++;
+                        assert.equal(arg, null);
+                        return Promise.resolve();
+                    },
+                };
+                rtc.videoTrack = { kind: "video" };
+                rtc.videoSender = {
+                    replaceTrack(arg) {
+                        videoClears++;
+                        assert.equal(arg, null);
+                        return Promise.resolve();
+                    },
+                };
+                rtc.stopMicrophone();
+                rtc.detachVideoStream();
+                assert.equal(rtc.micStream, null, `6c(${mode}): cleared micStream`);
+                assert.equal(rtc.videoTrack, null, `6c(${mode}): cleared videoTrack`);
+                assert.equal(audioClears, 1, `6c(${mode}): cleared audioSender`);
+                assert.equal(videoClears, 1, `6c(${mode}): cleared videoSender`);
+                assert.equal(errors.length, 1, `6c(${mode}): logged genuine mic track error`);
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

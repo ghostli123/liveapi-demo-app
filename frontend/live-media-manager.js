@@ -2631,13 +2631,22 @@ class LiveAudioOutputManager {
         const crashCount = audioOutputCrashCounts.get(this) || 0;
         const backOffCount = audioOutputBackOffCounts.get(this) || 0;
         const reportCount = audioOutputReportCounts.get(this) || 0;
+        let isDataGenerationChanged = () => false;
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isSuperseded = () =>
             (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
             (audioOutputInitCounts.get(this) || 0) !== initCount ||
             (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
             (audioOutputBackOffCounts.get(this) || 0) !== backOffCount ||
-            (audioOutputReportCounts.get(this) || 0) !== reportCount;
+            (audioOutputReportCounts.get(this) || 0) !== reportCount ||
+            isGenerationSuperseded();
         const hasCachedAudioContext = arguments.length >= 1 && cachedAudioContext !== undefined;
         const hasCachedWorkletNode = arguments.length >= 2 && cachedWorkletNode !== undefined;
         const hasCachedReady = arguments.length >= 3 && cachedReady !== undefined;
@@ -2656,6 +2665,7 @@ class LiveAudioOutputManager {
         registerAudioOutputInit(this, closeRecord);
         try {
             bumpMediaGeneration(this, "generation", () => !isSuperseded());
+            isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
             if (!hasCachedWorkletNode && !isSuperseded()) {
                 const readWorklet = readTeardownField(() => this.workletNode);
                 if (!isSuperseded()) {
@@ -2734,6 +2744,7 @@ class LiveAudioOutputManager {
                 writeTeardownField(() => {
                     this.crashReported = false;
                 });
+                isGenerationSuperseded();
             }
             const shouldReleaseWorklet =
                 Boolean(workletNode) && !closeRecord.nodeReleased && !isAudioOutputWorkletReleased(this, workletNode);
@@ -2744,24 +2755,34 @@ class LiveAudioOutputManager {
             if (shouldReleaseWorklet && workletNode) {
                 try {
                     workletNode.onprocessorerror = null;
+                    isGenerationSuperseded();
                 } catch (error) {
                     if (!isSuperseded()) {
                         errorMediaQuietly("Error clearing audio output error handler:", error);
                     }
                 }
-                if (audioContext && readAudioContextState(audioContext) !== "closed") {
-                    try {
-                        const port = workletNode.port;
-                        const postMessage = port ? /** @type {unknown} */ (port.postMessage) : null;
-                        if (typeof postMessage === "function") {
-                            postMessage.call(port, "clear");
+                if (audioContext) {
+                    const contextState = readAudioContextState(audioContext);
+                    isGenerationSuperseded();
+                    if (contextState !== "closed") {
+                        try {
+                            const port = workletNode.port;
+                            isGenerationSuperseded();
+                            const postMessage = port ? /** @type {unknown} */ (port.postMessage) : null;
+                            isGenerationSuperseded();
+                            if (typeof postMessage === "function") {
+                                postMessage.call(port, "clear");
+                                isGenerationSuperseded();
+                            }
+                        } catch {
+                            isGenerationSuperseded();
+                            // Best effort; the context is closing below.
                         }
-                    } catch {
-                        // Best effort; the context is closing below.
                     }
                 }
                 try {
                     const disconnect = /** @type {unknown} */ (workletNode.disconnect);
+                    isGenerationSuperseded();
                     if (typeof disconnect === "function") {
                         disconnect.call(workletNode);
                     }
@@ -6072,10 +6093,20 @@ class LiveAudioInputManager {
         const nextDisconnectCount = (audioInputDisconnectCounts.get(this) || 0) + 1;
         audioInputDisconnectCounts.set(this, nextDisconnectCount);
         const connectCount = audioInputConnectCounts.get(this) || 0;
+        let isDataGenerationChanged = () => false;
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isSuperseded = () =>
             (audioInputDisconnectCounts.get(this) || 0) !== nextDisconnectCount ||
-            (audioInputConnectCounts.get(this) || 0) !== connectCount;
+            (audioInputConnectCounts.get(this) || 0) !== connectCount ||
+            isGenerationSuperseded();
         bumpMediaGeneration(this, "generation", () => !isSuperseded());
+        isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         /** @type {MediaStream | null} */
         let stream = null;
         if (!isSuperseded()) {
@@ -6133,12 +6164,14 @@ class LiveAudioInputManager {
             writeTeardownField(() => {
                 this.interval = null;
             });
+            isGenerationSuperseded();
         }
         if (interval !== null && interval !== undefined) {
             if (!isSuperseded()) {
                 audioInputClearedIntervals.set(this, { count: nextDisconnectCount, interval });
             }
             clearIntervalQuietly(interval);
+            isGenerationSuperseded();
         }
 
         if (stream && (!isWeakKey(stream) || !releasedAudioInputResources.has(stream))) {
@@ -6151,7 +6184,11 @@ class LiveAudioInputManager {
             // a handler they don't land in the next connection's pcmData.
             try {
                 const port = processor.port;
-                if (port) port.onmessage = null;
+                isGenerationSuperseded();
+                if (port) {
+                    port.onmessage = null;
+                    isGenerationSuperseded();
+                }
             } catch (error) {
                 if (!isSuperseded()) {
                     errorMediaQuietly("Error clearing microphone processor message handler", error);
@@ -6159,6 +6196,7 @@ class LiveAudioInputManager {
             }
             try {
                 const disconnect = /** @type {unknown} */ (processor.disconnect);
+                isGenerationSuperseded();
                 if (typeof disconnect === "function") {
                     disconnect.call(processor);
                 }
@@ -13164,9 +13202,21 @@ class G3RtcWebRtcManager {
         const micStopCount = trackSelf ? g3RtcMicStopCounts.get(this) || 0 : 0;
         const videoAttachCount = trackSelf ? g3RtcVideoAttachCounts.get(this) || 0 : 0;
         const videoDetachCount = trackSelf ? g3RtcVideoDetachCounts.get(this) || 0 : 0;
+        const isDataMicGenerationChanged = trackSelf ? createOwnDataChangeChecker(this, "micGeneration") : () => false;
+        const isDataVideoGenerationChanged = trackSelf
+            ? createOwnDataChangeChecker(this, "videoGeneration")
+            : () => false;
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataMicGenerationChanged() || isDataVideoGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const isStillOwned = () =>
             !trackSelf ||
-            ((g3RtcClearSenderTrackCounts.get(this) || 0) === clearCount &&
+            (!isGenerationSuperseded() &&
+                (g3RtcClearSenderTrackCounts.get(this) || 0) === clearCount &&
                 (g3RtcCloseCounts.get(this) || 0) === closeCount &&
                 (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
                 (g3RtcMicStartCounts.get(this) || 0) === micStartCount &&
@@ -13189,10 +13239,20 @@ class G3RtcWebRtcManager {
         const stopCount = (g3RtcMicStopCounts.get(this) || 0) + 1;
         g3RtcMicStopCounts.set(this, stopCount);
         const startCount = g3RtcMicStartCounts.get(this) || 0;
+        let isDataMicGenerationChanged = () => false;
+        let supersededByMicGeneration = false;
+        const isMicGenerationSuperseded = () => {
+            if (isDataMicGenerationChanged()) {
+                supersededByMicGeneration = true;
+            }
+            return supersededByMicGeneration;
+        };
         const isSuperseded = () =>
             (g3RtcMicStopCounts.get(this) || 0) !== stopCount ||
-            (g3RtcMicStartCounts.get(this) || 0) !== startCount;
+            (g3RtcMicStartCounts.get(this) || 0) !== startCount ||
+            isMicGenerationSuperseded();
         bumpMediaGeneration(this, "micGeneration", () => !isSuperseded());
+        isDataMicGenerationChanged = createOwnDataChangeChecker(this, "micGeneration");
         if (isSuperseded()) return;
         /** @type {MediaStream | null} */
         let micStream = null;
@@ -13566,10 +13626,20 @@ class G3RtcWebRtcManager {
         const detachCount = (g3RtcVideoDetachCounts.get(this) || 0) + 1;
         g3RtcVideoDetachCounts.set(this, detachCount);
         const attachCount = g3RtcVideoAttachCounts.get(this) || 0;
+        let isDataVideoGenerationChanged = () => false;
+        let supersededByVideoGeneration = false;
+        const isVideoGenerationSuperseded = () => {
+            if (isDataVideoGenerationChanged()) {
+                supersededByVideoGeneration = true;
+            }
+            return supersededByVideoGeneration;
+        };
         const isSuperseded = () =>
             (g3RtcVideoDetachCounts.get(this) || 0) !== detachCount ||
-            (g3RtcVideoAttachCounts.get(this) || 0) !== attachCount;
+            (g3RtcVideoAttachCounts.get(this) || 0) !== attachCount ||
+            isVideoGenerationSuperseded();
         bumpMediaGeneration(this, "videoGeneration", () => !isSuperseded());
+        isDataVideoGenerationChanged = createOwnDataChangeChecker(this, "videoGeneration");
         if (isSuperseded()) return;
         writeTeardownField(() => {
             this.videoTrack = null;
