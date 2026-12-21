@@ -3765,6 +3765,7 @@ class GeminiLiveAPI {
         const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const realTeardownBefore = getRealApiCounter(sessionTeardownCounts, this);
         const isReplaced = () =>
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
@@ -3790,7 +3791,7 @@ class GeminiLiveAPI {
         } catch {
             if (
                 isReplaced() ||
-                getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+                getRealApiCounter(sessionTeardownCounts, this) !== realTeardownBefore ||
                 called === fallback ||
                 typeof fallback !== "function"
             ) {
@@ -4068,8 +4069,10 @@ class GeminiLiveAPI {
     async connect() {
         const startGen = bumpApiCounter(sessionStartCounts, this);
         const teardownAtEntry = getApiCounter(sessionTeardownCounts, this);
+        const realTeardownAtEntry = getRealApiCounter(sessionTeardownCounts, this);
         const disconnectAtEntry = getApiCounter(disconnectCounts, this);
         const cancelAtEntry = getApiCounter(cancelPrepareCounts, this);
+        const realCancelAtEntry = getRealApiCounter(cancelPrepareCounts, this);
         const setupWsAtEntry = getApiCounter(setupWsAttemptCounts, this);
         const prepareAtEntry = getApiCounter(prepareAttemptCounts, this);
         let sessionId;
@@ -4176,7 +4179,7 @@ class GeminiLiveAPI {
             }
             if (!cancelledPrepare) {
                 const cancelSnap = snapshotTeardownLifecycle(this);
-                if (getApiCounter(cancelPrepareCounts, this) === cancelAtEntry) {
+                if (getRealApiCounter(cancelPrepareCounts, this) === realCancelAtEntry) {
                     runGeminiTeardownFallback(this, "cancelPrepare");
                 }
                 if (
@@ -4189,11 +4192,10 @@ class GeminiLiveAPI {
                 }
             }
             const teardownSnap = snapshotTeardownLifecycle(this);
-            const teardownBefore = getApiCounter(sessionTeardownCounts, this);
             const realTeardownBefore = getRealApiCounter(sessionTeardownCounts, this);
-            const webRtcCloseBefore = getWebRtcCloseCount(this);
+            const realWebRtcCloseBefore = getRealApiCounter(webRtcCloseCounts, this);
             const alreadyDelegatedTeardown =
-                cancelledPrepare && !toreDownPrevious && teardownBefore !== teardownAtEntry;
+                cancelledPrepare && !toreDownPrevious && realTeardownBefore !== realTeardownAtEntry;
             const torndown = alreadyDelegatedTeardown
                 ? true
                 : cancelledPrepare && !toreDownPrevious
@@ -4211,7 +4213,7 @@ class GeminiLiveAPI {
             if (isSupersededAfterTeardown(this, teardownSnap)) {
                 return;
             }
-            if (!torndown && getWebRtcCloseCount(this) === webRtcCloseBefore) {
+            if (!torndown && getRealApiCounter(webRtcCloseCounts, this) === realWebRtcCloseBefore) {
                 const rtcSnap = snapshotTeardownLifecycle(this);
                 const rtcTeardownBefore = getApiCounter(sessionTeardownCounts, this);
                 const rtcCloseBefore = getWebRtcCloseCount(this);

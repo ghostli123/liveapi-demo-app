@@ -55724,3 +55724,503 @@ test("GeminiLiveAPI.send*() methods use createSetupConfigSupersededChecker() and
         assert.equal(sent.length, 4);
     }
 });
+
+test("_teardownSessionQuietly() and connect() pre-prepare catch use getRealApiCounter() for prototype fallback gates (984-F1)", async () => {
+    const makeHarness = () => {
+        const timers = new Map();
+        let nextTimerId = 1;
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                this.closeCalls = 0;
+                this.sent = [];
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closeCalls++;
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        class FakeWebRtcManager {
+            constructor() {
+                this.closeCalls = [];
+                this.onConnectionFailed = null;
+            }
+            close(opts) {
+                this.closeCalls.push(opts);
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "runGeminiTeardownMethod"], {
+            WebSocket: FakeWebSocket,
+            G3RtcWebRtcManager: FakeWebRtcManager,
+            AbortController,
+            console: { log() {}, warn() {}, error() {} },
+            setTimeout(fn, ms) {
+                const id = nextTimerId++;
+                timers.set(id, { fn, ms });
+                return id;
+            },
+            clearTimeout(id) {
+                timers.delete(id);
+            },
+            setInterval() {
+                return 1;
+            },
+            clearInterval() {},
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                headers: { get: () => "application/json" },
+                json: async () => ({}),
+                text: async () => "{}",
+            }),
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post_endpoint");
+        return { ctx, api, timers, FakeWebSocket };
+    };
+
+    // 1a. _teardownSessionQuietly(): throwing _teardownSession getter triggers an inner synthetic
+    //     sessionTeardownCounts bump (via webRtcManager.onConnectionFailed with non-delegating
+    //     disconnect) -> still falls back to prototype._teardownSession (including with pre-existing
+    //     real + synthetic bumps).
+    {
+        const { ctx, api, timers, FakeWebSocket } = makeHarness();
+        // Pre-seed real + synthetic sessionTeardownCounts so raw !== real before call.
+        ctx.GeminiLiveAPI.prototype._teardownSession.call(api);
+        api._teardownSessionQuietly = () => {};
+        ctx.runGeminiTeardownMethod(api, "_teardownSessionQuietly");
+        delete api._teardownSessionQuietly;
+
+        const ws = new FakeWebSocket("ws://localhost/ws");
+        api.webSocket = ws;
+        api.setupTimer = 10;
+        timers.set(10, { fn: () => {}, ms: 30000 });
+        let synthDisconnectCalls = 0;
+        api.disconnect = () => {
+            synthDisconnectCalls++;
+        };
+        let getterCalls = 0;
+        Object.defineProperty(api, "_teardownSession", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                api.webRtcManager.onConnectionFailed();
+                throw new Error("_teardownSession getter boom");
+            },
+        });
+
+        const ok = api._teardownSessionQuietly();
+        assert.equal(getterCalls, 1, "1a: _teardownSession getter ran once");
+        assert.equal(synthDisconnectCalls, 1, "1a: inner non-delegating disconnect bumped synthetically");
+        assert.equal(ok, true, "1a: prototype._teardownSession fallback ran and returned true");
+        assert.equal(ws.closeCalls, 1, "1a: OPEN WebSocket closed");
+        assert.equal(api.webSocket, null, "1a: webSocket cleared");
+        assert.equal(api.setupTimer, null, "1a: setupTimer cleared");
+        assert.equal(timers.has(10), false, "1a: timer removed");
+    }
+
+    // 1b. _teardownSessionQuietly(options): throwing non-delegating _teardownSession function override
+    //     triggers inner synthetic sessionTeardownCounts bump -> falls back with forwarded options.
+    {
+        const { api, timers, FakeWebSocket } = makeHarness();
+        const ws = new FakeWebSocket("ws://localhost/ws");
+        api.webSocket = ws;
+        api.setupTimer = 11;
+        timers.set(11, { fn: () => {}, ms: 30000 });
+        let synthDisconnectCalls = 0;
+        api.disconnect = () => {
+            synthDisconnectCalls++;
+        };
+        let overrideCalls = 0;
+        api._teardownSession = () => {
+            overrideCalls++;
+            api.webRtcManager.onConnectionFailed();
+            throw new Error("_teardownSession override boom");
+        };
+
+        const ok = api._teardownSessionQuietly({ closeWebRtc: false });
+        assert.equal(overrideCalls, 1, "1b: non-delegating override ran once");
+        assert.equal(synthDisconnectCalls, 1, "1b: inner synthetic bump ran");
+        assert.equal(ok, true, "1b: fallback returned true");
+        assert.equal(ws.closeCalls, 1, "1b: WebSocket closed by fallback");
+        assert.equal(api.setupTimer, null, "1b: setupTimer cleared by fallback");
+        assert.equal(api.webRtcManager.closeCalls.length, 0, "1b: closeWebRtc:false option forwarded to fallback");
+    }
+
+    // 1c. Control: non-throwing _teardownSession getter triggering inner synthetic bump returns false
+    //     without invoking the stale returned function or prototype fallback (dd90830 raw lookup check).
+    {
+        const { api, FakeWebSocket } = makeHarness();
+        const ws = new FakeWebSocket("ws://localhost/ws");
+        api.webSocket = ws;
+        api.disconnect = () => {};
+        let getterCalls = 0;
+        let staleFnCalls = 0;
+        Object.defineProperty(api, "_teardownSession", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                api.webRtcManager.onConnectionFailed();
+                return () => {
+                    staleFnCalls++;
+                };
+            },
+        });
+
+        const ok = api._teardownSessionQuietly();
+        assert.equal(getterCalls, 1, "1c: getter ran");
+        assert.equal(ok, false, "1c: non-throwing getter synthetic bump suppressed call");
+        assert.equal(staleFnCalls, 0, "1c: stale returned function not invoked");
+        assert.equal(ws.closeCalls, 0, "1c: prototype fallback not invoked on non-throwing lookup");
+    }
+
+    // 1d. Control: throwing _teardownSession override that delegated to REAL prototype._teardownSession
+    //     does NOT double-run fallback.
+    {
+        const { ctx, api, FakeWebSocket } = makeHarness();
+        const ws = new FakeWebSocket("ws://localhost/ws");
+        api.webSocket = ws;
+        let protoCalls = 0;
+        const origProto = ctx.GeminiLiveAPI.prototype._teardownSession;
+        ctx.GeminiLiveAPI.prototype._teardownSession = function (...args) {
+            protoCalls++;
+            return origProto.apply(this, args);
+        };
+        api._teardownSession = function (...args) {
+            ctx.GeminiLiveAPI.prototype._teardownSession.apply(this, args);
+            throw new Error("boom after real delegation");
+        };
+
+        const ok = api._teardownSessionQuietly();
+        assert.equal(ok, false, "1d: returned false after real delegation + throw");
+        assert.equal(protoCalls, 1, "1d: prototype._teardownSession ran only once");
+        assert.equal(ws.closeCalls, 1, "1d: WebSocket closed once");
+    }
+
+    // 1e. Control: throwing _teardownSession getter that starts a replacement session suppresses
+    //     fallback even alongside a synthetic bump.
+    {
+        const { api, FakeWebSocket } = makeHarness();
+        const wsOld = new FakeWebSocket("ws://localhost/ws");
+        const wsNew = new FakeWebSocket("ws://localhost/ws");
+        api.webSocket = wsOld;
+        api.disconnect = () => {};
+        Object.defineProperty(api, "_teardownSession", {
+            configurable: true,
+            get() {
+                api.webRtcManager.onConnectionFailed();
+                api.setupWebSocketToService();
+                api.webSocket = wsNew;
+                throw new Error("boom after replacement");
+            },
+        });
+
+        const ok = api._teardownSessionQuietly();
+        assert.equal(ok, false, "1e: replacement suppressed fallback");
+        assert.equal(wsNew.closeCalls, 0, "1e: replacement WebSocket untouched");
+    }
+
+    // 2a. connect() pre-prepare catch (:4179): throwing cancelPrepare getter and non-delegating
+    //     override triggering an inner synthetic cancelPrepareCounts bump still run prototype
+    //     cancelPrepare fallback and abort the active prepareController.
+    for (const mode of ["getter", "override"]) {
+        const { ctx, api, FakeWebSocket } = makeHarness();
+        // Pre-seed real + synthetic cancelPrepareCounts.
+        ctx.GeminiLiveAPI.prototype.cancelPrepare.call(api);
+        api.cancelPrepare = () => {};
+        ctx.runGeminiTeardownMethod(api, "cancelPrepare");
+        delete api.cancelPrepare;
+
+        let abortCalls = 0;
+        api.prepareController = {
+            abort() {
+                abortCalls++;
+            },
+        };
+        const ws = new FakeWebSocket("ws://localhost/ws");
+        api.webSocket = ws;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        let outerHits = 0;
+        let innerNoopCalls = 0;
+        if (mode === "getter") {
+            Object.defineProperty(api, "cancelPrepare", {
+                configurable: true,
+                get() {
+                    outerHits++;
+                    if (outerHits === 1) {
+                        ctx.runGeminiTeardownMethod(api, "cancelPrepare");
+                        throw new Error("cancelPrepare getter boom");
+                    }
+                    return () => {
+                        innerNoopCalls++;
+                    };
+                },
+            });
+        } else {
+            api.cancelPrepare = () => {
+                outerHits++;
+                if (outerHits === 1) {
+                    ctx.runGeminiTeardownMethod(api, "cancelPrepare");
+                    throw new Error("cancelPrepare override boom");
+                }
+                innerNoopCalls++;
+            };
+        }
+
+        await api.connect();
+        assert.equal(outerHits, 2, `2a/${mode}: outer and inner cancelPrepare invoked`);
+        assert.equal(innerNoopCalls, 1, `2a/${mode}: inner synthetic bump ran`);
+        assert.equal(abortCalls, 1, `2a/${mode}: prototype.cancelPrepare fallback aborted prepareController`);
+        assert.equal(api.prepareController, null, `2a/${mode}: prepareController cleared`);
+        assert.equal(ws.closeCalls, 1, `2a/${mode}: prior WebSocket closed`);
+        assert.equal(errors.length, 1, `2a/${mode}: connect error reported`);
+        assert.match(errors[0], /cancelPrepare (getter|override) boom/, `2a/${mode}: error message preserved`);
+    }
+
+    // 2b. Control: throwing cancelPrepare override that delegates to REAL prototype.cancelPrepare
+    //     does NOT run prototype.cancelPrepare a second time in catch.
+    {
+        const { ctx, api } = makeHarness();
+        let protoCancelCalls = 0;
+        const origProtoCancel = ctx.GeminiLiveAPI.prototype.cancelPrepare;
+        ctx.GeminiLiveAPI.prototype.cancelPrepare = function (...args) {
+            protoCancelCalls++;
+            return origProtoCancel.apply(this, args);
+        };
+        let abortCalls = 0;
+        api.prepareController = {
+            abort() {
+                abortCalls++;
+            },
+        };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.cancelPrepare = function () {
+            ctx.GeminiLiveAPI.prototype.cancelPrepare.call(this);
+            throw new Error("cancelPrepare boom after real delegation");
+        };
+
+        await api.connect();
+        assert.equal(protoCancelCalls, 1, "2b: prototype.cancelPrepare ran only once");
+        assert.equal(abortCalls, 1, "2b: prepareController aborted once");
+        assert.equal(errors.length, 1, "2b: error reported once");
+    }
+
+    // 2c. Control: non-throwing cancelPrepare getter triggering an inner synthetic bump returns
+    //     early at raw lookup check without invoking the stale function or reporting an error.
+    {
+        const { ctx, api } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        let getterReads = 0;
+        let staleFnCalls = 0;
+        Object.defineProperty(api, "cancelPrepare", {
+            configurable: true,
+            get() {
+                getterReads++;
+                if (getterReads === 1) {
+                    ctx.runGeminiTeardownMethod(api, "cancelPrepare");
+                    return () => {
+                        staleFnCalls++;
+                    };
+                }
+                return () => {};
+            },
+        });
+
+        await api.connect();
+        assert.equal(getterReads, 2, "2c: outer and inner getter ran");
+        assert.equal(staleFnCalls, 0, "2c: stale returned cancelPrepare not invoked");
+        assert.deepEqual(errors, [], "2c: no error reported");
+    }
+
+    // 3a. connect() pre-prepare catch (:4195-4196 alreadyDelegatedTeardown): throwing _teardownSession
+    //     getter and non-delegating override triggering an inner synthetic sessionTeardownCounts bump
+    //     still fall back to prototype._teardownSession and close the prior OPEN WebSocket.
+    for (const mode of ["getter", "override"]) {
+        const { ctx, api, timers, FakeWebSocket } = makeHarness();
+        // Pre-seed real + synthetic sessionTeardownCounts so raw !== real at entry.
+        ctx.GeminiLiveAPI.prototype._teardownSession.call(api);
+        api._teardownSessionQuietly = () => {};
+        ctx.runGeminiTeardownMethod(api, "_teardownSessionQuietly");
+
+        const ws = new FakeWebSocket("ws://localhost/ws");
+        api.webSocket = ws;
+        api.setupTimer = 12;
+        timers.set(12, { fn: () => {}, ms: 30000 });
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        let synthQuietTeardownCalls = 0;
+        api._teardownSessionQuietly = () => {
+            synthQuietTeardownCalls++;
+        };
+        const triggerInnerSyntheticTeardown = () => {
+            api.onConnectionStarted = () => {
+                throw new Error("inner start boom");
+            };
+            api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        };
+
+        let hits = 0;
+        if (mode === "getter") {
+            Object.defineProperty(api, "_teardownSession", {
+                configurable: true,
+                get() {
+                    hits++;
+                    triggerInnerSyntheticTeardown();
+                    throw new Error("connect _teardownSession getter boom");
+                },
+            });
+        } else {
+            api._teardownSession = () => {
+                hits++;
+                triggerInnerSyntheticTeardown();
+                throw new Error("connect _teardownSession override boom");
+            };
+        }
+
+        await api.connect();
+        assert.equal(hits, 1, `3a/${mode}: _teardownSession getter/override ran once`);
+        assert.equal(synthQuietTeardownCalls, 1, `3a/${mode}: inner synthetic teardown bump ran`);
+        assert.equal(ws.closeCalls, 1, `3a/${mode}: prototype._teardownSession fallback closed prior OPEN WebSocket`);
+        assert.equal(api.webSocket, null, `3a/${mode}: webSocket cleared`);
+        assert.equal(api.setupTimer, null, `3a/${mode}: setupTimer cleared`);
+        assert.ok(
+            errors.some((m) => /connect _teardownSession (getter|override) boom/.test(m)),
+            `3a/${mode}: connect error reported`
+        );
+    }
+
+    // 3b. Control: throwing _teardownSession override that delegates to REAL prototype._teardownSession
+    //     sets alreadyDelegatedTeardown = true and skips duplicate prototype fallback.
+    {
+        const { ctx, api, FakeWebSocket } = makeHarness();
+        const ws = new FakeWebSocket("ws://localhost/ws");
+        api.webSocket = ws;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        let protoCalls = 0;
+        const origProto = ctx.GeminiLiveAPI.prototype._teardownSession;
+        ctx.GeminiLiveAPI.prototype._teardownSession = function (...args) {
+            protoCalls++;
+            return origProto.apply(this, args);
+        };
+        api._teardownSession = function (opts) {
+            ctx.GeminiLiveAPI.prototype._teardownSession.call(this, opts);
+            throw new Error("connect _teardownSession boom after real delegation");
+        };
+
+        await api.connect();
+        assert.equal(protoCalls, 1, "3b: prototype._teardownSession ran only once");
+        assert.equal(ws.closeCalls, 1, "3b: WebSocket closed once");
+        assert.equal(errors.length, 1, "3b: error reported once");
+        assert.match(errors[0], /boom after real delegation/);
+    }
+
+    // 3c. Control: non-throwing _teardownSession getter triggering an inner synthetic bump returns
+    //     early at raw lookup check without invoking the stale function or reporting an error.
+    {
+        const { api, FakeWebSocket } = makeHarness();
+        const ws = new FakeWebSocket("ws://localhost/ws");
+        api.webSocket = ws;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api._teardownSessionQuietly = () => {};
+        let getterCalls = 0;
+        let staleFnCalls = 0;
+        Object.defineProperty(api, "_teardownSession", {
+            configurable: true,
+            get() {
+                getterCalls++;
+                api.onConnectionStarted = () => {
+                    throw new Error("inner start boom");
+                };
+                api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+                return () => {
+                    staleFnCalls++;
+                };
+            },
+        });
+
+        await api.connect();
+        assert.equal(getterCalls, 1, "3c: getter ran once");
+        assert.equal(staleFnCalls, 0, "3c: stale returned _teardownSession not invoked");
+        assert.equal(ws.closeCalls, 0, "3c: prototype fallback not invoked on non-throwing lookup");
+        assert.equal(
+            errors.some((m) => /Could not start the connection/.test(m)),
+            false,
+            "3c: no connect error reported"
+        );
+    }
+
+    // 4a. connect() pre-prepare catch (:4214): when !torndown after an inner synthetic
+    //     webRtcCloseCounts bump (via non-delegating _closeWebRtcManager), the realWebRtcCloseBefore
+    //     gate still enters the fallback block and closes webRtcManager with { markClosed: true }.
+    {
+        const { ctx, api } = makeHarness();
+        api.transportMode = "webrtc";
+        // Pre-seed real + synthetic webRtcCloseCounts so raw !== real before connect() catch runs.
+        ctx.GeminiLiveAPI.prototype._closeWebRtcManager.call(api);
+        api._closeWebRtcManager = () => {};
+        ctx.runGeminiTeardownMethod(api, "_closeWebRtcManager");
+        api.webRtcManager.closeCalls.length = 0;
+
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        let synthCloseCalls = 0;
+        api._closeWebRtcManager = () => {
+            synthCloseCalls++;
+        };
+        // Trigger catch via cancelPrepare throw so connect() calls _teardownSessionQuietly;
+        // _teardownSessionQuietly causes a synthetic webRtcCloseCounts bump, then restores
+        // prototype _closeWebRtcManager (or makes it throw) and returns false.
+        api.cancelPrepare = () => {
+            throw new Error("pre-prepare boom for rtc fallback");
+        };
+        api._teardownSessionQuietly = () => {
+            ctx.runGeminiTeardownMethod(api, "_closeWebRtcManager");
+            delete api._closeWebRtcManager;
+            return false;
+        };
+
+        await api.connect();
+        assert.equal(synthCloseCalls, 1, "4a: inner synthetic webRtcCloseCounts bump ran");
+        assert.equal(api.webRtcManager.closeCalls.length, 1, "4a: trailing _closeWebRtcManager fallback closed WebRTC");
+        assert.equal(
+            api.webRtcManager.closeCalls[0]?.markClosed,
+            true,
+            "4a: WebRTC closed with markClosed:true"
+        );
+        assert.equal(errors.length, 1, "4a: connect error reported");
+    }
+
+    // 4b. Control: when _teardownSessionQuietly already ran REAL prototype._closeWebRtcManager
+    //     before returning false, connect() pre-prepare catch (:4214) does NOT double-close WebRTC.
+    {
+        const { ctx, api } = makeHarness();
+        api.transportMode = "webrtc";
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.cancelPrepare = () => {
+            throw new Error("pre-prepare boom after real rtc close");
+        };
+        api._teardownSessionQuietly = () => {
+            ctx.GeminiLiveAPI.prototype._closeWebRtcManager.call(api, { markClosed: true });
+            return false;
+        };
+
+        await api.connect();
+        assert.equal(api.webRtcManager.closeCalls.length, 1, "4b: WebRTC closed only once");
+        assert.equal(errors.length, 1, "4b: connect error reported");
+    }
+});
