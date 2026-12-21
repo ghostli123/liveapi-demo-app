@@ -95328,3 +95328,907 @@ test("G3RtcWebRtcManager.initiateSession() guards sticky own-data micGeneration 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioInputManager._releaseConnectResources(), LiveAudioInputManager._closeAudioContext(), and LiveAudioOutputManager._closeAudioContext() guard sticky own-data generation mutations (972-F4)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const mutateOwnGen = (obj, kind) => {
+        if (kind === "increment") {
+            obj.generation += 1;
+        } else if (kind === "delete") {
+            delete obj.generation;
+        } else if (kind === "setter-only") {
+            Object.defineProperty(obj, "generation", {
+                configurable: true,
+                enumerable: true,
+                set() {},
+            });
+        }
+    };
+
+    const makeMediaEnv = () => {
+        const errors = [];
+        const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager", "LiveAudioOutputManager"], {
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args);
+                },
+            },
+        });
+        return { lmm, errors };
+    };
+
+    try {
+        // 1. LiveAudioInputManager._releaseConnectResources(): increment, delete, and setter-only
+        //    own-data generation mutations across stream/audioContext getters, stopStreamTracks hooks,
+        //    options getters, and field-clear setters preserve replacement fields and suppress stale
+        //    track/close errors and superseded custom thenables.
+        for (const kind of ["increment", "delete", "setter-only"]) {
+            // 1a. this.stream getter (both returning matching stream and throwing -> "unreadable")
+            for (const streamMode of ["match", "throw"]) {
+                const { lmm, errors } = makeMediaEnv();
+                const inp = new lmm.LiveAudioInputManager();
+                let trackStopped = 0;
+                const oldStream = {
+                    getTracks: () => [
+                        {
+                            stop() {
+                                trackStopped++;
+                            },
+                        },
+                    ],
+                };
+                let ctxClosed = 0;
+                const oldCtx = {
+                    state: "running",
+                    close() {
+                        ctxClosed++;
+                        throw new Error(`stale input close (${kind}/${streamMode})`);
+                    },
+                };
+                let streamGets = 0;
+                const streamWrites = [];
+                Object.defineProperty(inp, "stream", {
+                    configurable: true,
+                    get() {
+                        streamGets++;
+                        mutateOwnGen(inp, kind);
+                        if (streamMode === "throw") {
+                            throw new Error("unreadable replacement stream");
+                        }
+                        return oldStream;
+                    },
+                    set(v) {
+                        streamWrites.push(v);
+                    },
+                });
+                let ctxGets = 0;
+                const ctxWrites = [];
+                Object.defineProperty(inp, "audioContext", {
+                    configurable: true,
+                    get() {
+                        ctxGets++;
+                        return oldCtx;
+                    },
+                    set(v) {
+                        ctxWrites.push(v);
+                    },
+                });
+
+                inp._releaseConnectResources(oldCtx, oldStream);
+                assert.equal(streamGets, 1, `1a(${kind}/${streamMode}): stream getter ran once`);
+                assert.equal(trackStopped, 1, `1a(${kind}/${streamMode}): old stream track stopped`);
+                assert.deepEqual(streamWrites, [], `1a(${kind}/${streamMode}): skipped this.stream = null`);
+                assert.equal(ctxGets, 0, `1a(${kind}/${streamMode}): skipped this.audioContext read`);
+                assert.deepEqual(ctxWrites, [], `1a(${kind}/${streamMode}): skipped this.audioContext = null`);
+                assert.equal(ctxClosed, 1, `1a(${kind}/${streamMode}): old audioContext still closed`);
+                assert.deepEqual(errors, [], `1a(${kind}/${streamMode}): suppressed stale close error`);
+            }
+
+            // 1b. this.audioContext getter (returning matching context and throwing -> "unreadable")
+            for (const ctxMode of ["match", "throw"]) {
+                const { lmm, errors } = makeMediaEnv();
+                const inp = new lmm.LiveAudioInputManager();
+                let ctxClosed = 0;
+                let thenableCatchGets = 0;
+                const oldCtx = {
+                    state: "running",
+                    close() {
+                        ctxClosed++;
+                        if (ctxMode === "throw") {
+                            throw new Error(`stale ctx close (${kind})`);
+                        }
+                        return {
+                            get catch() {
+                                thenableCatchGets++;
+                                return () => {};
+                            },
+                        };
+                    },
+                };
+                let ctxGets = 0;
+                const ctxWrites = [];
+                Object.defineProperty(inp, "audioContext", {
+                    configurable: true,
+                    get() {
+                        ctxGets++;
+                        mutateOwnGen(inp, kind);
+                        if (ctxMode === "throw") {
+                            throw new Error("unreadable replacement audioContext");
+                        }
+                        return oldCtx;
+                    },
+                    set(v) {
+                        ctxWrites.push(v);
+                    },
+                });
+
+                inp._releaseConnectResources(oldCtx, null);
+                assert.equal(ctxGets, 1, `1b(${kind}/${ctxMode}): audioContext getter ran once`);
+                assert.deepEqual(ctxWrites, [], `1b(${kind}/${ctxMode}): skipped this.audioContext = null`);
+                assert.equal(ctxClosed, 1, `1b(${kind}/${ctxMode}): old audioContext still closed`);
+                assert.equal(thenableCatchGets, 0, `1b(${kind}/${ctxMode}): skipped superseded custom thenable`);
+                assert.deepEqual(errors, [], `1b(${kind}/${ctxMode}): suppressed stale close error`);
+            }
+
+            // 1c. stopStreamTracks() hooks (getTracks, iterator, track.stop throwing)
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const inp = new lmm.LiveAudioInputManager();
+                let trackStopRan = 0;
+                const oldStream = {
+                    getTracks() {
+                        return [
+                            {
+                                stop() {
+                                    trackStopRan++;
+                                    mutateOwnGen(inp, kind);
+                                    throw new Error("stale track stop error");
+                                },
+                            },
+                        ];
+                    },
+                };
+                const oldCtx = {
+                    state: "running",
+                    close() {
+                        throw new Error("stale ctx close after track stop");
+                    },
+                };
+                let streamGets = 0;
+                const streamWrites = [];
+                Object.defineProperty(inp, "stream", {
+                    configurable: true,
+                    get() {
+                        streamGets++;
+                        return oldStream;
+                    },
+                    set(v) {
+                        streamWrites.push(v);
+                    },
+                });
+                const ctxWrites = [];
+                Object.defineProperty(inp, "audioContext", {
+                    configurable: true,
+                    get: () => oldCtx,
+                    set(v) {
+                        ctxWrites.push(v);
+                    },
+                });
+
+                inp._releaseConnectResources(oldCtx, oldStream);
+                assert.equal(trackStopRan, 1, `1c(${kind}): track.stop ran`);
+                assert.equal(streamGets, 0, `1c(${kind}): skipped this.stream read after track.stop bump`);
+                assert.deepEqual(streamWrites, [], `1c(${kind}): skipped this.stream = null`);
+                assert.deepEqual(ctxWrites, [], `1c(${kind}): skipped this.audioContext = null`);
+                assert.deepEqual(errors, [], `1c(${kind}): suppressed stale track and close errors`);
+            }
+
+            // 1d. options.clearStreamField / streamState / clearAudioContextField / audioContextState getters
+            for (const optKey of ["clearStreamField", "streamState", "clearAudioContextField", "audioContextState"]) {
+                const { lmm, errors } = makeMediaEnv();
+                const inp = new lmm.LiveAudioInputManager();
+                const oldStream = { getTracks: () => [{ stop() {} }] };
+                let ctxClosed = 0;
+                const oldCtx = {
+                    state: "running",
+                    close() {
+                        ctxClosed++;
+                        throw new Error("stale close after options getter");
+                    },
+                };
+                const streamWrites = [];
+                Object.defineProperty(inp, "stream", {
+                    configurable: true,
+                    get: () => oldStream,
+                    set(v) {
+                        streamWrites.push(v);
+                    },
+                });
+                const ctxWrites = [];
+                Object.defineProperty(inp, "audioContext", {
+                    configurable: true,
+                    get: () => oldCtx,
+                    set(v) {
+                        ctxWrites.push(v);
+                    },
+                });
+                let optGets = 0;
+                const opts = {};
+                Object.defineProperty(opts, optKey, {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        optGets++;
+                        mutateOwnGen(inp, kind);
+                        return optKey.endsWith("Field") ? true : "match";
+                    },
+                });
+
+                const passStream = optKey.includes("Stream") || optKey.includes("stream") ? oldStream : null;
+                inp._releaseConnectResources(oldCtx, passStream, opts);
+                assert.equal(optGets, 1, `1d(${kind}/${optKey}): options getter read once`);
+                assert.deepEqual(streamWrites, [], `1d(${kind}/${optKey}): skipped this.stream = null`);
+                assert.deepEqual(ctxWrites, [], `1d(${kind}/${optKey}): skipped this.audioContext = null`);
+                assert.equal(ctxClosed, 1, `1d(${kind}/${optKey}): audioContext still closed`);
+                assert.deepEqual(errors, [], `1d(${kind}/${optKey}): suppressed stale close error`);
+            }
+
+            // 1e. this.stream = null setter bumps generation -> skips this.audioContext clear & close error
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const inp = new lmm.LiveAudioInputManager();
+                const oldStream = { getTracks: () => [{ stop() {} }] };
+                let ctxClosed = 0;
+                const oldCtx = {
+                    state: "running",
+                    close() {
+                        ctxClosed++;
+                        throw new Error("stale close after stream setter");
+                    },
+                };
+                const streamWrites = [];
+                Object.defineProperty(inp, "stream", {
+                    configurable: true,
+                    get: () => oldStream,
+                    set(v) {
+                        streamWrites.push(v);
+                        mutateOwnGen(inp, kind);
+                    },
+                });
+                let ctxGets = 0;
+                const ctxWrites = [];
+                Object.defineProperty(inp, "audioContext", {
+                    configurable: true,
+                    get() {
+                        ctxGets++;
+                        return oldCtx;
+                    },
+                    set(v) {
+                        ctxWrites.push(v);
+                    },
+                });
+
+                inp._releaseConnectResources(oldCtx, oldStream);
+                assert.deepEqual(streamWrites, [null], `1e(${kind}): stream setter ran once`);
+                assert.equal(ctxGets, 0, `1e(${kind}): skipped this.audioContext read after stream setter bump`);
+                assert.deepEqual(ctxWrites, [], `1e(${kind}): skipped this.audioContext = null`);
+                assert.equal(ctxClosed, 1, `1e(${kind}): audioContext still closed`);
+                assert.deepEqual(errors, [], `1e(${kind}): suppressed stale close error`);
+            }
+
+            // 1f. this.audioContext = null setter bumps generation -> suppresses close error & custom thenable
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const inp = new lmm.LiveAudioInputManager();
+                let ctxClosed = 0;
+                const oldCtx = {
+                    state: "running",
+                    close() {
+                        ctxClosed++;
+                        throw new Error("stale close after audioContext setter");
+                    },
+                };
+                const ctxWrites = [];
+                Object.defineProperty(inp, "audioContext", {
+                    configurable: true,
+                    get: () => oldCtx,
+                    set(v) {
+                        ctxWrites.push(v);
+                        mutateOwnGen(inp, kind);
+                    },
+                });
+
+                inp._releaseConnectResources(oldCtx, null);
+                assert.deepEqual(ctxWrites, [null], `1f(${kind}): audioContext setter ran once`);
+                assert.equal(ctxClosed, 1, `1f(${kind}): audioContext still closed`);
+                assert.deepEqual(errors, [], `1f(${kind}): suppressed stale close error`);
+            }
+        }
+
+        // 2. Sticky bounce-back across _releaseConnectResources(), stopStreamTracks(),
+        //    runAudioInputCloseContext(), and connectMicrophone() releaseLocalResources().
+        {
+            // 2a. track1.stop() bumps generation -> iterator.next() bounces it back and throws
+            const { lmm, errors } = makeMediaEnv();
+            const inp = new lmm.LiveAudioInputManager();
+            let t1 = 0;
+            let stepCount = 0;
+            const oldStream = {
+                getTracks: () => ({
+                    [Symbol.iterator]() {
+                        return {
+                            next() {
+                                stepCount++;
+                                if (stepCount === 1) {
+                                    return {
+                                        done: false,
+                                        value: {
+                                            stop() {
+                                                t1++;
+                                                inp.generation = 1;
+                                            },
+                                        },
+                                    };
+                                }
+                                inp.generation = 0;
+                                throw new Error("bounced iterator.next error");
+                            },
+                        };
+                    },
+                }),
+            };
+            const streamWrites = [];
+            Object.defineProperty(inp, "stream", {
+                configurable: true,
+                get: () => oldStream,
+                set(v) {
+                    streamWrites.push(v);
+                },
+            });
+            let ctxClosed = 0;
+            const oldCtx = {
+                state: "running",
+                close() {
+                    ctxClosed++;
+                    throw new Error("bounced close error");
+                },
+            };
+            const ctxWrites = [];
+            Object.defineProperty(inp, "audioContext", {
+                configurable: true,
+                get: () => oldCtx,
+                set(v) {
+                    ctxWrites.push(v);
+                },
+            });
+
+            inp._releaseConnectResources(oldCtx, oldStream);
+            assert.equal(t1, 1, "2a: track1.stop ran");
+            assert.equal(stepCount, 2, "2a: iterator.next ran twice");
+            assert.deepEqual(streamWrites, [], "2a: sticky supersession skipped this.stream = null");
+            assert.deepEqual(ctxWrites, [], "2a: sticky supersession skipped this.audioContext = null");
+            assert.equal(ctxClosed, 1, "2a: audioContext still closed");
+            assert.deepEqual(errors, [], "2a: suppressed iterator.next and close errors after bounce-back");
+        }
+
+        {
+            // 2b. this.stream = null setter bumps -> this.audioContext getter bounces back
+            const { lmm, errors } = makeMediaEnv();
+            const inp = new lmm.LiveAudioInputManager();
+            const oldStream = { getTracks: () => [{ stop() {} }] };
+            const oldCtx = {
+                state: "running",
+                close() {
+                    throw new Error("bounced close error");
+                },
+            };
+            Object.defineProperty(inp, "stream", {
+                configurable: true,
+                get: () => oldStream,
+                set() {
+                    inp.generation = 1;
+                },
+            });
+            let ctxGets = 0;
+            const ctxWrites = [];
+            Object.defineProperty(inp, "audioContext", {
+                configurable: true,
+                get() {
+                    ctxGets++;
+                    inp.generation = 0;
+                    return oldCtx;
+                },
+                set(v) {
+                    ctxWrites.push(v);
+                },
+            });
+
+            inp._releaseConnectResources(oldCtx, oldStream);
+            assert.equal(ctxGets, 0, "2b: sticky latch after stream setter skipped audioContext getter");
+            assert.deepEqual(ctxWrites, [], "2b: skipped audioContext setter");
+            assert.deepEqual(errors, [], "2b: suppressed close error");
+        }
+
+        {
+            // 2c. this.audioContext = null setter bumps -> _closeAudioContext getter bounces back
+            const { lmm, errors } = makeMediaEnv();
+            const inp = new lmm.LiveAudioInputManager();
+            let closeRan = 0;
+            const oldCtx = {
+                state: "running",
+                close() {
+                    closeRan++;
+                    throw new Error("bounced close error after setter");
+                },
+            };
+            Object.defineProperty(inp, "audioContext", {
+                configurable: true,
+                get: () => oldCtx,
+                set() {
+                    inp.generation = 1;
+                },
+            });
+            let closeMethodGets = 0;
+            Object.defineProperty(inp, "_closeAudioContext", {
+                configurable: true,
+                get() {
+                    closeMethodGets++;
+                    inp.generation = 0;
+                    return lmm.LiveAudioInputManager.prototype._closeAudioContext;
+                },
+            });
+
+            inp._releaseConnectResources(oldCtx, null);
+            assert.equal(closeMethodGets, 1, "2c: _closeAudioContext getter ran and bounced generation");
+            assert.equal(closeRan, 1, "2c: audioContext.close ran");
+            assert.deepEqual(errors, [], "2c: sticky latch after audioContext setter suppressed close error");
+        }
+
+        {
+            // 2d. _closeAudioContext getter bumps -> audioContext.state getter bounces back -> close() throws,
+            //     and non-delegating _closeAudioContext override bumps & throws -> fallback state bounces back
+            for (const mode of ["getter", "override-throw"]) {
+                const { lmm, errors } = makeMediaEnv();
+                const inp = new lmm.LiveAudioInputManager();
+                let closeRan = 0;
+                const oldCtx = {
+                    get state() {
+                        inp.generation = 0;
+                        return "running";
+                    },
+                    close() {
+                        closeRan++;
+                        throw new Error(`bounced ${mode} error`);
+                    },
+                };
+                if (mode === "getter") {
+                    Object.defineProperty(inp, "_closeAudioContext", {
+                        configurable: true,
+                        get() {
+                            inp.generation = 1;
+                            return function (ac) {
+                                inp.generation = 0;
+                                return lmm.LiveAudioInputManager.prototype._closeAudioContext.call(this, ac);
+                            };
+                        },
+                    });
+                } else {
+                    inp._closeAudioContext = () => {
+                        inp.generation = 1;
+                        throw new Error("override boom");
+                    };
+                }
+                inp._releaseConnectResources(oldCtx, null);
+                assert.equal(closeRan, 1, `2d(${mode}): audioContext.close ran`);
+                assert.deepEqual(errors, [], `2d(${mode}): sticky ownership suppressed bounced close error`);
+            }
+        }
+
+        {
+            // 2e. connectMicrophone() releaseLocalResources() with _releaseConnectResources getter or
+            //     non-delegating throwing override bumping generation (plus bounce-back in fallback)
+            for (const mode of ["getter", "override-throw"]) {
+                const errors = [];
+                let ctxClosed = 0;
+                let streamStopped = 0;
+                let supersededGen = 0;
+                let resolveGum;
+                const gumPromise = new Promise((resolve) => {
+                    resolveGum = resolve;
+                });
+                const lmm = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                            this.audioWorklet = { addModule: () => Promise.resolve() };
+                        }
+                        close() {
+                            ctxClosed++;
+                            inp.generation = supersededGen;
+                            throw new Error(`fallback close boom (${mode})`);
+                        }
+                    },
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => gumPromise,
+                        },
+                    },
+                    console: {
+                        log() {},
+                        warn() {},
+                        error(...args) {
+                            errors.push(args);
+                        },
+                    },
+                });
+                const inp = new lmm.LiveAudioInputManager();
+                const replacementStream = { id: "replacement-stream" };
+                let staleReleaseRan = 0;
+                if (mode === "getter") {
+                    Object.defineProperty(inp, "_releaseConnectResources", {
+                        configurable: true,
+                        get() {
+                            inp.generation = supersededGen + 1;
+                            inp.stream = replacementStream;
+                            return () => {
+                                staleReleaseRan++;
+                            };
+                        },
+                    });
+                } else {
+                    inp._releaseConnectResources = () => {
+                        inp.generation = supersededGen + 1;
+                        inp.stream = replacementStream;
+                        throw new Error("override release boom");
+                    };
+                }
+                const p = inp.connectMicrophone();
+                supersededGen = inp.generation + 1;
+                inp.generation = supersededGen; // Supersede before getUserMedia resolves -> triggers releaseLocalResources()
+                resolveGum({
+                    getTracks: () => [
+                        {
+                            stop() {
+                                streamStopped++;
+                                inp.generation = supersededGen; // Bounce back to releaseLocalResources entry generation!
+                                throw new Error(`fallback track boom (${mode})`);
+                            },
+                        },
+                    ],
+                });
+                await p;
+                assert.equal(staleReleaseRan, 0, `2e(${mode}): skipped stale _releaseConnectResources`);
+                assert.equal(streamStopped, 1, `2e(${mode}): fallback still stopped old stream`);
+                assert.equal(ctxClosed, 1, `2e(${mode}): fallback still closed old audioContext`);
+                assert.equal(inp.stream, replacementStream, `2e(${mode}): preserved replacement this.stream`);
+                assert.deepEqual(errors, [], `2e(${mode}): suppressed fallback track/close errors`);
+            }
+        }
+
+        // 3. LiveAudioInputManager._closeAudioContext() and LiveAudioOutputManager._closeAudioContext():
+        //    increment, delete, setter-only, and sticky bounce-back across state getter, close getter,
+        //    close() throw, and custom thenable .catch/.then.
+        for (const className of ["LiveAudioInputManager", "LiveAudioOutputManager"]) {
+            for (const kind of ["increment", "delete", "setter-only"]) {
+                // 3a. audioContext.close() mutates generation and throws
+                {
+                    const { lmm, errors } = makeMediaEnv();
+                    const mgr = new lmm[className]();
+                    let closeRan = 0;
+                    mgr._closeAudioContext({
+                        state: "running",
+                        close() {
+                            closeRan++;
+                            mutateOwnGen(mgr, kind);
+                            throw new Error(`stale ${className} close boom`);
+                        },
+                    });
+                    assert.equal(closeRan, 1, `3a(${className}/${kind}): close() ran`);
+                    assert.deepEqual(errors, [], `3a(${className}/${kind}): suppressed stale error`);
+                }
+
+                // 3b. audioContext.close getter mutates generation and throws
+                {
+                    const { lmm, errors } = makeMediaEnv();
+                    const mgr = new lmm[className]();
+                    let getterRan = 0;
+                    mgr._closeAudioContext({
+                        state: "running",
+                        get close() {
+                            getterRan++;
+                            mutateOwnGen(mgr, kind);
+                            throw new Error(`stale ${className} close getter boom`);
+                        },
+                    });
+                    assert.equal(getterRan, 1, `3b(${className}/${kind}): close getter ran`);
+                    assert.deepEqual(errors, [], `3b(${className}/${kind}): suppressed stale error`);
+                }
+
+                // 3c. audioContext.state getter mutates generation -> close getter bounces back and throws
+                {
+                    const { lmm, errors } = makeMediaEnv();
+                    const mgr = new lmm[className]();
+                    let stateGets = 0;
+                    let closeGets = 0;
+                    mgr._closeAudioContext({
+                        get state() {
+                            stateGets++;
+                            mutateOwnGen(mgr, kind);
+                            return "running";
+                        },
+                        get close() {
+                            closeGets++;
+                            Object.defineProperty(mgr, "generation", {
+                                configurable: true,
+                                enumerable: true,
+                                writable: true,
+                                value: 0,
+                            });
+                            throw new Error(`bounced ${className} close getter after state`);
+                        },
+                    });
+                    assert.equal(stateGets, 1, `3c(${className}/${kind}): state getter ran`);
+                    assert.equal(closeGets, 1, `3c(${className}/${kind}): close getter ran`);
+                    assert.deepEqual(errors, [], `3c(${className}/${kind}): sticky state latch suppressed error`);
+                }
+
+                // 3d. audioContext.close getter mutates generation -> close() bounces back and throws
+                {
+                    const { lmm, errors } = makeMediaEnv();
+                    const mgr = new lmm[className]();
+                    let closeRan = 0;
+                    mgr._closeAudioContext({
+                        state: "running",
+                        get close() {
+                            mutateOwnGen(mgr, kind);
+                            return () => {
+                                closeRan++;
+                                Object.defineProperty(mgr, "generation", {
+                                    configurable: true,
+                                    enumerable: true,
+                                    writable: true,
+                                    value: 0,
+                                });
+                                throw new Error(`bounced ${className} close after getter`);
+                            };
+                        },
+                    });
+                    assert.equal(closeRan, 1, `3d(${className}/${kind}): close() ran`);
+                    assert.deepEqual(errors, [], `3d(${className}/${kind}): sticky close-getter latch suppressed error`);
+                }
+
+                // 3e. audioContext.close() mutates generation and returns custom thenable whose .catch bounces back
+                {
+                    const { lmm, errors } = makeMediaEnv();
+                    const mgr = new lmm[className]();
+                    let catchGets = 0;
+                    let thenGets = 0;
+                    mgr._closeAudioContext({
+                        state: "running",
+                        close() {
+                            mutateOwnGen(mgr, kind);
+                            return {
+                                get catch() {
+                                    catchGets++;
+                                    Object.defineProperty(mgr, "generation", {
+                                        configurable: true,
+                                        enumerable: true,
+                                        writable: true,
+                                        value: 0,
+                                    });
+                                    return () => {};
+                                },
+                                get then() {
+                                    thenGets++;
+                                    return () => {};
+                                },
+                            };
+                        },
+                    });
+                    assert.equal(catchGets, 0, `3e(${className}/${kind}): skipped superseded custom thenable .catch`);
+                    assert.equal(thenGets, 0, `3e(${className}/${kind}): skipped superseded custom thenable .then`);
+                    assert.deepEqual(errors, [], `3e(${className}/${kind}): no errors`);
+                }
+
+                // 3f. custom thenable .catch getter mutates generation (returns non-function) -> .then bounces back
+                {
+                    const { lmm } = makeMediaEnv();
+                    const mgr = new lmm[className]();
+                    let catchGets = 0;
+                    let thenGets = 0;
+                    mgr._closeAudioContext({
+                        state: "running",
+                        close() {
+                            return {
+                                get catch() {
+                                    catchGets++;
+                                    mutateOwnGen(mgr, kind);
+                                    return null;
+                                },
+                                get then() {
+                                    thenGets++;
+                                    Object.defineProperty(mgr, "generation", {
+                                        configurable: true,
+                                        enumerable: true,
+                                        writable: true,
+                                        value: 0,
+                                    });
+                                    return () => {};
+                                },
+                            };
+                        },
+                    });
+                    assert.equal(catchGets, 1, `3f(${className}/${kind}): .catch getter ran once`);
+                    assert.equal(thenGets, 0, `3f(${className}/${kind}): skipped superseded .then after .catch bump`);
+                }
+            }
+        }
+
+        // 4. runAudioOutputCloseContext() via LiveAudioOutputManager.processorFailed() with
+        //    _closeAudioContext getter / non-delegating throwing override bumping generation
+        //    and audioContext.close() bouncing generation back and throwing.
+        for (const mode of ["getter", "override-throw"]) {
+            const { lmm, errors } = makeMediaEnv();
+            const out = new lmm.LiveAudioOutputManager();
+            const node = { disconnect() {}, onprocessorerror: null };
+            let closeRan = 0;
+            const ctx = {
+                get state() {
+                    out.generation = 1; // Bounce back to post-bump generation inside processorFailed()!
+                    return "running";
+                },
+                close() {
+                    closeRan++;
+                    throw new Error(`bounced output close (${mode})`);
+                },
+            };
+            out.workletNode = node;
+            out.audioContext = ctx;
+            if (mode === "getter") {
+                Object.defineProperty(out, "_closeAudioContext", {
+                    configurable: true,
+                    get() {
+                        out.generation = 2;
+                        return function (ac) {
+                            out.generation = 1;
+                            return lmm.LiveAudioOutputManager.prototype._closeAudioContext.call(this, ac);
+                        };
+                    },
+                });
+            } else {
+                out._closeAudioContext = () => {
+                    out.generation = 2;
+                    throw new Error("output override boom");
+                };
+            }
+            out.processorFailed(node, "boom");
+            assert.equal(closeRan, 1, `4(${mode}): audioContext.close ran`);
+            assert.deepEqual(
+                errors.filter(([msg]) => String(msg).includes("Error closing")),
+                [],
+                `4(${mode}): sticky ownership suppressed bounced output close error`
+            );
+            assert.equal(errors.length, 1, `4(${mode}): only the initial processorFailed log ran`);
+        }
+
+        // 5. Non-object `this` (trackSelf === false) does not throw WeakMap errors.
+        {
+            const { lmm } = makeMediaEnv();
+            let trackStopped = 0;
+            let ctxClosed = 0;
+            assert.doesNotThrow(() =>
+                lmm.LiveAudioInputManager.prototype._releaseConnectResources.call(
+                    null,
+                    {
+                        state: "running",
+                        close() {
+                            ctxClosed++;
+                        },
+                    },
+                    {
+                        getTracks: () => [
+                            {
+                                stop() {
+                                    trackStopped++;
+                                },
+                            },
+                        ],
+                    }
+                )
+            );
+            assert.equal(trackStopped, 1, "5a: non-object _releaseConnectResources stopped stream");
+            assert.equal(ctxClosed, 1, "5a: non-object _releaseConnectResources closed context");
+
+            let inpClosed = 0;
+            let outClosed = 0;
+            assert.doesNotThrow(() =>
+                lmm.LiveAudioInputManager.prototype._closeAudioContext.call(null, {
+                    state: "running",
+                    close() {
+                        inpClosed++;
+                    },
+                })
+            );
+            assert.doesNotThrow(() =>
+                lmm.LiveAudioOutputManager.prototype._closeAudioContext.call(null, {
+                    state: "running",
+                    close() {
+                        outClosed++;
+                    },
+                })
+            );
+            assert.equal(inpClosed, 1, "5b: non-object input _closeAudioContext closed context");
+            assert.equal(outClosed, 1, "5c: non-object output _closeAudioContext closed context");
+        }
+
+        // 6. Positive controls: normal (0) and NaN (SameValueZero) unchanged generations still clear
+        //    matching/unreadable fields, log genuine close/track errors, and attach custom thenable .catch.
+        for (const initialGen of [0, Number.NaN]) {
+            // 6a. _releaseConnectResources() unchanged generation
+            {
+                const { lmm, errors } = makeMediaEnv();
+                const inp = new lmm.LiveAudioInputManager();
+                inp.generation = initialGen;
+                const oldStream = {
+                    getTracks: () => [
+                        {
+                            stop() {
+                                throw new Error("genuine track stop error");
+                            },
+                        },
+                    ],
+                };
+                const oldCtx = {
+                    state: "running",
+                    close() {
+                        throw new Error("genuine input close error");
+                    },
+                };
+                inp.stream = oldStream;
+                inp.audioContext = oldCtx;
+                inp._releaseConnectResources(oldCtx, oldStream);
+                assert.equal(inp.stream, null, `6a(gen=${initialGen}): cleared matching this.stream`);
+                assert.equal(inp.audioContext, null, `6a(gen=${initialGen}): cleared matching this.audioContext`);
+                assert.equal(errors.length, 2, `6a(gen=${initialGen}): logged both genuine track and close errors`);
+            }
+
+            // 6b. LiveAudioInputManager._closeAudioContext() & LiveAudioOutputManager._closeAudioContext()
+            for (const className of ["LiveAudioInputManager", "LiveAudioOutputManager"]) {
+                const { lmm, errors } = makeMediaEnv();
+                const mgr = new lmm[className]();
+                mgr.generation = initialGen;
+                mgr._closeAudioContext({
+                    state: "running",
+                    close() {
+                        throw new Error(`genuine ${className} close error`);
+                    },
+                });
+                assert.equal(errors.length, 1, `6b(${className}/gen=${initialGen}): logged genuine close error`);
+
+                let catchCalled = 0;
+                mgr._closeAudioContext({
+                    state: "running",
+                    close() {
+                        return {
+                            catch(fn) {
+                                catchCalled++;
+                                assert.equal(typeof fn, "function");
+                            },
+                        };
+                    },
+                });
+                assert.equal(catchCalled, 1, `6b(${className}/gen=${initialGen}): called custom thenable .catch`);
+            }
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

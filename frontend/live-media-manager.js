@@ -1142,19 +1142,31 @@ function errorMediaQuietly(...args) {
  * @param {(() => boolean) | null} [isStillOwned=null]
  */
 function closeAudioContext(audioContext, errorMessage, isStillOwned = null) {
-    if (!audioContext || readAudioContextState(audioContext) === "closed") return;
+    if (!audioContext) return;
+    const state = readAudioContextState(audioContext);
+    let owned = isOwnedForLog(isStillOwned);
+    if (state === "closed") return;
+    const checkOwned = isStillOwned
+        ? () => {
+              if (owned && !isOwnedForLog(isStillOwned)) {
+                  owned = false;
+              }
+              return owned;
+          }
+        : null;
     let closeResult;
     try {
         const close = audioContext.close;
+        if (checkOwned) checkOwned();
         if (typeof close !== "function") return;
         closeResult = close.call(audioContext);
     } catch (error) {
-        if (errorMessage && isOwnedForLog(isStillOwned)) {
+        if (errorMessage && (!checkOwned || checkOwned())) {
             errorMediaQuietly(errorMessage, error);
         }
         return;
     }
-    suppressPromiseRejection(closeResult, isStillOwned);
+    suppressPromiseRejection(closeResult, checkOwned);
 }
 
 /**
@@ -1985,13 +1997,23 @@ function runAudioOutputCloseContext(manager, audioContext, shouldRun = null, isS
     const trackManager = isWeakKey(manager);
     const hadPreviousOwnership = trackManager && audioOutputActiveCloseOwnership.has(manager);
     const previousOwnership = hadPreviousOwnership ? audioOutputActiveCloseOwnership.get(manager) || null : null;
+    let owned = isOwnedForLog(isStillOwned);
+    const checkOwned = isStillOwned
+        ? () => {
+              if (owned && !isOwnedForLog(isStillOwned)) {
+                  owned = false;
+              }
+              return owned;
+          }
+        : null;
     if (trackManager) {
-        audioOutputActiveCloseOwnership.set(manager, isStillOwned);
+        audioOutputActiveCloseOwnership.set(manager, checkOwned);
     }
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager._closeAudioContext);
+        if (checkOwned) checkOwned();
         if (delegatedForContext() || (shouldRun && !shouldRun())) return;
         if (typeof method !== "function") {
             throw new TypeError("_closeAudioContext is not a function");
@@ -1999,8 +2021,9 @@ function runAudioOutputCloseContext(manager, audioContext, shouldRun = null, isS
         called = method;
         method.call(manager, audioContext);
     } catch {
+        if (checkOwned) checkOwned();
         if (called !== fallback && !delegatedForContext() && (!shouldRun || shouldRun())) {
-            closeAudioContext(audioContext, "Error closing audio output context:", isStillOwned);
+            closeAudioContext(audioContext, "Error closing audio output context:", checkOwned);
         }
     } finally {
         if (trackManager) {
@@ -2779,6 +2802,14 @@ class LiveAudioOutputManager {
         const readExternalBackOffCount = () =>
             (audioOutputBackOffCounts.get(this) || 0) - (audioOutputSelfBackOffCounts.get(this) || 0);
         const externalBackOffCount = trackSelf ? readExternalBackOffCount() : 0;
+        const isDataGenerationChanged = trackSelf ? createOwnDataChangeChecker(this, "generation") : () => false;
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         if (trackSelf) {
             audioOutputCloseContextCalls.set(this, (audioOutputCloseContextCalls.get(this) || 0) + 1);
         }
@@ -2792,7 +2823,8 @@ class LiveAudioOutputManager {
         const isStillOwned = () =>
             (callerOwnership ? isOwnedForLog(callerOwnership) : true) &&
             (!trackSelf ||
-                ((audioOutputCloseCounts.get(this) || 0) === closeCount &&
+                (!isGenerationSuperseded() &&
+                    (audioOutputCloseCounts.get(this) || 0) === closeCount &&
                     (audioOutputResumeCounts.get(this) || 0) === resumeCount &&
                     (audioOutputInitCounts.get(this) || 0) === initCount &&
                     (audioOutputCrashCounts.get(this) || 0) === crashCount &&
@@ -4380,13 +4412,24 @@ function onTrackEnded(tracks, listener) {
  */
 function stopStreamTracks(stream, label, isStillOwned = null) {
     if (!stream) return;
+    let owned = isOwnedForLog(isStillOwned);
+    const checkOwned = isStillOwned
+        ? () => {
+              if (owned && !isOwnedForLog(isStillOwned)) {
+                  owned = false;
+              }
+              return owned;
+          }
+        : null;
     let tracks;
     try {
         const getTracks = stream.getTracks;
+        if (checkOwned) checkOwned();
         if (typeof getTracks !== "function") return;
         tracks = getTracks.call(stream);
+        if (checkOwned) checkOwned();
     } catch (error) {
-        if (isOwnedForLog(isStillOwned)) {
+        if (!checkOwned || checkOwned()) {
             errorMediaQuietly(`Error reading ${formatMediaLabel(label)} stream tracks:`, error);
         }
         return;
@@ -4395,10 +4438,12 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
     let iterator;
     try {
         const getIterator = tracks[Symbol.iterator];
+        if (checkOwned) checkOwned();
         if (typeof getIterator !== "function") return;
         iterator = getIterator.call(tracks);
+        if (checkOwned) checkOwned();
     } catch (error) {
-        if (isOwnedForLog(isStillOwned)) {
+        if (!checkOwned || checkOwned()) {
             errorMediaQuietly(`Error iterating ${formatMediaLabel(label)} stream tracks:`, error);
         }
         return;
@@ -4407,9 +4452,10 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
     let next;
     try {
         next = iterator.next;
+        if (checkOwned) checkOwned();
         if (typeof next !== "function") return;
     } catch (error) {
-        if (isOwnedForLog(isStillOwned)) {
+        if (!checkOwned || checkOwned()) {
             errorMediaQuietly(`Error iterating ${formatMediaLabel(label)} stream tracks:`, error);
         }
         return;
@@ -4418,10 +4464,15 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
         let track;
         try {
             const step = next.call(iterator);
-            if (!step || typeof step !== "object" || step.done) break;
+            if (checkOwned) checkOwned();
+            if (!step || typeof step !== "object") break;
+            const done = step.done;
+            if (checkOwned) checkOwned();
+            if (done) break;
             track = step.value;
+            if (checkOwned) checkOwned();
         } catch (error) {
-            if (isOwnedForLog(isStillOwned)) {
+            if (!checkOwned || checkOwned()) {
                 errorMediaQuietly(`Error iterating ${formatMediaLabel(label)} stream tracks:`, error);
             }
             return;
@@ -4429,11 +4480,13 @@ function stopStreamTracks(stream, label, isStillOwned = null) {
         if (!track || typeof track !== "object") continue;
         try {
             const stop = track.stop;
+            if (checkOwned) checkOwned();
             if (typeof stop === "function") {
                 stop.call(track);
+                if (checkOwned) checkOwned();
             }
         } catch (error) {
-            if (isOwnedForLog(isStillOwned)) {
+            if (!checkOwned || checkOwned()) {
                 errorMediaQuietly(`Error stopping ${formatMediaLabel(label)} track:`, error);
             }
         }
@@ -4724,13 +4777,23 @@ function runAudioInputCloseContext(manager, audioContext, shouldRun = null, isSt
     const trackManager = isWeakKey(manager);
     const hadPreviousOwnership = trackManager && audioInputActiveCloseOwnership.has(manager);
     const previousOwnership = hadPreviousOwnership ? audioInputActiveCloseOwnership.get(manager) || null : null;
+    let owned = isOwnedForLog(isStillOwned);
+    const checkOwned = isStillOwned
+        ? () => {
+              if (owned && !isOwnedForLog(isStillOwned)) {
+                  owned = false;
+              }
+              return owned;
+          }
+        : null;
     if (trackManager) {
-        audioInputActiveCloseOwnership.set(manager, isStillOwned);
+        audioInputActiveCloseOwnership.set(manager, checkOwned);
     }
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager._closeAudioContext);
+        if (checkOwned) checkOwned();
         if (delegatedForContext() || (shouldRun && !shouldRun())) return;
         if (typeof method !== "function") {
             throw new TypeError("_closeAudioContext is not a function");
@@ -4738,8 +4801,9 @@ function runAudioInputCloseContext(manager, audioContext, shouldRun = null, isSt
         called = method;
         method.call(manager, audioContext);
     } catch {
+        if (checkOwned) checkOwned();
         if (called !== fallback && !delegatedForContext() && (!shouldRun || shouldRun())) {
-            closeAudioContext(audioContext, "Error closing microphone audio context", isStillOwned);
+            closeAudioContext(audioContext, "Error closing microphone audio context", checkOwned);
         }
     } finally {
         if (trackManager) {
@@ -4903,9 +4967,18 @@ class LiveAudioInputManager {
         const releaseLocalResources = (targetContext, targetStream, options) => {
             const connectBeforeRelease = audioInputConnectCounts.get(this) || 0;
             const disconnectBeforeRelease = audioInputDisconnectCounts.get(this) || 0;
+            const isReleaseDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
+            let supersededByReleaseGeneration = false;
+            const isReleaseGenerationSuperseded = () => {
+                if (isReleaseDataGenerationChanged()) {
+                    supersededByReleaseGeneration = true;
+                }
+                return supersededByReleaseGeneration;
+            };
             const releaseLifecycleChanged = () =>
                 (audioInputConnectCounts.get(this) || 0) !== connectBeforeRelease ||
-                (audioInputDisconnectCounts.get(this) || 0) !== disconnectBeforeRelease;
+                (audioInputDisconnectCounts.get(this) || 0) !== disconnectBeforeRelease ||
+                isReleaseGenerationSuperseded();
             const isReleaseOwned = () => !releaseLifecycleChanged();
             const trackSelf = isWeakKey(this);
             const hadPreviousReleaseOwnership = trackSelf && audioInputActiveReleaseOwnership.has(this);
@@ -4944,6 +5017,7 @@ class LiveAudioInputManager {
                         writeTeardownField(() => {
                             this.stream = null;
                         });
+                        releaseLifecycleChanged();
                     }
                 }
                 if (needContext) {
@@ -4951,6 +5025,7 @@ class LiveAudioInputManager {
                         writeTeardownField(() => {
                             this.audioContext = null;
                         });
+                        releaseLifecycleChanged();
                     }
                     if (isWeakKey(targetContext)) releasedAudioInputResources.add(targetContext);
                     closeAudioContext(targetContext, "Error closing microphone audio context", isReleaseOwned);
@@ -5894,14 +5969,25 @@ class LiveAudioInputManager {
     _releaseConnectResources(audioContext, stream = null, options = undefined) {
         const trackSelf = isWeakKey(this);
         const callerOwnership = trackSelf ? audioInputActiveReleaseOwnership.get(this) || null : null;
-        audioInputReleaseConnectCounts.set(this, (audioInputReleaseConnectCounts.get(this) || 0) + 1);
-        const connectBefore = audioInputConnectCounts.get(this) || 0;
-        const disconnectBefore = audioInputDisconnectCounts.get(this) || 0;
-        const isReplaced = () => (audioInputConnectCounts.get(this) || 0) !== connectBefore;
+        if (trackSelf) {
+            audioInputReleaseConnectCounts.set(this, (audioInputReleaseConnectCounts.get(this) || 0) + 1);
+        }
+        const connectBefore = trackSelf ? audioInputConnectCounts.get(this) || 0 : 0;
+        const disconnectBefore = trackSelf ? audioInputDisconnectCounts.get(this) || 0 : 0;
+        const isDataGenerationChanged = trackSelf ? createOwnDataChangeChecker(this, "generation") : () => false;
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
+        const isReplaced = () =>
+            (trackSelf && (audioInputConnectCounts.get(this) || 0) !== connectBefore) || isGenerationSuperseded();
         const isStillOwned = () =>
             (callerOwnership ? isOwnedForLog(callerOwnership) : true) &&
             !isReplaced() &&
-            (audioInputDisconnectCounts.get(this) || 0) === disconnectBefore;
+            (!trackSelf || (audioInputDisconnectCounts.get(this) || 0) === disconnectBefore);
         if (stream) {
             const alreadyReleased = isWeakKey(stream) && releasedAudioInputResources.has(stream);
             if (!alreadyReleased) {
@@ -5910,15 +5996,15 @@ class LiveAudioInputManager {
             }
             const clearStream =
                 !isReplaced() &&
-                (options && typeof options.clearStreamField === "boolean"
-                    ? options.clearStreamField
-                    : (() => {
-                          const state =
-                              options && options.streamState
-                                  ? options.streamState
-                                  : readOwnedFieldState(() => this.stream, stream);
-                          return !isReplaced() && (state === "match" || state === "unreadable");
-                      })());
+                (() => {
+                    const explicitClear = options ? options.clearStreamField : undefined;
+                    if (isReplaced()) return false;
+                    if (typeof explicitClear === "boolean") return explicitClear;
+                    const explicitState = options ? options.streamState : undefined;
+                    if (isReplaced()) return false;
+                    const state = explicitState || readOwnedFieldState(() => this.stream, stream);
+                    return !isReplaced() && (state === "match" || state === "unreadable");
+                })();
             if (clearStream) {
                 writeTeardownField(() => {
                     this.stream = null;
@@ -5928,15 +6014,15 @@ class LiveAudioInputManager {
         if (audioContext) {
             const clearAudioContext =
                 !isReplaced() &&
-                (options && typeof options.clearAudioContextField === "boolean"
-                    ? options.clearAudioContextField
-                    : (() => {
-                          const state =
-                              options && options.audioContextState
-                                  ? options.audioContextState
-                                  : readOwnedFieldState(() => this.audioContext, audioContext);
-                          return !isReplaced() && (state === "match" || state === "unreadable");
-                      })());
+                (() => {
+                    const explicitClear = options ? options.clearAudioContextField : undefined;
+                    if (isReplaced()) return false;
+                    if (typeof explicitClear === "boolean") return explicitClear;
+                    const explicitState = options ? options.audioContextState : undefined;
+                    if (isReplaced()) return false;
+                    const state = explicitState || readOwnedFieldState(() => this.audioContext, audioContext);
+                    return !isReplaced() && (state === "match" || state === "unreadable");
+                })();
             if (clearAudioContext) {
                 writeTeardownField(() => {
                     this.audioContext = null;
@@ -5956,6 +6042,14 @@ class LiveAudioInputManager {
         const callerOwnership = trackSelf ? audioInputActiveCloseOwnership.get(this) || null : null;
         const connectBefore = trackSelf ? audioInputConnectCounts.get(this) || 0 : 0;
         const disconnectBefore = trackSelf ? audioInputDisconnectCounts.get(this) || 0 : 0;
+        const isDataGenerationChanged = trackSelf ? createOwnDataChangeChecker(this, "generation") : () => false;
+        let supersededByGeneration = false;
+        const isGenerationSuperseded = () => {
+            if (isDataGenerationChanged()) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         if (trackSelf) {
             audioInputCloseContextCalls.set(this, (audioInputCloseContextCalls.get(this) || 0) + 1);
         }
@@ -5968,7 +6062,8 @@ class LiveAudioInputManager {
         const isStillOwned = () =>
             (callerOwnership ? isOwnedForLog(callerOwnership) : true) &&
             (!trackSelf ||
-                ((audioInputConnectCounts.get(this) || 0) === connectBefore &&
+                (!isGenerationSuperseded() &&
+                    (audioInputConnectCounts.get(this) || 0) === connectBefore &&
                     (audioInputDisconnectCounts.get(this) || 0) === disconnectBefore));
         closeAudioContext(audioContext, "Error closing microphone audio context", isStillOwned);
     }
