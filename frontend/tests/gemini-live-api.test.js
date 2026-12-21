@@ -50480,3 +50480,710 @@ test("postWithRetry() preserves abortedInFlight for structured abort reasons and
         assert.equal(reasonReads, 2);
     }
 });
+
+test("runGeminiTeardownMethodIf() caller shouldRun predicates ignore nested synthetic counter bumps while honoring real delegation and lifecycle changes (954-F2)", async () => {
+    const makeHarness = ({ withWebRtcCtor = false } = {}) => {
+        const sockets = [];
+        class TrackingWs extends FakeWebSocket {
+            constructor(url) {
+                super();
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                this.closeCalls = 0;
+                sockets.push(this);
+            }
+            close() {
+                this.closeCalls++;
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const timers = new Map();
+        const clearedTimers = [];
+        const intervals = new Map();
+        const clearedIntervals = [];
+        let nextTimerId = 100;
+        let nextIntervalId = 500;
+        let now = 1000;
+        const globals = {
+            WebSocket: TrackingWs,
+            AbortController,
+            performance: { now: () => now },
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                statusText: "OK",
+                headers: { get: () => "application/json" },
+                json: async () => ({ project_id: "proj-test", idle_timeout_s: 0 }),
+            }),
+            setTimeout: (fn, ms) => {
+                const id = nextTimerId++;
+                timers.set(id, { fn, ms });
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimers.push(id);
+                timers.delete(id);
+            },
+            setInterval: (fn, ms) => {
+                const id = nextIntervalId++;
+                intervals.set(id, { fn, ms });
+                return id;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+                intervals.delete(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        };
+        if (withWebRtcCtor) {
+            globals.G3RtcWebRtcManager = class FakeWebRtc {
+                close() {}
+            };
+        }
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "runGeminiTeardownMethod", "runGeminiErrorTeardownAndReport"],
+            globals
+        );
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+        return {
+            ctx,
+            api,
+            sockets,
+            timers,
+            clearedTimers,
+            intervals,
+            clearedIntervals,
+            advance: (ms) => {
+                now += ms;
+            },
+        };
+    };
+
+    // 1. fallBackToWebSocketMedia(): normal path and transportMode-setter catch both fall back to
+    //    prototype._closeWebRtcManager after an inner synthetic webRtcCloseCounts bump, while real
+    //    prototype delegation or disconnect() still suppresses fallback.
+    for (const mode of ["getter", "override", "setter-throw"]) {
+        const h = makeHarness();
+        h.api.transportMode = "webrtc";
+        let closeCalls = 0;
+        h.api.webRtcManager = {
+            close() {
+                closeCalls++;
+            },
+        };
+        let reads = 0;
+        if (mode === "getter" || mode === "setter-throw") {
+            Object.defineProperty(h.api, "_closeWebRtcManager", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1) {
+                        h.api.fallBackToWebSocketMedia();
+                        throw new Error("outer close getter boom");
+                    }
+                    return () => {};
+                },
+            });
+            if (mode === "setter-throw") {
+                Object.defineProperty(h.api, "transportMode", {
+                    configurable: true,
+                    get: () => "webrtc",
+                    set() {
+                        if (reads === 0) {
+                            throw new Error("transportMode setter boom");
+                        }
+                    },
+                });
+            }
+        } else {
+            h.api._closeWebRtcManager = () => {
+                reads++;
+                if (reads === 1) {
+                    h.api.fallBackToWebSocketMedia();
+                    throw new Error("outer close override boom");
+                }
+            };
+        }
+        if (mode === "setter-throw") {
+            assert.throws(() => h.api.fallBackToWebSocketMedia(), /transportMode setter boom/);
+        } else {
+            h.api.fallBackToWebSocketMedia();
+        }
+        assert.equal(reads, 2, `fallBackToWebSocketMedia/${mode}: outer and inner non-delegating read ran`);
+        assert.equal(closeCalls, 1, `fallBackToWebSocketMedia/${mode}: prototype._closeWebRtcManager fallback ran`);
+    }
+    // Control: real delegation or disconnect() inside throwing _closeWebRtcManager suppresses fallback.
+    for (const control of ["real-delegation", "disconnect"]) {
+        const h = makeHarness();
+        h.api.transportMode = "webrtc";
+        let closeCalls = 0;
+        h.api.webRtcManager = {
+            close() {
+                closeCalls++;
+            },
+        };
+        Object.defineProperty(h.api, "_closeWebRtcManager", {
+            configurable: true,
+            get() {
+                if (control === "real-delegation") {
+                    h.ctx.GeminiLiveAPI.prototype._closeWebRtcManager.call(h.api);
+                } else {
+                    h.api.disconnect();
+                }
+                throw new Error("control boom");
+            },
+        });
+        h.api.fallBackToWebSocketMedia();
+        assert.equal(
+            closeCalls,
+            control === "real-delegation" ? 1 : 0,
+            `fallBackToWebSocketMedia/${control}: fallback suppressed`
+        );
+    }
+
+    // 2. onReceiveMessage() SETUP COMPLETE: throwing non-delegating clearSetupTimer getter/override
+    //    after an inner synthetic setupTimerClearCounts bump falls back to prototype.clearSetupTimer.
+    for (const mode of ["getter", "override"]) {
+        const h = makeHarness();
+        h.api.transportMode = "websocket";
+        h.api.sendInitialSetupMessages = () => {};
+        await h.api.connect();
+        const ws = h.sockets[0];
+        ws.onopen();
+        const armedSetupTimer = h.api.setupTimer;
+        assert.notEqual(armedSetupTimer, null);
+        let calls = 0;
+        if (mode === "getter") {
+            Object.defineProperty(h.api, "clearSetupTimer", {
+                configurable: true,
+                get() {
+                    calls++;
+                    if (calls === 1) {
+                        ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+                        throw new Error("outer clearSetupTimer getter boom");
+                    }
+                    return () => {};
+                },
+            });
+        } else {
+            h.api.clearSetupTimer = () => {
+                calls++;
+                if (calls === 1) {
+                    ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+                    throw new Error("outer clearSetupTimer override boom");
+                }
+            };
+        }
+        ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(calls, 2, `SETUP COMPLETE/${mode}: outer and inner non-delegating clear ran`);
+        assert.equal(h.api.setupTimer, null, `SETUP COMPLETE/${mode}: prototype.clearSetupTimer fallback ran`);
+        assert.equal(h.timers.has(armedSetupTimer), false, `SETUP COMPLETE/${mode}: setupTimer removed`);
+        h.api.disconnect();
+    }
+    // Control: real prototype.clearSetupTimer delegation skips duplicate clearTimeout.
+    {
+        const h = makeHarness();
+        h.api.transportMode = "websocket";
+        h.api.sendInitialSetupMessages = () => {};
+        await h.api.connect();
+        const ws = h.sockets[0];
+        ws.onopen();
+        const armedSetupTimer = h.api.setupTimer;
+        let protoClears = 0;
+        const origClear = h.ctx.GeminiLiveAPI.prototype.clearSetupTimer;
+        h.api.clearSetupTimer = () => {
+            protoClears++;
+            origClear.call(h.api);
+            throw new Error("post-delegation boom");
+        };
+        ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(protoClears, 1);
+        assert.equal(
+            h.clearedTimers.filter((id) => id === armedSetupTimer).length,
+            1,
+            "SETUP COMPLETE control: real delegation clears setupTimer once"
+        );
+        h.api.disconnect();
+    }
+
+    // 3. runGeminiErrorTeardownAndReport(): throwing non-delegating _teardownSessionQuietly getter/override
+    //    after an inner synthetic sessionTeardownCounts bump falls back to prototype._teardownSessionQuietly.
+    for (const mode of ["getter", "override"]) {
+        const h = makeHarness();
+        h.api.transportMode = "websocket";
+        h.api.sendInitialSetupMessages = () => {};
+        h.api.onErrorMessage = () => {};
+        await h.api.connect();
+        const ws = h.sockets[0];
+        ws.onopen();
+        let calls = 0;
+        if (mode === "getter") {
+            Object.defineProperty(h.api, "_teardownSessionQuietly", {
+                configurable: true,
+                get() {
+                    calls++;
+                    if (calls === 1) {
+                        ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+                        throw new Error("outer teardown getter boom");
+                    }
+                    return () => {};
+                },
+            });
+        } else {
+            h.api._teardownSessionQuietly = () => {
+                calls++;
+                if (calls === 1) {
+                    ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+                    throw new Error("outer teardown override boom");
+                }
+            };
+        }
+        h.api.onConnectionStarted = () => {
+            throw new Error("start boom");
+        };
+        ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(calls, 2, `runGeminiErrorTeardownAndReport/${mode}: outer and inner calls ran`);
+        assert.equal(
+            ws.readyState,
+            FakeWebSocket.CLOSED,
+            `runGeminiErrorTeardownAndReport/${mode}: prototype._teardownSessionQuietly closed WebSocket`
+        );
+    }
+
+    // 4. webRtcManager.onConnectionFailed and startIdleTimer() stopSessionAndReport():
+    //    inner synthetic disconnect (via webRtcManager.onConnectionFailed) before throwing falls back
+    //    to prototype.disconnect and closes the WebSocket, while real prototype.disconnect skips duplicate.
+    for (const trigger of ["onConnectionFailed", "idleTimeout"]) {
+        const h = makeHarness({ withWebRtcCtor: true });
+        h.api.transportMode = "websocket";
+        h.api.sendInitialSetupMessages = () => {};
+        h.api.onErrorMessage = () => {};
+        const rtc = h.api.webRtcManager;
+        await h.api.connect();
+        const ws = h.sockets[0];
+        ws.onopen();
+        if (trigger === "idleTimeout") {
+            h.api.idleTimeoutMs = 1000;
+            h.api.startIdleTimer();
+        }
+        let calls = 0;
+        Object.defineProperty(h.api, "disconnect", {
+            configurable: true,
+            get() {
+                calls++;
+                if (calls === 1) {
+                    rtc.onConnectionFailed();
+                    throw new Error("outer disconnect getter boom");
+                }
+                return () => {};
+            },
+        });
+        if (trigger === "onConnectionFailed") {
+            rtc.onConnectionFailed();
+        } else {
+            h.advance(1000);
+            const idleEntry = h.timers.get(h.api.idleTimer);
+            assert.ok(idleEntry, "idleTimer scheduled");
+            idleEntry.fn();
+        }
+        assert.equal(calls, 2, `${trigger}: outer and inner non-delegating disconnect ran`);
+        assert.equal(
+            ws.readyState,
+            FakeWebSocket.CLOSED,
+            `${trigger}: prototype.disconnect fallback closed WebSocket`
+        );
+    }
+    // Control: real prototype.disconnect delegation inside throwing getter skips duplicate disconnect.
+    {
+        const h = makeHarness({ withWebRtcCtor: true });
+        h.api.transportMode = "websocket";
+        h.api.sendInitialSetupMessages = () => {};
+        h.api.onErrorMessage = () => {};
+        const rtc = h.api.webRtcManager;
+        await h.api.connect();
+        const ws = h.sockets[0];
+        ws.onopen();
+        Object.defineProperty(h.api, "disconnect", {
+            configurable: true,
+            get() {
+                h.ctx.GeminiLiveAPI.prototype.disconnect.call(h.api);
+                throw new Error("post-real-disconnect boom");
+            },
+        });
+        rtc.onConnectionFailed();
+        assert.equal(ws.closeCalls, 1, "onConnectionFailed control: WebSocket closed once");
+    }
+
+    // 5. connect() pre-prepare catch: _teardownSessionQuietly and _closeWebRtcManager fall back after
+    //    inner synthetic counter bumps.
+    {
+        const h = makeHarness();
+        h.api.transportMode = "webrtc";
+        h.api.setupTimer = 140;
+        h.timers.set(140, { fn: () => {}, ms: 30000 });
+        let closeCalls = 0;
+        h.api.webRtcManager = {
+            close() {
+                closeCalls++;
+            },
+        };
+        // Pre-seed a synthetic teardown bump so raw !== real before connect() catch runs.
+        h.api._teardownSessionQuietly = () => {};
+        h.ctx.runGeminiTeardownMethod(h.api, "_teardownSessionQuietly");
+        let tdReads = 0;
+        Object.defineProperty(h.api, "_teardownSessionQuietly", {
+            configurable: true,
+            get() {
+                tdReads++;
+                if (tdReads === 1) {
+                    h.ctx.runGeminiTeardownMethod(h.api, "_teardownSessionQuietly");
+                    throw new Error("connect catch teardown getter boom");
+                }
+                return () => {};
+            },
+        });
+        h.api.cancelPrepare = () => {
+            throw new Error("connect pre-prepare boom");
+        };
+        await h.api.connect();
+        assert.equal(tdReads, 2, "connect catch _teardownSessionQuietly: outer and inner read ran");
+        assert.equal(h.api.setupTimer, null, "connect catch _teardownSessionQuietly: prototype fallback cleared setupTimer");
+        assert.equal(closeCalls, 1, "connect catch _teardownSessionQuietly: prototype fallback closed WebRTC");
+    }
+    {
+        const h = makeHarness();
+        h.api.transportMode = "webrtc";
+        let closeCalls = 0;
+        h.api.webRtcManager = {
+            close() {
+                closeCalls++;
+            },
+        };
+        // Force _teardownSessionQuietly to return false (non-delegating) so connect() catch enters
+        // the trailing _closeWebRtcManager guard.
+        h.api._teardownSessionQuietly = () => false;
+        let rtcReads = 0;
+        Object.defineProperty(h.api, "_closeWebRtcManager", {
+            configurable: true,
+            get() {
+                rtcReads++;
+                if (rtcReads === 1) {
+                    h.api.fallBackToWebSocketMedia();
+                    throw new Error("connect catch closeWebRtc getter boom");
+                }
+                return () => {};
+            },
+        });
+        h.api.cancelPrepare = () => {
+            throw new Error("connect pre-prepare boom 2");
+        };
+        await h.api.connect();
+        assert.equal(rtcReads, 2, "connect catch _closeWebRtcManager: outer and inner read ran");
+        assert.equal(closeCalls, 1, "connect catch _closeWebRtcManager: prototype fallback closed WebRTC");
+    }
+
+    // 6. resume() pre-prepare catch:
+    //    (a) pre-existing synthetic setupTimerClearCounts / bandwidthStopCounts / cancelPrepareCounts
+    //        bumps still allow finishTeardownStep() prototype fallbacks when try throws;
+    //    (b) inner synthetic webRtcCloseCounts / idleTimerClearCounts bumps in catch still fall back.
+    {
+        const h = makeHarness();
+        h.api.transportMode = "webrtc";
+        h.api.enableSessionResumption = true;
+        h.api.latestResumptionHandle = "h-resume-f2";
+        h.api.sendInitialSetupMessages = () => {};
+        // Seed synthetic bumps before resume() starts so raw !== real on all three counters.
+        h.api.clearSetupTimer = () => {};
+        h.api.stopUpdateBandwidthUsage = () => {};
+        h.api.cancelPrepare = () => {};
+        h.ctx.runGeminiTeardownMethod(h.api, "clearSetupTimer");
+        h.ctx.runGeminiTeardownMethod(h.api, "stopUpdateBandwidthUsage");
+        h.ctx.runGeminiTeardownMethod(h.api, "cancelPrepare");
+        delete h.api.clearSetupTimer;
+        delete h.api.stopUpdateBandwidthUsage;
+        delete h.api.cancelPrepare;
+
+        h.api.setupTimer = 101;
+        h.timers.set(101, { fn: () => {}, ms: 30000 });
+        h.api.intervalId = 501;
+        h.intervals.set(501, { fn: () => {}, ms: 2000 });
+        h.api.idleTimer = 102;
+        h.timers.set(102, { fn: () => {}, ms: 60000 });
+        h.api.updateBandwidthUsage = () => {};
+        let closeCalls = 0;
+        h.api.webRtcManager = {
+            close() {
+                closeCalls++;
+            },
+        };
+        // Make clearSetupTimer throw in try (failedTeardownStep === "clearSetupTimer") after an inner
+        // synthetic clearSetupTimer bump, and make _closeWebRtcManager / clearIdleTimer throw in catch
+        // after inner synthetic bumps.
+        let clearSetupCalls = 0;
+        h.api.clearSetupTimer = () => {
+            clearSetupCalls++;
+            if (clearSetupCalls === 1) {
+                h.ctx.runGeminiTeardownMethod(h.api, "clearSetupTimer");
+                throw new Error("resume try clearSetupTimer boom");
+            }
+        };
+        let bwReads = 0;
+        Object.defineProperty(h.api, "stopUpdateBandwidthUsage", {
+            configurable: true,
+            get() {
+                bwReads++;
+                if (bwReads === 1) {
+                    h.ctx.runGeminiTeardownMethod(h.api, "stopUpdateBandwidthUsage");
+                    throw new Error("resume catch bw getter boom");
+                }
+                return () => {};
+            },
+        });
+        let rtcReads = 0;
+        Object.defineProperty(h.api, "_closeWebRtcManager", {
+            configurable: true,
+            get() {
+                rtcReads++;
+                if (rtcReads === 1) {
+                    h.api.fallBackToWebSocketMedia();
+                    throw new Error("resume catch rtc getter boom");
+                }
+                return () => {};
+            },
+        });
+        let idleReads = 0;
+        Object.defineProperty(h.api, "clearIdleTimer", {
+            configurable: true,
+            get() {
+                idleReads++;
+                if (idleReads === 1) {
+                    h.ctx.runGeminiTeardownMethod(h.api, "clearIdleTimer");
+                    throw new Error("resume catch idle getter boom");
+                }
+                return () => {};
+            },
+        });
+
+        await assert.rejects(() => h.api.resume("h-resume-f2"), /resume try clearSetupTimer boom/);
+        assert.equal(clearSetupCalls, 2, "resume catch clearSetupTimer: inner synthetic bump ran");
+        assert.equal(h.api.setupTimer, null, "resume catch clearSetupTimer: prototype fallback cleared timer");
+        assert.equal(bwReads, 2, "resume catch stopUpdateBandwidthUsage: inner synthetic bump ran");
+        assert.equal(h.api.intervalId, null, "resume catch stopUpdateBandwidthUsage: prototype fallback cleared interval");
+        assert.equal(rtcReads, 2, "resume catch _closeWebRtcManager: inner synthetic bump ran");
+        assert.equal(closeCalls, 1, "resume catch _closeWebRtcManager: prototype fallback closed WebRTC");
+        assert.equal(idleReads, 2, "resume catch clearIdleTimer: inner synthetic bump ran");
+        assert.equal(h.api.idleTimer, null, "resume catch clearIdleTimer: prototype fallback cleared idleTimer");
+    }
+    // resume() catch failedTeardownStep === "cancelPrepare" with pre-existing synthetic cancelPrepareCounts bump
+    // still falls back to prototype.cancelPrepare (aborting prepareController).
+    {
+        const h = makeHarness();
+        h.api.transportMode = "websocket";
+        h.api.enableSessionResumption = true;
+        h.api.latestResumptionHandle = "h-resume-cancel";
+        h.api.cancelPrepare = () => {};
+        h.ctx.runGeminiTeardownMethod(h.api, "cancelPrepare");
+        const pendingCtrl = new AbortController();
+        h.api.prepareController = pendingCtrl;
+        let cancelCalls = 0;
+        h.api.cancelPrepare = () => {
+            cancelCalls++;
+            if (cancelCalls === 1) {
+                throw new Error("resume try cancelPrepare boom");
+            }
+        };
+        await assert.rejects(() => h.api.resume("h-resume-cancel"), /resume try cancelPrepare boom/);
+        assert.equal(cancelCalls, 1);
+        assert.equal(pendingCtrl.signal.aborted, true, "resume catch cancelPrepare: prototype fallback aborted controller");
+        assert.equal(h.api.prepareController, null);
+    }
+
+    // 7. startIdleTimer() entry clearIdleTimer & setupWebSocketToService() entry clearSetupTimer:
+    //    inner synthetic bump before throwing still runs prototype fallback to clear the old timer.
+    {
+        const h = makeHarness();
+        h.api.idleTimeoutMs = 5000;
+        h.api.idleTimer = 150;
+        h.timers.set(150, { fn: () => {}, ms: 5000 });
+        let idleReads = 0;
+        Object.defineProperty(h.api, "clearIdleTimer", {
+            configurable: true,
+            get() {
+                idleReads++;
+                if (idleReads === 1) {
+                    h.ctx.runGeminiTeardownMethod(h.api, "clearIdleTimer");
+                    throw new Error("startIdleTimer entry clearIdleTimer getter boom");
+                }
+                return () => {};
+            },
+        });
+        h.api.startIdleTimer();
+        assert.equal(idleReads, 2);
+        assert.equal(h.api.idleTimer, null, "startIdleTimer entry: prototype.clearIdleTimer fallback cleared old timer");
+        assert.equal(h.timers.has(150), false, "startIdleTimer entry: old idleTimer removed");
+        // Re-entrant clear still aborts arming a new timer because clearCountBefore > clearBeforeOptions + 1.
+        assert.equal(h.timers.size, 0, "startIdleTimer entry: no new idleTimer armed after re-entrant clear");
+    }
+    {
+        const h = makeHarness();
+        h.api.transportMode = "websocket";
+        h.api.setupTimer = 160;
+        h.timers.set(160, { fn: () => {}, ms: 30000 });
+        let setupReads = 0;
+        Object.defineProperty(h.api, "clearSetupTimer", {
+            configurable: true,
+            get() {
+                setupReads++;
+                if (setupReads === 1) {
+                    h.ctx.runGeminiTeardownMethod(h.api, "clearSetupTimer");
+                    throw new Error("setupWebSocketToService entry clearSetupTimer getter boom");
+                }
+                return () => {};
+            },
+        });
+        h.api.setupWebSocketToService("s-setup-f2");
+        assert.equal(setupReads, 2);
+        assert.equal(h.timers.has(160), false, "setupWebSocketToService entry: prototype fallback cleared old setupTimer");
+        h.api.disconnect();
+    }
+
+    // 8. webSocket.onclose (normal close and 1001 onReconnectNeeded catch):
+    //    inner synthetic bumps before throwing still run prototype fallbacks for clearSetupTimer,
+    //    stopUpdateBandwidthUsage, clearIdleTimer, and _closeWebRtcManager.
+    {
+        const h = makeHarness();
+        h.api.transportMode = "webrtc";
+        h.api.sendInitialSetupMessages = () => {};
+        h.api.onErrorMessage = () => {};
+        let closeCalls = 0;
+        h.api.webRtcManager = {
+            close() {
+                closeCalls++;
+            },
+        };
+        h.api.setupWebSocketToService("s-onclose-f2");
+        const ws = h.sockets[0];
+        ws.onopen();
+        const armedSetup = h.api.setupTimer;
+        assert.notEqual(armedSetup, null);
+        h.api.intervalId = 510;
+        h.intervals.set(510, { fn: () => {}, ms: 2000 });
+        h.api.idleTimer = 170;
+        h.timers.set(170, { fn: () => {}, ms: 60000 });
+        h.api.updateBandwidthUsage = () => {};
+
+        let setupReads = 0;
+        Object.defineProperty(h.api, "clearSetupTimer", {
+            configurable: true,
+            get() {
+                setupReads++;
+                if (setupReads === 1) {
+                    h.ctx.runGeminiTeardownMethod(h.api, "clearSetupTimer");
+                    throw new Error("onclose clearSetupTimer boom");
+                }
+                return () => {};
+            },
+        });
+        let bwReads = 0;
+        Object.defineProperty(h.api, "stopUpdateBandwidthUsage", {
+            configurable: true,
+            get() {
+                bwReads++;
+                if (bwReads === 1) {
+                    h.ctx.runGeminiTeardownMethod(h.api, "stopUpdateBandwidthUsage");
+                    throw new Error("onclose bw boom");
+                }
+                return () => {};
+            },
+        });
+        let idleReads = 0;
+        Object.defineProperty(h.api, "clearIdleTimer", {
+            configurable: true,
+            get() {
+                idleReads++;
+                if (idleReads === 1) {
+                    h.ctx.runGeminiTeardownMethod(h.api, "clearIdleTimer");
+                    throw new Error("onclose idle boom");
+                }
+                return () => {};
+            },
+        });
+        let rtcReads = 0;
+        Object.defineProperty(h.api, "_closeWebRtcManager", {
+            configurable: true,
+            get() {
+                rtcReads++;
+                if (rtcReads === 1) {
+                    h.api.fallBackToWebSocketMedia();
+                    throw new Error("onclose rtc boom");
+                }
+                return () => {};
+            },
+        });
+
+        ws.onclose({ code: 1006, reason: "dropped" });
+        assert.equal(setupReads, 2);
+        assert.equal(h.api.setupTimer, null, "onclose: clearSetupTimer fallback ran");
+        assert.equal(bwReads, 2);
+        assert.equal(h.api.intervalId, null, "onclose: stopUpdateBandwidthUsage fallback ran");
+        assert.equal(idleReads, 2);
+        assert.equal(h.api.idleTimer, null, "onclose: clearIdleTimer fallback ran");
+        assert.equal(rtcReads, 2);
+        assert.equal(closeCalls, 1, "onclose: _closeWebRtcManager fallback ran");
+    }
+    {
+        const h = makeHarness();
+        h.api.transportMode = "webrtc";
+        h.api.enableSessionResumption = true;
+        h.api.latestResumptionHandle = "h-1001-f2";
+        h.api.sendInitialSetupMessages = () => {};
+        h.api.onErrorMessage = () => {};
+        let closeCalls = 0;
+        h.api.webRtcManager = {
+            close() {
+                closeCalls++;
+            },
+        };
+        h.api.setupWebSocketToService("s-onclose-1001-f2");
+        const ws = h.sockets[0];
+        ws.onopen();
+        h.api.isSetupComplete = true;
+        h.api.idleTimer = 180;
+        h.timers.set(180, { fn: () => {}, ms: 60000 });
+        let idleReads = 0;
+        let rtcReads = 0;
+        h.api.onReconnectNeeded = () => {
+            Object.defineProperty(h.api, "clearIdleTimer", {
+                configurable: true,
+                get() {
+                    idleReads++;
+                    if (idleReads === 1) {
+                        h.ctx.runGeminiTeardownMethod(h.api, "clearIdleTimer");
+                        throw new Error("1001 catch idle boom");
+                    }
+                    return () => {};
+                },
+            });
+            Object.defineProperty(h.api, "_closeWebRtcManager", {
+                configurable: true,
+                get() {
+                    rtcReads++;
+                    if (rtcReads === 1) {
+                        h.api.fallBackToWebSocketMedia();
+                        throw new Error("1001 catch rtc boom");
+                    }
+                    return () => {};
+                },
+            });
+            throw new Error("reconnect failed");
+        };
+
+        ws.onclose({ code: 1001, reason: "restart" });
+        assert.equal(idleReads, 2, "1001 catch clearIdleTimer: inner synthetic bump ran");
+        assert.equal(h.api.idleTimer, null, "1001 catch clearIdleTimer: prototype fallback cleared idleTimer");
+        assert.equal(rtcReads, 2, "1001 catch _closeWebRtcManager: inner synthetic bump ran");
+        // 1 initial close(keepLocalMedia:true) before onReconnectNeeded + 1 fallback close(markClosed:true) in catch.
+        assert.equal(closeCalls, 2, "1001 catch _closeWebRtcManager: prototype fallback closed WebRTC");
+    }
+});

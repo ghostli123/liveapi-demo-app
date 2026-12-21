@@ -2413,6 +2413,23 @@ function getSyntheticApiCounterMap(counterMap) {
 }
 
 /**
+ * Returns the count of non-synthetic bumps on a teardown counter WeakMap so
+ * `runGeminiTeardownMethodIf()` `shouldRun` predicates still fall back to the
+ * prototype implementation after an inner synthetic counter bump while
+ * skipping fallback when a real prototype call ran.
+ * @param {WeakMap<object, number>} counterMap
+ * @param {unknown} instance
+ * @returns {number}
+ */
+function getRealApiCounter(counterMap, instance) {
+    const syntheticMap = GEMINI_SYNTHETIC_BY_COUNTER_MAP.get(counterMap);
+    return (
+        getApiCounter(counterMap, instance) -
+        (syntheticMap ? getApiCounter(syntheticMap, instance) : 0)
+    );
+}
+
+/**
  * Invokes a teardown or bandwidth helper on `instance` while `shouldRun()`
  * remains true, falling back to the prototype implementation if the property
  * has a throwing getter, is not a function, or throws, unless `shouldRun()`
@@ -2553,10 +2570,10 @@ function runGeminiErrorTeardownAndReport(
     supersededOptions = undefined
 ) {
     const teardownSnap = snapshotTeardownLifecycle(instance);
-    const teardownBefore = getApiCounter(sessionTeardownCounts, instance);
+    const teardownBefore = getRealApiCounter(sessionTeardownCounts, instance);
     const shouldTeardown = () =>
         !isSupersededAfterTeardown(instance, teardownSnap, supersededOptions) &&
-        getApiCounter(sessionTeardownCounts, instance) === teardownBefore;
+        getRealApiCounter(sessionTeardownCounts, instance) === teardownBefore;
     if (teardownOptions === undefined) {
         runGeminiTeardownMethodIf(instance, "_teardownSessionQuietly", shouldTeardown);
     } else {
@@ -2692,16 +2709,16 @@ class GeminiLiveAPI {
                 };
                 if (!isOwnWebRtcManager()) return;
                 const teardownSnap = snapshotTeardownLifecycle(this);
-                const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-                const disconnectBefore = getApiCounter(disconnectCounts, this);
+                const teardownBefore = getRealApiCounter(sessionTeardownCounts, this);
+                const disconnectBefore = getRealApiCounter(disconnectCounts, this);
                 runGeminiTeardownMethodIf(
                     this,
                     "disconnect",
                     () =>
                         isOwnWebRtcManager() &&
                         !isSupersededAfterTeardown(this, teardownSnap, { allowDisconnect: true }) &&
-                        getApiCounter(sessionTeardownCounts, this) === teardownBefore &&
-                        getApiCounter(disconnectCounts, this) === disconnectBefore
+                        getRealApiCounter(sessionTeardownCounts, this) === teardownBefore &&
+                        getRealApiCounter(disconnectCounts, this) === disconnectBefore
                 );
                 if (
                     !isOwnWebRtcManager() ||
@@ -4069,6 +4086,7 @@ class GeminiLiveAPI {
             }
             const teardownSnap = snapshotTeardownLifecycle(this);
             const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+            const realTeardownBefore = getRealApiCounter(sessionTeardownCounts, this);
             const webRtcCloseBefore = getWebRtcCloseCount(this);
             const alreadyDelegatedTeardown =
                 cancelledPrepare && !toreDownPrevious && teardownBefore !== teardownAtEntry;
@@ -4081,7 +4099,7 @@ class GeminiLiveAPI {
                         "_teardownSessionQuietly",
                         () =>
                             !isSupersededAfterTeardown(this, teardownSnap) &&
-                            getApiCounter(sessionTeardownCounts, this) === teardownBefore,
+                            getRealApiCounter(sessionTeardownCounts, this) === realTeardownBefore,
                         {
                             abandonConnecting: !toreDownPrevious,
                         }
@@ -4093,6 +4111,7 @@ class GeminiLiveAPI {
                 const rtcSnap = snapshotTeardownLifecycle(this);
                 const rtcTeardownBefore = getApiCounter(sessionTeardownCounts, this);
                 const rtcCloseBefore = getWebRtcCloseCount(this);
+                const rtcRealCloseBefore = getRealApiCounter(webRtcCloseCounts, this);
                 const markClosed = readErrorProp(this, "transportMode") === "webrtc";
                 if (
                     isSupersededAfterTeardown(this, rtcSnap) ||
@@ -4107,7 +4126,7 @@ class GeminiLiveAPI {
                     () =>
                         !isSupersededAfterTeardown(this, rtcSnap) &&
                         getApiCounter(sessionTeardownCounts, this) === rtcTeardownBefore &&
-                        getWebRtcCloseCount(this) === rtcCloseBefore,
+                        getRealApiCounter(webRtcCloseCounts, this) === rtcRealCloseBefore,
                     { markClosed }
                 );
                 if (
@@ -4631,9 +4650,10 @@ class GeminiLiveAPI {
             activeResumeOldWsRecords.push(oldWsRecord);
         }
         const resumeSetupWsGen = bumpApiCounter(setupWsAttemptCounts, this);
-        let clearSetupBeforeTry = getApiCounter(setupTimerClearCounts, this);
-        let stopBwBeforeTry = getApiCounter(bandwidthStopCounts, this);
+        let clearSetupBeforeTry = getRealApiCounter(setupTimerClearCounts, this);
+        let stopBwBeforeTry = getRealApiCounter(bandwidthStopCounts, this);
         let cancelBeforeOwn = cancelAtEntry;
+        let realCancelBeforeOwn = getRealApiCounter(cancelPrepareCounts, this);
         let cancelAfterOwn = cancelAtEntry;
         const isPrePrepareSuperseded = () => {
             if (
@@ -4678,7 +4698,7 @@ class GeminiLiveAPI {
                 cleanupSupersededOldWebSocket();
                 return;
             }
-            clearSetupBeforeTry = getApiCounter(setupTimerClearCounts, this);
+            clearSetupBeforeTry = getRealApiCounter(setupTimerClearCounts, this);
             failedTeardownStep = "clearSetupTimer";
             const clearSetupTimerFn = this.clearSetupTimer;
             if (isPrePrepareSuperseded()) {
@@ -4695,7 +4715,7 @@ class GeminiLiveAPI {
                 cleanupSupersededOldWebSocket();
                 return;
             }
-            stopBwBeforeTry = getApiCounter(bandwidthStopCounts, this);
+            stopBwBeforeTry = getRealApiCounter(bandwidthStopCounts, this);
             failedTeardownStep = "stopUpdateBandwidthUsage";
             const stopUpdateBandwidthUsageFn = this.stopUpdateBandwidthUsage;
             if (isPrePrepareSuperseded()) {
@@ -4758,6 +4778,7 @@ class GeminiLiveAPI {
             }
             failedTeardownStep = "cancelPrepare";
             cancelBeforeOwn = getApiCounter(cancelPrepareCounts, this);
+            realCancelBeforeOwn = getRealApiCounter(cancelPrepareCounts, this);
             const cancelPrepareFn = this.cancelPrepare;
             if (
                 isPrePrepareSuperseded() ||
@@ -4815,13 +4836,13 @@ class GeminiLiveAPI {
                 const clearSetupBefore =
                     failedTeardownStep === "clearSetupTimer"
                         ? clearSetupBeforeTry
-                        : getApiCounter(setupTimerClearCounts, this);
+                        : getRealApiCounter(setupTimerClearCounts, this);
                 const armSetupBefore = getApiCounter(setupTimerArmCounts, this);
                 finishTeardownStep(
                     "clearSetupTimer",
                     () =>
                         !isPrePrepareSuperseded() &&
-                        getApiCounter(setupTimerClearCounts, this) === clearSetupBefore &&
+                        getRealApiCounter(setupTimerClearCounts, this) === clearSetupBefore &&
                         getApiCounter(setupTimerArmCounts, this) === armSetupBefore
                 );
                 if (isPrePrepareSuperseded()) {
@@ -4833,13 +4854,13 @@ class GeminiLiveAPI {
                 const stopBwBefore =
                     failedTeardownStep === "stopUpdateBandwidthUsage"
                         ? stopBwBeforeTry
-                        : getApiCounter(bandwidthStopCounts, this);
+                        : getRealApiCounter(bandwidthStopCounts, this);
                 const armBwBefore = getApiCounter(bandwidthArmCounts, this);
                 finishTeardownStep(
                     "stopUpdateBandwidthUsage",
                     () =>
                         !isPrePrepareSuperseded() &&
-                        getApiCounter(bandwidthStopCounts, this) === stopBwBefore &&
+                        getRealApiCounter(bandwidthStopCounts, this) === stopBwBefore &&
                         getApiCounter(bandwidthArmCounts, this) === armBwBefore
                 );
                 if (isPrePrepareSuperseded()) {
@@ -4854,12 +4875,12 @@ class GeminiLiveAPI {
                 cleanupSupersededOldWebSocket();
                 return;
             }
-            const webRtcCloseBefore = getWebRtcCloseCount(this);
+            const webRtcCloseBefore = getRealApiCounter(webRtcCloseCounts, this);
             finishTeardownStep(
                 "_closeWebRtcManager",
                 () =>
                     !isPrePrepareSuperseded() &&
-                    getWebRtcCloseCount(this) === webRtcCloseBefore,
+                    getRealApiCounter(webRtcCloseCounts, this) === webRtcCloseBefore,
                 { markClosed }
             );
             if (isPrePrepareSuperseded()) {
@@ -4868,13 +4889,15 @@ class GeminiLiveAPI {
             }
             if (!cancelledPrepare) {
                 const cancelBeforeCatch = getApiCounter(cancelPrepareCounts, this);
-                const cancelTarget =
-                    failedTeardownStep === "cancelPrepare" ? cancelBeforeOwn : cancelBeforeCatch;
+                const realCancelTarget =
+                    failedTeardownStep === "cancelPrepare"
+                        ? realCancelBeforeOwn
+                        : getRealApiCounter(cancelPrepareCounts, this);
                 finishTeardownStep(
                     "cancelPrepare",
                     () =>
                         !isPrePrepareSuperseded() &&
-                        getApiCounter(cancelPrepareCounts, this) === cancelTarget
+                        getRealApiCounter(cancelPrepareCounts, this) === realCancelTarget
                 );
                 cancelledPrepare = true;
                 cancelAfterOwn = getApiCounter(cancelPrepareCounts, this);
@@ -4883,7 +4906,7 @@ class GeminiLiveAPI {
                     return;
                 }
             }
-            const clearIdleBefore = getApiCounter(idleTimerClearCounts, this);
+            const clearIdleBefore = getRealApiCounter(idleTimerClearCounts, this);
             const startIdleBefore = getApiCounter(idleTimerStartCounts, this);
             const armIdleBefore = getApiCounter(idleTimerArmCounts, this);
             runGeminiTeardownMethodIf(
@@ -4891,7 +4914,7 @@ class GeminiLiveAPI {
                 "clearIdleTimer",
                 () =>
                     !isPrePrepareSuperseded() &&
-                    getApiCounter(idleTimerClearCounts, this) === clearIdleBefore &&
+                    getRealApiCounter(idleTimerClearCounts, this) === clearIdleBefore &&
                     getApiCounter(idleTimerStartCounts, this) === startIdleBefore &&
                     getApiCounter(idleTimerArmCounts, this) === armIdleBefore
             );
@@ -5941,6 +5964,7 @@ class GeminiLiveAPI {
         const sessionStartBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const clearBeforeOptions = getApiCounter(idleTimerClearCounts, this);
+        const realClearBeforeOptions = getRealApiCounter(idleTimerClearCounts, this);
         const canContinueAfterClear = () =>
             getApiCounter(sessionTeardownCounts, this) === teardownBefore &&
             getApiCounter(disconnectCounts, this) === disconnectBefore &&
@@ -5949,9 +5973,12 @@ class GeminiLiveAPI {
             getApiCounter(setupWsAttemptCounts, this) === setupWsBefore;
         const canRunClearIdleTimer = () =>
             canContinueAfterClear() &&
-            getApiCounter(idleTimerClearCounts, this) === clearBeforeOptions;
+            getRealApiCounter(idleTimerClearCounts, this) === realClearBeforeOptions;
         const keepActivity = Boolean(readErrorProp(options, "keepActivity"));
-        if (!canRunClearIdleTimer()) {
+        if (
+            !canContinueAfterClear() ||
+            getApiCounter(idleTimerClearCounts, this) !== clearBeforeOptions
+        ) {
             return;
         }
         let entryClearSuperseded = false;
@@ -6131,8 +6158,8 @@ class GeminiLiveAPI {
         const stopSessionAndReport = (reportMethod, getMessage) => {
             const teardownSnap = snapshotTeardownLifecycle(this);
             const idleArmBefore = getApiCounter(idleTimerArmCounts, this);
-            const teardownAtStop = getApiCounter(sessionTeardownCounts, this);
-            const disconnectAtStop = getApiCounter(disconnectCounts, this);
+            const teardownAtStop = getRealApiCounter(sessionTeardownCounts, this);
+            const disconnectAtStop = getRealApiCounter(disconnectCounts, this);
             const isStopSuperseded = () =>
                 isSupersededAfterTeardown(this, teardownSnap, {
                     allowDisconnect: true,
@@ -6143,8 +6170,8 @@ class GeminiLiveAPI {
                 "disconnect",
                 () =>
                     !isStopSuperseded() &&
-                    getApiCounter(sessionTeardownCounts, this) === teardownAtStop &&
-                    getApiCounter(disconnectCounts, this) === disconnectAtStop
+                    getRealApiCounter(sessionTeardownCounts, this) === teardownAtStop &&
+                    getRealApiCounter(disconnectCounts, this) === disconnectAtStop
             );
             if (isStopSuperseded()) return;
             const teardownAfterStop = getApiCounter(sessionTeardownCounts, this);
@@ -6564,14 +6591,14 @@ class GeminiLiveAPI {
             /** @type {any} */
             let answerSdp;
             if (messageType === "SETUP COMPLETE") {
-                const clearSetupBefore = getApiCounter(setupTimerClearCounts, this);
+                const clearSetupBefore = getRealApiCounter(setupTimerClearCounts, this);
                 const armSetupBefore = getApiCounter(setupTimerArmCounts, this);
                 runGeminiTeardownMethodIf(
                     this,
                     "clearSetupTimer",
                     () =>
                         !isLifecycleSuperseded() &&
-                        getApiCounter(setupTimerClearCounts, this) === clearSetupBefore &&
+                        getRealApiCounter(setupTimerClearCounts, this) === clearSetupBefore &&
                         getApiCounter(setupTimerArmCounts, this) === armSetupBefore
                 );
                 if (!isCurrent()) return;
@@ -6815,7 +6842,7 @@ class GeminiLiveAPI {
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
         const prepareBefore = getApiCounter(prepareAttemptCounts, this);
-        const closeCountBefore = getWebRtcCloseCount(this);
+        const closeCountBefore = getRealApiCounter(webRtcCloseCounts, this);
         const isFallbackSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
@@ -6824,7 +6851,8 @@ class GeminiLiveAPI {
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(prepareAttemptCounts, this) !== prepareBefore;
         const shouldCloseWebRtc = () =>
-            !isFallbackSuperseded() && getWebRtcCloseCount(this) === closeCountBefore;
+            !isFallbackSuperseded() &&
+            getRealApiCounter(webRtcCloseCounts, this) === closeCountBefore;
         warnApiQuietly("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
         if (isFallbackSuperseded()) return undefined;
         try {
@@ -7010,14 +7038,14 @@ class GeminiLiveAPI {
                 rollbackWebSocket();
                 return;
             }
-            const clearSetupBeforeEntry = getApiCounter(setupTimerClearCounts, this);
+            const clearSetupBeforeEntry = getRealApiCounter(setupTimerClearCounts, this);
             const armSetupBeforeEntry = getApiCounter(setupTimerArmCounts, this);
             runGeminiTeardownMethodIf(
                 this,
                 "clearSetupTimer",
                 () =>
                     !isSetupSuperseded() &&
-                    getApiCounter(setupTimerClearCounts, this) === clearSetupBeforeEntry &&
+                    getRealApiCounter(setupTimerClearCounts, this) === clearSetupBeforeEntry &&
                     getApiCounter(setupTimerArmCounts, this) === armSetupBeforeEntry
             );
             if (isSetupSuperseded()) {
@@ -7128,25 +7156,25 @@ class GeminiLiveAPI {
                     // Best effort on frozen/hostile instances.
                 }
                 if (isCloseSuperseded()) return;
-                const closeClearSetupBefore = getApiCounter(setupTimerClearCounts, this);
+                const closeClearSetupBefore = getRealApiCounter(setupTimerClearCounts, this);
                 const closeArmSetupBefore = getApiCounter(setupTimerArmCounts, this);
                 runGeminiTeardownMethodIf(
                     this,
                     "clearSetupTimer",
                     () =>
                         !isCloseSuperseded() &&
-                        getApiCounter(setupTimerClearCounts, this) === closeClearSetupBefore &&
+                        getRealApiCounter(setupTimerClearCounts, this) === closeClearSetupBefore &&
                         getApiCounter(setupTimerArmCounts, this) === closeArmSetupBefore
                 );
                 if (isCloseSuperseded()) return;
-                const closeStopBwBefore = getApiCounter(bandwidthStopCounts, this);
+                const closeStopBwBefore = getRealApiCounter(bandwidthStopCounts, this);
                 const closeArmBwBefore = getApiCounter(bandwidthArmCounts, this);
                 runGeminiTeardownMethodIf(
                     this,
                     "stopUpdateBandwidthUsage",
                     () =>
                         !isCloseSuperseded() &&
-                        getApiCounter(bandwidthStopCounts, this) === closeStopBwBefore &&
+                        getRealApiCounter(bandwidthStopCounts, this) === closeStopBwBefore &&
                         getApiCounter(bandwidthArmCounts, this) === closeArmBwBefore
                 );
                 if (isCloseSuperseded()) return;
@@ -7189,7 +7217,7 @@ class GeminiLiveAPI {
                     if (isCloseSuperseded()) return;
                 }
                 if (!resumable) {
-                    const closeClearIdleBefore = getApiCounter(idleTimerClearCounts, this);
+                    const closeClearIdleBefore = getRealApiCounter(idleTimerClearCounts, this);
                     const closeStartIdleBefore = getApiCounter(idleTimerStartCounts, this);
                     const closeArmIdleBefore = getApiCounter(idleTimerArmCounts, this);
                     runGeminiTeardownMethodIf(
@@ -7197,7 +7225,7 @@ class GeminiLiveAPI {
                         "clearIdleTimer",
                         () =>
                             !isCloseSuperseded() &&
-                            getApiCounter(idleTimerClearCounts, this) === closeClearIdleBefore &&
+                            getRealApiCounter(idleTimerClearCounts, this) === closeClearIdleBefore &&
                             getApiCounter(idleTimerStartCounts, this) === closeStartIdleBefore &&
                             getApiCounter(idleTimerArmCounts, this) === closeArmIdleBefore
                     );
@@ -7211,11 +7239,13 @@ class GeminiLiveAPI {
                 }
                 const isWebRtc = readErrorProp(this, "transportMode") === "webrtc";
                 if (isCloseSuperseded()) return;
-                const closeWebRtcBefore = getWebRtcCloseCount(this);
+                const closeWebRtcBefore = getRealApiCounter(webRtcCloseCounts, this);
                 runGeminiTeardownMethodIf(
                     this,
                     "_closeWebRtcManager",
-                    () => !isCloseSuperseded() && getWebRtcCloseCount(this) === closeWebRtcBefore,
+                    () =>
+                        !isCloseSuperseded() &&
+                        getRealApiCounter(webRtcCloseCounts, this) === closeWebRtcBefore,
                     {
                         keepLocalMedia: resumable,
                         markClosed: isWebRtc,
@@ -7261,7 +7291,7 @@ class GeminiLiveAPI {
                             if (isReconnectErrorSuperseded()) {
                                 return;
                             }
-                            const errClearIdleBefore = getApiCounter(idleTimerClearCounts, this);
+                            const errClearIdleBefore = getRealApiCounter(idleTimerClearCounts, this);
                             const errStartIdleBefore = getApiCounter(idleTimerStartCounts, this);
                             const errArmIdleBefore = getApiCounter(idleTimerArmCounts, this);
                             runGeminiTeardownMethodIf(
@@ -7269,8 +7299,10 @@ class GeminiLiveAPI {
                                 "clearIdleTimer",
                                 () =>
                                     !isReconnectErrorCounterSuperseded() &&
-                                    getApiCounter(idleTimerClearCounts, this) === errClearIdleBefore &&
-                                    getApiCounter(idleTimerStartCounts, this) === errStartIdleBefore &&
+                                    getRealApiCounter(idleTimerClearCounts, this) ===
+                                        errClearIdleBefore &&
+                                    getApiCounter(idleTimerStartCounts, this) ===
+                                        errStartIdleBefore &&
                                     getApiCounter(idleTimerArmCounts, this) === errArmIdleBefore
                             );
                             if (isReconnectErrorSuperseded()) return;
@@ -7280,13 +7312,14 @@ class GeminiLiveAPI {
                                 // Best effort on frozen/hostile instances.
                             }
                             if (isReconnectErrorSuperseded()) return;
-                            const errWebRtcCloseBefore = getWebRtcCloseCount(this);
+                            const errWebRtcCloseBefore = getRealApiCounter(webRtcCloseCounts, this);
                             runGeminiTeardownMethodIf(
                                 this,
                                 "_closeWebRtcManager",
                                 () =>
                                     !isReconnectErrorCounterSuperseded() &&
-                                    getWebRtcCloseCount(this) === errWebRtcCloseBefore,
+                                    getRealApiCounter(webRtcCloseCounts, this) ===
+                                        errWebRtcCloseBefore,
                                 {
                                     markClosed: isWebRtc,
                                 }
