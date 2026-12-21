@@ -6356,6 +6356,15 @@ const stoppingMicLevelMeters = new WeakSet();
 const micLevelMeterStopCounts = new WeakMap();
 
 /**
+ * Counts MicLevelMeter.stop() runs that observed an own-data `generation`
+ * mutation so `start()` still detects generation supersession even if a later
+ * hook inside entry `stop()` (e.g. `context.close()`) bounces `generation` back
+ * before `stop()` returns.
+ * @type {WeakMap<object, number>}
+ */
+const micLevelMeterStopGenSupersededCounts = new WeakMap();
+
+/**
  * Counts synthetic micLevelMeterStopCounts bumps made by
  * runMicLevelMeterStop() for non-delegating `stop` overrides so delegation
  * checks only report true when MicLevelMeter.prototype.stop itself actually
@@ -6523,6 +6532,7 @@ class MicLevelMeter {
         micLevelMeterStartCounts.set(this, startCount);
         const stopCountBeforeClaim = micLevelMeterStopCounts.get(this) || 0;
         const realStopCountBeforeClaim = readMicLevelMeterRealStopCount(this);
+        const stopGenSupersededBeforeClaim = micLevelMeterStopGenSupersededCounts.get(this) || 0;
         const isClaimCurrent = () =>
             (micLevelMeterStartCounts.get(this) || 0) === startCount &&
             (micLevelMeterStopCounts.get(this) || 0) === stopCountBeforeClaim;
@@ -6531,8 +6541,16 @@ class MicLevelMeter {
             return;
         }
         const generationHadOwnData = hasOwnDataProperty(this, "generation");
-        const isDataGenerationChanged = () =>
-            isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData);
+        let supersededByGeneration = false;
+        const isDataGenerationChanged = () => {
+            if (
+                !supersededByGeneration &&
+                isOwnDataFieldChanged(this, "generation", generation, generationHadOwnData)
+            ) {
+                supersededByGeneration = true;
+            }
+            return supersededByGeneration;
+        };
         const canRunEntryStop = () =>
             (micLevelMeterStartCounts.get(this) || 0) === startCount &&
             readMicLevelMeterRealStopCount(this) === realStopCountBeforeClaim &&
@@ -6543,6 +6561,9 @@ class MicLevelMeter {
                 entryStopSuperseded = true;
             },
         });
+        if ((micLevelMeterStopGenSupersededCounts.get(this) || 0) !== stopGenSupersededBeforeClaim) {
+            supersededByGeneration = true;
+        }
         const startStopCount = micLevelMeterStopCounts.get(this) || 0;
         const startRealStopCount = readMicLevelMeterRealStopCount(this);
         const isLifecycleCurrent = () =>
@@ -6575,6 +6596,7 @@ class MicLevelMeter {
             const context = new AudioContextCtor();
             createdContext = context;
             if (!isStartCurrent() || this.generation !== generation || !isStartCurrent()) {
+                supersededByGeneration = true;
                 createdContext = null;
                 if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
                     if (isWeakKey(context)) closedMicLevelContexts.add(context);
@@ -6595,9 +6617,12 @@ class MicLevelMeter {
                     }
                 } catch {
                     // Best effort; the meter still reads silence if resume is blocked.
+                } finally {
+                    isDataGenerationChanged();
                 }
                 suppressPromiseRejection(resumeResult, isStartCurrent);
             }
+            isDataGenerationChanged();
             if ((micLevelMeterStartCounts.get(this) || 0) !== startCount) {
                 if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
                     if (isWeakKey(context)) closedMicLevelContexts.add(context);
@@ -6716,6 +6741,7 @@ class MicLevelMeter {
                         const armRecord = { meter: this, cancelledFrames: new Set() };
                         activeMicLevelFrameArms.push(armRecord);
                         const rollbackFrame = (targetFrame) => {
+                            isDataGenerationChanged();
                             frameDisarmed = true;
                             const isFrameReplaced = () =>
                                 (micLevelMeterStartCounts.get(this) || 0) !== startCount ||
@@ -6725,11 +6751,13 @@ class MicLevelMeter {
                                     () => /** @type {unknown} */ (this.frame),
                                     targetFrame
                                 );
+                                isDataGenerationChanged();
                                 if (!isFrameReplaced()) {
                                     const ctxState =
                                         frameState === "unreadable"
                                             ? readOwnedFieldState(() => this.context, context)
                                             : "empty";
+                                    isDataGenerationChanged();
                                     const alreadyCancelled = armRecord.cancelledFrames.has(targetFrame);
                                     if (
                                         !isFrameReplaced() &&
@@ -6741,12 +6769,14 @@ class MicLevelMeter {
                                         writeTeardownField(() => {
                                             this.frame = null;
                                         });
+                                        isDataGenerationChanged();
                                     }
                                 }
                             }
                             if (!frameFired && !armRecord.cancelledFrames.has(targetFrame)) {
                                 cancelAnimationFrameQuietly(targetFrame);
                             }
+                            isDataGenerationChanged();
                         };
                         try {
                             /** @type {ReturnType<typeof requestAnimationFrame>} */
@@ -6758,6 +6788,7 @@ class MicLevelMeter {
                                     onFrame();
                                 });
                             } catch (error) {
+                                isDataGenerationChanged();
                                 frameDisarmed = true;
                                 throw error;
                             }
@@ -6770,6 +6801,7 @@ class MicLevelMeter {
                                     readAudioContextState(context) !== "closed" &&
                                     isFrameArmOwned();
                             } catch (error) {
+                                isDataGenerationChanged();
                                 frameDisarmed = true;
                                 if (!frameFired && !armRecord.cancelledFrames.has(frame)) {
                                     cancelAnimationFrameQuietly(frame);
@@ -6777,6 +6809,7 @@ class MicLevelMeter {
                                 throw error;
                             }
                             if (!stillOwned) {
+                                isDataGenerationChanged();
                                 frameDisarmed = true;
                                 if (!frameFired && !armRecord.cancelledFrames.has(frame)) {
                                     cancelAnimationFrameQuietly(frame);
@@ -6901,8 +6934,14 @@ class MicLevelMeter {
                     const currentGeneration = this.generation;
                     isCurrentGeneration = currentGeneration === generation;
                     generationReplaced = !isCurrentGeneration;
+                    if (generationReplaced) {
+                        supersededByGeneration = true;
+                    }
                 } catch {
                     // Treat unreadable generation as non-current; still close local context below.
+                    if (isDataGenerationChanged()) {
+                        generationReplaced = true;
+                    }
                 }
             }
             const stoppedSinceStart = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
@@ -6916,7 +6955,7 @@ class MicLevelMeter {
                         this,
                         "context",
                         createdContext,
-                        () => !generationReplaced,
+                        () => !generationReplaced && !isDataGenerationChanged(),
                         () =>
                             (micLevelMeterStartCounts.get(this) || 0) === startCount &&
                             (micLevelMeterStopCounts.get(this) || 0) === stopCountBeforeClear
@@ -6939,8 +6978,12 @@ class MicLevelMeter {
         const isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         let supersededByGeneration = false;
         const isGenerationSuperseded = () => {
-            if (isDataGenerationChanged()) {
+            if (!supersededByGeneration && isDataGenerationChanged()) {
                 supersededByGeneration = true;
+                micLevelMeterStopGenSupersededCounts.set(
+                    this,
+                    (micLevelMeterStopGenSupersededCounts.get(this) || 0) + 1
+                );
             }
             return supersededByGeneration;
         };

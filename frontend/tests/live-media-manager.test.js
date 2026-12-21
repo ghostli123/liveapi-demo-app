@@ -100399,3 +100399,1093 @@ test("startWebcam, startCapture, startMicrophone, and attachVideoStream latch st
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("MicLevelMeter.start() latches sticky own-data generation supersession across setup, rAF arming, rollback, and catch", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await Promise.resolve();
+        }
+    };
+    const mutateGen = (target, mode) => {
+        if (mode === "increment") {
+            target.generation += 1;
+        } else if (mode === "delete") {
+            delete target.generation;
+        } else if (mode === "setterOnly") {
+            Object.defineProperty(target, "generation", {
+                configurable: true,
+                set() {},
+            });
+        }
+    };
+    const restoreGen = (target, value) => {
+        Object.defineProperty(target, "generation", {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value,
+        });
+    };
+
+    try {
+        // 1. Setup / resume bounce-backs across increment, delete, and setterOnly.
+        for (const mode of ["increment", "delete", "setterOnly"]) {
+            // 1a. context.resume getter mutates generation (skipping resume.call), then this.context getter bounces back.
+            {
+                const levels = [];
+                let resumeCalled = 0;
+                let closeCalls = 0;
+                let rafCalls = 0;
+                let meterRef = null;
+                const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                    Promise,
+                    Float32Array,
+                    requestAnimationFrame: () => ++rafCalls,
+                    cancelAnimationFrame() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "suspended";
+                        }
+                        get resume() {
+                            mutateGen(meterRef, mode);
+                            return () => {
+                                resumeCalled++;
+                                return Promise.resolve();
+                            };
+                        }
+                        createAnalyser() {
+                            return {
+                                fftSize: 512,
+                                getFloatTimeDomainData(buf) {
+                                    buf.fill(0.5);
+                                },
+                            };
+                        }
+                        createMediaStreamSource() {
+                            return { connect() {} };
+                        }
+                        close() {
+                            closeCalls++;
+                            this.state = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+                meterRef = meter;
+                let ctxVal = null;
+                let bounced = 0;
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        bounced++;
+                        restoreGen(meter, 1);
+                        return ctxVal;
+                    },
+                    set(v) {
+                        ctxVal = v;
+                    },
+                });
+                meter.start({ getTracks: () => [] });
+                assert.equal(resumeCalled, 0, `1a/${mode}: resume skipped on generation mutation`);
+                assert.ok(bounced >= 1, `1a/${mode}: this.context getter bounced generation back`);
+                assert.deepEqual(levels, [0], `1a/${mode}: no active level emitted after bounce-back`);
+                assert.equal(rafCalls, 0, `1a/${mode}: no rAF scheduled after bounce-back`);
+                assert.equal(ctxVal, null, `1a/${mode}: meter.context cleared`);
+                assert.equal(closeCalls, 1, `1a/${mode}: created AudioContext closed`);
+            }
+
+            // 1b. context.state getter mutates generation and returns "running", then this.context getter bounces back.
+            {
+                const levels = [];
+                let closeCalls = 0;
+                let rafCalls = 0;
+                let stateReads = 0;
+                let meterRef = null;
+                const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                    Promise,
+                    Float32Array,
+                    requestAnimationFrame: () => ++rafCalls,
+                    cancelAnimationFrame() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    AudioContext: class {
+                        get state() {
+                            stateReads++;
+                            if (stateReads === 1) {
+                                mutateGen(meterRef, mode);
+                            }
+                            return "running";
+                        }
+                        createAnalyser() {
+                            return {
+                                fftSize: 512,
+                                getFloatTimeDomainData(buf) {
+                                    buf.fill(0.5);
+                                },
+                            };
+                        }
+                        createMediaStreamSource() {
+                            return { connect() {} };
+                        }
+                        close() {
+                            closeCalls++;
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+                meterRef = meter;
+                let ctxVal = null;
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        restoreGen(meter, 1);
+                        return ctxVal;
+                    },
+                    set(v) {
+                        ctxVal = v;
+                    },
+                });
+                meter.start({ getTracks: () => [] });
+                assert.deepEqual(levels, [0], `1b/${mode}: non-suspended context.state mutation stayed latched`);
+                assert.equal(rafCalls, 0, `1b/${mode}: no rAF scheduled`);
+                assert.equal(ctxVal, null, `1b/${mode}: meter.context cleared`);
+                assert.equal(closeCalls, 1, `1b/${mode}: AudioContext closed`);
+            }
+
+            // 1c. context.resume getter mutates generation and throws (swallowed), then this.context getter bounces back.
+            {
+                const levels = [];
+                let closeCalls = 0;
+                let rafCalls = 0;
+                let meterRef = null;
+                const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                    Promise,
+                    Float32Array,
+                    requestAnimationFrame: () => ++rafCalls,
+                    cancelAnimationFrame() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "suspended";
+                        }
+                        get resume() {
+                            mutateGen(meterRef, mode);
+                            throw new Error("resume getter failed");
+                        }
+                        createAnalyser() {
+                            return {
+                                fftSize: 512,
+                                getFloatTimeDomainData(buf) {
+                                    buf.fill(0.5);
+                                },
+                            };
+                        }
+                        createMediaStreamSource() {
+                            return { connect() {} };
+                        }
+                        close() {
+                            closeCalls++;
+                            this.state = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+                meterRef = meter;
+                let ctxVal = null;
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        restoreGen(meter, 1);
+                        return ctxVal;
+                    },
+                    set(v) {
+                        ctxVal = v;
+                    },
+                });
+                meter.start({ getTracks: () => [] });
+                assert.deepEqual(levels, [0], `1c/${mode}: throwing resume getter mutation stayed latched`);
+                assert.equal(rafCalls, 0, `1c/${mode}: no rAF scheduled`);
+                assert.equal(ctxVal, null, `1c/${mode}: meter.context cleared`);
+                assert.equal(closeCalls, 1, `1c/${mode}: AudioContext closed`);
+            }
+
+            // 1d. resume() mutates generation and returns a native Promise whose Symbol.species bounces back.
+            {
+                const levels = [];
+                let closeCalls = 0;
+                let speciesRan = 0;
+                let meterRef = null;
+                const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                    Promise,
+                    Float32Array,
+                    requestAnimationFrame: () => 1,
+                    cancelAnimationFrame() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "suspended";
+                        }
+                        resume() {
+                            mutateGen(meterRef, mode);
+                            const p = Promise.reject(new Error("resume blocked"));
+                            p.constructor = {
+                                get [Symbol.species]() {
+                                    speciesRan++;
+                                    restoreGen(meterRef, 1);
+                                    return Promise;
+                                },
+                            };
+                            return p;
+                        }
+                        createAnalyser() {
+                            return {
+                                fftSize: 512,
+                                getFloatTimeDomainData(buf) {
+                                    buf.fill(0.5);
+                                },
+                            };
+                        }
+                        createMediaStreamSource() {
+                            return { connect() {} };
+                        }
+                        close() {
+                            closeCalls++;
+                            this.state = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+                meterRef = meter;
+                meter.start({ getTracks: () => [] });
+                assert.ok(speciesRan >= 1, `1d/${mode}: Symbol.species ran during native rejection suppression`);
+                assert.deepEqual(levels, [0], `1d/${mode}: resume() mutation latched before Symbol.species bounce-back`);
+                assert.equal(meter.context, null, `1d/${mode}: meter.context cleared`);
+                assert.equal(closeCalls, 1, `1d/${mode}: AudioContext closed`);
+            }
+
+            // 1e. resume() mutates generation and returns a custom thenable: .catch getter is skipped and bounce-back stays latched.
+            {
+                const levels = [];
+                let catchGetterReads = 0;
+                let closeCalls = 0;
+                let meterRef = null;
+                const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                    Promise,
+                    Float32Array,
+                    requestAnimationFrame: () => 1,
+                    cancelAnimationFrame() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "suspended";
+                        }
+                        resume() {
+                            mutateGen(meterRef, mode);
+                            return {
+                                get catch() {
+                                    catchGetterReads++;
+                                    return () => {};
+                                },
+                            };
+                        }
+                        createAnalyser() {
+                            return {
+                                fftSize: 512,
+                                getFloatTimeDomainData(buf) {
+                                    buf.fill(0.5);
+                                },
+                            };
+                        }
+                        createMediaStreamSource() {
+                            return { connect() {} };
+                        }
+                        close() {
+                            closeCalls++;
+                            this.state = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+                meterRef = meter;
+                let ctxVal = null;
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        restoreGen(meter, 1);
+                        return ctxVal;
+                    },
+                    set(v) {
+                        ctxVal = v;
+                    },
+                });
+                meter.start({ getTracks: () => [] });
+                assert.equal(catchGetterReads, 0, `1e/${mode}: custom thenable .catch skipped after resume mutation`);
+                assert.deepEqual(levels, [0], `1e/${mode}: no active level emitted`);
+                assert.equal(ctxVal, null, `1e/${mode}: meter.context cleared`);
+                assert.equal(closeCalls, 1, `1e/${mode}: AudioContext closed`);
+            }
+
+            // 1f. suppressPromiseRejection custom .catch() mutates generation, then this.context getter bounces back.
+            {
+                const levels = [];
+                let catchCalls = 0;
+                let closeCalls = 0;
+                let meterRef = null;
+                const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                    Promise,
+                    Float32Array,
+                    requestAnimationFrame: () => 1,
+                    cancelAnimationFrame() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "suspended";
+                        }
+                        resume() {
+                            return {
+                                catch() {
+                                    catchCalls++;
+                                    mutateGen(meterRef, mode);
+                                },
+                            };
+                        }
+                        createAnalyser() {
+                            return {
+                                fftSize: 512,
+                                getFloatTimeDomainData(buf) {
+                                    buf.fill(0.5);
+                                },
+                            };
+                        }
+                        createMediaStreamSource() {
+                            return { connect() {} };
+                        }
+                        close() {
+                            closeCalls++;
+                            this.state = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+                meterRef = meter;
+                let ctxVal = null;
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get() {
+                        restoreGen(meter, 1);
+                        return ctxVal;
+                    },
+                    set(v) {
+                        ctxVal = v;
+                    },
+                });
+                meter.start({ getTracks: () => [] });
+                assert.equal(catchCalls, 1, `1f/${mode}: custom .catch ran`);
+                assert.deepEqual(levels, [0], `1f/${mode}: post-suppressPromiseRejection mutation stayed latched`);
+                assert.equal(ctxVal, null, `1f/${mode}: meter.context cleared`);
+                assert.equal(closeCalls, 1, `1f/${mode}: AudioContext closed`);
+            }
+
+            // 1g. Entry MicLevelMeter.prototype.stop() sees generation mutation in this.context setter,
+            //     then oldContext.close() bounces generation back before stop() returns.
+            {
+                const levels = [];
+                let ctorCalls = 0;
+                let oldCloseCalls = 0;
+                let meterRef = null;
+                const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                    Promise,
+                    Float32Array,
+                    requestAnimationFrame: () => 1,
+                    cancelAnimationFrame() {},
+                    console: { log() {}, warn() {}, error() {} },
+                    AudioContext: class {
+                        constructor() {
+                            ctorCalls++;
+                            this.state = "running";
+                        }
+                        createAnalyser() {
+                            return { fftSize: 512, getFloatTimeDomainData() {} };
+                        }
+                        createMediaStreamSource() {
+                            return { connect() {} };
+                        }
+                        close() {
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+                meterRef = meter;
+                let ctxVal = {
+                    state: "running",
+                    close() {
+                        oldCloseCalls++;
+                        restoreGen(meterRef, 1);
+                        return Promise.resolve();
+                    },
+                };
+                Object.defineProperty(meter, "context", {
+                    configurable: true,
+                    get: () => ctxVal,
+                    set(v) {
+                        ctxVal = v;
+                        if (v === null) {
+                            mutateGen(meterRef, mode);
+                        }
+                    },
+                });
+                meter.start({ getTracks: () => [] });
+                assert.equal(oldCloseCalls, 1, `1g/${mode}: entry stop closed prior AudioContext and bounced back`);
+                assert.equal(ctorCalls, 0, `1g/${mode}: start aborted without constructing new AudioContext`);
+                assert.deepEqual(levels, [], `1g/${mode}: superseded entry stop and start emitted no levels`);
+            }
+        }
+
+        // 2. rAF arming & rollbackFrame() bounce-backs.
+        {
+            // 2a. stillOwned context.state mutates generation and returns "closed", then cancelAnimationFrame bounces back.
+            const levels = [];
+            let stopCalls = 0;
+            let cancelCalls = 0;
+            let closeCalls = 0;
+            let stateReads = 0;
+            let meterRef = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                Promise,
+                Float32Array,
+                requestAnimationFrame: () => 42,
+                cancelAnimationFrame() {
+                    cancelCalls++;
+                    restoreGen(meterRef, 1);
+                },
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    get state() {
+                        stateReads++;
+                        // 1: initial suspended check, 2: runTick start, 3: post-getFloat, 4: pre-rAF, 5: stillOwned
+                        if (stateReads === 5) {
+                            meterRef.generation += 1;
+                            return "closed";
+                        }
+                        return "running";
+                    }
+                    createAnalyser() {
+                        return {
+                            fftSize: 512,
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.5);
+                            },
+                        };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closeCalls++;
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+            meterRef = meter;
+            const origStop = meter.stop;
+            meter.stop = function () {
+                stopCalls++;
+                return origStop.call(this);
+            };
+            meter.start({ getTracks: () => [] });
+            assert.equal(cancelCalls, 1, "2a: cancelled unowned frame and bounced generation back");
+            assert.equal(stopCalls, 1, "2a: only entry stop ran; closed-state stop skipped after generation latch");
+            assert.equal(meter.context, null, "2a: abortIfNotCurrent cleared meter.context");
+            assert.equal(closeCalls, 1, "2a: abortIfNotCurrent closed AudioContext");
+            assert.equal(levels.length, 2, "2a: no extra stop(0) emitted after active tick");
+        }
+
+        {
+            // 2b. stillOwned this.context getter mutates generation and throws, then cancelAnimationFrame bounces back.
+            let stopCalls = 0;
+            let closeCalls = 0;
+            let cancelCalls = 0;
+            let ctxReads = 0;
+            let meterRef = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                Promise,
+                Float32Array,
+                requestAnimationFrame: () => 43,
+                cancelAnimationFrame() {
+                    cancelCalls++;
+                    restoreGen(meterRef, 1);
+                },
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                    }
+                    createAnalyser() {
+                        return {
+                            fftSize: 512,
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.25);
+                            },
+                        };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const meter = new MicLevelMeter(() => {});
+            meterRef = meter;
+            const origStop = meter.stop;
+            meter.stop = function () {
+                stopCalls++;
+                return origStop.call(this);
+            };
+            let ctxVal = null;
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get() {
+                    ctxReads++;
+                    // 1: entry stop, 2: setup verify, 3: runTick entry, 4: runTick pre-rAF, 5: stillOwned
+                    if (ctxReads === 5) {
+                        meter.generation += 1;
+                        throw new Error("stillOwned context boom");
+                    }
+                    return ctxVal;
+                },
+                set(v) {
+                    ctxVal = v;
+                },
+            });
+            assert.throws(() => meter.start({ getTracks: () => [] }), /stillOwned context boom/);
+            assert.equal(cancelCalls, 1, "2b: cancelAnimationFrame ran and bounced generation back");
+            assert.equal(stopCalls, 1, "2b: start catch skipped stop() due to sticky generation latch");
+            assert.equal(closeCalls, 1, "2b: AudioContext closed");
+        }
+
+        {
+            // 2c. this.frame = frame setter mutates generation and throws, then rollbackFrame's cancelAnimationFrame bounces back.
+            let stopCalls = 0;
+            let closeCalls = 0;
+            let cancelCalls = 0;
+            let meterRef = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                Promise,
+                Float32Array,
+                requestAnimationFrame: () => 44,
+                cancelAnimationFrame() {
+                    cancelCalls++;
+                    restoreGen(meterRef, 1);
+                },
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                    }
+                    createAnalyser() {
+                        return {
+                            fftSize: 512,
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.25);
+                            },
+                        };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const meter = new MicLevelMeter(() => {});
+            meterRef = meter;
+            const origStop = meter.stop;
+            meter.stop = function () {
+                stopCalls++;
+                return origStop.call(this);
+            };
+            let frameVal = null;
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get: () => frameVal,
+                set(v) {
+                    if (v === 44) {
+                        meter.generation += 1;
+                        throw new Error("frame setter boom");
+                    }
+                    frameVal = v;
+                },
+            });
+            assert.throws(() => meter.start({ getTracks: () => [] }), /frame setter boom/);
+            assert.equal(cancelCalls, 1, "2c: rollbackFrame cancelled frame and bounced generation back");
+            assert.equal(stopCalls, 1, "2c: start catch skipped stop() due to sticky generation latch");
+            assert.equal(closeCalls, 1, "2c: AudioContext closed");
+        }
+
+        {
+            // 2d. ownedAfterAssign context.state mutates generation and returns "closed",
+            //     then rollbackFrame's this.frame getter bounces generation back.
+            let stopCalls = 0;
+            let closeCalls = 0;
+            let stateReads = 0;
+            let frameReads = 0;
+            let meterRef = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                Promise,
+                Float32Array,
+                requestAnimationFrame: () => 45,
+                cancelAnimationFrame() {},
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    get state() {
+                        stateReads++;
+                        // 1: setup, 2: runTick entry, 3: post-getFloat, 4: pre-rAF, 5: stillOwned, 6: ownedAfterAssign
+                        if (stateReads === 6) {
+                            meterRef.generation += 1;
+                            return "closed";
+                        }
+                        return "running";
+                    }
+                    createAnalyser() {
+                        return {
+                            fftSize: 512,
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.25);
+                            },
+                        };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closeCalls++;
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const meter = new MicLevelMeter(() => {});
+            meterRef = meter;
+            const origStop = meter.stop;
+            meter.stop = function () {
+                stopCalls++;
+                return origStop.call(this);
+            };
+            let frameVal = null;
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get() {
+                    frameReads++;
+                    if (frameReads === 2) {
+                        restoreGen(meter, 1);
+                    }
+                    return frameVal;
+                },
+                set(v) {
+                    frameVal = v;
+                },
+            });
+            meter.start({ getTracks: () => [] });
+            assert.ok(frameReads >= 2, "2d: rollbackFrame read this.frame and bounced generation back");
+            assert.equal(stopCalls, 1, "2d: closed-state stop skipped after ownedAfterAssign generation latch");
+            assert.equal(meter.context, null, "2d: abortIfNotCurrent cleared meter.context");
+            assert.equal(closeCalls, 1, "2d: abortIfNotCurrent closed AudioContext");
+        }
+
+        {
+            // 2e. Inside rollbackFrame (triggered by closed context without prior gen change),
+            //     this.frame getter mutates generation and throws (unreadable), then this.context getter bounces back.
+            let stopCalls = 0;
+            let closeCalls = 0;
+            let cancelCalls = 0;
+            let stateReads = 0;
+            let frameReads = 0;
+            let bouncedInCtx = 0;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                Promise,
+                Float32Array,
+                requestAnimationFrame: () => 46,
+                cancelAnimationFrame() {
+                    cancelCalls++;
+                },
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    get state() {
+                        stateReads++;
+                        if (stateReads === 6) {
+                            return "closed";
+                        }
+                        return "running";
+                    }
+                    createAnalyser() {
+                        return {
+                            fftSize: 512,
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.25);
+                            },
+                        };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closeCalls++;
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const meter = new MicLevelMeter(() => {});
+            const origStop = meter.stop;
+            meter.stop = function () {
+                stopCalls++;
+                return origStop.call(this);
+            };
+            let ctxVal = null;
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get() {
+                    if (frameReads === 2) {
+                        bouncedInCtx++;
+                        restoreGen(meter, 1);
+                    }
+                    return ctxVal;
+                },
+                set(v) {
+                    ctxVal = v;
+                },
+            });
+            let frameVal = null;
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get() {
+                    frameReads++;
+                    if (frameReads === 2) {
+                        meter.generation += 1;
+                        throw new Error("rollback frame unreadable");
+                    }
+                    return frameVal;
+                },
+                set(v) {
+                    frameVal = v;
+                },
+            });
+            meter.start({ getTracks: () => [] });
+            assert.ok(bouncedInCtx >= 1, "2e: rollbackFrame read this.context and bounced generation back");
+            assert.equal(cancelCalls, 1, "2e: cancelAnimationFrame ran");
+            assert.equal(stopCalls, 1, "2e: rollbackFrame generation mutation latched before this.context bounce-back");
+            assert.equal(ctxVal, null, "2e: abortIfNotCurrent cleared meter.context");
+            assert.equal(closeCalls, 1, "2e: abortIfNotCurrent closed AudioContext");
+        }
+
+        // 3. onFrame() catch, start() catch canClearOnReadError, and Proxy getOwnPropertyDescriptor bounce-backs.
+        {
+            // 3a. onFrame() tick throws from frame setter after mutating generation; rollbackFrame bounces back;
+            //     onFrame catch must log 0 errors, skip stop(), and abort quietly.
+            const errors = [];
+            let stopCalls = 0;
+            let closeCalls = 0;
+            let rafCb = null;
+            let rafCount = 0;
+            let meterRef = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                Promise,
+                Float32Array,
+                requestAnimationFrame(cb) {
+                    rafCount++;
+                    rafCb = cb;
+                    return rafCount;
+                },
+                cancelAnimationFrame() {
+                    restoreGen(meterRef, 1);
+                },
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args.join(" "));
+                    },
+                },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                    }
+                    createAnalyser() {
+                        return {
+                            fftSize: 512,
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.5);
+                            },
+                        };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const meter = new MicLevelMeter(() => {});
+            meterRef = meter;
+            const origStop = meter.stop;
+            meter.stop = function () {
+                stopCalls++;
+                return origStop.call(this);
+            };
+            let frameVal = null;
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get: () => frameVal,
+                set(v) {
+                    if (v === 2) {
+                        meter.generation += 1;
+                        throw new Error("second tick frame setter boom");
+                    }
+                    frameVal = v;
+                },
+            });
+            meter.start({ getTracks: () => [] });
+            assert.equal(typeof rafCb, "function", "3a: initial tick scheduled rAF");
+            rafCb();
+            assert.deepEqual(errors, [], "3a: onFrame catch suppressed stale error after sticky generation latch");
+            assert.equal(stopCalls, 1, "3a: onFrame catch skipped stop() after sticky generation latch");
+            assert.equal(meter.context, null, "3a: onFrame catch cleared meter.context via abortIfNotCurrent");
+            assert.equal(closeCalls, 1, "3a: onFrame catch closed AudioContext");
+        }
+
+        {
+            // 3b. start() catch: context.resume mutates generation (latched), then this.context getter bounces back
+            //     AND throws -> catch skips stop(), preserves unreadable this.context (canClearOnReadError === false),
+            //     and still closes createdContext.
+            let stopCalls = 0;
+            let closeCalls = 0;
+            let contextNullWrites = 0;
+            let meterRef = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                Promise,
+                Float32Array,
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "suspended";
+                    }
+                    get resume() {
+                        meterRef.generation += 1;
+                        return () => Promise.resolve();
+                    }
+                    createAnalyser() {
+                        return { fftSize: 512, getFloatTimeDomainData() {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const meter = new MicLevelMeter(() => {});
+            meterRef = meter;
+            const origStop = meter.stop;
+            meter.stop = function () {
+                stopCalls++;
+                return origStop.call(this);
+            };
+            let ctxVal = null;
+            let ctxReads = 0;
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get() {
+                    ctxReads++;
+                    if (ctxReads >= 2) {
+                        restoreGen(meter, 1);
+                        throw new Error("unreadable context");
+                    }
+                    return ctxVal;
+                },
+                set(v) {
+                    if (v === null && ctxReads >= 2) {
+                        contextNullWrites++;
+                    }
+                    ctxVal = v;
+                },
+            });
+            assert.throws(() => meter.start({ getTracks: () => [] }), /unreadable context/);
+            assert.equal(stopCalls, 1, "3b: start catch skipped stop() when sticky generation was latched");
+            assert.equal(
+                contextNullWrites,
+                0,
+                "3b: start catch preserved unreadable this.context when generation was superseded"
+            );
+            assert.equal(closeCalls, 1, "3b: start catch still closed created AudioContext");
+        }
+
+        {
+            // 3c. Proxy getOwnPropertyDescriptor bounces generation back after first observed supersession.
+            const levels = [];
+            let closeCalls = 0;
+            let createAnalyserCalls = 0;
+            let sawSupersededDesc = false;
+            let bouncedViaProxy = false;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                Promise,
+                Float32Array,
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                    }
+                    get createAnalyser() {
+                        raw.generation += 1;
+                        return () => {
+                            createAnalyserCalls++;
+                            return {
+                                fftSize: 512,
+                                getFloatTimeDomainData(buf) {
+                                    buf.fill(0.5);
+                                },
+                            };
+                        };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const raw = new MicLevelMeter((lvl) => levels.push(lvl));
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                    if (prop === "generation" && desc && "value" in desc && desc.value > 1) {
+                        if (!sawSupersededDesc) {
+                            sawSupersededDesc = true;
+                            return desc;
+                        }
+                        bouncedViaProxy = true;
+                        target.generation = 1;
+                        return Reflect.getOwnPropertyDescriptor(target, prop);
+                    }
+                    return desc;
+                },
+            });
+            proxy.start({ getTracks: () => [] });
+            assert.equal(sawSupersededDesc, true, "3c: Proxy observed bumped generation once");
+            assert.equal(
+                bouncedViaProxy,
+                false,
+                "3c: sticky latch short-circuited without re-querying descriptor"
+            );
+            assert.equal(createAnalyserCalls, 0, "3c: createAnalyser call skipped");
+            assert.deepEqual(levels, [0], "3c: no active level emitted");
+            assert.equal(raw.context, null, "3c: context cleared");
+            assert.equal(closeCalls, 1, "3c: AudioContext closed");
+        }
+
+        // 4. Positive controls: normal own-data, accessor property, and NaN initial generation.
+        for (const mode of ["normal", "accessor", "nan"]) {
+            const levels = [];
+            let resumeCalls = 0;
+            let closeCalls = 0;
+            let rafCb = null;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                Promise,
+                Float32Array,
+                requestAnimationFrame(cb) {
+                    rafCb = cb;
+                    return 7;
+                },
+                cancelAnimationFrame() {},
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "suspended";
+                    }
+                    resume() {
+                        resumeCalls++;
+                        this.state = "running";
+                        return Promise.resolve();
+                    }
+                    createAnalyser() {
+                        return {
+                            fftSize: 512,
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.5);
+                            },
+                        };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+            if (mode === "accessor") {
+                let g = 3;
+                Object.defineProperty(meter, "generation", {
+                    configurable: true,
+                    enumerable: true,
+                    get: () => g,
+                    set(v) {
+                        g = v;
+                    },
+                });
+            } else if (mode === "nan") {
+                meter.generation = Number.NaN;
+            }
+            meter.start({ getTracks: () => [] });
+            assert.equal(resumeCalls, 1, `4/${mode}: resumed suspended AudioContext`);
+            assert.equal(levels.length, 2, `4/${mode}: emitted entry 0 and initial active level`);
+            assert.equal(levels[0], 0, `4/${mode}: entry stop emitted 0`);
+            assert.ok(levels[1] > 0.5, `4/${mode}: initial tick emitted active level`);
+            assert.equal(typeof rafCb, "function", `4/${mode}: scheduled next rAF`);
+            const tick = rafCb;
+            rafCb = null;
+            tick();
+            assert.equal(levels.length, 3, `4/${mode}: rAF tick emitted active level`);
+            assert.ok(levels[2] > 0.5, `4/${mode}: rAF level > 0.5`);
+            meter.stop();
+            assert.equal(levels[3], 0, `4/${mode}: stop emitted 0`);
+            assert.equal(closeCalls, 1, `4/${mode}: stop closed AudioContext`);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
