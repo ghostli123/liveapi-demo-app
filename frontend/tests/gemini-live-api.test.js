@@ -49558,3 +49558,479 @@ test("GeminiLiveAPI.onReceiveMessage() guards non-iterable parseAll() results, m
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("GeminiLiveAPI.send*() methods guard own-data webSocket and connectAttempt supersession", () => {
+    const mutateOwnField = (api, mutation, newWs) => {
+        if (mutation === "ws-swap") {
+            api.webSocket = newWs;
+        } else if (mutation === "ws-delete") {
+            delete api.webSocket;
+        } else if (mutation === "ws-redefine") {
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    return newWs;
+                },
+            });
+        } else if (mutation === "attempt-bump") {
+            api.connectAttempt = 2;
+        } else if (mutation === "attempt-delete") {
+            delete api.connectAttempt;
+        } else if (mutation === "attempt-redefine") {
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    return 2;
+                },
+            });
+        } else if (mutation === "attempt-from-nan") {
+            api.connectAttempt = 1;
+        } else if (mutation === "attempt-add-from-absent") {
+            api.connectAttempt = 2;
+        } else if (mutation === "ws-add-from-absent") {
+            api.webSocket = newWs;
+        }
+    };
+
+    const makeApi = ({ errors = [], warns = [], wsCtor = { OPEN: 1 } } = {}) => {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: wsCtor,
+            console: {
+                log() {},
+                warn(...a) {
+                    warns.push(a.join(" "));
+                },
+                error(...a) {
+                    errors.push(a.join(" "));
+                },
+            },
+        });
+        const api = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        const sent = [];
+        const oldWs = {
+            readyState: 1,
+            send(payload) {
+                sent.push(["old", payload]);
+            },
+        };
+        const newWs = {
+            readyState: 1,
+            send(payload) {
+                sent.push(["new", payload]);
+            },
+        };
+        api.webSocket = oldWs;
+        api.connectAttempt = 1;
+        api.isSetupComplete = true;
+        return { api, oldWs, newWs, sent, errors, warns };
+    };
+
+    // 1. sendMessage(): direct connectAttempt mutations (bump, delete, redefine, NaN -> 1, absent -> 2)
+    //    across webSocket getter, WebSocket.OPEN, readyState, toJSON, send getter, and send throw.
+    const sendMsgMutations = [
+        "attempt-bump",
+        "attempt-delete",
+        "attempt-redefine",
+        "attempt-from-nan",
+        "attempt-add-from-absent",
+    ];
+    const sendMsgTriggers = [
+        "ws-getter-return",
+        "ws-getter-throw",
+        "open-getter",
+        "readyState-getter",
+        "toJSON-return",
+        "toJSON-undefined",
+        "toJSON-throw",
+        "send-getter-fn",
+        "send-getter-nonfn",
+        "send-getter-throw",
+        "send-call-throw",
+    ];
+    for (const mutation of sendMsgMutations) {
+        for (const trigger of sendMsgTriggers) {
+            const errors = [];
+            const warns = [];
+            let triggerApi = null;
+            let triggerNewWs = null;
+            const wsCtor = {};
+            Object.defineProperty(wsCtor, "OPEN", {
+                configurable: true,
+                get() {
+                    if (trigger === "open-getter" && triggerApi) {
+                        mutateOwnField(triggerApi, mutation, triggerNewWs);
+                    }
+                    return 1;
+                },
+            });
+            const { api, newWs, sent } = makeApi({ errors, warns, wsCtor });
+            triggerApi = api;
+            triggerNewWs = newWs;
+            if (mutation === "attempt-from-nan") {
+                api.connectAttempt = Number.NaN;
+            } else if (mutation === "attempt-add-from-absent") {
+                delete api.connectAttempt;
+            }
+
+            let toJsonCalls = 0;
+            const ws1 = {};
+            Object.defineProperty(ws1, "readyState", {
+                configurable: true,
+                get() {
+                    if (trigger === "readyState-getter") {
+                        mutateOwnField(api, mutation, newWs);
+                    }
+                    return 1;
+                },
+            });
+            Object.defineProperty(ws1, "send", {
+                configurable: true,
+                get() {
+                    if (trigger === "send-getter-fn") {
+                        mutateOwnField(api, mutation, newWs);
+                    } else if (trigger === "send-getter-nonfn") {
+                        mutateOwnField(api, mutation, newWs);
+                        return null;
+                    } else if (trigger === "send-getter-throw") {
+                        mutateOwnField(api, mutation, newWs);
+                        throw new Error("stale send getter boom");
+                    }
+                    return (payload) => {
+                        if (trigger === "send-call-throw") {
+                            mutateOwnField(api, mutation, newWs);
+                            throw new Error("stale send call boom");
+                        }
+                        sent.push(["old", payload]);
+                    };
+                },
+            });
+
+            if (trigger === "ws-getter-return" || trigger === "ws-getter-throw") {
+                Object.defineProperty(api, "webSocket", {
+                    configurable: true,
+                    get() {
+                        mutateOwnField(api, mutation, newWs);
+                        if (trigger === "ws-getter-throw") {
+                            throw new Error("stale ws getter boom");
+                        }
+                        return ws1;
+                    },
+                });
+            } else {
+                api.webSocket = ws1;
+            }
+
+            const ok = api.sendMessage({
+                toJSON() {
+                    toJsonCalls++;
+                    if (trigger === "toJSON-return") {
+                        mutateOwnField(api, mutation, newWs);
+                        return { ok: true };
+                    }
+                    if (trigger === "toJSON-undefined") {
+                        mutateOwnField(api, mutation, newWs);
+                        return undefined;
+                    }
+                    if (trigger === "toJSON-throw") {
+                        mutateOwnField(api, mutation, newWs);
+                        throw new Error("stale toJSON boom");
+                    }
+                    return { ok: true };
+                },
+            });
+            assert.equal(ok, false, `sendMessage ${mutation}/${trigger}: returns false`);
+            assert.deepEqual(sent, [], `sendMessage ${mutation}/${trigger}: sends nothing`);
+            assert.deepEqual(errors, [], `sendMessage ${mutation}/${trigger}: suppresses stale error`);
+            assert.deepEqual(warns, [], `sendMessage ${mutation}/${trigger}: suppresses stale warn`);
+            if (
+                trigger === "ws-getter-return" ||
+                trigger === "ws-getter-throw" ||
+                trigger === "open-getter" ||
+                trigger === "readyState-getter"
+            ) {
+                assert.equal(toJsonCalls, 0, `sendMessage ${mutation}/${trigger}: skips JSON.stringify`);
+            }
+        }
+    }
+
+    // 1b. sendMessage(): unchanged NaN connectAttempt and one-shot webSocket accessor still succeed with 1 read.
+    {
+        const { api, oldWs, sent, errors, warns } = makeApi();
+        api.connectAttempt = Number.NaN;
+        let wsReads = 0;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                wsReads++;
+                if (wsReads > 1) throw new Error("read webSocket more than once");
+                return oldWs;
+            },
+        });
+        assert.equal(api.sendMessage({ ok: 1 }), true, "NaN connectAttempt + one-shot ws accessor sends");
+        assert.equal(wsReads, 1, "one-shot ws accessor read exactly once");
+        assert.equal(sent.length, 1);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(warns, []);
+    }
+
+    // 2. sendTextMessage() & sendVoiceActivityMessage(): own-data webSocket & connectAttempt
+    //    mutations inside isSetupComplete, sendMessage getter, custom sendMessage override, and
+    //    _noteActivityQuietly getter.
+    const wrapperMutations = [
+        "ws-swap",
+        "ws-delete",
+        "ws-redefine",
+        "attempt-bump",
+        "attempt-delete",
+        "attempt-redefine",
+        "attempt-from-nan",
+        "attempt-add-from-absent",
+        "ws-add-from-absent",
+    ];
+    for (const method of ["sendTextMessage", "sendVoiceActivityMessage"]) {
+        for (const mutation of wrapperMutations) {
+            for (const site of [
+                "isSetupComplete-getter",
+                "sendMessage-getter",
+                "sendMessage-override",
+                "noteActivity-getter",
+            ]) {
+                const { api, oldWs, newWs, sent, errors, warns } = makeApi();
+                if (mutation === "attempt-from-nan") {
+                    api.connectAttempt = Number.NaN;
+                } else if (mutation === "attempt-add-from-absent") {
+                    delete api.connectAttempt;
+                } else if (mutation === "ws-add-from-absent") {
+                    delete api.webSocket;
+                    Object.setPrototypeOf(
+                        api,
+                        Object.assign(Object.create(Object.getPrototypeOf(api)), { webSocket: oldWs })
+                    );
+                }
+                let sendGetterReads = 0;
+                let sendCalls = 0;
+                let noteActivityCalls = 0;
+                const origSendMessage = api.sendMessage;
+
+                if (site === "isSetupComplete-getter") {
+                    Object.defineProperty(api, "isSetupComplete", {
+                        configurable: true,
+                        get() {
+                            mutateOwnField(api, mutation, newWs);
+                            return true;
+                        },
+                    });
+                    Object.defineProperty(api, "sendMessage", {
+                        configurable: true,
+                        get() {
+                            sendGetterReads++;
+                            return origSendMessage;
+                        },
+                    });
+                } else if (site === "sendMessage-getter") {
+                    Object.defineProperty(api, "sendMessage", {
+                        configurable: true,
+                        get() {
+                            sendGetterReads++;
+                            mutateOwnField(api, mutation, newWs);
+                            return origSendMessage;
+                        },
+                    });
+                } else if (site === "sendMessage-override") {
+                    api.sendMessage = () => {
+                        sendCalls++;
+                        mutateOwnField(api, mutation, newWs);
+                        return true;
+                    };
+                }
+
+                if (site === "noteActivity-getter") {
+                    Object.defineProperty(api, "_noteActivityQuietly", {
+                        configurable: true,
+                        get() {
+                            mutateOwnField(api, mutation, newWs);
+                            return () => {
+                                noteActivityCalls++;
+                            };
+                        },
+                    });
+                } else {
+                    api._noteActivityQuietly = () => {
+                        noteActivityCalls++;
+                    };
+                }
+
+                const ok =
+                    method === "sendTextMessage" ? api.sendTextMessage("hello") : api.sendVoiceActivityMessage(true);
+                if (site === "isSetupComplete-getter") {
+                    assert.equal(ok, false, `${method} ${mutation}/${site}: returns false`);
+                    assert.equal(sendGetterReads, 0, `${method} ${mutation}/${site}: skips sendMessage getter`);
+                    assert.deepEqual(sent, [], `${method} ${mutation}/${site}: sends nothing`);
+                    assert.equal(noteActivityCalls, 0, `${method} ${mutation}/${site}: skips noteActivity`);
+                } else if (site === "sendMessage-getter") {
+                    assert.equal(ok, false, `${method} ${mutation}/${site}: returns false`);
+                    assert.equal(sendGetterReads, 1, `${method} ${mutation}/${site}: read sendMessage once`);
+                    assert.deepEqual(sent, [], `${method} ${mutation}/${site}: sends nothing`);
+                    assert.equal(noteActivityCalls, 0, `${method} ${mutation}/${site}: skips noteActivity`);
+                } else if (site === "sendMessage-override") {
+                    assert.equal(ok, true, `${method} ${mutation}/${site}: preserves sent=true`);
+                    assert.equal(sendCalls, 1, `${method} ${mutation}/${site}: custom override ran once`);
+                    assert.equal(noteActivityCalls, 0, `${method} ${mutation}/${site}: suppresses stale noteActivity`);
+                } else {
+                    assert.equal(ok, true, `${method} ${mutation}/${site}: preserves sent=true`);
+                    assert.equal(sent.length, 1, `${method} ${mutation}/${site}: sent on original ws`);
+                    assert.equal(sent[0][0], "old", `${method} ${mutation}/${site}: sent on oldWs`);
+                    assert.equal(noteActivityCalls, 0, `${method} ${mutation}/${site}: suppresses stale noteActivity`);
+                }
+                assert.deepEqual(errors, [], `${method} ${mutation}/${site}: no errors`);
+                assert.deepEqual(warns, [], `${method} ${mutation}/${site}: no warns`);
+            }
+        }
+    }
+
+    // 3. sendAudioStreamEnd() & sendRealtimeInputMessage() (audio & video): own-data webSocket &
+    //    connectAttempt mutations inside isSetupComplete and sendMessage getters.
+    for (const method of ["sendAudioStreamEnd", "sendRealtimeAudio", "sendRealtimeVideo"]) {
+        for (const mutation of wrapperMutations) {
+            for (const site of ["isSetupComplete-getter", "sendMessage-getter"]) {
+                const { api, oldWs, newWs, sent, errors, warns } = makeApi();
+                if (mutation === "attempt-from-nan") {
+                    api.connectAttempt = Number.NaN;
+                } else if (mutation === "attempt-add-from-absent") {
+                    delete api.connectAttempt;
+                } else if (mutation === "ws-add-from-absent") {
+                    delete api.webSocket;
+                    Object.setPrototypeOf(
+                        api,
+                        Object.assign(Object.create(Object.getPrototypeOf(api)), { webSocket: oldWs })
+                    );
+                }
+                let sendGetterReads = 0;
+                const origSendMessage = api.sendMessage;
+                if (site === "isSetupComplete-getter") {
+                    Object.defineProperty(api, "isSetupComplete", {
+                        configurable: true,
+                        get() {
+                            mutateOwnField(api, mutation, newWs);
+                            return true;
+                        },
+                    });
+                    Object.defineProperty(api, "sendMessage", {
+                        configurable: true,
+                        get() {
+                            sendGetterReads++;
+                            return origSendMessage;
+                        },
+                    });
+                } else {
+                    Object.defineProperty(api, "sendMessage", {
+                        configurable: true,
+                        get() {
+                            sendGetterReads++;
+                            mutateOwnField(api, mutation, newWs);
+                            return origSendMessage;
+                        },
+                    });
+                }
+                const ok =
+                    method === "sendAudioStreamEnd"
+                        ? api.sendAudioStreamEnd()
+                        : method === "sendRealtimeAudio"
+                          ? api.sendRealtimeInputMessage("AAAA", "audio/pcm;rate=16000")
+                          : api.sendRealtimeInputMessage("BBBB", "image/jpeg", true);
+                assert.equal(ok, false, `${method} ${mutation}/${site}: returns false`);
+                assert.deepEqual(sent, [], `${method} ${mutation}/${site}: sends nothing`);
+                assert.equal(
+                    sendGetterReads,
+                    site === "isSetupComplete-getter" ? 0 : 1,
+                    `${method} ${mutation}/${site}: expected sendMessage reads`
+                );
+                assert.deepEqual(errors, [], `${method} ${mutation}/${site}: no errors`);
+                assert.deepEqual(warns, [], `${method} ${mutation}/${site}: no warns`);
+            }
+        }
+    }
+
+    // 4. sendAudioMessage() & sendImageMessage(): own-data webSocket & connectAttempt mutations
+    //    inside sendRealtimeInputMessage getter.
+    for (const method of ["sendAudioMessage", "sendImageMessage"]) {
+        for (const mutation of wrapperMutations) {
+            const { api, oldWs, newWs, sent, errors, warns } = makeApi();
+            if (mutation === "attempt-from-nan") {
+                api.connectAttempt = Number.NaN;
+            } else if (mutation === "attempt-add-from-absent") {
+                delete api.connectAttempt;
+            } else if (mutation === "ws-add-from-absent") {
+                delete api.webSocket;
+                Object.setPrototypeOf(
+                    api,
+                    Object.assign(Object.create(Object.getPrototypeOf(api)), { webSocket: oldWs })
+                );
+            }
+            const origRealtime = api.sendRealtimeInputMessage;
+            let realtimeCalls = 0;
+            Object.defineProperty(api, "sendRealtimeInputMessage", {
+                configurable: true,
+                get() {
+                    mutateOwnField(api, mutation, newWs);
+                    return function (...args) {
+                        realtimeCalls++;
+                        return origRealtime.apply(this, args);
+                    };
+                },
+            });
+            const ok = method === "sendAudioMessage" ? api.sendAudioMessage("AAAA") : api.sendImageMessage("BBBB");
+            assert.equal(ok, false, `${method} ${mutation}: returns false`);
+            assert.equal(realtimeCalls, 0, `${method} ${mutation}: skips sendRealtimeInputMessage`);
+            assert.deepEqual(sent, [], `${method} ${mutation}: sends nothing`);
+            assert.deepEqual(errors, [], `${method} ${mutation}: no errors`);
+            assert.deepEqual(warns, [], `${method} ${mutation}: no warns`);
+        }
+    }
+
+    // 5. Proxy getOwnPropertyDescriptor throwing mid-call is treated as superseded (never throws),
+    //    and normal owned calls across all 7 send* methods still succeed cleanly.
+    {
+        const { api, sent, errors, warns } = makeApi();
+        let trapThrows = false;
+        const proxy = new Proxy(api, {
+            getOwnPropertyDescriptor(target, prop) {
+                if (trapThrows && (prop === "webSocket" || prop === "connectAttempt")) {
+                    throw new Error("descriptor trap boom");
+                }
+                return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+        });
+        const origSend = api.sendMessage;
+        Object.defineProperty(api, "sendMessage", {
+            configurable: true,
+            get() {
+                trapThrows = true;
+                return origSend;
+            },
+        });
+        assert.equal(proxy.sendTextMessage("hello"), false, "mid-call throwing descriptor trap supersedes");
+        assert.deepEqual(sent, []);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(warns, []);
+    }
+    {
+        const { api, sent, errors, warns } = makeApi();
+        let notes = 0;
+        api._noteActivityQuietly = () => {
+            notes++;
+        };
+        api.connectAttempt = Number.NaN;
+        assert.equal(api.sendMessage({ ping: 1 }), true);
+        assert.equal(api.sendTextMessage("hi"), true);
+        assert.equal(api.sendVoiceActivityMessage(true), true);
+        assert.equal(api.sendAudioStreamEnd(), true);
+        assert.equal(api.sendRealtimeInputMessage("AAAA", "audio/pcm;rate=16000"), true);
+        assert.equal(api.sendAudioMessage("BBBB"), true);
+        assert.equal(api.sendImageMessage("CCCC"), true);
+        assert.equal(sent.length, 7, "all 7 owned send* calls succeed with unchanged NaN connectAttempt");
+        assert.equal(notes, 2, "sendTextMessage and sendVoiceActivityMessage note activity");
+        assert.deepEqual(errors, []);
+        assert.deepEqual(warns, []);
+    }
+});

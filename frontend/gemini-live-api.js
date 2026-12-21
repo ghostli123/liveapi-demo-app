@@ -969,6 +969,48 @@ function isOwnApiDataFieldChanged(target, fieldName, expectedValue, hadOwnData) 
 }
 
 /**
+ * Captures own data descriptors for `webSocket` and `connectAttempt` at method
+ * entry without invoking any getters, returning a predicate that reports
+ * whether either own property was swapped, deleted, redefined, newly added as
+ * an own data property (when absent at entry), or became unreadable.
+ * @param {unknown} target
+ * @returns {() => boolean}
+ */
+function createEntryOwnDataChangeChecker(target) {
+    /** @param {"webSocket" | "connectAttempt"} key */
+    const readOwnDataDescriptor = (key) => {
+        try {
+            const desc = Object.getOwnPropertyDescriptor(target, key);
+            if (desc && "value" in desc) {
+                return { ok: true, hasDesc: true, hasData: true, value: desc.value };
+            }
+            return { ok: true, hasDesc: Boolean(desc), hasData: false, value: undefined };
+        } catch {
+            return { ok: false, hasDesc: false, hasData: false, value: undefined };
+        }
+    };
+    const entryWebSocket = readOwnDataDescriptor("webSocket");
+    const entryConnectAttempt = readOwnDataDescriptor("connectAttempt");
+    return () => {
+        if (entryWebSocket.hasData) {
+            const cur = readOwnDataDescriptor("webSocket");
+            if (!cur.ok || !cur.hasData || cur.value !== entryWebSocket.value) return true;
+        } else if (entryWebSocket.ok && !entryWebSocket.hasDesc) {
+            const cur = readOwnDataDescriptor("webSocket");
+            if (!cur.ok || cur.hasData) return true;
+        }
+        if (entryConnectAttempt.hasData) {
+            const cur = readOwnDataDescriptor("connectAttempt");
+            if (!cur.ok || !cur.hasData || !isSameApiAttempt(cur.value, entryConnectAttempt.value)) return true;
+        } else if (entryConnectAttempt.ok && !entryConnectAttempt.hasDesc) {
+            const cur = readOwnDataDescriptor("connectAttempt");
+            if (!cur.ok || cur.hasData) return true;
+        }
+        return false;
+    };
+}
+
+/**
  * Suppresses unhandled rejections on a native Promise without reading
  * own or prototype `.then`/`.catch` getters on the value, retrying once on
  * catch when a one-shot throwing `.constructor` getter succeeds on read #2
@@ -6216,12 +6258,14 @@ class GeminiLiveAPI {
         const startBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isEntryOwnDataChanged = createEntryOwnDataChangeChecker(this);
         const isLifecycleSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            isEntryOwnDataChanged();
         /** @type {PropertyDescriptor | null} */
         let webSocketDescBefore = null;
         try {
@@ -8329,12 +8373,14 @@ class GeminiLiveAPI {
         const startBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isEntryOwnDataChanged = createEntryOwnDataChangeChecker(this);
         const isSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            isEntryOwnDataChanged();
         if (!this.isSetupComplete || isSuperseded()) return false;
         if (!normalizeTrimmedString(text)) return false;
         const textMessage = {
@@ -8392,12 +8438,14 @@ class GeminiLiveAPI {
         const startBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isEntryOwnDataChanged = createEntryOwnDataChangeChecker(this);
         const isSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            isEntryOwnDataChanged();
         if (!this.isSetupComplete || isSuperseded()) return false;
         const activityMessage = {
             realtime_input: start ? { activity_start: {} } : { activity_end: {} },
@@ -8445,12 +8493,14 @@ class GeminiLiveAPI {
         const startBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isEntryOwnDataChanged = createEntryOwnDataChangeChecker(this);
         const isSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            isEntryOwnDataChanged();
         if (!this.isSetupComplete || isSuperseded()) return false;
         const send = this.sendMessage;
         if (typeof send !== "function" || isSuperseded()) return false;
@@ -8470,12 +8520,14 @@ class GeminiLiveAPI {
         const startBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isEntryOwnDataChanged = createEntryOwnDataChangeChecker(this);
         const isSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            isEntryOwnDataChanged();
         if (!this.isSetupComplete || isSuperseded()) {
             // The server rejects input before setup completes, e.g. while
             // reconnecting for session resumption. Drop it.
@@ -8507,12 +8559,14 @@ class GeminiLiveAPI {
         const startBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isEntryOwnDataChanged = createEntryOwnDataChangeChecker(this);
         const isSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            isEntryOwnDataChanged();
         const sendRealtimeInput = this.sendRealtimeInputMessage;
         if (typeof sendRealtimeInput !== "function" || isSuperseded()) return false;
         return Boolean(sendRealtimeInput.call(this, base64PCM, "audio/pcm;rate=16000"));
@@ -8530,12 +8584,14 @@ class GeminiLiveAPI {
         const startBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isEntryOwnDataChanged = createEntryOwnDataChangeChecker(this);
         const isSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            isEntryOwnDataChanged();
         const sendRealtimeInput = this.sendRealtimeInputMessage;
         if (typeof sendRealtimeInput !== "function" || isSuperseded()) return false;
         return Boolean(sendRealtimeInput.call(this, base64Image, mimeType, true));
