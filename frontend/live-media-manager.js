@@ -822,6 +822,18 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         try {
             then = /** @type {{then?: unknown}} */ (current).then;
         } catch (error) {
+            let stillOwned;
+            try {
+                stillOwned = isOwned();
+            } catch (ownershipError) {
+                if (!cleanupAbandonedNative(current)) {
+                    cleanupNonNativeResolved(current);
+                }
+                return Promise.reject(ownershipError);
+            }
+            if (!stillOwned) {
+                return settleSuperseded(current, true);
+            }
             if (!cleanupAbandonedNative(current)) {
                 cleanupNonNativeResolved(current);
             }
@@ -1082,15 +1094,58 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 reject(error);
             };
             let chained;
-            let hasChained = false;
             try {
                 chained = then.call(current, finish, fail);
-                hasChained = true;
             } catch (error) {
+                if (!settled) {
+                    let stillOwned;
+                    try {
+                        stillOwned = isOwned();
+                    } catch (ownershipError) {
+                        fail(ownershipError);
+                        watchAbandonedNative(current);
+                        return;
+                    }
+                    if (!stillOwned) {
+                        settled = true;
+                        const superseded = settleSuperseded(current, false);
+                        const chainedSuperseded = Promise.prototype.then.call(
+                            superseded,
+                            (wrapped) => {
+                                outerSettled = true;
+                                flushPendingNative();
+                                resolve(wrapped);
+                            },
+                            (supErr) => {
+                                failed = true;
+                                outerSettled = true;
+                                flushPendingNative();
+                                reject(supErr);
+                            }
+                        );
+                        if (chainedSuperseded !== superseded) {
+                            suppressNativePromiseRejection(chainedSuperseded);
+                        }
+                        return;
+                    }
+                } else {
+                    try {
+                        isOwned();
+                    } catch {
+                        // Already settled; best-effort sticky latch before watchAbandonedNative.
+                    }
+                }
                 fail(error);
+                watchAbandonedNative(current);
+                return;
+            }
+            try {
+                isOwned();
+            } catch {
+                // Best-effort sticky latch before watchAbandonedNative/suppressNativePromiseRejection.
             }
             watchAbandonedNative(current);
-            if (hasChained && chained !== current) {
+            if (chained !== current) {
                 suppressNativePromiseRejection(chained);
             }
         });
@@ -8731,10 +8786,17 @@ function parseByteLimit(value, fallback) {
  * @param {...*} args
  */
 function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
+    let superseded = false;
     const isCurrent = () => {
+        if (superseded) return false;
         try {
-            return Boolean(shouldRun());
+            if (!shouldRun()) {
+                superseded = true;
+                return false;
+            }
+            return true;
         } catch {
+            superseded = true;
             return false;
         }
     };
@@ -8790,23 +8852,27 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
                         },
                     })
                 ) {
+                    const stillCurrent = isCurrent();
                     suppressNativePromiseRejection(result);
-                    if (!isCurrent()) return;
+                    if (!stillCurrent || !isCurrent()) return;
                     logOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
                 }
             } else if (typeof then === "function") {
                 const chained = then.call(result, () => {}, handleRejection);
+                isCurrent();
                 suppressNativePromiseRejection(result);
                 if (chained !== result) {
                     suppressNativePromiseRejection(chained);
                 }
             } else if (!attachMediaNativePromiseHandlers(result, () => {}, handleRejection, { shouldRetry: isCurrent })) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                isCurrent();
                 suppressNativePromiseRejection(result);
             }
         } catch (error) {
+            const stillCurrent = isCurrent();
             suppressNativePromiseRejection(result);
-            if (!isCurrent()) return;
+            if (!stillCurrent || !isCurrent()) return;
             logOnce(error);
         }
     }
@@ -8824,11 +8890,18 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
  */
 function playVideoElement(video, onError, isStillOwned = null) {
     if (!video) return;
+    let superseded = false;
     const shouldRun = () => {
+        if (superseded) return false;
         if (typeof isStillOwned !== "function") return true;
         try {
-            return Boolean(isStillOwned());
+            if (!isStillOwned()) {
+                superseded = true;
+                return false;
+            }
+            return true;
         } catch {
+            superseded = true;
             return false;
         }
     };
@@ -8881,22 +8954,27 @@ function playVideoElement(video, onError, isStillOwned = null) {
                         },
                     })
                 ) {
+                    const stillOwned = shouldRun();
                     suppressNativePromiseRejection(result);
-                    if (!shouldRun()) return;
+                    if (!stillOwned || !shouldRun()) return;
                     handleOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
                 }
             } else if (typeof then === "function") {
                 const chained = then.call(result, () => {}, handleOnce);
+                shouldRun();
                 suppressNativePromiseRejection(result);
                 if (chained !== result) {
                     suppressNativePromiseRejection(chained);
                 }
             } else if (!attachMediaNativePromiseHandlers(result, () => {}, handleOnce, { shouldRetry: shouldRun })) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                shouldRun();
                 suppressNativePromiseRejection(result);
             }
         } catch (error) {
+            const stillOwned = shouldRun();
             suppressNativePromiseRejection(result);
+            if (!stillOwned || !shouldRun()) return;
             handleOnce(error);
         }
     }

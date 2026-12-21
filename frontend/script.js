@@ -3913,6 +3913,18 @@ function awaitOwnedValue(value, isOwned, options) {
         try {
             then = /** @type {{then?: unknown}} */ (current).then;
         } catch (error) {
+            let stillOwned;
+            try {
+                stillOwned = isOwned();
+            } catch (ownershipError) {
+                if (!cleanupAbandonedNative(current)) {
+                    cleanupNonNativeResolved(current);
+                }
+                return Promise.reject(ownershipError);
+            }
+            if (!stillOwned) {
+                return settleSuperseded(current, true);
+            }
             if (!cleanupAbandonedNative(current)) {
                 cleanupNonNativeResolved(current);
             }
@@ -4173,15 +4185,58 @@ function awaitOwnedValue(value, isOwned, options) {
                 reject(error);
             };
             let chained;
-            let hasChained = false;
             try {
                 chained = then.call(current, finish, fail);
-                hasChained = true;
             } catch (error) {
+                if (!settled) {
+                    let stillOwned;
+                    try {
+                        stillOwned = isOwned();
+                    } catch (ownershipError) {
+                        fail(ownershipError);
+                        watchAbandonedNative(current);
+                        return;
+                    }
+                    if (!stillOwned) {
+                        settled = true;
+                        const superseded = settleSuperseded(current, false);
+                        const chainedSuperseded = Promise.prototype.then.call(
+                            superseded,
+                            (wrapped) => {
+                                outerSettled = true;
+                                flushPendingNative();
+                                resolve(wrapped);
+                            },
+                            (supErr) => {
+                                failed = true;
+                                outerSettled = true;
+                                flushPendingNative();
+                                reject(supErr);
+                            }
+                        );
+                        if (chainedSuperseded !== superseded) {
+                            suppressScriptNativePromiseRejection(chainedSuperseded);
+                        }
+                        return;
+                    }
+                } else {
+                    try {
+                        isOwned();
+                    } catch {
+                        // Already settled; best-effort sticky latch before watchAbandonedNative.
+                    }
+                }
                 fail(error);
+                watchAbandonedNative(current);
+                return;
+            }
+            try {
+                isOwned();
+            } catch {
+                // Best-effort sticky latch before watchAbandonedNative/suppressScriptNativePromiseRejection.
             }
             watchAbandonedNative(current);
-            if (hasChained && chained !== current) {
+            if (chained !== current) {
                 suppressScriptNativePromiseRejection(chained);
             }
         });
@@ -4218,7 +4273,16 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
             suppressScriptNativePromiseRejection(result);
             return;
         }
-        const then = /** @type {{then?: unknown}} */ (result).then;
+        let then;
+        try {
+            then = /** @type {{then?: unknown}} */ (result).then;
+        } catch (error) {
+            if (!isOwned()) {
+                suppressScriptNativePromiseRejection(result);
+                return;
+            }
+            throw error;
+        }
         if (!isOwned()) {
             suppressScriptNativePromiseRejection(result);
             return;
@@ -4270,7 +4334,21 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
                 throw hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers");
             }
         } else if (typeof then === "function") {
-            const chained = then.call(result, () => {}, handleRejection);
+            let chained;
+            try {
+                chained = then.call(result, () => {}, handleRejection);
+            } catch (error) {
+                if (!isOwned()) {
+                    suppressScriptNativePromiseRejection(result);
+                    return;
+                }
+                throw error;
+            }
+            try {
+                isOwned();
+            } catch {
+                // Best-effort sticky latch before suppression.
+            }
             suppressScriptNativePromiseRejection(result);
             if (chained !== result) {
                 suppressScriptNativePromiseRejection(chained);
@@ -4293,6 +4371,11 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
                     throw ownershipError;
                 }
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                try {
+                    isOwned();
+                } catch {
+                    // Best-effort sticky latch before suppression.
+                }
                 suppressScriptNativePromiseRejection(result);
             }
         }
@@ -7967,7 +8050,7 @@ async function startCameraCapture() {
             },
         });
         const started = startResult.value;
-        if (isStale()) {
+        if (startResult.superseded || isStale()) {
             if (!startResult.superseded && started !== false) stopStaleCameraCapture();
             return;
         }
@@ -10913,7 +10996,7 @@ async function handleRecordClick() {
                 onSupersededValue: stopSupersededStream,
             });
             stream = /** @type {MediaStream | null} */ (streamResult.value ?? null);
-            if (isAttemptStale("recordingAttempt", attempt, attemptCount)) {
+            if (streamResult.superseded || isAttemptStale("recordingAttempt", attempt, attemptCount)) {
                 // The dialog was closed, or Record clicked again, meanwhile.
                 stopStreamTracks(stream, "voice recording", () => false);
                 return;

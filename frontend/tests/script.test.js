@@ -78524,3 +78524,321 @@ test("bumpAttempt checks isStillOwned at entry and before recording last-bumped,
         assert.equal(toPrimitiveCalls, 0, "5: hostile Symbol.toPrimitive not invoked");
     }
 });
+
+test("awaitOwnedValue(), attachOwnedRejectionHandler(), startCameraCapture(), and handleRecordClick() observe ownership before rejection suppression and honor superseded results (984-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    try {
+        // 1. Direct awaitOwnedValue() and attachOwnedRejectionHandler() across host and VM realms.
+        {
+            const app = loadApp();
+            const awaitOwned = app.context.globalThis.awaitOwnedValue;
+            const attachOwned = app.context.attachOwnedRejectionHandler;
+
+            for (const [realm, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", app.context.globalThis.Promise],
+            ]) {
+                // 1a. awaitOwnedValue(): .then getter supersedes & throws with Symbol.species bounce-back;
+                //     settles superseded, runs onSupersededValue, and suppresses native rejection.
+                {
+                    let owned = true;
+                    let thenReads = 0;
+                    let speciesReads = 0;
+                    const cleaned = [];
+                    const lateVal = { id: `script-late-${realm}` };
+                    const p = PromiseCtor.resolve(lateVal);
+                    const ctor = function BounceScript(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            owned = false;
+                            throw new Error(`script-await-getter-${realm}`);
+                        },
+                    });
+                    const res = await awaitOwned(p, () => owned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    await settle();
+                    assert.equal(thenReads, 1, `${realm}/await-getter: .then getter ran`);
+                    assert.ok(speciesReads >= 1, `${realm}/await-getter: Symbol.species bounced owned back`);
+                    assert.equal(res.superseded, true, `${realm}/await-getter: marked superseded`);
+                    assert.equal(res.value, undefined, `${realm}/await-getter: value is undefined`);
+                    assert.deepEqual(cleaned, [lateVal], `${realm}/await-getter: cleaned late native value`);
+
+                    // Custom .then throws after superseding + bounce-back.
+                    let ownedCustom = true;
+                    let customCalls = 0;
+                    let customSpecies = 0;
+                    const cleanedCustom = [];
+                    const lateCustom = { id: `script-custom-late-${realm}` };
+                    const pCustom = PromiseCtor.resolve(lateCustom);
+                    const ctorCustom = function BounceScriptCustom(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctorCustom, Symbol.species, {
+                        get() {
+                            customSpecies++;
+                            ownedCustom = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(pCustom, "constructor", { configurable: true, value: ctorCustom });
+                    Object.defineProperty(pCustom, "then", {
+                        configurable: true,
+                        value() {
+                            customCalls++;
+                            ownedCustom = false;
+                            throw new Error(`script-custom-throw-${realm}`);
+                        },
+                    });
+                    const resCustom = await awaitOwned(pCustom, () => ownedCustom, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleanedCustom.push(v),
+                    });
+                    await settle();
+                    assert.equal(customCalls, 1, `${realm}/await-custom: custom .then ran`);
+                    assert.ok(customSpecies >= 1, `${realm}/await-custom: Symbol.species bounced owned back`);
+                    assert.equal(resCustom.superseded, true, `${realm}/await-custom: marked superseded`);
+                    assert.deepEqual(cleanedCustom, [lateCustom], `${realm}/await-custom: cleaned late value`);
+
+                    // Throwing isOwned() after .then throw rejects with ownership error and cleans up;
+                    // owned .then throw still rejects with original error.
+                    let ownCalls = 0;
+                    const pOwnThrow = PromiseCtor.reject(new Error(`script-own-throw-rej-${realm}`));
+                    Object.defineProperty(pOwnThrow, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`script-own-throw-then-${realm}`);
+                        },
+                    });
+                    await assert.rejects(
+                        () =>
+                            awaitOwned(pOwnThrow, () => {
+                                ownCalls++;
+                                if (ownCalls === 2) throw new Error(`script-own-throw-isOwned-${realm}`);
+                                return true;
+                            }),
+                        new RegExp(`script-own-throw-isOwned-${realm}`)
+                    );
+
+                    const pOwned = PromiseCtor.reject(new Error(`script-owned-rej-${realm}`));
+                    Object.defineProperty(pOwned, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`script-owned-boom-${realm}`);
+                        },
+                    });
+                    await assert.rejects(
+                        () => awaitOwned(pOwned, () => true, { fallbackNativePromise: true }),
+                        new RegExp(`script-owned-boom-${realm}`)
+                    );
+                }
+
+                // 1b. attachOwnedRejectionHandler(): .then getter & custom .then throw after superseding + bounce-back
+                //     suppress quietly without throwing; owned throws & throwing isOwned still propagate.
+                {
+                    let owned = true;
+                    let thenReads = 0;
+                    let speciesReads = 0;
+                    const p = PromiseCtor.reject(new Error(`aorh-getter-rej-${realm}`));
+                    const ctor = function BounceAorh(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            owned = false;
+                            throw new Error(`aorh-getter-boom-${realm}`);
+                        },
+                    });
+                    assert.doesNotThrow(() => {
+                        attachOwned(p, () => owned, () => {});
+                    }, `${realm}/aorh-getter: superseded .then throw suppressed quietly`);
+                    await settle();
+                    assert.equal(thenReads, 1, `${realm}/aorh-getter: .then getter ran`);
+                    assert.ok(speciesReads >= 1, `${realm}/aorh-getter: Symbol.species bounced owned back`);
+
+                    let ownedCustom = true;
+                    let customCalls = 0;
+                    let customSpecies = 0;
+                    const pCustom = PromiseCtor.reject(new Error(`aorh-custom-rej-${realm}`));
+                    const ctorCustom = function BounceAorhCustom(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctorCustom, Symbol.species, {
+                        get() {
+                            customSpecies++;
+                            ownedCustom = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(pCustom, "constructor", { configurable: true, value: ctorCustom });
+                    Object.defineProperty(pCustom, "then", {
+                        configurable: true,
+                        value() {
+                            customCalls++;
+                            ownedCustom = false;
+                            throw new Error(`aorh-custom-boom-${realm}`);
+                        },
+                    });
+                    assert.doesNotThrow(() => {
+                        attachOwned(pCustom, () => ownedCustom, () => {});
+                    }, `${realm}/aorh-custom: superseded custom .then throw suppressed quietly`);
+                    await settle();
+                    assert.equal(customCalls, 1, `${realm}/aorh-custom: custom .then ran`);
+                    assert.ok(customSpecies >= 1, `${realm}/aorh-custom: Symbol.species bounced owned back`);
+
+                    // Owned control still throws after suppressing native rejection.
+                    const pOwned = PromiseCtor.reject(new Error(`aorh-owned-rej-${realm}`));
+                    Object.defineProperty(pOwned, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`aorh-owned-boom-${realm}`);
+                        },
+                    });
+                    assert.throws(
+                        () => attachOwned(pOwned, () => true, () => {}),
+                        new RegExp(`aorh-owned-boom-${realm}`)
+                    );
+                    await settle();
+                }
+            }
+        }
+
+        // 2. End-to-end startCameraCapture(): .then getter bumps AppState.videoAttempt & throws,
+        //    Symbol.species bounces videoAttempt back -> no error modal, no showCameraState(true), and late capture stopped.
+        {
+            const app = loadApp();
+            const { AppState, AppUI, startCameraCapture } = app.context;
+            let modalCount = 0;
+            let stopCalls = 0;
+            let startSendingCalls = 0;
+            let thenReads = 0;
+            let speciesReads = 0;
+            app.element("cameraOffBtn").hidden = true;
+            AppUI.showModal = () => modalCount++;
+            AppState.geminiLiveApi = { transportMode: "websocket", isConnected: () => true };
+            AppState.liveVideoManager = {
+                startWebcam() {
+                    const a0 = AppState.videoAttempt;
+                    const p = Promise.resolve(true);
+                    const ctor = function BounceCamera(exec) {
+                        return new Promise(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            AppState.videoAttempt = a0;
+                            return Promise;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            AppState.videoAttempt = a0 + 1;
+                            throw new Error("e2e-camera-then-boom");
+                        },
+                    });
+                    return p;
+                },
+                startSendingFrames() {
+                    startSendingCalls++;
+                },
+                stopWebcam() {
+                    stopCalls++;
+                },
+            };
+            await startCameraCapture();
+            await settle();
+            assert.equal(thenReads, 1, "2: hostile .then getter ran");
+            assert.ok(speciesReads >= 1, "2: Symbol.species bounced AppState.videoAttempt back");
+            assert.equal(modalCount, 0, "2: no stale error modal shown");
+            assert.equal(startSendingCalls, 0, "2: did not proceed to startSendingFrames() after superseded result");
+            assert.equal(stopCalls, 2, "2: pre-start stop plus late onSupersededValue stopWebcam() ran");
+        }
+
+        // 3. End-to-end handleRecordClick(): .then getter bumps AppState.recordingAttempt & throws,
+        //    Symbol.species bounces recordingAttempt back -> no error modal and late stream stopped.
+        {
+            let stoppedTracks = 0;
+            let thenReads = 0;
+            let speciesReads = 0;
+            let app;
+            app = loadApp({
+                MediaRecorder: class FakeMediaRecorder {},
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            const a0 = app.context.AppState.recordingAttempt;
+                            const p = Promise.resolve({
+                                getTracks: () => [{ kind: "audio", stop: () => stoppedTracks++ }],
+                            });
+                            const ctor = function BounceRec(exec) {
+                                return new Promise(exec);
+                            };
+                            Object.defineProperty(ctor, Symbol.species, {
+                                get() {
+                                    speciesReads++;
+                                    app.context.AppState.recordingAttempt = a0;
+                                    return Promise;
+                                },
+                            });
+                            Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                            Object.defineProperty(p, "then", {
+                                configurable: true,
+                                get() {
+                                    thenReads++;
+                                    app.context.AppState.recordingAttempt = a0 + 1;
+                                    throw new Error("e2e-record-then-boom");
+                                },
+                            });
+                            return p;
+                        },
+                    },
+                },
+            });
+            let modalCount = 0;
+            app.context.AppUI.showModal = () => modalCount++;
+            app.element("newVoiceName").value = "Test Voice";
+            await app.context.handleRecordClick();
+            await settle();
+            assert.equal(thenReads, 1, "3: hostile .then getter ran");
+            assert.ok(speciesReads >= 1, "3: Symbol.species bounced AppState.recordingAttempt back");
+            assert.equal(modalCount, 0, "3: no stale error modal shown");
+            assert.equal(stoppedTracks, 1, "3: late resolved recording mic track was stopped");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

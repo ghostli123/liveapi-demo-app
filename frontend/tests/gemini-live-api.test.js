@@ -56999,3 +56999,538 @@ test("prepare() latches sticky own-data connectAttempt supersession, honors awai
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("runWithErrorHandler() and awaitOwnedApiValue() observe isOwned() before rejection suppression across throwing getters, custom then, and attach failures (984-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    try {
+        // 1. Direct runWithErrorHandler() & awaitOwnedApiValue() across host and VM realms.
+        {
+            const ctx = loadScript(
+                "gemini-live-api.js",
+                ["runWithErrorHandler", "awaitOwnedApiValue", "globalThis"],
+                {}
+            );
+            for (const [realm, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.globalThis.Promise],
+            ]) {
+                // 1a. runWithErrorHandler(): .then getter supersedes & throws, Symbol.species bounces state back.
+                {
+                    let owned = true;
+                    let thenReads = 0;
+                    let speciesReads = 0;
+                    const seen = [];
+                    const p = PromiseCtor.reject(new Error(`rweh-getter-rej-${realm}`));
+                    const ctor = function BouncePromise(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            owned = false;
+                            throw new Error(`rweh-getter-boom-${realm}`);
+                        },
+                    });
+                    const ok = ctx.runWithErrorHandler(
+                        () => p,
+                        (err) => seen.push(err),
+                        () => owned
+                    );
+                    await settle();
+                    assert.equal(ok, true, `${realm}/rweh-getter: returned true without calling onError`);
+                    assert.equal(thenReads, 1, `${realm}/rweh-getter: hostile .then getter ran`);
+                    assert.ok(speciesReads >= 1, `${realm}/rweh-getter: Symbol.species ran during suppression`);
+                    assert.deepEqual(seen, [], `${realm}/rweh-getter: skipped stale onError despite bounce-back`);
+                }
+
+                // 1b. runWithErrorHandler(): isNativeThen 2-shot .constructor failure where read #2 supersedes
+                //     and read #3 Symbol.species bounces state back.
+                {
+                    let owned = true;
+                    let ctorReads = 0;
+                    let speciesReads = 0;
+                    const seen = [];
+                    const p = PromiseCtor.reject(new Error(`rweh-attach-rej-${realm}`));
+                    const bounceCtor = function BounceCtor(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(bounceCtor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", {
+                        configurable: true,
+                        get() {
+                            ctorReads++;
+                            if (ctorReads === 1) throw new Error(`rweh-ctor-1-${realm}`);
+                            if (ctorReads === 2) {
+                                owned = false;
+                                throw new Error(`rweh-ctor-2-${realm}`);
+                            }
+                            return bounceCtor;
+                        },
+                    });
+                    const ok = ctx.runWithErrorHandler(
+                        () => p,
+                        (err) => seen.push(err),
+                        () => owned
+                    );
+                    await settle();
+                    assert.equal(ok, true, `${realm}/rweh-attach: returned true`);
+                    assert.equal(ctorReads, 3, `${realm}/rweh-attach: read #1/#2 threw, read #3 suppressed`);
+                    assert.ok(speciesReads >= 1, `${realm}/rweh-attach: Symbol.species bounced state back`);
+                    assert.deepEqual(seen, [], `${realm}/rweh-attach: skipped stale onError despite bounce-back`);
+                }
+
+                // 1c. runWithErrorHandler(): custom .then mutates state & throws (and async-rejects) with bounce-back.
+                {
+                    let owned = true;
+                    let customCalls = 0;
+                    let speciesReads = 0;
+                    const seen = [];
+                    const p = PromiseCtor.reject(new Error(`rweh-custom-throw-rej-${realm}`));
+                    const ctor = function BounceCustom(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        value() {
+                            customCalls++;
+                            owned = false;
+                            throw new Error(`rweh-custom-throw-${realm}`);
+                        },
+                    });
+                    const ok = ctx.runWithErrorHandler(
+                        () => p,
+                        (err) => seen.push(err),
+                        () => owned
+                    );
+                    await settle();
+                    assert.equal(ok, true, `${realm}/rweh-custom-throw: returned true`);
+                    assert.equal(customCalls, 1, `${realm}/rweh-custom-throw: custom .then ran`);
+                    assert.ok(speciesReads >= 1, `${realm}/rweh-custom-throw: Symbol.species ran`);
+                    assert.deepEqual(seen, [], `${realm}/rweh-custom-throw: skipped stale onError`);
+
+                    // Async rejection after custom .then supersedes and Symbol.species bounces back.
+                    let ownedAsync = true;
+                    let asyncCalls = 0;
+                    let asyncSpecies = 0;
+                    const asyncSeen = [];
+                    const pAsync = PromiseCtor.resolve();
+                    const ctorAsync = function BounceAsync(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctorAsync, Symbol.species, {
+                        get() {
+                            asyncSpecies++;
+                            ownedAsync = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(pAsync, "constructor", { configurable: true, value: ctorAsync });
+                    Object.defineProperty(pAsync, "then", {
+                        configurable: true,
+                        value(_onFul, onRej) {
+                            asyncCalls++;
+                            ownedAsync = false;
+                            queueMicrotask(() => onRej(new Error(`rweh-custom-async-${realm}`)));
+                        },
+                    });
+                    ctx.runWithErrorHandler(
+                        () => pAsync,
+                        (err) => asyncSeen.push(err),
+                        () => ownedAsync
+                    );
+                    await settle();
+                    assert.equal(asyncCalls, 1, `${realm}/rweh-custom-async: custom .then ran`);
+                    assert.ok(asyncSpecies >= 1, `${realm}/rweh-custom-async: Symbol.species bounced back`);
+                    assert.deepEqual(asyncSeen, [], `${realm}/rweh-custom-async: sticky isOwned skipped late onError`);
+                }
+
+                // 1d. runWithErrorHandler(): owned .then throw STILL reports error, unless Symbol.species supersedes.
+                {
+                    const ownedSeen = [];
+                    const pOwned = PromiseCtor.reject(new Error(`rweh-owned-rej-${realm}`));
+                    Object.defineProperty(pOwned, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`rweh-owned-boom-${realm}`);
+                        },
+                    });
+                    const okOwned = ctx.runWithErrorHandler(
+                        () => pOwned,
+                        (err) => ownedSeen.push(err),
+                        () => true
+                    );
+                    await settle();
+                    assert.equal(okOwned, false, `${realm}/rweh-owned: returned false on sync error`);
+                    assert.equal(ownedSeen.length, 1, `${realm}/rweh-owned: reported owned error`);
+                    assert.match(String(ownedSeen[0]), new RegExp(`rweh-owned-boom-${realm}`));
+
+                    let ownedSpecies = true;
+                    let supSpeciesCalls = 0;
+                    const supSeen = [];
+                    const pSup = PromiseCtor.reject(new Error(`rweh-sup-species-rej-${realm}`));
+                    const supCtor = function SupSpecies(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(supCtor, Symbol.species, {
+                        get() {
+                            supSpeciesCalls++;
+                            ownedSpecies = false;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(pSup, "constructor", { configurable: true, value: supCtor });
+                    Object.defineProperty(pSup, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`rweh-sup-species-boom-${realm}`);
+                        },
+                    });
+                    const okSup = ctx.runWithErrorHandler(
+                        () => pSup,
+                        (err) => supSeen.push(err),
+                        () => ownedSpecies
+                    );
+                    await settle();
+                    assert.equal(okSup, true, `${realm}/rweh-sup-species: skipped stale onError`);
+                    assert.ok(supSpeciesCalls >= 1, `${realm}/rweh-sup-species: Symbol.species superseded`);
+                    assert.deepEqual(supSeen, [], `${realm}/rweh-sup-species: 0 onError calls`);
+                }
+
+                // 1e. awaitOwnedApiValue(): .then getter & custom .then throw after superseding + Symbol.species bounce-back.
+                {
+                    let owned = true;
+                    let thenReads = 0;
+                    let speciesReads = 0;
+                    const p = PromiseCtor.reject(new Error(`api-await-rej-${realm}`));
+                    const ctor = function BounceAwait(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            owned = false;
+                            throw new Error(`api-await-getter-${realm}`);
+                        },
+                    });
+                    const res = await ctx.awaitOwnedApiValue(p, () => owned, { fallbackNativePromise: true });
+                    await settle();
+                    assert.equal(thenReads, 1, `${realm}/await-getter: .then getter ran`);
+                    assert.ok(speciesReads >= 1, `${realm}/await-getter: Symbol.species ran`);
+                    assert.equal(res.superseded, true, `${realm}/await-getter: settled superseded`);
+                    assert.equal(res.value, undefined, `${realm}/await-getter: value is undefined`);
+
+                    // Custom .then throws after superseding + bounce-back.
+                    let ownedCustom = true;
+                    let customCalls = 0;
+                    let customSpecies = 0;
+                    const pCustom = PromiseCtor.reject(new Error(`api-custom-rej-${realm}`));
+                    const ctorCustom = function BounceCustomAwait(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctorCustom, Symbol.species, {
+                        get() {
+                            customSpecies++;
+                            ownedCustom = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(pCustom, "constructor", { configurable: true, value: ctorCustom });
+                    Object.defineProperty(pCustom, "then", {
+                        configurable: true,
+                        value() {
+                            customCalls++;
+                            ownedCustom = false;
+                            throw new Error(`api-custom-throw-${realm}`);
+                        },
+                    });
+                    const resCustom = await ctx.awaitOwnedApiValue(pCustom, () => ownedCustom, {
+                        fallbackNativePromise: true,
+                    });
+                    await settle();
+                    assert.equal(customCalls, 1, `${realm}/await-custom: custom .then ran`);
+                    assert.ok(customSpecies >= 1, `${realm}/await-custom: Symbol.species ran`);
+                    assert.equal(resCustom.superseded, true, `${realm}/await-custom: settled superseded`);
+
+                    // Custom .then mutates sticky state and synchronously calls fail(err); isOwned latches before species bounce.
+                    let stickyFlag = false;
+                    let currentState = "a";
+                    let failSpecies = 0;
+                    const pFail = PromiseCtor.resolve();
+                    const ctorFail = function BounceFail(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctorFail, Symbol.species, {
+                        get() {
+                            failSpecies++;
+                            currentState = "a";
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(pFail, "constructor", { configurable: true, value: ctorFail });
+                    Object.defineProperty(pFail, "then", {
+                        configurable: true,
+                        value(_onFul, onRej) {
+                            currentState = "b";
+                            onRej(new Error(`api-custom-sync-fail-${realm}`));
+                        },
+                    });
+                    const checkSticky = () => {
+                        if (currentState !== "a") stickyFlag = true;
+                        return !stickyFlag;
+                    };
+                    await assert.rejects(
+                        () => ctx.awaitOwnedApiValue(pFail, checkSticky, { fallbackNativePromise: true }),
+                        new RegExp(`api-custom-sync-fail-${realm}`)
+                    );
+                    assert.ok(failSpecies >= 1, `${realm}/await-sync-fail: Symbol.species bounced state back`);
+                    assert.equal(stickyFlag, true, `${realm}/await-sync-fail: sticky isOwned latched before suppression`);
+
+                    // Throwing isOwned() after .then getter throw rejects with ownership error and suppresses native rejection.
+                    let ownCalls = 0;
+                    const pOwnThrow = PromiseCtor.reject(new Error(`api-own-throw-rej-${realm}`));
+                    Object.defineProperty(pOwnThrow, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`api-own-throw-then-${realm}`);
+                        },
+                    });
+                    await assert.rejects(
+                        () =>
+                            ctx.awaitOwnedApiValue(pOwnThrow, () => {
+                                ownCalls++;
+                                if (ownCalls === 2) throw new Error(`api-own-throw-isOwned-${realm}`);
+                                return true;
+                            }),
+                        new RegExp(`api-own-throw-isOwned-${realm}`)
+                    );
+
+                    // Control: owned .then getter throw still rejects with the original error.
+                    const pStillOwned = PromiseCtor.reject(new Error(`api-owned-rej-${realm}`));
+                    Object.defineProperty(pStillOwned, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`api-owned-then-${realm}`);
+                        },
+                    });
+                    await assert.rejects(
+                        () => ctx.awaitOwnedApiValue(pStillOwned, () => true, { fallbackNativePromise: true }),
+                        new RegExp(`api-owned-then-${realm}`)
+                    );
+                }
+            }
+        }
+
+        // 2. End-to-end GeminiLiveAPI:
+        //    (a) onConnectionStarted() .then getter swaps webSocket & throws with Symbol.species bounce-back (984-F3)
+        //    (b) sendInitialSetupMessages() .then getter swaps webSocket & throws with bounce-back (Known Next #3)
+        //    (c) initBackendService() .then getter bumps connectAttempt & throws with bounce-back
+        {
+            const sockets = [];
+            class FakeWS {
+                constructor(url) {
+                    this.url = url;
+                    this.readyState = FakeWS.CONNECTING;
+                    this.sent = [];
+                    this.closed = false;
+                    sockets.push(this);
+                }
+                send(data) {
+                    this.sent.push(data);
+                }
+                close() {
+                    this.closed = true;
+                    this.readyState = FakeWS.CLOSED;
+                }
+            }
+            FakeWS.CONNECTING = 0;
+            FakeWS.OPEN = 1;
+            FakeWS.CLOSED = 3;
+
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                setTimeout: () => 1,
+                clearTimeout: () => {},
+                setInterval: () => 1,
+                clearInterval: () => {},
+                AbortController,
+                fetch: async () => ({
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ status: "ok", project_id: "p1" }),
+                }),
+            });
+
+            // 2a. onConnectionStarted() (runWithErrorHandler)
+            {
+                const api = new GeminiLiveAPI("ws://localhost:18731/ws", true, "gemini-3.8-live");
+                api.setTransportMode("websocket");
+                const errors = [];
+                api.onErrorMessage = (msg) => errors.push(msg);
+                await api.connect();
+                const ws1 = api.webSocket;
+                const ws2 = { readyState: FakeWS.OPEN, sent: [], send() {}, close() {} };
+                ws1.readyState = FakeWS.OPEN;
+                ws1.onopen();
+                await settle();
+
+                let thenReads = 0;
+                let speciesReads = 0;
+                api.onConnectionStarted = () => {
+                    const p = Promise.resolve();
+                    p.constructor = {
+                        get [Symbol.species]() {
+                            speciesReads++;
+                            if (api.webSocket === ws2) api.webSocket = ws1;
+                            return Promise;
+                        },
+                    };
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            api.webSocket = ws2;
+                            throw new Error("e2e-onConnectionStarted-then-boom");
+                        },
+                    });
+                    return p;
+                };
+                ws1.onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+                await settle();
+                assert.equal(thenReads, 1, "2a: hostile .then getter ran");
+                assert.ok(speciesReads >= 1, "2a: Symbol.species bounced api.webSocket back");
+                assert.deepEqual(errors, [], "2a: no stale onErrorMessage fired");
+                assert.equal(api.webSocket, ws1, "2a: session was not torn down by stale error handler");
+                api.disconnect();
+            }
+
+            // 2b. sendInitialSetupMessages() (awaitOwnedApiValue)
+            {
+                const api = new GeminiLiveAPI("ws://localhost:18731/ws", true, "gemini-3.8-live");
+                api.setTransportMode("websocket");
+                const errors = [];
+                api.onErrorMessage = (msg) => errors.push(msg);
+                await api.connect();
+                const ws1 = api.webSocket;
+                const ws2 = { readyState: FakeWS.OPEN, sent: [], send() {}, close() {} };
+
+                let thenReads = 0;
+                let speciesReads = 0;
+                api.sendInitialSetupMessages = () => {
+                    const p = Promise.resolve("ok");
+                    p.constructor = {
+                        get [Symbol.species]() {
+                            speciesReads++;
+                            if (api.webSocket === ws2) api.webSocket = ws1;
+                            return Promise;
+                        },
+                    };
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            api.webSocket = ws2;
+                            throw new Error("e2e-setup-then-boom");
+                        },
+                    });
+                    return p;
+                };
+                ws1.readyState = FakeWS.OPEN;
+                ws1.onopen();
+                await settle();
+                assert.equal(thenReads, 1, "2b: hostile .then getter ran");
+                assert.ok(speciesReads >= 1, "2b: Symbol.species bounced api.webSocket back");
+                assert.deepEqual(errors, [], "2b: no stale Setup failed error fired");
+                assert.equal(api.webSocket, ws1, "2b: session was not torn down");
+                api.disconnect();
+            }
+
+            // 2c. prepare() -> initBackendService() -> postWithRetry() (awaitOwnedApiValue with settleSupersededNativePromise: true)
+            {
+                const api = new GeminiLiveAPI("ws://localhost:18731/ws", true, "gemini-3.8-live");
+                api.connectAttempt = 1;
+                const errors = [];
+                api.onErrorMessage = (msg) => errors.push(msg);
+                let thenReads = 0;
+                let speciesReads = 0;
+                let disconnectPosts = 0;
+                api.sendPostRequest = (_url, data) => {
+                    if (data && data.command === "disconnect") {
+                        disconnectPosts++;
+                        return Promise.resolve({ status: "ok" });
+                    }
+                    const attempt0 = api.connectAttempt;
+                    const p = Promise.resolve({ status: "ok", project_id: "p1" });
+                    const ctor = function BounceInit(exec) {
+                        return new Promise(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            api.connectAttempt = attempt0;
+                            return Promise;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            api.connectAttempt = attempt0 + 1;
+                            throw new Error("e2e-init-then-boom");
+                        },
+                    });
+                    return p;
+                };
+                const ready = await api.prepare(1);
+                assert.equal(ready, false, "2c: prepare() returned false quietly instead of throwing hostile getter error");
+                assert.deepEqual(errors, [], "2c: no stale error reported");
+                assert.equal(thenReads, 1, "2c: hostile .then getter ran");
+                assert.ok(speciesReads >= 1, "2c: Symbol.species bounced connectAttempt back");
+                assert.equal(disconnectPosts, 1, "2c: prepare() abandoned the superseded backend session");
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

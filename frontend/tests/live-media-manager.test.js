@@ -102207,3 +102207,416 @@ test("G3RtcWebRtcManager initiateSession() and waitForIceGathering() latch stick
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedMediaValue(), invokeMediaCallbackIf(), and playVideoElement() observe ownership before rejection suppression and cleanup (984-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    try {
+        // 1. Direct awaitOwnedMediaValue(), invokeMediaCallbackIf(), and playVideoElement() across host and VM realms.
+        {
+            const errors = [];
+            const ctx = loadScript(
+                "live-media-manager.js",
+                ["awaitOwnedMediaValue", "invokeMediaCallbackIf", "playVideoElement", "globalThis"],
+                {
+                    console: { error: (...args) => errors.push(args.join(" ")), warn: () => {}, log: () => {} },
+                }
+            );
+            for (const [realm, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.globalThis.Promise],
+            ]) {
+                // 1a. awaitOwnedMediaValue(): .then getter supersedes & throws with Symbol.species bounce-back;
+                //     cleans up late stream for native Promise and plain stream, and suppresses rejection.
+                {
+                    let owned = true;
+                    let thenReads = 0;
+                    let speciesReads = 0;
+                    const cleaned = [];
+                    const lateStream = { id: `late-stream-${realm}` };
+                    const p = PromiseCtor.resolve(lateStream);
+                    const ctor = function BounceMedia(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            owned = false;
+                            throw new Error(`media-then-getter-${realm}`);
+                        },
+                    });
+                    const res = await ctx.awaitOwnedMediaValue(p, () => owned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    await settle();
+                    assert.equal(thenReads, 1, `${realm}/media-getter: .then getter ran`);
+                    assert.ok(speciesReads >= 1, `${realm}/media-getter: Symbol.species bounced owned back`);
+                    assert.equal(res.value, undefined, `${realm}/media-getter: settled superseded`);
+                    assert.deepEqual(cleaned, [lateStream], `${realm}/media-getter: cleaned late native stream`);
+
+                    // Non-Promise stream with throwing .then getter that supersedes -> cleaned up & resolved superseded.
+                    let ownedPlain = true;
+                    const cleanedPlain = [];
+                    const plainStream = { id: `plain-stream-${realm}` };
+                    Object.defineProperty(plainStream, "then", {
+                        configurable: true,
+                        get() {
+                            ownedPlain = false;
+                            throw new Error(`media-plain-getter-${realm}`);
+                        },
+                    });
+                    const resPlain = await ctx.awaitOwnedMediaValue(plainStream, () => ownedPlain, {
+                        onSupersededValue: (v) => cleanedPlain.push(v),
+                    });
+                    assert.equal(resPlain.value, undefined, `${realm}/media-plain: settled superseded`);
+                    assert.deepEqual(cleanedPlain, [plainStream], `${realm}/media-plain: cleaned non-Promise stream`);
+                }
+
+                // 1b. awaitOwnedMediaValue(): custom .then throws after superseding + bounce-back; cleans up late native stream.
+                {
+                    let owned = true;
+                    let customCalls = 0;
+                    let speciesReads = 0;
+                    const cleaned = [];
+                    const lateStream = { id: `custom-stream-${realm}` };
+                    const p = PromiseCtor.resolve(lateStream);
+                    const ctor = function BounceCustomMedia(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        value() {
+                            customCalls++;
+                            owned = false;
+                            throw new Error(`media-custom-throw-${realm}`);
+                        },
+                    });
+                    const res = await ctx.awaitOwnedMediaValue(p, () => owned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    await settle();
+                    assert.equal(customCalls, 1, `${realm}/media-custom: custom .then ran`);
+                    assert.ok(speciesReads >= 1, `${realm}/media-custom: Symbol.species bounced owned back`);
+                    assert.equal(res.value, undefined, `${realm}/media-custom: settled superseded`);
+                    assert.deepEqual(cleaned, [lateStream], `${realm}/media-custom: cleaned late stream`);
+
+                    // Custom .then mutates sticky state & calls fail(err); isOwned latches before watchAbandonedNative.
+                    let stickyLost = false;
+                    let gen = 1;
+                    let syncFailSpecies = 0;
+                    const pSyncFail = PromiseCtor.resolve({ id: `sync-fail-stream-${realm}` });
+                    const ctorSync = function BounceSyncFail(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctorSync, Symbol.species, {
+                        get() {
+                            syncFailSpecies++;
+                            gen = 1;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(pSyncFail, "constructor", { configurable: true, value: ctorSync });
+                    Object.defineProperty(pSyncFail, "then", {
+                        configurable: true,
+                        value(_onFul, onRej) {
+                            gen = 2;
+                            onRej(new Error(`media-sync-fail-${realm}`));
+                        },
+                    });
+                    const stickyCheck = () => {
+                        if (gen !== 1) stickyLost = true;
+                        return !stickyLost;
+                    };
+                    await assert.rejects(
+                        () => ctx.awaitOwnedMediaValue(pSyncFail, stickyCheck, { fallbackNativePromise: true }),
+                        new RegExp(`media-sync-fail-${realm}`)
+                    );
+                    assert.ok(syncFailSpecies >= 1, `${realm}/media-sync-fail: Symbol.species ran`);
+                    assert.equal(stickyLost, true, `${realm}/media-sync-fail: sticky isOwned latched before watch`);
+                }
+
+                // 1c. awaitOwnedMediaValue(): throwing isOwned() after .then throw rejects with ownership error & cleans up;
+                //     owned .then throw still rejects with original error.
+                {
+                    const cleaned = [];
+                    const stream = { id: `own-throw-stream-${realm}` };
+                    const pThrow = PromiseCtor.resolve(stream);
+                    Object.defineProperty(pThrow, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`media-then-first-${realm}`);
+                        },
+                    });
+                    let ownCalls = 0;
+                    await assert.rejects(
+                        () =>
+                            ctx.awaitOwnedMediaValue(
+                                pThrow,
+                                () => {
+                                    ownCalls++;
+                                    if (ownCalls === 2) throw new Error(`media-isOwned-boom-${realm}`);
+                                    return true;
+                                },
+                                { onSupersededValue: (v) => cleaned.push(v) }
+                            ),
+                        new RegExp(`media-isOwned-boom-${realm}`)
+                    );
+                    await settle();
+                    assert.deepEqual(cleaned, [stream], `${realm}/media-own-throw: cleaned abandoned native stream`);
+
+                    const pOwned = PromiseCtor.reject(new Error(`media-owned-rej-${realm}`));
+                    Object.defineProperty(pOwned, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`media-owned-boom-${realm}`);
+                        },
+                    });
+                    await assert.rejects(
+                        () => ctx.awaitOwnedMediaValue(pOwned, () => true, { fallbackNativePromise: true }),
+                        new RegExp(`media-owned-boom-${realm}`)
+                    );
+                }
+
+                // 1d. invokeMediaCallbackIf(): .then getter throw + 2-shot attach failure + custom .then bounce-back vs owned control.
+                {
+                    const beforeErrors = errors.length;
+                    let owned = true;
+                    let speciesReads = 0;
+                    const p = PromiseCtor.reject(new Error(`imc-rej-${realm}`));
+                    const ctor = function BounceImc(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            owned = false;
+                            throw new Error(`imc-then-boom-${realm}`);
+                        },
+                    });
+                    ctx.invokeMediaCallbackIf({ cb: () => p }, "cb", () => owned);
+                    await settle();
+                    assert.ok(speciesReads >= 1, `${realm}/imc-getter: Symbol.species bounced owned back`);
+                    assert.equal(errors.length, beforeErrors, `${realm}/imc-getter: skipped stale error log`);
+
+                    // 2-shot .constructor failure superseding on read #2 + bounce-back on read #3.
+                    let owned2 = true;
+                    let ctorReads = 0;
+                    let species2 = 0;
+                    const p2 = PromiseCtor.reject(new Error(`imc-attach-rej-${realm}`));
+                    const ctor2 = function BounceImc2(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor2, Symbol.species, {
+                        get() {
+                            species2++;
+                            owned2 = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p2, "constructor", {
+                        configurable: true,
+                        get() {
+                            ctorReads++;
+                            if (ctorReads === 1) throw new Error(`imc-ctor-1-${realm}`);
+                            if (ctorReads === 2) {
+                                owned2 = false;
+                                throw new Error(`imc-ctor-2-${realm}`);
+                            }
+                            return ctor2;
+                        },
+                    });
+                    ctx.invokeMediaCallbackIf({ cb: () => p2 }, "cb", () => owned2);
+                    await settle();
+                    assert.equal(ctorReads, 3, `${realm}/imc-attach: read #1/#2 threw, read #3 suppressed`);
+                    assert.ok(species2 >= 1, `${realm}/imc-attach: Symbol.species bounced back`);
+                    assert.equal(errors.length, beforeErrors, `${realm}/imc-attach: skipped stale error log`);
+
+                    // Owned control still logs error.
+                    const pOwned = PromiseCtor.reject(new Error(`imc-owned-rej-${realm}`));
+                    Object.defineProperty(pOwned, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`imc-owned-boom-${realm}`);
+                        },
+                    });
+                    ctx.invokeMediaCallbackIf({ cb: () => pOwned }, "cb", () => true);
+                    await settle();
+                    assert.equal(errors.length, beforeErrors + 1, `${realm}/imc-owned: logged owned error`);
+                }
+
+                // 1e. playVideoElement(): .then getter throw + 2-shot attach failure bounce-back vs owned control.
+                {
+                    let owned = true;
+                    let speciesReads = 0;
+                    const seen = [];
+                    const p = PromiseCtor.reject(new Error(`pve-rej-${realm}`));
+                    const ctor = function BouncePve(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            owned = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            owned = false;
+                            throw new Error(`pve-then-boom-${realm}`);
+                        },
+                    });
+                    ctx.playVideoElement(
+                        { play: () => p },
+                        (err) => seen.push(err),
+                        () => owned
+                    );
+                    await settle();
+                    assert.ok(speciesReads >= 1, `${realm}/pve-getter: Symbol.species bounced owned back`);
+                    assert.deepEqual(seen, [], `${realm}/pve-getter: skipped stale onError`);
+
+                    // 2-shot attach failure superseding on read #2 + bounce-back on read #3.
+                    let owned2 = true;
+                    let ctorReads = 0;
+                    let species2 = 0;
+                    const p2 = PromiseCtor.reject(new Error(`pve-attach-rej-${realm}`));
+                    const ctor2 = function BouncePve2(exec) {
+                        return new PromiseCtor(exec);
+                    };
+                    Object.defineProperty(ctor2, Symbol.species, {
+                        get() {
+                            species2++;
+                            owned2 = true;
+                            return PromiseCtor;
+                        },
+                    });
+                    Object.defineProperty(p2, "constructor", {
+                        configurable: true,
+                        get() {
+                            ctorReads++;
+                            if (ctorReads === 1) throw new Error(`pve-ctor-1-${realm}`);
+                            if (ctorReads === 2) {
+                                owned2 = false;
+                                throw new Error(`pve-ctor-2-${realm}`);
+                            }
+                            return ctor2;
+                        },
+                    });
+                    ctx.playVideoElement(
+                        { play: () => p2 },
+                        (err) => seen.push(err),
+                        () => owned2
+                    );
+                    await settle();
+                    assert.equal(ctorReads, 3, `${realm}/pve-attach: read #1/#2 threw, read #3 suppressed`);
+                    assert.ok(species2 >= 1, `${realm}/pve-attach: Symbol.species bounced back`);
+                    assert.deepEqual(seen, [], `${realm}/pve-attach: skipped stale onError`);
+
+                    // Owned control still invokes onError.
+                    const pOwned = PromiseCtor.reject(new Error(`pve-owned-rej-${realm}`));
+                    Object.defineProperty(pOwned, "then", {
+                        configurable: true,
+                        get() {
+                            throw new Error(`pve-owned-boom-${realm}`);
+                        },
+                    });
+                    ctx.playVideoElement(
+                        { play: () => pOwned },
+                        (err) => seen.push(err),
+                        () => true
+                    );
+                    await settle();
+                    assert.equal(seen.length, 1, `${realm}/pve-owned: invoked onError for owned failure`);
+                }
+            }
+        }
+
+        // 2. End-to-end LiveVideoManager.startWebcam(): .then getter bumps generation & throws,
+        //    Symbol.species bounces generation back -> returns false quietly and stops late tracks.
+        {
+            let vm;
+            let trackStopped = 0;
+            let thenReads = 0;
+            let speciesReads = 0;
+            const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            const g0 = vm.generation;
+                            const p = Promise.resolve({
+                                getTracks: () => [{ kind: "video", stop: () => trackStopped++ }],
+                            });
+                            const ctor = function BounceWebcam(exec) {
+                                return new Promise(exec);
+                            };
+                            Object.defineProperty(ctor, Symbol.species, {
+                                get() {
+                                    speciesReads++;
+                                    vm.generation = g0;
+                                    return Promise;
+                                },
+                            });
+                            Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                            Object.defineProperty(p, "then", {
+                                configurable: true,
+                                get() {
+                                    thenReads++;
+                                    vm.generation = g0 + 1;
+                                    throw new Error("e2e-webcam-then-boom");
+                                },
+                            });
+                            return p;
+                        },
+                    },
+                },
+                setInterval: () => 1,
+                clearInterval: () => {},
+            });
+            vm = new LiveVideoManager(null, null);
+            const started = await vm.startWebcam();
+            await settle();
+            assert.equal(thenReads, 1, "2: hostile .then getter ran");
+            assert.ok(speciesReads >= 1, "2: Symbol.species bounced vm.generation back");
+            assert.equal(started, false, "2: startWebcam() returned false quietly instead of rethrowing");
+            assert.equal(trackStopped, 1, "2: late resolved video track was stopped");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
