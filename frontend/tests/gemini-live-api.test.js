@@ -58122,3 +58122,472 @@ test("setupWebSocketToService() enforces cancelPrepare, abandonSession, and stic
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("onReceiveMessage() uses createSetupConfigSupersededChecker and latches sticky isCurrent() and isWebRtcManagerStillOwned()", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeEnv = () => {
+        const logs = [];
+        const warnings = [];
+        const errors = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: class {
+                static OPEN = 1;
+                static CONNECTING = 0;
+                static CLOSED = 3;
+                close() {}
+                send() {}
+            },
+            AbortController,
+            fetch: () => new Promise(() => {}),
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            performance: { now: () => 10000 },
+            console: {
+                log(...args) {
+                    logs.push(args);
+                },
+                warn(...args) {
+                    warnings.push(args);
+                },
+                error(...args) {
+                    errors.push(args);
+                },
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post_endpoint");
+        const ws = { readyState: 1, close() {}, send() {} };
+        api.webSocket = ws;
+        api.connectAttempt = 1;
+        return { ctx, api, ws, logs, warnings, errors };
+    };
+
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    try {
+        // 1. cancelPrepare() and abandonSession() inside messageEvent.data, calculateByteSize, and throwing data getter.
+        for (const [label, trigger] of [
+            ["cancelPrepare", (api) => api.cancelPrepare()],
+            ["abandonSession", (api) => api.abandonSession("s-1")],
+        ]) {
+            // 1a. Trigger inside messageEvent.data getter blocks bytesIn and onReceiveResponse.
+            {
+                const { api, warnings, errors } = makeEnv();
+                let dataReads = 0;
+                let received = 0;
+                api.onReceiveResponse = () => {
+                    received++;
+                };
+                api.onReceiveMessage({
+                    get data() {
+                        dataReads++;
+                        trigger(api);
+                        return JSON.stringify({ serverContent: { modelTurn: { parts: [{ text: "stale" }] } } });
+                    },
+                });
+                assert.equal(dataReads, 1, `1a (${label}): data getter ran`);
+                assert.equal(api.bytesIn, 0, `1a (${label}): bytesIn not incremented`);
+                assert.equal(received, 0, `1a (${label}): onReceiveResponse skipped`);
+                assert.deepEqual(warnings, [], `1a (${label}): no warnings`);
+                assert.deepEqual(errors, [], `1a (${label}): no errors`);
+            }
+
+            // 1b. Trigger inside throwing messageEvent.data getter suppresses unreadable warning.
+            {
+                const { api, warnings, errors } = makeEnv();
+                let dataReads = 0;
+                api.onReceiveMessage({
+                    get data() {
+                        dataReads++;
+                        trigger(api);
+                        throw new Error("superseded data boom");
+                    },
+                });
+                assert.equal(dataReads, 1, `1b (${label}): throwing data getter ran`);
+                assert.deepEqual(warnings, [], `1b (${label}): stale unreadable warning suppressed`);
+                assert.deepEqual(errors, [], `1b (${label}): no errors`);
+            }
+
+            // 1c. Trigger inside calculateByteSize() blocks bytesIn write and onReceiveResponse.
+            {
+                const { api } = makeEnv();
+                let calcCalls = 0;
+                let received = 0;
+                api.calculateByteSize = () => {
+                    calcCalls++;
+                    trigger(api);
+                    return 42;
+                };
+                api.onReceiveResponse = () => {
+                    received++;
+                };
+                api.onReceiveMessage({
+                    data: JSON.stringify({ serverContent: { modelTurn: { parts: [{ text: "stale" }] } } }),
+                });
+                assert.equal(calcCalls, 1, `1c (${label}): calculateByteSize ran`);
+                assert.equal(api.bytesIn, 0, `1c (${label}): bytesIn not written`);
+                assert.equal(received, 0, `1c (${label}): onReceiveResponse skipped`);
+            }
+
+            // 1d. Trigger inside first event of multi-event frame blocks trailing events and onConnectionStarted.
+            {
+                const { api } = makeEnv();
+                const received = [];
+                let started = 0;
+                api.onReceiveResponse = (m) => {
+                    received.push(m.type);
+                    trigger(api);
+                };
+                api.onConnectionStarted = () => {
+                    started++;
+                };
+                api.onReceiveMessage({
+                    data: JSON.stringify({
+                        setupComplete: {},
+                        serverContent: { modelTurn: { parts: [{ text: "trailing" }] } },
+                    }),
+                });
+                assert.deepEqual(received, ["SETUP COMPLETE"], `1d (${label}): stopped after first event`);
+                assert.equal(started, 0, `1d (${label}): onConnectionStarted skipped`);
+            }
+        }
+
+        // 2. Absent -> own-data connectAttempt or webSocket added during messageEvent.data getter blocks dispatch.
+        for (const key of ["connectAttempt", "webSocket"]) {
+            const { api } = makeEnv();
+            delete api[key];
+            let dataReads = 0;
+            let received = 0;
+            api.onReceiveResponse = () => {
+                received++;
+            };
+            api.onReceiveMessage({
+                get data() {
+                    dataReads++;
+                    api[key] = key === "connectAttempt" ? 99 : { readyState: 1, close() {}, send() {} };
+                    return JSON.stringify({ serverContent: { modelTurn: { parts: [{ text: "added" }] } } });
+                },
+            });
+            assert.equal(dataReads, 1, `2 (${key}): data getter ran`);
+            assert.equal(api.bytesIn, 0, `2 (${key}): bytesIn not incremented`);
+            assert.equal(received, 0, `2 (${key}): absent->own-data ${key} blocked dispatch`);
+        }
+
+        // 3. Sticky isLifecycleSuperseded() latch across Proxy transient descriptor bounce-back.
+        for (const key of ["connectAttempt", "webSocket"]) {
+            const { api } = makeEnv();
+            let received = 0;
+            let calcCalls = 0;
+            let transientObserved = 0;
+            let phase = "entry";
+            api.onReceiveResponse = () => {
+                received++;
+            };
+            Object.defineProperty(api, "calculateByteSize", {
+                configurable: true,
+                get() {
+                    phase = "transient";
+                    return () => {
+                        calcCalls++;
+                        return 10;
+                    };
+                },
+            });
+            const proxyApi = new Proxy(api, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (phase === "transient" && prop === key) {
+                        transientObserved++;
+                        phase = "reverted";
+                        return {
+                            configurable: true,
+                            enumerable: true,
+                            writable: true,
+                            value: key === "connectAttempt" ? 99 : { readyState: 1, close() {}, send() {} },
+                        };
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            api.onReceiveMessage.call(proxyApi, {
+                data: JSON.stringify({ serverContent: { modelTurn: { parts: [{ text: "bounce" }] } } }),
+            });
+            assert.equal(transientObserved, 1, `3 (${key}): transient descriptor mismatch observed once`);
+            assert.equal(calcCalls, 0, `3 (${key}): calculateByteSize skipped`);
+            assert.equal(received, 0, `3 (${key}): sticky latch blocked dispatch after bounce-back`);
+        }
+
+        // 4. Sticky isCurrent() latch across own-data Symbol.species bounce-back, accessor bounce-back, and throwing getter.
+        // 4a. Own-data webSocket swap + Symbol.species bounce-back in multi-event frame.
+        for (const key of ["webSocket", "connectAttempt"]) {
+            const { api, ws, errors } = makeEnv();
+            const replacement = key === "webSocket" ? { readyState: 1, close() {}, send() {} } : 2;
+            const original = key === "webSocket" ? ws : 1;
+            const received = [];
+            let thenReads = 0;
+            let speciesReads = 0;
+            let bounced = false;
+            api.onReceiveResponse = (m) => {
+                received.push(m.type);
+                if (received.length === 1) {
+                    const p = Promise.resolve();
+                    const ctor = function BounceOnReceive(exec) {
+                        return new Promise(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            if (api[key] === replacement) {
+                                api[key] = original;
+                                bounced = true;
+                            }
+                            return Promise;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            api[key] = replacement;
+                            return (_res, rej) => rej(new Error("superseded-handler"));
+                        },
+                    });
+                    return p;
+                }
+                return undefined;
+            };
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    serverContent: { modelTurn: { parts: [{ text: "first" }, { text: "second" }] } },
+                }),
+            });
+            await settle();
+            assert.equal(thenReads, 1, `4a (${key}): .then getter ran`);
+            assert.ok(speciesReads >= 1, `4a (${key}): Symbol.species ran`);
+            assert.equal(bounced, true, `4a (${key}): Symbol.species bounced ${key} back`);
+            assert.deepEqual(received, ["TEXT"], `4a (${key}): sticky isCurrent() dropped trailing event`);
+            assert.deepEqual(errors, [], `4a (${key}): no stale error logged`);
+        }
+
+        // 4b. Accessor webSocket / connectAttempt transient mismatch or one-shot throw latches currentLost = true.
+        for (const [label, key, mode] of [
+            ["accessor-ws-bounce", "webSocket", "bounce"],
+            ["accessor-attempt-bounce", "connectAttempt", "bounce"],
+            ["accessor-ws-throw", "webSocket", "throw"],
+            ["accessor-attempt-throw", "connectAttempt", "throw"],
+        ]) {
+            const { api, ws, errors } = makeEnv();
+            const original = key === "webSocket" ? ws : 1;
+            const mismatched = key === "webSocket" ? { readyState: 1, close() {}, send() {} } : 99;
+            let reads = 0;
+            let triggerMismatch = false;
+            let mismatchedOnce = false;
+            Object.defineProperty(api, key, {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (triggerMismatch && !mismatchedOnce) {
+                        mismatchedOnce = true;
+                        if (mode === "throw") throw new Error("one-shot getter boom");
+                        return mismatched;
+                    }
+                    return original;
+                },
+            });
+            const received = [];
+            let started = 0;
+            api.onReceiveResponse = (m) => {
+                received.push(m.type);
+                if (received.length === 1) {
+                    const p = Promise.resolve();
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            triggerMismatch = true;
+                            return (_res, rej) => rej(new Error("superseded-accessor"));
+                        },
+                    });
+                    return p;
+                }
+                return undefined;
+            };
+            api.onConnectionStarted = () => {
+                started++;
+            };
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: {},
+                    serverContent: { modelTurn: { parts: [{ text: "second" }] } },
+                }),
+            });
+            await settle();
+            assert.equal(mismatchedOnce, true, `4b (${label}): transient mismatch/throw observed`);
+            assert.deepEqual(received, ["SETUP COMPLETE"], `4b (${label}): sticky currentLost blocked trailing event`);
+            assert.equal(started, 0, `4b (${label}): sticky currentLost blocked onConnectionStarted`);
+            assert.deepEqual(errors, [], `4b (${label}): no stale error logged`);
+            const readsAfter = reads;
+            assert.ok(readsAfter >= 2, `4b (${label}): accessor was read`);
+        }
+
+        // 5. Sticky isWebRtcManagerStillOwned() and deleted own-data webRtcManager prototype-fallback guard.
+        // 5a. Own-data webRtcManager swap + Symbol.species bounce-back inside completeSession() Promise .then getter.
+        {
+            const { api, errors } = makeEnv();
+            api.transportMode = "webrtc";
+            const reported = [];
+            api.onErrorMessage = (msg) => reported.push(msg);
+            let received = 0;
+            let started = 0;
+            api.onReceiveResponse = () => {
+                received++;
+            };
+            api.onConnectionStarted = () => {
+                started++;
+            };
+            let thenReads = 0;
+            let speciesReads = 0;
+            let bounced = false;
+            const replacementMgr = { completeSession() {}, close() {} };
+            const mgr = {
+                close() {},
+                completeSession() {
+                    const p = Promise.resolve();
+                    const ctor = function BounceRtc(exec) {
+                        return new Promise(exec);
+                    };
+                    Object.defineProperty(ctor, Symbol.species, {
+                        get() {
+                            speciesReads++;
+                            if (api.webRtcManager === replacementMgr) {
+                                api.webRtcManager = mgr;
+                                bounced = true;
+                            }
+                            return Promise;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenReads++;
+                            api.webRtcManager = replacementMgr;
+                            throw new Error("superseded completeSession boom");
+                        },
+                    });
+                    return p;
+                },
+            };
+            api.webRtcManager = mgr;
+            api.onReceiveMessage({
+                data: JSON.stringify({ setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } } }),
+            });
+            await settle();
+            assert.equal(thenReads, 1, "5a: completeSession .then getter ran");
+            assert.ok(speciesReads >= 1, "5a: Symbol.species ran");
+            assert.equal(bounced, true, "5a: Symbol.species bounced webRtcManager back");
+            assert.deepEqual(reported, [], "5a: sticky webRtcManagerLost suppressed stale onErrorMessage");
+            assert.deepEqual(errors, [], "5a: sticky webRtcManagerLost suppressed stale console.error");
+            assert.equal(received, 0, "5a: sticky webRtcManagerLost skipped onReceiveResponse");
+            assert.equal(started, 0, "5a: sticky webRtcManagerLost skipped onConnectionStarted");
+        }
+
+        // 5b. Deleting own-data webRtcManager when prototype holds the same manager does not fall through.
+        {
+            const { ctx, api, errors } = makeEnv();
+            api.transportMode = "webrtc";
+            let completeCalls = 0;
+            let received = 0;
+            let started = 0;
+            api.onReceiveResponse = () => {
+                received++;
+            };
+            api.onConnectionStarted = () => {
+                started++;
+            };
+            const mgr = {
+                close() {},
+                get completeSession() {
+                    delete api.webRtcManager;
+                    return () => {
+                        completeCalls++;
+                    };
+                },
+            };
+            ctx.GeminiLiveAPI.prototype.webRtcManager = mgr;
+            try {
+                api.webRtcManager = mgr;
+                api.onReceiveMessage({
+                    data: JSON.stringify({ setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } } }),
+                });
+                assert.equal(completeCalls, 0, "5b: own-data delete blocked completeSession despite prototype match");
+                assert.equal(received, 0, "5b: onReceiveResponse skipped");
+                assert.equal(started, 0, "5b: onConnectionStarted skipped");
+                assert.deepEqual(errors, [], "5b: no errors logged");
+            } finally {
+                delete ctx.GeminiLiveAPI.prototype.webRtcManager;
+            }
+        }
+
+        // 6. Positive controls: normal own-data, NaN connectAttempt, and accessor properties still work.
+        for (const mode of ["own-data", "nan-attempt", "accessor"]) {
+            const { api, ws, errors, warnings } = makeEnv();
+            api.transportMode = "webrtc";
+            let clearSetupCalls = 0;
+            api.clearSetupTimer = () => {
+                clearSetupCalls++;
+            };
+            const completeArgs = [];
+            const mgr = {
+                close() {},
+                completeSession(sdp) {
+                    completeArgs.push(sdp);
+                    return Promise.resolve();
+                },
+            };
+            if (mode === "nan-attempt") {
+                api.connectAttempt = NaN;
+                api.webRtcManager = mgr;
+            } else if (mode === "accessor") {
+                Object.defineProperty(api, "webSocket", { configurable: true, get: () => ws });
+                Object.defineProperty(api, "connectAttempt", { configurable: true, get: () => 7 });
+                Object.defineProperty(api, "webRtcManager", { configurable: true, get: () => mgr });
+            } else {
+                api.webRtcManager = mgr;
+            }
+            const received = [];
+            let started = 0;
+            api.onReceiveResponse = (m) => {
+                received.push(m.type);
+            };
+            api.onConnectionStarted = () => {
+                started++;
+            };
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+                    sessionResumptionUpdate: { newHandle: "h-ok" },
+                    serverContent: { modelTurn: { parts: [{ text: "hi" }] } },
+                }),
+            });
+            await settle();
+            assert.ok(api.bytesIn > 0, `6 (${mode}): bytesIn updated`);
+            assert.equal(clearSetupCalls, 1, `6 (${mode}): clearSetupTimer ran`);
+            assert.deepEqual(completeArgs, ["v=0\r\n"], `6 (${mode}): completeSession ran`);
+            assert.equal(api.latestResumptionHandle, "h-ok", `6 (${mode}): resumption handle stored`);
+            assert.deepEqual(received, ["SETUP COMPLETE", "TEXT", "RESUMPTION"], `6 (${mode}): all events delivered`);
+            assert.equal(started, 1, `6 (${mode}): onConnectionStarted ran`);
+            assert.deepEqual(warnings, [], `6 (${mode}): no warnings`);
+            assert.deepEqual(errors, [], `6 (${mode}): no errors`);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

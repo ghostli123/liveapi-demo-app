@@ -6567,45 +6567,7 @@ class GeminiLiveAPI {
             warnApiQuietly("Received invalid WebSocket message event, ignoring:", messageEvent);
             return;
         }
-        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-        const disconnectBefore = getApiCounter(disconnectCounts, this);
-        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
-        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
-        const startBefore = getApiCounter(sessionStartCounts, this);
-        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
-        /** @param {"webSocket" | "connectAttempt"} key */
-        const readOwnDataDescriptor = (key) => {
-            try {
-                const desc = Object.getOwnPropertyDescriptor(this, key);
-                if (desc && "value" in desc) {
-                    return { ok: true, hasData: true, value: desc.value };
-                }
-                return { ok: true, hasData: false, value: undefined };
-            } catch {
-                return { ok: false, hasData: false, value: undefined };
-            }
-        };
-        const entryWebSocket = readOwnDataDescriptor("webSocket");
-        const entryConnectAttempt = readOwnDataDescriptor("connectAttempt");
-        const isEntryOwnDataChanged = () => {
-            if (entryWebSocket.hasData) {
-                const cur = readOwnDataDescriptor("webSocket");
-                if (!cur.ok || !cur.hasData || cur.value !== entryWebSocket.value) return true;
-            }
-            if (entryConnectAttempt.hasData) {
-                const cur = readOwnDataDescriptor("connectAttempt");
-                if (!cur.ok || !cur.hasData || !isSameApiAttempt(cur.value, entryConnectAttempt.value)) return true;
-            }
-            return false;
-        };
-        const isLifecycleSuperseded = () =>
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore ||
-            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
-            isEntryOwnDataChanged();
+        const isLifecycleSuperseded = createSetupConfigSupersededChecker(this);
         const bandwidthStopBefore = getApiCounter(bandwidthStopCounts, this);
         const bandwidthArmBefore = getApiCounter(bandwidthArmCounts, this);
         const isBandwidthSuperseded = () =>
@@ -6668,14 +6630,28 @@ class GeminiLiveAPI {
         if (isLifecycleSuperseded() || !initialConnectAttempt.ok) return;
         const webSocket = initialWebSocket.value;
         const connectAttempt = initialConnectAttempt.value;
+        let currentLost = false;
         const isCurrent = () => {
-            if (isLifecycleSuperseded()) return false;
+            if (currentLost) return false;
+            if (isLifecycleSuperseded()) {
+                currentLost = true;
+                return false;
+            }
             const currentWebSocket = readCurrentProp("webSocket");
             if (isLifecycleSuperseded() || !currentWebSocket.ok || currentWebSocket.value !== webSocket) {
+                currentLost = true;
                 return false;
             }
             const currentAttempt = readCurrentProp("connectAttempt");
-            return !isLifecycleSuperseded() && currentAttempt.ok && isSameApiAttempt(currentAttempt.value, connectAttempt);
+            if (
+                isLifecycleSuperseded() ||
+                !currentAttempt.ok ||
+                !isSameApiAttempt(currentAttempt.value, connectAttempt)
+            ) {
+                currentLost = true;
+                return false;
+            }
+            return true;
         };
         if (!events || (typeof events !== "object" && typeof events !== "function")) {
             warnApiQuietly("Parsed WebSocket message did not return an iterable event list, ignoring:", events);
@@ -6770,6 +6746,7 @@ class GeminiLiveAPI {
                     this,
                     "clearSetupTimer",
                     () =>
+                        !currentLost &&
                         !isLifecycleSuperseded() &&
                         getRealApiCounter(setupTimerClearCounts, this) === clearSetupBefore &&
                         getApiCounter(setupTimerArmCounts, this) === armSetupBefore
@@ -6908,12 +6885,25 @@ class GeminiLiveAPI {
                         }
                         const webRtcManager = this.webRtcManager;
                         if (!webRtcManager || !isCurrent()) return undefined;
+                        let webRtcManagerLost = false;
                         isWebRtcManagerStillOwned = () => {
-                            if (!isCurrent()) return false;
+                            if (webRtcManagerLost) return false;
+                            if (!isCurrent()) {
+                                webRtcManagerLost = true;
+                                return false;
+                            }
                             try {
                                 const desc = Object.getOwnPropertyDescriptor(this, "webRtcManager");
                                 if (desc && "value" in desc) {
-                                    return desc.value === webRtcManager && isCurrent();
+                                    if (desc.value === webRtcManager && isCurrent()) {
+                                        return true;
+                                    }
+                                    webRtcManagerLost = true;
+                                    return false;
+                                }
+                                if (webRtcManagerDescBefore && "value" in webRtcManagerDescBefore) {
+                                    webRtcManagerLost = true;
+                                    return false;
                                 }
                                 if (
                                     desc &&
@@ -6921,15 +6911,19 @@ class GeminiLiveAPI {
                                     typeof desc.get === "function" &&
                                     desc.get === webRtcManagerDescBefore.get
                                 ) {
-                                    return isCurrent();
+                                    if (isCurrent()) return true;
+                                    webRtcManagerLost = true;
+                                    return false;
                                 }
                             } catch {
+                                webRtcManagerLost = true;
                                 return false;
                             }
-                            return (
-                                readErrorProp(this, "webRtcManager") === webRtcManager &&
-                                isCurrent()
-                            );
+                            if (readErrorProp(this, "webRtcManager") === webRtcManager && isCurrent()) {
+                                return true;
+                            }
+                            webRtcManagerLost = true;
+                            return false;
                         };
                         const completeSession = webRtcManager.completeSession;
                         if (!isWebRtcManagerStillOwned()) return undefined;
