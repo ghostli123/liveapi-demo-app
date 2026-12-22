@@ -108740,3 +108740,281 @@ test("awaitOwnedMediaValue() propagates non-callable .then ownership throws, def
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager bounds queued PCM while AudioContext stays suspended/interrupted without truncating running bursts", async () => {
+    const makePcmChunk = (sampleCount, amplitude) => {
+        const buf = new ArrayBuffer(sampleCount * 2);
+        const view = new Int16Array(buf);
+        view.fill(amplitude);
+        return Buffer.from(buf).toString("base64");
+    };
+
+    const createBridgedPlayer = (initialState = "suspended") => {
+        let RegisteredProcessor = null;
+        class BaseAudioWorkletProcessor {
+            constructor() {
+                this.port = { onmessage: null };
+            }
+        }
+        const pcmCtx = loadScript("pcm-processor.js", ["Float32Array"], {
+            AudioWorkletProcessor: BaseAudioWorkletProcessor,
+            registerProcessor(_name, cls) {
+                RegisteredProcessor = cls;
+            },
+        });
+        const processor = new RegisteredProcessor();
+        let resumeCalls = 0;
+        let clearCount = 0;
+        let chunkPostCount = 0;
+        let transferredCount = 0;
+        let createdCtx = null;
+
+        class TestAudioContext {
+            constructor() {
+                createdCtx = this;
+                this.state = initialState;
+                this.destination = {};
+                this.audioWorklet = { addModule: () => Promise.resolve() };
+            }
+            resume() {
+                resumeCalls++;
+                return Promise.resolve();
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+
+        class TransferringWorkletNode {
+            constructor(context) {
+                this.context = context;
+                this.port = {
+                    postMessage(msg, transfer) {
+                        if (typeof msg === "string") {
+                            if (msg === "clear") clearCount++;
+                            processor.port.onmessage({ data: msg });
+                            return;
+                        }
+                        chunkPostCount++;
+                        const copy = new pcmCtx.Float32Array(msg);
+                        // Mirror real browser MessagePort transfer semantics by detaching transferred buffers.
+                        if (Array.isArray(transfer)) {
+                            for (const item of transfer) {
+                                if (item && typeof item.transfer === "function" && !item.detached) {
+                                    item.transfer();
+                                    transferredCount++;
+                                }
+                            }
+                        }
+                        processor.port.onmessage({ data: copy });
+                    },
+                };
+            }
+            connect() {}
+            disconnect() {}
+        }
+
+        const lmmCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            window: { AudioContext: TestAudioContext, atob },
+            AudioWorkletNode: TransferringWorkletNode,
+            performance: { now: () => 1000 },
+        });
+        return {
+            manager: new lmmCtx.LiveAudioOutputManager(),
+            processor,
+            pcmCtx,
+            getContext: () => createdCtx,
+            getStats: () => ({ resumeCalls, clearCount, chunkPostCount, transferredCount }),
+        };
+    };
+
+    const queuedSampleTotal = (processor) => processor.queue.reduce((sum, c) => sum + c.length, 0);
+
+    // 1. Autoplay-blocked "suspended" and Safari "interrupted" contexts bound queued audio to <= 1.0 s (24,000 samples)
+    //    even with real ArrayBuffer transfer/detachment, and replay recent audio (never stale chunk #1) on late resume.
+    for (const blockedState of ["suspended", "interrupted"]) {
+        const { manager, processor, pcmCtx, getStats } = createBridgedPlayer(blockedState);
+        const CHUNK_COUNT = 120; // 120 * 480 = 57,600 samples = 2.4 s
+        for (let i = 1; i <= CHUNK_COUNT; i++) {
+            manager.playAudioChunk(makePcmChunk(480, i * 100));
+        }
+        await settle();
+        await settle();
+
+        const stats = getStats();
+        assert.equal(stats.chunkPostCount, CHUNK_COUNT, `${blockedState}: all chunks processed`);
+        assert.equal(stats.transferredCount, CHUNK_COUNT, `${blockedState}: all buffers transferred/detached`);
+        if (blockedState === "suspended") {
+            assert.equal(stats.resumeCalls, CHUNK_COUNT, "suspended: resume() was attempted");
+        }
+        assert.equal(stats.clearCount, 2, `${blockedState}: cleared twice at 50-chunk (1.0 s) boundary`);
+        assert.ok(queuedSampleTotal(processor) <= 24000, `${blockedState}: queued samples stay <= 24,000`);
+        assert.equal(processor.queue.length, 20, `${blockedState}: holds latest 20 chunks (101..120)`);
+
+        // Late resume plays chunk #101 (recent speech), not stale chunk #1.
+        const rendered = new pcmCtx.Float32Array(128);
+        processor.process([], [[rendered]]);
+        assert.ok(
+            Math.abs(rendered[0] - 10100 / 32768) < 1e-4,
+            `${blockedState}: plays recent chunk #101 instead of stale chunk #1`
+        );
+    }
+
+    // 2. Oversized single chunk (> 24,000 samples) while suspended slices to newest 24,000 samples and clears prior queue;
+    //    while running, posts the entire chunk intact.
+    {
+        const { manager, processor, pcmCtx, getStats } = createBridgedPlayer("suspended");
+        manager.playAudioChunk(makePcmChunk(480, 100));
+        const bigBuf = new ArrayBuffer(30000 * 2);
+        const bigView = new Int16Array(bigBuf);
+        bigView.fill(200, 0, 6000);
+        bigView.fill(9000, 6000, 30000);
+        manager.playAudioChunk(Buffer.from(bigBuf).toString("base64"));
+        await settle();
+        await settle();
+
+        assert.equal(getStats().clearCount, 1, "oversized suspended chunk clears prior queued audio first");
+        assert.equal(queuedSampleTotal(processor), 24000, "oversized suspended chunk capped at 24,000 samples");
+        const rendered = new pcmCtx.Float32Array(4);
+        processor.process([], [[rendered]]);
+        assert.ok(Math.abs(rendered[0] - 9000 / 32768) < 1e-4, "kept newest tail of oversized suspended chunk");
+
+        const running = createBridgedPlayer("running");
+        running.manager.playAudioChunk(Buffer.from(bigBuf).toString("base64"));
+        await settle();
+        await settle();
+        assert.equal(running.getStats().clearCount, 0, "running oversized chunk never clears");
+        assert.equal(queuedSampleTotal(running.processor), 30000, "running oversized chunk posted intact");
+    }
+
+    // 3. Running AudioContext preserves faster-than-realtime streaming bursts (> 2.4 s) with zero clears.
+    {
+        const { manager, processor, pcmCtx, getStats } = createBridgedPlayer("running");
+        const CHUNK_COUNT = 120;
+        for (let i = 1; i <= CHUNK_COUNT; i++) {
+            manager.playAudioChunk(makePcmChunk(480, i * 100));
+        }
+        await settle();
+        await settle();
+
+        assert.equal(getStats().clearCount, 0, "running burst sends zero clears");
+        assert.equal(processor.queue.length, CHUNK_COUNT, "running burst keeps all 120 chunks");
+        assert.equal(queuedSampleTotal(processor), CHUNK_COUNT * 480);
+        const rendered = new pcmCtx.Float32Array(128);
+        processor.process([], [[rendered]]);
+        assert.ok(Math.abs(rendered[0] - 100 / 32768) < 1e-4, "running burst plays from chunk #1");
+    }
+
+    // 4. Transient suspended -> running transition within the 1.0 s budget preserves every chunk from #1.
+    {
+        const { manager, processor, pcmCtx, getContext, getStats } = createBridgedPlayer("suspended");
+        for (let i = 1; i <= 10; i++) {
+            manager.playAudioChunk(makePcmChunk(480, i * 100));
+        }
+        await settle();
+        await settle();
+        assert.equal(getStats().clearCount, 0, "transient suspended startup stays within 1.0 s budget");
+
+        getContext().state = "running";
+        for (let i = 11; i <= 100; i++) {
+            manager.playAudioChunk(makePcmChunk(480, i * 100));
+        }
+        await settle();
+        await settle();
+
+        assert.equal(getStats().clearCount, 0, "transitioning to running resets suspended counter without clearing");
+        assert.equal(processor.queue.length, 100, "all 100 chunks queued in order across suspended -> running");
+        const rendered = new pcmCtx.Float32Array(128);
+        processor.process([], [[rendered]]);
+        assert.ok(Math.abs(rendered[0] - 100 / 32768) < 1e-4, "starts seamlessly from chunk #1");
+
+        // Re-entering suspended after running starts a fresh 1.0 s budget (no premature clear from pre-running count).
+        getContext().state = "suspended";
+        for (let i = 101; i <= 145; i++) {
+            manager.playAudioChunk(makePcmChunk(480, i * 100)); // 45 * 480 = 21,600 <= 24,000
+        }
+        await settle();
+        await settle();
+        assert.equal(getStats().clearCount, 0, "re-suspending after running gets a fresh 1.0 s budget");
+    }
+
+    // 5. Explicit clear() resets the suspended sample budget.
+    {
+        const { manager, processor, getStats } = createBridgedPlayer("suspended");
+        for (let i = 1; i <= 40; i++) {
+            manager.playAudioChunk(makePcmChunk(480, i * 100));
+        }
+        await settle();
+        await settle();
+        assert.equal(getStats().clearCount, 0);
+
+        manager.clear();
+        await settle();
+        await settle();
+        assert.equal(getStats().clearCount, 1);
+        assert.equal(processor.queue.length, 0);
+
+        // Another 40 chunks (19,200 <= 24,000) fit cleanly without an overflow clear.
+        for (let i = 1; i <= 40; i++) {
+            manager.playAudioChunk(makePcmChunk(480, i * 100));
+        }
+        await settle();
+        await settle();
+        assert.equal(getStats().clearCount, 1, "no overflow clear after explicit clear() reset budget");
+        assert.equal(processor.queue.length, 40);
+    }
+
+    // 6. Re-entrant postMessage("clear") closing AudioContext skips trailing chunk; transitioning to "running" posts full chunk.
+    {
+        const posted = [];
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            atob,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveAudioOutputManager();
+        const ac = { state: "suspended", resume: () => Promise.resolve() };
+        const node = {
+            port: {
+                postMessage(msg) {
+                    posted.push(msg);
+                    if (msg === "clear") {
+                        ac.state = "closed";
+                    }
+                },
+            },
+        };
+        mgr.audioContext = ac;
+        mgr.ready = Promise.resolve(node);
+        mgr.playAudioChunk(makePcmChunk(24000, 100));
+        await settle();
+        mgr.playAudioChunk(makePcmChunk(480, 200));
+        await settle();
+        assert.equal(posted.length, 2, "posted chunk 1 + clear, skipped chunk 2 after clear closed context");
+        assert.equal(posted[1], "clear");
+
+        // Transitioning to running inside postMessage("clear") posts full oversized chunk untouched.
+        const posted2 = [];
+        const mgr2 = new LiveAudioOutputManager();
+        const ac2 = { state: "suspended", resume: () => Promise.resolve() };
+        const node2 = {
+            port: {
+                postMessage(msg) {
+                    posted2.push(msg);
+                    if (msg === "clear") {
+                        ac2.state = "running";
+                    }
+                },
+            },
+        };
+        mgr2.audioContext = ac2;
+        mgr2.ready = Promise.resolve(node2);
+        mgr2.playAudioChunk(makePcmChunk(480, 100));
+        await settle();
+        mgr2.playAudioChunk(makePcmChunk(30000, 200));
+        await settle();
+        assert.equal(posted2.length, 3);
+        assert.equal(posted2[1], "clear");
+        assert.equal(posted2[2].length, 30000, "full oversized chunk posted once clear transitioned context to running");
+    }
+});

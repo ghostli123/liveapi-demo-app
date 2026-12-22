@@ -992,3 +992,165 @@ test("process() validates finite integer this.offset once per chunk without coer
         assert.equal(processor.offset, 0);
     }
 });
+
+test("PCMProcessor bounds queued samples by dropping oldest chunks while preserving bursts within cap", () => {
+    const loadWithGlobals = (extraGlobals = {}) => {
+        let cls = null;
+        const ctx = loadScript("pcm-processor.js", ["globalThis"], {
+            Float32Array,
+            AudioWorkletProcessor: class {
+                constructor() {
+                    this.port = {};
+                }
+            },
+            registerProcessor: (_name, c) => {
+                cls = c;
+            },
+            ...extraGlobals,
+        });
+        return { cls, ctx };
+    };
+
+    // 1. Default cap is 120s at 24 kHz fallback (2,880,000 samples) and scales/clamps with global sampleRate.
+    {
+        const processor = new registered.cls();
+        assert.equal(processor.maxQueueSamples, 24000 * 120);
+
+        const { cls: cls48 } = loadWithGlobals({ sampleRate: 48000 });
+        assert.equal(new cls48().maxQueueSamples, 48000 * 120);
+
+        const { cls: clsLow } = loadWithGlobals({ sampleRate: 1000 });
+        assert.equal(new clsLow().maxQueueSamples, 8000 * 120);
+
+        const { cls: clsHigh } = loadWithGlobals({ sampleRate: 1_000_000 });
+        assert.equal(new clsHigh().maxQueueSamples, 192000 * 120);
+
+        // Reads global sampleRate at most once and survives throwing getters.
+        let rateReads = 0;
+        const { cls: clsGetter, ctx: ctxGetter } = loadWithGlobals();
+        Object.defineProperty(ctxGetter.globalThis, "sampleRate", {
+            configurable: true,
+            get() {
+                rateReads++;
+                return 32000;
+            },
+        });
+        assert.equal(new clsGetter().maxQueueSamples, 32000 * 120);
+        assert.equal(rateReads, 1, "reads global sampleRate once");
+
+        const { cls: clsThrow, ctx: ctxThrow } = loadWithGlobals();
+        Object.defineProperty(ctxThrow.globalThis, "sampleRate", {
+            configurable: true,
+            get() {
+                throw new Error("sampleRate boom");
+            },
+        });
+        assert.equal(new clsThrow().maxQueueSamples, 24000 * 120);
+    }
+
+    // 2. Drops oldest queued chunks when total queued samples exceed maxQueueSamples and resets offset.
+    {
+        const processor = new registered.cls({ processorOptions: { maxQueueSamples: 8 } });
+        assert.equal(processor.maxQueueSamples, 8);
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3, 4]) });
+        processor.port.onmessage({ data: new Float32Array([5, 6, 7, 8]) });
+        // Partially consume chunk 1 (2 samples remain in chunk 1, 4 in chunk 2 -> 6 remaining).
+        assert.deepEqual(render(processor, 2), [1, 2]);
+        assert.equal(processor.offset, 2);
+
+        // Adding 4 more samples -> 10 remaining > 8, so chunk 1 is dropped cleanly and offset resets to 0.
+        processor.port.onmessage({ data: new Float32Array([9, 10, 11, 12]) });
+        assert.equal(processor.queue.length, 2);
+        assert.equal(processor.offset, 0);
+        assert.deepEqual(render(processor, 8), [5, 6, 7, 8, 9, 10, 11, 12]);
+        assert.equal(processor.queue.length, 0);
+    }
+
+    // 3. Single chunk exceeding maxQueueSamples drops prior audio and keeps only the newest tail.
+    {
+        const processor = new registered.cls({ processorOptions: { maxQueueSamples: 4 } });
+        processor.port.onmessage({ data: new Float32Array([1, 2]) });
+        processor.port.onmessage({ data: new Float32Array([10, 20, 30, 40, 50, 60]) });
+        assert.equal(processor.queue.length, 1);
+        assert.equal(processor.offset, 0);
+        assert.deepEqual(render(processor, 4), [30, 40, 50, 60]);
+        assert.equal(processor.queue.length, 0);
+    }
+
+    // 4. Draining via process() and "clear" resets tracked sample count so subsequent full-cap bursts are preserved.
+    {
+        const processor = new registered.cls({ processorOptions: { maxQueueSamples: 6 } });
+        processor.port.onmessage({ data: new Float32Array([1, 2, 3]) });
+        processor.port.onmessage({ data: new Float32Array([4, 5, 6]) });
+        assert.deepEqual(render(processor, 6), [1, 2, 3, 4, 5, 6]);
+
+        processor.port.onmessage({ data: new Float32Array([7, 8, 9]) });
+        processor.port.onmessage({ data: new Float32Array([10, 11, 12]) });
+        assert.equal(processor.queue.length, 2);
+        assert.deepEqual(render(processor, 6), [7, 8, 9, 10, 11, 12]);
+
+        processor.port.onmessage({ data: new Float32Array([13, 14, 15, 16]) });
+        processor.port.onmessage({ data: "clear" });
+        processor.port.onmessage({ data: new Float32Array([21, 22, 23]) });
+        processor.port.onmessage({ data: new Float32Array([24, 25, 26]) });
+        assert.equal(processor.queue.length, 2);
+        assert.deepEqual(render(processor, 6), [21, 22, 23, 24, 25, 26]);
+    }
+
+    // 5. Shrunk ResizableArrayBuffer / detached head does not trigger false drops when actual remaining samples fit.
+    {
+        const processor = new registered.cls({ processorOptions: { maxQueueSamples: 8 } });
+        const resizable = new ArrayBuffer(24, { maxByteLength: 32 }); // 6 float32 samples
+        const chunk1 = new Float32Array(resizable);
+        chunk1.set([1, 2, 3, 4, 5, 6]);
+        processor.port.onmessage({ data: chunk1 });
+        resizable.resize(8); // Shrink to 2 samples ([1, 2]).
+        processor.port.onmessage({ data: new Float32Array([7, 8, 9, 10, 11, 12]) }); // 2 + 6 === 8 <= 8!
+        assert.equal(processor.queue.length, 2, "recounts actual remaining samples and keeps both chunks");
+        assert.deepEqual(render(processor, 8), [1, 2, 7, 8, 9, 10, 11, 12]);
+    }
+
+    // 6. Faster-than-realtime burst (e.g. 5 seconds at 24 kHz = 120,000 samples) is preserved intact under default cap.
+    {
+        const processor = new registered.cls();
+        const CHUNKS = 250; // 250 * 480 = 120,000 samples = 5.0 seconds
+        for (let i = 1; i <= CHUNKS; i++) {
+            const c = new Float32Array(480);
+            c.fill(i);
+            processor.port.onmessage({ data: c });
+        }
+        assert.equal(processor.queue.length, CHUNKS, "preserves 5 s faster-than-realtime burst");
+        assert.deepEqual(render(processor, 4), [1, 1, 1, 1]);
+    }
+
+    // 7. Invalid/hostile options fall back to default cap, and throwing .slice() on oversized subclass is isolated.
+    {
+        for (const badOpts of [
+            null,
+            undefined,
+            { processorOptions: null },
+            { processorOptions: { maxQueueSamples: 0 } },
+            { processorOptions: { maxQueueSamples: -10 } },
+            { processorOptions: { maxQueueSamples: Number.NaN } },
+            { processorOptions: { maxQueueSamples: Number.POSITIVE_INFINITY } },
+            { processorOptions: { maxQueueSamples: "8" } },
+            {
+                get processorOptions() {
+                    throw new Error("options boom");
+                },
+            },
+        ]) {
+            assert.equal(new registered.cls(badOpts).maxQueueSamples, 24000 * 120);
+        }
+
+        class ThrowingSliceFloat32 extends Float32Array {
+            slice() {
+                throw new Error("slice boom");
+            }
+        }
+        const processor = new registered.cls({ processorOptions: { maxQueueSamples: 4 } });
+        processor.port.onmessage({ data: new Float32Array([1, 2]) });
+        assert.doesNotThrow(() => processor.port.onmessage({ data: new ThrowingSliceFloat32(8) }));
+        assert.deepEqual(render(processor, 2), [1, 2], "existing queued audio stays intact after slice throw");
+    }
+});

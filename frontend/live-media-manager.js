@@ -2292,6 +2292,22 @@ const audioOutputSelfBackOffCounts = new WeakMap();
 const supersededAudioOutputPromises = new WeakSet();
 
 /**
+ * Maximum number of 24 kHz PCM samples queued in the output worklet while its
+ * AudioContext stays suspended or interrupted (~1.0 s = 96 KB). Keeps initial
+ * chunks intact across a normal async resume() while preventing unbounded
+ * memory growth and stale audio replay if autoplay policy blocks playback.
+ */
+const MAX_SUSPENDED_AUDIO_SAMPLES = 24000;
+
+/**
+ * Tracks how many PCM samples have been posted to each output AudioWorkletNode
+ * while its AudioContext remained suspended/interrupted so playAudioChunk() can
+ * clear stale audio once the bounded budget would be exceeded.
+ * @type {WeakMap<object, number>}
+ */
+const audioOutputSuspendedSamples = new WeakMap();
+
+/**
  * Tracks the latest ready promise stored by `_initializeAudioContext()` per
  * manager so `close()` and `processorFailed()` can mark it superseded without
  * invoking accessor getters on `this.ready`.
@@ -2907,23 +2923,66 @@ class LiveAudioOutputManager {
                 isOwnDataFieldChanged(this, "generation", generation, hadOwnDataGeneration);
             /** @param {AudioWorkletNode} workletNode */
             const onReadyFulfilled = (workletNode) => {
-                const isStalePlayback = () =>
-                    isPlaybackSuperseded() ||
-                    (ready && supersededAudioOutputPromises.has(ready)) ||
-                    !isSameMediaGeneration(this.generation, generation) ||
-                    isPlaybackSuperseded() ||
-                    (ready && supersededAudioOutputPromises.has(ready)) ||
-                    readAudioContextState(audioContext) === "closed" ||
-                    isPlaybackSuperseded() ||
-                    (ready && supersededAudioOutputPromises.has(ready));
+                /** @type {string | null} */
+                let contextState = null;
+                const isStalePlayback = () => {
+                    if (
+                        isPlaybackSuperseded() ||
+                        (ready && supersededAudioOutputPromises.has(ready)) ||
+                        !isSameMediaGeneration(this.generation, generation) ||
+                        isPlaybackSuperseded() ||
+                        (ready && supersededAudioOutputPromises.has(ready))
+                    ) {
+                        return true;
+                    }
+                    contextState = readAudioContextState(audioContext);
+                    return (
+                        contextState === "closed" ||
+                        isPlaybackSuperseded() ||
+                        (ready && supersededAudioOutputPromises.has(ready))
+                    );
+                };
                 if (isStalePlayback()) return;
                 const port = workletNode.port;
                 if (isStalePlayback()) return;
                 const postMessage =
-                    /** @type {(message: Float32Array, transfer: ArrayBufferLike[]) => void} */ (
+                    /** @type {(message: Float32Array | string, transfer?: ArrayBufferLike[]) => void} */ (
                         /** @type {unknown} */ (port.postMessage)
                     );
                 if (isStalePlayback()) return;
+                const isContextSuspended = () => contextState === "suspended" || contextState === "interrupted";
+                if (isContextSuspended()) {
+                    const canTrack = isWeakKey(workletNode);
+                    const queuedSamples = canTrack ? audioOutputSuspendedSamples.get(workletNode) || 0 : 0;
+                    const boundedLength = Math.min(float32Data.length, MAX_SUSPENDED_AUDIO_SAMPLES);
+                    if (queuedSamples > 0 && queuedSamples + boundedLength > MAX_SUSPENDED_AUDIO_SAMPLES) {
+                        postMessage.call(port, "clear");
+                        if (canTrack) {
+                            audioOutputSuspendedSamples.delete(workletNode);
+                        }
+                        if (isStalePlayback()) return;
+                    }
+                    const stillSuspended = isContextSuspended();
+                    const chunkToPost =
+                        stillSuspended && float32Data.length > MAX_SUSPENDED_AUDIO_SAMPLES
+                            ? float32Data.slice(float32Data.length - MAX_SUSPENDED_AUDIO_SAMPLES)
+                            : float32Data;
+                    // Capture length before postMessage transfers and detaches chunkToPost.buffer.
+                    const chunkLength = chunkToPost.length;
+                    postMessage.call(port, chunkToPost, [chunkToPost.buffer]);
+                    if (canTrack && !isPlaybackSuperseded()) {
+                        if (stillSuspended) {
+                            const baseQueued = audioOutputSuspendedSamples.get(workletNode) || 0;
+                            audioOutputSuspendedSamples.set(workletNode, baseQueued + chunkLength);
+                        } else {
+                            audioOutputSuspendedSamples.delete(workletNode);
+                        }
+                    }
+                    return;
+                }
+                if (isWeakKey(workletNode)) {
+                    audioOutputSuspendedSamples.delete(workletNode);
+                }
                 postMessage.call(port, float32Data, [float32Data.buffer]);
             };
             // Logged once per attempt by initializeAudioContext(); the
@@ -3261,6 +3320,9 @@ class LiveAudioOutputManager {
                 const postMessage = /** @type {unknown} */ (port.postMessage);
                 if (!isClearStale() && typeof postMessage === "function") {
                     postMessage.call(port, "clear");
+                    if (isWeakKey(workletNode)) {
+                        audioOutputSuspendedSamples.delete(workletNode);
+                    }
                 }
             } catch {
                 // Best effort; the worklet port may be unavailable or closed.
@@ -3442,6 +3504,9 @@ class LiveAudioOutputManager {
             if (shouldReleaseWorklet) {
                 closeRecord.nodeReleased = true;
                 markAudioOutputWorkletReleased(this, workletNode);
+                if (isWeakKey(workletNode)) {
+                    audioOutputSuspendedSamples.delete(workletNode);
+                }
             }
             if (shouldReleaseWorklet && workletNode) {
                 try {
