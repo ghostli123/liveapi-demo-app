@@ -108428,3 +108428,315 @@ test("G3RtcWebRtcManager and LiveFrameSource latch sticky videoSender, isAborted
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedMediaValue() propagates non-callable .then ownership throws, defers sync finish/fail until after suppression, and observes then.call() catch suppression", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript(
+                "live-media-manager.js",
+                ["awaitOwnedMediaValue", "globalThis"],
+                realm === "host"
+                    ? { Promise, console: { log() {}, warn() {}, error() {} } }
+                    : { console: { log() {}, warn() {}, error() {} } }
+            );
+            const BasePromise = realm === "host" ? Promise : ctx.globalThis.Promise;
+            const { awaitOwnedMediaValue } = ctx;
+
+            // 1. Non-callable .then native Promise: ownership throw inside cleanupState.observe propagates
+            //    (and late resolved value still runs onSupersededValue, never the Promise itself).
+            {
+                const ownershipBoom = new Error(`media-noncallable-boom-${realm}`);
+                const cleaned = [];
+                const resolvedVal = { tag: "late-stream" };
+                let throwNext = false;
+                let speciesCalls = 0;
+                class ThrowSpeciesPromise extends BasePromise {
+                    static get [Symbol.species]() {
+                        speciesCalls++;
+                        throwNext = true;
+                        return BasePromise;
+                    }
+                }
+                const p = new ThrowSpeciesPromise((r) => r(resolvedVal));
+                Object.defineProperty(p, "then", { configurable: true, value: null });
+                await assert.rejects(
+                    () =>
+                        awaitOwnedMediaValue(
+                            p,
+                            () => {
+                                if (throwNext) throw ownershipBoom;
+                                return true;
+                            },
+                            {
+                                fallbackNativePromise: false,
+                                onSupersededValue: (v) => cleaned.push(v),
+                            }
+                        ),
+                    (err) => err === ownershipBoom,
+                    `${realm}/1a: non-callable .then native Promise propagates ownership throw`
+                );
+                await settle();
+                assert.ok(speciesCalls >= 1, `${realm}/1a: Symbol.species ran`);
+                assert.deepEqual(cleaned, [resolvedVal], `${realm}/1a: cleaned resolved value, not Promise wrapper`);
+            }
+
+            // 1b. Non-callable .then native Promise positive control: owned non-throwing resolves superseded.
+            {
+                const p = BasePromise.resolve("ignored");
+                Object.defineProperty(p, "then", { configurable: true, value: null });
+                const res = await awaitOwnedMediaValue(p, () => true, { fallbackNativePromise: false });
+                assert.equal(res.superseded, true, `${realm}/1b: positive control resolves superseded`);
+                assert.equal(res.value, undefined, `${realm}/1b: positive control value undefined`);
+            }
+
+            // 2. Sync finish(primitive) + chained Symbol.species supersede-and-bounce and ownership throw.
+            {
+                let owned = true;
+                let speciesCalls = 0;
+                const cleaned = [];
+                class ChainedBouncePromise extends BasePromise {
+                    static get [Symbol.species]() {
+                        speciesCalls++;
+                        if (speciesCalls === 1) {
+                            owned = false;
+                            return ChainedBouncePromise;
+                        }
+                        if (speciesCalls === 2) owned = true;
+                        return BasePromise;
+                    }
+                }
+                const chainedP = new ChainedBouncePromise((r) => r("c"));
+                const thenable = {
+                    then(onFulfilled) {
+                        onFulfilled("stale-primitive");
+                        return chainedP;
+                    },
+                };
+                const res = await awaitOwnedMediaValue(thenable, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                assert.ok(speciesCalls >= 2, `${realm}/2a: chained Symbol.species superseded and bounced`);
+                assert.equal(owned, true, `${realm}/2a: owned bounced back to true`);
+                assert.equal(res.superseded, true, `${realm}/2a: deferred sync finish(primitive) settled superseded`);
+                assert.equal(res.value, undefined, `${realm}/2a: stale primitive not returned`);
+                assert.deepEqual(cleaned, ["stale-primitive"], `${realm}/2a: cleaned superseded primitive`);
+            }
+
+            {
+                const ownershipBoom = new Error(`media-chained-throw-${realm}`);
+                let throwNext = false;
+                let speciesCalls = 0;
+                const cleaned = [];
+                class ChainedThrowPromise extends BasePromise {
+                    static get [Symbol.species]() {
+                        speciesCalls++;
+                        throwNext = true;
+                        return BasePromise;
+                    }
+                }
+                const chainedP = new ChainedThrowPromise((r) => r("c"));
+                const thenable = {
+                    then(onFulfilled) {
+                        onFulfilled("discarded-primitive");
+                        return chainedP;
+                    },
+                };
+                await assert.rejects(
+                    () =>
+                        awaitOwnedMediaValue(
+                            thenable,
+                            () => {
+                                if (throwNext) throw ownershipBoom;
+                                return true;
+                            },
+                            { onSupersededValue: (v) => cleaned.push(v) }
+                        ),
+                    (err) => err === ownershipBoom,
+                    `${realm}/2b: ownership throw during chained suppression propagates`
+                );
+                assert.ok(speciesCalls >= 1, `${realm}/2b: chained Symbol.species ran`);
+                assert.deepEqual(cleaned, ["discarded-primitive"], `${realm}/2b: cleaned primitive on ownership throw`);
+            }
+
+            // 2c. Sync fail(err) + chained Symbol.species supersede-and-bounce settles superseded instead of rejecting.
+            {
+                let owned = true;
+                let speciesCalls = 0;
+                class ChainedBouncePromise extends BasePromise {
+                    static get [Symbol.species]() {
+                        speciesCalls++;
+                        if (speciesCalls === 1) {
+                            owned = false;
+                            return ChainedBouncePromise;
+                        }
+                        if (speciesCalls === 2) owned = true;
+                        return BasePromise;
+                    }
+                }
+                const chainedP = new ChainedBouncePromise((r) => r("c"));
+                const thenable = {
+                    then(_onFulfilled, onRejected) {
+                        onRejected(new Error("stale-sync-fail"));
+                        return chainedP;
+                    },
+                };
+                const res = await awaitOwnedMediaValue(thenable, () => owned, { fallbackNativePromise: true });
+                assert.ok(speciesCalls >= 2, `${realm}/2c: chained Symbol.species ran`);
+                assert.equal(owned, true, `${realm}/2c: owned bounced back to true`);
+                assert.equal(res.superseded, true, `${realm}/2c: deferred sync fail settled superseded`);
+            }
+
+            // 2d. Positive control: sync finish(primitive) owned does not invoke observeSuperseded and resolves value.
+            {
+                let observeCalls = 0;
+                const thenable = {
+                    then(onFulfilled) {
+                        onFulfilled("good-primitive");
+                        return BasePromise.resolve("chained");
+                    },
+                };
+                const res = await awaitOwnedMediaValue(thenable, () => true, {
+                    observeSuperseded: () => {
+                        observeCalls++;
+                        return true;
+                    },
+                });
+                assert.equal(res.value, "good-primitive", `${realm}/2d: positive control resolved primitive`);
+                assert.equal(res.superseded, undefined, `${realm}/2d: positive control not superseded`);
+                assert.equal(observeCalls, 0, `${realm}/2d: observeSuperseded skipped on non-failure sync finish`);
+            }
+
+            // 3. then.call() throwing before settling (!settled) and after sync finish (settled):
+            //    observes current Symbol.species supersede-and-bounce, ownership throw, and settleSupersededNativePromise.
+            {
+                let owned = true;
+                let speciesCalls = 0;
+                const cleaned = [];
+                class ThrowThenBouncePromise extends BasePromise {
+                    static get [Symbol.species]() {
+                        speciesCalls++;
+                        if (speciesCalls === 1) {
+                            owned = false;
+                            return ThrowThenBouncePromise;
+                        }
+                        if (speciesCalls === 2) owned = true;
+                        return BasePromise;
+                    }
+                }
+                const p = new ThrowThenBouncePromise((_, rej) => rej(new Error("inner-rej")));
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    value() {
+                        throw new Error("custom-then-boom");
+                    },
+                });
+                const res = await awaitOwnedMediaValue(p, () => owned, {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                assert.ok(speciesCalls >= 2, `${realm}/3a: current Symbol.species ran in then.call catch`);
+                assert.equal(owned, true, `${realm}/3a: owned bounced back to true`);
+                assert.equal(res.superseded, true, `${realm}/3a: then.call throw settled superseded after suppression`);
+                assert.deepEqual(cleaned, [], `${realm}/3a: rejected native Promise has no resolved value to clean`);
+            }
+
+            // 3b. then.call() throwing before settling with settleSupersededNativePromise: true hands native
+            //     resolution to caller without prematurely calling onSupersededValue.
+            {
+                let owned = true;
+                let speciesCalls = 0;
+                const cleaned = [];
+                const nativeVal = { tag: "settled-native" };
+                class SettleBouncePromise extends BasePromise {
+                    static get [Symbol.species]() {
+                        speciesCalls++;
+                        if (speciesCalls === 1) {
+                            owned = false;
+                            return SettleBouncePromise;
+                        }
+                        if (speciesCalls === 2) owned = true;
+                        return BasePromise;
+                    }
+                }
+                const p = new SettleBouncePromise((r) => r(nativeVal));
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    value() {
+                        throw new Error("custom-then-boom");
+                    },
+                });
+                const res = await awaitOwnedMediaValue(p, () => owned, {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                await settle();
+                assert.ok(speciesCalls >= 2, `${realm}/3b: Symbol.species ran and bounced`);
+                assert.equal(owned, true, `${realm}/3b: owned bounced back to true`);
+                assert.equal(res.superseded, true, `${realm}/3b: marked superseded`);
+                assert.equal(res.value, nativeVal, `${realm}/3b: settled real native value`);
+                assert.deepEqual(cleaned, [], `${realm}/3b: onSupersededValue not fired for caller-settled native value`);
+            }
+
+            // 3c. then.call() calling sync finish(primitive) then throwing + current Symbol.species bounce-back.
+            {
+                let owned = true;
+                let speciesCalls = 0;
+                const cleaned = [];
+                class SyncThenThrowPromise extends BasePromise {
+                    static get [Symbol.species]() {
+                        speciesCalls++;
+                        if (speciesCalls === 1) {
+                            owned = false;
+                            return SyncThenThrowPromise;
+                        }
+                        if (speciesCalls === 2) owned = true;
+                        return BasePromise;
+                    }
+                }
+                const p = new SyncThenThrowPromise((_, rej) => rej(new Error("inner")));
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    value(onFulfilled) {
+                        onFulfilled("stale-before-throw");
+                        throw new Error("throw-after-finish");
+                    },
+                });
+                const res = await awaitOwnedMediaValue(p, () => owned, {
+                    onSupersededValue: (v) => cleaned.push(v),
+                });
+                assert.ok(speciesCalls >= 2, `${realm}/3c: Symbol.species ran`);
+                assert.equal(owned, true, `${realm}/3c: owned bounced back to true`);
+                assert.equal(res.superseded, true, `${realm}/3c: settled superseded`);
+                assert.deepEqual(cleaned, ["stale-before-throw"], `${realm}/3c: cleaned stale primitive`);
+            }
+
+            // 3d. Positive control: non-superseding then.call() throw still rejects with the custom error.
+            {
+                const boom = new Error(`custom-then-still-owned-${realm}`);
+                const p = new BasePromise((_, rej) => rej(new Error("suppressed-inner")));
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    value() {
+                        throw boom;
+                    },
+                });
+                await assert.rejects(
+                    () => awaitOwnedMediaValue(p, () => true, { fallbackNativePromise: true }),
+                    (err) => err === boom,
+                    `${realm}/3d: positive control rejects with then.call error`
+                );
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

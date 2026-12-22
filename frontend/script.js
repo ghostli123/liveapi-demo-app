@@ -4247,17 +4247,19 @@ function awaitOwnedValue(value, isOwned, options) {
             }
             const cleanupState = createCleanupOwnershipObserver();
             const isNativePromise = cleanupAbandonedNative(current, cleanupState.observe);
+            if (cleanupState.hasFailed()) {
+                if (!isNativePromise) {
+                    cleanupNonNativeResolved(current);
+                }
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current, isNativePromise, true);
+            }
             if (isNativePromise) {
                 const supersededResult = { value: undefined, superseded: true };
                 supersededWrappers.add(supersededResult);
                 return Promise.resolve(supersededResult);
-            }
-            if (cleanupState.hasFailed()) {
-                cleanupNonNativeResolved(current);
-                return Promise.reject(cleanupState.getError());
-            }
-            if (cleanupState.isSuperseded()) {
-                return settleSupersededAfterCleanup(current, false, true);
             }
             return Promise.resolve({ value: current });
         }
@@ -4381,6 +4383,7 @@ function awaitOwnedValue(value, isOwned, options) {
             let hasPendingNative = false;
             /** @type {unknown} */
             let pendingNativeValue;
+            let settlingSupersededNative = false;
             let inThenCall = true;
             /** @type {{kind: "primitive", resolved: unknown} | {kind: "superseded", cleanupValue: boolean, resolved: unknown} | {kind: "reject", error: unknown, isOwnershipError: boolean} | null} */
             let deferredSyncOutcome = null;
@@ -4409,24 +4412,37 @@ function awaitOwnedValue(value, isOwned, options) {
                 supersededWrappers.add(supersededResult);
                 resolve(supersededResult);
             };
-            /** @param {unknown} target */
-            const resolveSupersededTarget = (target) => {
-                const superseded = settleSuperseded(target, false);
-                const chainedSuperseded = Promise.prototype.then.call(
-                    superseded,
-                    (wrapped) => {
-                        if (outerSettled) return;
-                        outerSettled = true;
-                        flushPendingNative();
-                        resolve(wrapped);
-                    },
-                    (supErr) => {
-                        rejectNow(supErr);
+            /**
+             * @param {unknown} target
+             * @param {boolean} [alreadyCleanedNative=false]
+             */
+            const resolveSupersededTarget = (target, alreadyCleanedNative = false) => {
+                if (options && options.settleSupersededNativePromise) {
+                    const attachedNative = awaitNativePromise(target, null, true);
+                    if (attachedNative) {
+                        settlingSupersededNative = true;
+                        const chainedSuperseded = Promise.prototype.then.call(
+                            attachedNative.promise,
+                            (wrapped) => {
+                                if (outerSettled) return;
+                                outerSettled = true;
+                                flushPendingNative();
+                                resolve(wrapped);
+                            },
+                            (supErr) => {
+                                rejectNow(supErr);
+                            }
+                        );
+                        if (chainedSuperseded !== attachedNative.promise) {
+                            suppressScriptNativePromiseRejection(chainedSuperseded);
+                        }
+                        return;
                     }
-                );
-                if (chainedSuperseded !== superseded) {
-                    suppressScriptNativePromiseRejection(chainedSuperseded);
                 }
+                if (!alreadyCleanedNative) {
+                    cleanupAbandonedNative(target);
+                }
+                resolveSupersededNow();
             };
             /**
              * Watches a native Promise whose own `.then` was shadowed so late
@@ -4435,14 +4451,17 @@ function awaitOwnedValue(value, isOwned, options) {
              * superseded, while leaving active values from delegating spies
              * untouched.
              * @param {unknown} target
+             * @param {(() => unknown) | null} [onAfterAttach=observeSupersededQuietly]
              * @returns {boolean}
              */
-            const watchAbandonedNative = (target) => {
+            const watchAbandonedNative = (target, onAfterAttach = observeSupersededQuietly) => {
+                const observer = typeof onAfterAttach === "function" ? onAfterAttach : observeSupersededQuietly;
                 if (
                     onSupersededValue &&
                     attachScriptNativePromiseHandlers(
                         target,
                         (nativeResolved) => {
+                            if (settlingSupersededNative) return;
                             if (!outerSettled) {
                                 if (supersededObserved) {
                                     cleanupNonNativeResolved(nativeResolved);
@@ -4469,12 +4488,12 @@ function awaitOwnedValue(value, isOwned, options) {
                             }
                         },
                         () => {},
-                        { onAfterAttach: observeSupersededQuietly }
+                        { onAfterAttach: observer }
                     )
                 ) {
                     return true;
                 }
-                return suppressScriptNativePromiseRejection(target, observeSupersededQuietly);
+                return suppressScriptNativePromiseRejection(target, observer);
             };
             /** @param {unknown} resolved */
             const finish = (resolved) => {
@@ -4653,6 +4672,7 @@ function awaitOwnedValue(value, isOwned, options) {
                 }
                 rejectNow(error);
             };
+            const getDeferredSyncOutcome = () => deferredSyncOutcome;
             const isDeferredOwnershipError = () =>
                 Boolean(
                     deferredSyncOutcome &&
@@ -4662,18 +4682,22 @@ function awaitOwnedValue(value, isOwned, options) {
             const discardDeferredSyncOutcome = () => {
                 const outcome = deferredSyncOutcome;
                 deferredSyncOutcome = null;
-                if (outcome && outcome.kind === "primitive") {
+                if (
+                    outcome &&
+                    (outcome.kind === "primitive" || (outcome.kind === "superseded" && outcome.cleanupValue))
+                ) {
                     cleanupNonNativeResolved(outcome.resolved);
                 }
             };
             /**
              * Flushes any synchronous `finish(primitive)` / `fail()` outcome
              * captured during `then.call()` after post-`then.call()` ownership
-             * has been observed. Returns `true` when `current` was already
-             * handled by `settleSuperseded(current, false)`.
+             * and suppression have been observed. Returns `true` when `current`
+             * was already handled by `resolveSupersededTarget()`.
+             * @param {boolean} [alreadyCleanedNative=false]
              * @returns {boolean}
              */
-            const flushDeferredSyncOutcome = () => {
+            const flushDeferredSyncOutcome = (alreadyCleanedNative = false) => {
                 const outcome = deferredSyncOutcome;
                 deferredSyncOutcome = null;
                 if (!outcome) return false;
@@ -4686,7 +4710,7 @@ function awaitOwnedValue(value, isOwned, options) {
                         cleanupNonNativeResolved(outcome.resolved);
                     }
                     if (options && options.settleSupersededNativePromise) {
-                        resolveSupersededTarget(current);
+                        resolveSupersededTarget(current, alreadyCleanedNative);
                         return true;
                     }
                     resolveSupersededNow();
@@ -4725,8 +4749,17 @@ function awaitOwnedValue(value, isOwned, options) {
                         return;
                     }
                     settled = true;
+                    const cleanupState = createCleanupOwnershipObserver();
+                    watchAbandonedNative(current, cleanupState.observe);
+                    if (cleanupState.hasFailed()) {
+                        rejectNow(cleanupState.getError());
+                        return;
+                    }
+                    if (cleanupState.isSuperseded()) {
+                        resolveSupersededTarget(current, true);
+                        return;
+                    }
                     rejectNow(error);
-                    watchAbandonedNative(current);
                     return;
                 }
                 if (!isDeferredOwnershipError()) {
@@ -4740,9 +4773,34 @@ function awaitOwnedValue(value, isOwned, options) {
                         return;
                     }
                 }
-                if (!flushDeferredSyncOutcome()) {
+                if (isDeferredOwnershipError()) {
+                    flushDeferredSyncOutcome(false);
                     watchAbandonedNative(current);
+                    return;
                 }
+                const pendingOutcome = getDeferredSyncOutcome();
+                if (pendingOutcome) {
+                    if (
+                        options &&
+                        options.settleSupersededNativePromise &&
+                        (pendingOutcome.kind === "superseded" || supersededObserved)
+                    ) {
+                        if (!flushDeferredSyncOutcome(false)) {
+                            watchAbandonedNative(current);
+                        }
+                        return;
+                    }
+                    const cleanupState = createCleanupOwnershipObserver();
+                    watchAbandonedNative(current, cleanupState.observe);
+                    if (cleanupState.hasFailed()) {
+                        discardDeferredSyncOutcome();
+                        rejectNow(cleanupState.getError());
+                        return;
+                    }
+                    flushDeferredSyncOutcome(true);
+                    return;
+                }
+                watchAbandonedNative(current);
                 return;
             }
             inThenCall = false;
@@ -4760,9 +4818,43 @@ function awaitOwnedValue(value, isOwned, options) {
                     return;
                 }
             }
-            if (!flushDeferredSyncOutcome()) {
+            if (isDeferredOwnershipError()) {
+                flushDeferredSyncOutcome(false);
                 watchAbandonedNative(current);
+                if (chained !== current) {
+                    suppressScriptNativePromiseRejection(chained);
+                }
+                return;
             }
+            const pendingOutcome = getDeferredSyncOutcome();
+            if (pendingOutcome) {
+                if (
+                    options &&
+                    options.settleSupersededNativePromise &&
+                    (pendingOutcome.kind === "superseded" || supersededObserved)
+                ) {
+                    if (chained !== current) {
+                        suppressScriptNativePromiseRejection(chained);
+                    }
+                    if (!flushDeferredSyncOutcome(false)) {
+                        watchAbandonedNative(current);
+                    }
+                    return;
+                }
+                const cleanupState = createCleanupOwnershipObserver();
+                watchAbandonedNative(current, cleanupState.observe);
+                if (chained !== current) {
+                    suppressScriptNativePromiseRejection(chained, cleanupState.observe);
+                }
+                if (cleanupState.hasFailed()) {
+                    discardDeferredSyncOutcome();
+                    rejectNow(cleanupState.getError());
+                    return;
+                }
+                flushDeferredSyncOutcome(true);
+                return;
+            }
+            watchAbandonedNative(current);
             if (chained !== current) {
                 suppressScriptNativePromiseRejection(chained, observeSupersededQuietly);
             }

@@ -1509,16 +1509,16 @@ function awaitOwnedApiValue(value, isOwned, options) {
             }
             const cleanupState = createCleanupOwnershipObserver();
             const isNativePromise = suppressApiNativePromiseRejection(current, cleanupState.observe);
-            if (isNativePromise) {
-                const supersededResult = { value: undefined, superseded: true };
-                supersededWrappers.add(supersededResult);
-                return Promise.resolve(supersededResult);
-            }
             if (cleanupState.hasFailed()) {
                 return Promise.reject(cleanupState.getError());
             }
             if (cleanupState.isSuperseded()) {
                 return settleSupersededAfterCleanup(current);
+            }
+            if (isNativePromise) {
+                const supersededResult = { value: undefined, superseded: true };
+                supersededWrappers.add(supersededResult);
+                return Promise.resolve(supersededResult);
             }
             return Promise.resolve({ value: current });
         }
@@ -1648,9 +1648,12 @@ function awaitOwnedApiValue(value, isOwned, options) {
                 supersededWrappers.add(supersededResult);
                 resolve(supersededResult);
             };
-            /** @param {unknown} target */
-            const resolveSupersededTarget = (target) => {
-                const superseded = settleSuperseded(target);
+            /**
+             * @param {unknown} target
+             * @param {boolean} [alreadyCleanedNative=false]
+             */
+            const resolveSupersededTarget = (target, alreadyCleanedNative = false) => {
+                const superseded = alreadyCleanedNative ? settleSupersededAfterCleanup(target) : settleSuperseded(target);
                 const chainedSuperseded = Promise.prototype.then.call(
                     superseded,
                     (wrapped) => {
@@ -1812,6 +1815,7 @@ function awaitOwnedApiValue(value, isOwned, options) {
                 }
                 rejectNow(error);
             };
+            const getDeferredSyncOutcome = () => deferredSyncOutcome;
             const isDeferredOwnershipError = () =>
                 Boolean(
                     deferredSyncOutcome &&
@@ -1821,11 +1825,12 @@ function awaitOwnedApiValue(value, isOwned, options) {
             /**
              * Flushes any synchronous `finish(primitive)` / `fail()` outcome
              * captured during `then.call()` after post-`then.call()` ownership
-             * has been observed. Returns `true` when `current` was already
-             * handled by `settleSuperseded(current)`.
+             * and suppression have been observed. Returns `true` when `current`
+             * was already handled by `resolveSupersededTarget()`.
+             * @param {boolean} [alreadyCleanedNative=false]
              * @returns {boolean}
              */
-            const flushDeferredSyncOutcome = () => {
+            const flushDeferredSyncOutcome = (alreadyCleanedNative = false) => {
                 const outcome = deferredSyncOutcome;
                 deferredSyncOutcome = null;
                 if (!outcome) return false;
@@ -1835,7 +1840,7 @@ function awaitOwnedApiValue(value, isOwned, options) {
                 }
                 if (outcome.kind === "superseded" || supersededObserved) {
                     if (options && options.settleSupersededNativePromise) {
-                        resolveSupersededTarget(current);
+                        resolveSupersededTarget(current, alreadyCleanedNative);
                         return true;
                     }
                     resolveSupersededNow();
@@ -1871,7 +1876,16 @@ function awaitOwnedApiValue(value, isOwned, options) {
                         return;
                     }
                     settled = true;
-                    suppressApiNativePromiseRejection(current);
+                    const cleanupState = createCleanupOwnershipObserver();
+                    suppressApiNativePromiseRejection(current, cleanupState.observe);
+                    if (cleanupState.hasFailed()) {
+                        rejectNow(cleanupState.getError());
+                        return;
+                    }
+                    if (cleanupState.isSuperseded()) {
+                        resolveSupersededTarget(current, true);
+                        return;
+                    }
                     rejectNow(error);
                     return;
                 }
@@ -1886,9 +1900,34 @@ function awaitOwnedApiValue(value, isOwned, options) {
                         return;
                     }
                 }
-                if (!flushDeferredSyncOutcome()) {
+                if (isDeferredOwnershipError()) {
+                    flushDeferredSyncOutcome(false);
                     suppressApiNativePromiseRejection(current);
+                    return;
                 }
+                const pendingOutcome = getDeferredSyncOutcome();
+                if (pendingOutcome) {
+                    if (
+                        options &&
+                        options.settleSupersededNativePromise &&
+                        (pendingOutcome.kind === "superseded" || supersededObserved)
+                    ) {
+                        if (!flushDeferredSyncOutcome(false)) {
+                            suppressApiNativePromiseRejection(current);
+                        }
+                        return;
+                    }
+                    const cleanupState = createCleanupOwnershipObserver();
+                    suppressApiNativePromiseRejection(current, cleanupState.observe);
+                    if (cleanupState.hasFailed()) {
+                        deferredSyncOutcome = null;
+                        rejectNow(cleanupState.getError());
+                        return;
+                    }
+                    flushDeferredSyncOutcome(true);
+                    return;
+                }
+                suppressApiNativePromiseRejection(current, observeSupersededQuietly);
                 return;
             }
             inThenCall = false;
@@ -1906,9 +1945,43 @@ function awaitOwnedApiValue(value, isOwned, options) {
                     return;
                 }
             }
-            if (!flushDeferredSyncOutcome()) {
-                suppressApiNativePromiseRejection(current, observeSupersededQuietly);
+            if (isDeferredOwnershipError()) {
+                flushDeferredSyncOutcome(false);
+                suppressApiNativePromiseRejection(current);
+                if (chained !== current) {
+                    suppressApiNativePromiseRejection(chained);
+                }
+                return;
             }
+            const pendingOutcome = getDeferredSyncOutcome();
+            if (pendingOutcome) {
+                if (
+                    options &&
+                    options.settleSupersededNativePromise &&
+                    (pendingOutcome.kind === "superseded" || supersededObserved)
+                ) {
+                    if (chained !== current) {
+                        suppressApiNativePromiseRejection(chained);
+                    }
+                    if (!flushDeferredSyncOutcome(false)) {
+                        suppressApiNativePromiseRejection(current);
+                    }
+                    return;
+                }
+                const cleanupState = createCleanupOwnershipObserver();
+                suppressApiNativePromiseRejection(current, cleanupState.observe);
+                if (chained !== current) {
+                    suppressApiNativePromiseRejection(chained, cleanupState.observe);
+                }
+                if (cleanupState.hasFailed()) {
+                    deferredSyncOutcome = null;
+                    rejectNow(cleanupState.getError());
+                    return;
+                }
+                flushDeferredSyncOutcome(true);
+                return;
+            }
+            suppressApiNativePromiseRejection(current, observeSupersededQuietly);
             if (chained !== current) {
                 suppressApiNativePromiseRejection(chained, observeSupersededQuietly);
             }
