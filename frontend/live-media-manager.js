@@ -725,10 +725,26 @@ function awaitOwnedMediaValue(value, isOwned, options) {
     const onSupersededValue = options && typeof options.onSupersededValue === "function" ? options.onSupersededValue : null;
     const observeSuperseded =
         options && typeof options.observeSuperseded === "function" ? options.observeSuperseded : null;
+    /** @type {Set<unknown>} */
+    const ownershipErrors = new Set();
+    let supersededObserved = false;
+    const checkOwned = () => {
+        if (supersededObserved) return false;
+        const owned = Boolean(isOwned());
+        if (!owned) {
+            supersededObserved = true;
+        }
+        return owned;
+    };
     const isSupersededOnFailure = () => {
+        if (supersededObserved) return true;
         if (!observeSuperseded) return false;
         try {
-            return Boolean(observeSuperseded());
+            if (observeSuperseded()) {
+                supersededObserved = true;
+                return true;
+            }
+            return false;
         } catch {
             return false;
         }
@@ -846,8 +862,9 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         }
         let owned;
         try {
-            owned = isOwned();
+            owned = checkOwned();
         } catch (error) {
+            ownershipErrors.add(error);
             if (!cleanupAbandonedNative(current) && (fromFinish || !hasPossibleMediaThenProperty(current))) {
                 cleanupNonNativeResolved(current);
             }
@@ -862,8 +879,9 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         } catch (error) {
             let stillOwned;
             try {
-                stillOwned = isOwned();
+                stillOwned = checkOwned();
             } catch (ownershipError) {
+                ownershipErrors.add(ownershipError);
                 if (!cleanupAbandonedNative(current)) {
                     cleanupNonNativeResolved(current);
                 }
@@ -878,8 +896,9 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             return Promise.reject(error);
         }
         try {
-            owned = isOwned();
+            owned = checkOwned();
         } catch (error) {
+            ownershipErrors.add(error);
             if (!cleanupAbandonedNative(current) && typeof then !== "function") {
                 cleanupNonNativeResolved(current);
             }
@@ -896,12 +915,13 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 let supersededDuringAttach = false;
                 const checkRetryOwned = () => {
                     try {
-                        const stillOwned = Boolean(isOwned());
+                        const stillOwned = checkOwned();
                         if (!stillOwned) {
                             supersededDuringAttach = true;
                         }
                         return stillOwned;
                     } catch (error) {
+                        ownershipErrors.add(error);
                         ownershipFailed = true;
                         ownershipError = error;
                         return false;
@@ -922,8 +942,9 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 }
                 let stillOwned;
                 try {
-                    stillOwned = isOwned();
+                    stillOwned = checkOwned();
                 } catch (error) {
+                    ownershipErrors.add(error);
                     if (!cleanupAbandonedNative(current)) {
                         cleanupNonNativeResolved(current);
                     }
@@ -952,12 +973,13 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             let hasAttachError = false;
             const checkRetryOwned = () => {
                 try {
-                    const stillOwned = Boolean(isOwned());
+                    const stillOwned = checkOwned();
                     if (!stillOwned) {
                         supersededDuringAttach = true;
                     }
                     return stillOwned;
                 } catch (error) {
+                    ownershipErrors.add(error);
                     ownershipFailed = true;
                     ownershipError = error;
                     return false;
@@ -996,8 +1018,9 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             }
             let stillOwned;
             try {
-                stillOwned = isOwned();
+                stillOwned = checkOwned();
             } catch (error) {
+                ownershipErrors.add(error);
                 cleanupAbandonedNative(current);
                 return Promise.reject(error);
             }
@@ -1017,6 +1040,9 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             let hasPendingNative = false;
             /** @type {unknown} */
             let pendingNativeValue;
+            let inThenCall = true;
+            /** @type {{kind: "primitive", resolved: unknown} | {kind: "superseded", cleanupValue: boolean, resolved: unknown} | {kind: "reject", error: unknown, isOwnershipError: boolean} | null} */
+            let deferredSyncOutcome = null;
             const flushPendingNative = () => {
                 if (!hasPendingNative) return;
                 const nativeResolved = pendingNativeValue;
@@ -1024,6 +1050,41 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 pendingNativeValue = undefined;
                 if (failed || !handedToCaller || !Object.is(handedValue, nativeResolved)) {
                     cleanupNonNativeResolved(nativeResolved);
+                }
+            };
+            /** @param {unknown} error */
+            const rejectNow = (error) => {
+                if (outerSettled) return;
+                failed = true;
+                outerSettled = true;
+                flushPendingNative();
+                reject(error);
+            };
+            const resolveSupersededNow = () => {
+                if (outerSettled) return;
+                outerSettled = true;
+                flushPendingNative();
+                const supersededResult = { value: undefined, superseded: true };
+                supersededWrappers.add(supersededResult);
+                resolve(supersededResult);
+            };
+            /** @param {unknown} target */
+            const resolveSupersededTarget = (target) => {
+                const superseded = settleSuperseded(target, false);
+                const chainedSuperseded = Promise.prototype.then.call(
+                    superseded,
+                    (wrapped) => {
+                        if (outerSettled) return;
+                        outerSettled = true;
+                        flushPendingNative();
+                        resolve(wrapped);
+                    },
+                    (supErr) => {
+                        rejectNow(supErr);
+                    }
+                );
+                if (chainedSuperseded !== superseded) {
+                    suppressNativePromiseRejection(chainedSuperseded);
                 }
             };
             /**
@@ -1042,10 +1103,14 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                         target,
                         (nativeResolved) => {
                             if (!outerSettled) {
+                                if (supersededObserved) {
+                                    cleanupNonNativeResolved(nativeResolved);
+                                    return;
+                                }
                                 if (!settled) {
                                     let supersededNow;
                                     try {
-                                        supersededNow = !isOwned();
+                                        supersededNow = !checkOwned();
                                     } catch {
                                         supersededNow = true;
                                     }
@@ -1073,12 +1138,50 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             const finish = (resolved) => {
                 if (settled) return;
                 settled = true;
+                if (outerSettled) {
+                    if (!cleanupAbandonedNative(resolved)) {
+                        cleanupNonNativeResolved(resolved);
+                    }
+                    return;
+                }
                 if (resolved && (typeof resolved === "object" || typeof resolved === "function")) {
                     if (resolved === current || (seen && seen.has(resolved))) {
-                        failed = true;
-                        outerSettled = true;
-                        flushPendingNative();
-                        reject(new TypeError("Chaining cycle detected for thenable"));
+                        let stillOwned;
+                        try {
+                            stillOwned = checkOwned();
+                        } catch (ownershipError) {
+                            ownershipErrors.add(ownershipError);
+                            if (inThenCall) {
+                                deferredSyncOutcome = {
+                                    kind: "reject",
+                                    error: ownershipError,
+                                    isOwnershipError: true,
+                                };
+                            } else {
+                                rejectNow(ownershipError);
+                            }
+                            return;
+                        }
+                        if (!stillOwned || isSupersededOnFailure()) {
+                            if (inThenCall) {
+                                deferredSyncOutcome = {
+                                    kind: "superseded",
+                                    cleanupValue: false,
+                                    resolved: undefined,
+                                };
+                            } else if (options && options.settleSupersededNativePromise) {
+                                resolveSupersededTarget(current);
+                            } else {
+                                resolveSupersededNow();
+                            }
+                            return;
+                        }
+                        const cycleError = new TypeError("Chaining cycle detected for thenable");
+                        if (inThenCall) {
+                            deferredSyncOutcome = { kind: "reject", error: cycleError, isOwnershipError: false };
+                        } else {
+                            rejectNow(cycleError);
+                        }
                         return;
                     }
                     const nextSeen = seen ? new Set(seen) : new Set([current]);
@@ -1091,6 +1194,21 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                                 const wasSuperseded = Boolean(
                                     wrapped && typeof wrapped === "object" && supersededWrappers.has(wrapped)
                                 );
+                                if (outerSettled) {
+                                    if (!wasSuperseded) {
+                                        cleanupNonNativeResolved(
+                                            wrapped && typeof wrapped === "object" ? wrapped.value : undefined
+                                        );
+                                    }
+                                    return;
+                                }
+                                if (!wasSuperseded && supersededObserved) {
+                                    cleanupNonNativeResolved(
+                                        wrapped && typeof wrapped === "object" ? wrapped.value : undefined
+                                    );
+                                    resolveSupersededNow();
+                                    return;
+                                }
                                 handedToCaller = !wasSuperseded;
                                 handedValue =
                                     !wasSuperseded && wrapped && typeof wrapped === "object"
@@ -1101,24 +1219,57 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                                 resolve(wrapped);
                             },
                             (error) => {
-                                failed = true;
-                                outerSettled = true;
-                                flushPendingNative();
-                                reject(error);
+                                if (outerSettled) return;
+                                if (
+                                    supersededObserved &&
+                                    !ownershipErrors.has(error) &&
+                                    !(options && options.settleSupersededNativePromise)
+                                ) {
+                                    resolveSupersededNow();
+                                    return;
+                                }
+                                rejectNow(error);
                             }
                         );
                         if (chainedNested !== nested) {
                             suppressNativePromiseRejection(chainedNested);
                         }
                     } catch (error) {
-                        failed = true;
-                        outerSettled = true;
                         if (!cleanupAbandonedNative(resolved)) {
                             cleanupNonNativeResolved(resolved);
                         }
-                        flushPendingNative();
-                        reject(error);
+                        rejectNow(error);
                     }
+                    return;
+                }
+                let stillOwned;
+                try {
+                    stillOwned = checkOwned();
+                } catch (ownershipError) {
+                    ownershipErrors.add(ownershipError);
+                    cleanupNonNativeResolved(resolved);
+                    if (inThenCall) {
+                        deferredSyncOutcome = { kind: "reject", error: ownershipError, isOwnershipError: true };
+                    } else {
+                        rejectNow(ownershipError);
+                    }
+                    return;
+                }
+                if (!stillOwned) {
+                    if (inThenCall) {
+                        deferredSyncOutcome = { kind: "superseded", cleanupValue: true, resolved };
+                    } else {
+                        cleanupNonNativeResolved(resolved);
+                        if (options && options.settleSupersededNativePromise) {
+                            resolveSupersededTarget(current);
+                        } else {
+                            resolveSupersededNow();
+                        }
+                    }
+                    return;
+                }
+                if (inThenCall) {
+                    deferredSyncOutcome = { kind: "primitive", resolved };
                     return;
                 }
                 handedToCaller = true;
@@ -1131,64 +1282,146 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             const fail = (error) => {
                 if (settled) return;
                 settled = true;
-                failed = true;
+                if (outerSettled) return;
+                let stillOwned;
+                try {
+                    stillOwned = checkOwned();
+                } catch (ownershipError) {
+                    ownershipErrors.add(ownershipError);
+                    if (inThenCall) {
+                        deferredSyncOutcome = { kind: "reject", error: ownershipError, isOwnershipError: true };
+                    } else {
+                        rejectNow(ownershipError);
+                    }
+                    return;
+                }
+                if (!stillOwned || isSupersededOnFailure()) {
+                    if (inThenCall) {
+                        deferredSyncOutcome = { kind: "superseded", cleanupValue: false, resolved: undefined };
+                    } else if (options && options.settleSupersededNativePromise) {
+                        resolveSupersededTarget(current);
+                    } else {
+                        resolveSupersededNow();
+                    }
+                    return;
+                }
+                if (inThenCall) {
+                    deferredSyncOutcome = { kind: "reject", error, isOwnershipError: false };
+                    return;
+                }
+                rejectNow(error);
+            };
+            const isDeferredOwnershipError = () =>
+                Boolean(
+                    deferredSyncOutcome &&
+                        deferredSyncOutcome.kind === "reject" &&
+                        deferredSyncOutcome.isOwnershipError
+                );
+            const discardDeferredSyncOutcome = () => {
+                const outcome = deferredSyncOutcome;
+                deferredSyncOutcome = null;
+                if (outcome && outcome.kind === "primitive") {
+                    cleanupNonNativeResolved(outcome.resolved);
+                }
+            };
+            /**
+             * Flushes any synchronous `finish(primitive)` / `fail()` outcome
+             * captured during `then.call()` after post-`then.call()` ownership
+             * has been observed. Returns `true` when `current` was already
+             * handled by `settleSuperseded(current, false)`.
+             * @returns {boolean}
+             */
+            const flushDeferredSyncOutcome = () => {
+                const outcome = deferredSyncOutcome;
+                deferredSyncOutcome = null;
+                if (!outcome) return false;
+                if (outcome.kind === "reject" && outcome.isOwnershipError) {
+                    rejectNow(outcome.error);
+                    return false;
+                }
+                if (outcome.kind === "superseded" || supersededObserved) {
+                    if (outcome.kind === "primitive" || (outcome.kind === "superseded" && outcome.cleanupValue)) {
+                        cleanupNonNativeResolved(outcome.resolved);
+                    }
+                    if (options && options.settleSupersededNativePromise) {
+                        resolveSupersededTarget(current);
+                        return true;
+                    }
+                    resolveSupersededNow();
+                    return false;
+                }
+                if (outcome.kind === "reject") {
+                    rejectNow(outcome.error);
+                    return false;
+                }
+                handedToCaller = true;
+                handedValue = outcome.resolved;
                 outerSettled = true;
                 flushPendingNative();
-                reject(error);
+                resolve({ value: outcome.resolved });
+                return false;
             };
             let chained;
             try {
                 chained = then.call(current, finish, fail);
             } catch (error) {
+                inThenCall = false;
                 if (!settled) {
                     let stillOwned;
                     try {
-                        stillOwned = isOwned();
+                        stillOwned = checkOwned();
                     } catch (ownershipError) {
-                        fail(ownershipError);
+                        ownershipErrors.add(ownershipError);
+                        settled = true;
+                        rejectNow(ownershipError);
                         watchAbandonedNative(current);
                         return;
                     }
                     if (!stillOwned || isSupersededOnFailure()) {
                         settled = true;
-                        const superseded = settleSuperseded(current, false);
-                        const chainedSuperseded = Promise.prototype.then.call(
-                            superseded,
-                            (wrapped) => {
-                                outerSettled = true;
-                                flushPendingNative();
-                                resolve(wrapped);
-                            },
-                            (supErr) => {
-                                failed = true;
-                                outerSettled = true;
-                                flushPendingNative();
-                                reject(supErr);
-                            }
-                        );
-                        if (chainedSuperseded !== superseded) {
-                            suppressNativePromiseRejection(chainedSuperseded);
-                        }
+                        resolveSupersededTarget(current);
                         return;
                     }
-                } else {
+                    settled = true;
+                    rejectNow(error);
+                    watchAbandonedNative(current);
+                    return;
+                }
+                if (!isDeferredOwnershipError()) {
                     try {
-                        isOwned();
-                    } catch {
-                        // Already settled; best-effort sticky latch before watchAbandonedNative.
+                        checkOwned();
+                    } catch (ownershipError) {
+                        ownershipErrors.add(ownershipError);
+                        discardDeferredSyncOutcome();
+                        rejectNow(ownershipError);
+                        watchAbandonedNative(current);
+                        return;
                     }
                     isSupersededOnFailure();
                 }
-                fail(error);
-                watchAbandonedNative(current);
+                if (!flushDeferredSyncOutcome()) {
+                    watchAbandonedNative(current);
+                }
                 return;
             }
-            try {
-                isOwned();
-            } catch {
-                // Best-effort sticky latch before watchAbandonedNative/suppressNativePromiseRejection.
+            inThenCall = false;
+            if (!isDeferredOwnershipError()) {
+                try {
+                    checkOwned();
+                } catch (ownershipError) {
+                    ownershipErrors.add(ownershipError);
+                    discardDeferredSyncOutcome();
+                    rejectNow(ownershipError);
+                    watchAbandonedNative(current);
+                    if (chained !== current) {
+                        suppressNativePromiseRejection(chained);
+                    }
+                    return;
+                }
             }
-            watchAbandonedNative(current);
+            if (!flushDeferredSyncOutcome()) {
+                watchAbandonedNative(current);
+            }
             if (chained !== current) {
                 suppressNativePromiseRejection(chained);
             }

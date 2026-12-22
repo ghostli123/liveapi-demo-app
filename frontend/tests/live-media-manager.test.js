@@ -102322,7 +102322,7 @@ test("awaitOwnedMediaValue(), invokeMediaCallbackIf(), and playVideoElement() ob
                     assert.equal(res.value, undefined, `${realm}/media-custom: settled superseded`);
                     assert.deepEqual(cleaned, [lateStream], `${realm}/media-custom: cleaned late stream`);
 
-                    // Custom .then mutates sticky state & calls fail(err); isOwned latches before watchAbandonedNative.
+                    // Custom .then mutates state & calls fail(err); settles superseded and latches sticky isOwned before watchAbandonedNative.
                     let stickyLost = false;
                     let gen = 1;
                     let syncFailSpecies = 0;
@@ -102349,10 +102349,11 @@ test("awaitOwnedMediaValue(), invokeMediaCallbackIf(), and playVideoElement() ob
                         if (gen !== 1) stickyLost = true;
                         return !stickyLost;
                     };
-                    await assert.rejects(
-                        () => ctx.awaitOwnedMediaValue(pSyncFail, stickyCheck, { fallbackNativePromise: true }),
-                        new RegExp(`media-sync-fail-${realm}`)
-                    );
+                    const resSyncFail = await ctx.awaitOwnedMediaValue(pSyncFail, stickyCheck, {
+                        fallbackNativePromise: true,
+                    });
+                    assert.equal(resSyncFail.superseded, true, `${realm}/media-sync-fail: settled superseded`);
+                    assert.equal(resSyncFail.value, undefined, `${realm}/media-sync-fail: value is undefined`);
                     assert.ok(syncFailSpecies >= 1, `${realm}/media-sync-fail: Symbol.species ran`);
                     assert.equal(stickyLost, true, `${realm}/media-sync-fail: sticky isOwned latched before watch`);
                 }
@@ -106748,6 +106749,325 @@ test("media-manager catch blocks observe accessor generation and micGeneration s
                 set() {},
             });
             await assert.rejects(() => rtc.startMicrophone(), /rtc-owned-fail/, "5c: unreadable micGeneration rethrows original error");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("awaitOwnedMediaValue() checks isOwned() in finish(primitive)/fail() and latches sticky supersededObserved across post-.then bounce-backs (996-F1)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    try {
+        const makeBouncingPromise = (PromiseCtor, onSpecies, { value, rejected = false, error } = {}) => {
+            let speciesCalls = 0;
+            const p = rejected ? PromiseCtor.reject(error) : PromiseCtor.resolve(value);
+            const ctor = function BounceMediaPromise(exec) {
+                return new PromiseCtor(exec);
+            };
+            Object.defineProperty(ctor, Symbol.species, {
+                get() {
+                    speciesCalls++;
+                    if (onSpecies) onSpecies();
+                    return PromiseCtor;
+                },
+            });
+            Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+            return { p, getSpeciesCalls: () => speciesCalls };
+        };
+
+        // 1. Direct awaitOwnedMediaValue() across host and VM realms.
+        {
+            const ctx = loadScript("live-media-manager.js", ["awaitOwnedMediaValue", "globalThis"], {});
+            for (const [realm, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.globalThis.Promise],
+            ]) {
+                // 1a. Custom .then supersedes before fulfilling primitive + BouncingChained bounce-back.
+                {
+                    let owned = true;
+                    const cleaned = [];
+                    const chained = makeBouncingPromise(PromiseCtor, () => {
+                        owned = true;
+                    });
+                    const res = await ctx.awaitOwnedMediaValue(
+                        {
+                            then(onFulfilled) {
+                                owned = false;
+                                onFulfilled(true);
+                                return chained.p;
+                            },
+                        },
+                        () => owned,
+                        { onSupersededValue: (v) => cleaned.push(v) }
+                    );
+                    await settle();
+                    assert.ok(chained.getSpeciesCalls() >= 1, `${realm}/1a: Symbol.species bounced back`);
+                    assert.equal(res.superseded, true, `${realm}/1a: marked superseded`);
+                    assert.equal(res.value, undefined, `${realm}/1a: value is undefined`);
+                    assert.deepEqual(cleaned, [true], `${realm}/1a: onSupersededValue ran`);
+                }
+
+                // 1b. Fulfill primitive or object while owned, THEN supersede before BouncingChained.
+                {
+                    let ownedPrim = true;
+                    const cleanedPrim = [];
+                    const chainedPrim = makeBouncingPromise(PromiseCtor, () => {
+                        ownedPrim = true;
+                    });
+                    const resPrim = await ctx.awaitOwnedMediaValue(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled("prim-media");
+                                ownedPrim = false;
+                                return chainedPrim.p;
+                            },
+                        },
+                        () => ownedPrim,
+                        { onSupersededValue: (v) => cleanedPrim.push(v) }
+                    );
+                    await settle();
+                    assert.ok(chainedPrim.getSpeciesCalls() >= 1, `${realm}/1b-prim: Symbol.species bounced back`);
+                    assert.equal(resPrim.superseded, true, `${realm}/1b-prim: overridden to superseded`);
+                    assert.deepEqual(cleanedPrim, ["prim-media"], `${realm}/1b-prim: cleaned primitive`);
+
+                    let ownedObj = true;
+                    const cleanedObj = [];
+                    const staleStream = { id: `obj-${realm}` };
+                    const chainedObj = makeBouncingPromise(PromiseCtor, () => {
+                        ownedObj = true;
+                    });
+                    const resObj = await ctx.awaitOwnedMediaValue(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled(staleStream);
+                                ownedObj = false;
+                                return chainedObj.p;
+                            },
+                        },
+                        () => ownedObj,
+                        { onSupersededValue: (v) => cleanedObj.push(v) }
+                    );
+                    await settle();
+                    assert.ok(chainedObj.getSpeciesCalls() >= 1, `${realm}/1b-obj: Symbol.species bounced back`);
+                    assert.equal(resObj.superseded, true, `${realm}/1b-obj: overridden to superseded`);
+                    assert.deepEqual(cleanedObj, [staleStream], `${realm}/1b-obj: cleaned object`);
+                }
+
+                // 1c. Shadowed .then rejects after superseding (and reject-then-supersede, return or throw) + bounce-back.
+                for (const mode of ["supersede-before-fail", "fail-then-supersede-return", "fail-then-supersede-throw"]) {
+                    let owned = true;
+                    const cleaned = [];
+                    const lateStream = { id: `late-${mode}-${realm}` };
+                    const native = makeBouncingPromise(
+                        PromiseCtor,
+                        () => {
+                            owned = true;
+                        },
+                        { value: lateStream }
+                    );
+                    Object.defineProperty(native.p, "then", {
+                        configurable: true,
+                        value(_onFulfilled, onRejected) {
+                            if (mode === "supersede-before-fail") {
+                                owned = false;
+                                onRejected(new Error(`media-rej-${mode}-${realm}`));
+                            } else {
+                                onRejected(new Error(`media-rej-${mode}-${realm}`));
+                                owned = false;
+                                if (mode === "fail-then-supersede-throw") {
+                                    throw new Error(`media-post-fail-${realm}`);
+                                }
+                            }
+                        },
+                    });
+                    const res = await ctx.awaitOwnedMediaValue(native.p, () => owned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    await settle();
+                    assert.ok(native.getSpeciesCalls() >= 1, `${realm}/1c/${mode}: Symbol.species bounced back`);
+                    assert.equal(res.superseded, true, `${realm}/1c/${mode}: settled superseded`);
+                    assert.equal(res.value, undefined, `${realm}/1c/${mode}: value is undefined`);
+                    assert.deepEqual(cleaned, [lateStream], `${realm}/1c/${mode}: cleaned late native stream`);
+                }
+
+                // 1d. Async custom .then supersedes before BouncingChained bounce-back, settles later.
+                for (const kind of ["primitive", "object", "reject"]) {
+                    let owned = true;
+                    const cleaned = [];
+                    const lateStream = { id: `async-${realm}` };
+                    const chained = makeBouncingPromise(PromiseCtor, () => {
+                        owned = true;
+                    });
+                    const res = await ctx.awaitOwnedMediaValue(
+                        {
+                            then(onFulfilled, onRejected) {
+                                owned = false;
+                                queueMicrotask(() => {
+                                    if (kind === "primitive") onFulfilled(true);
+                                    else if (kind === "object") onFulfilled(lateStream);
+                                    else onRejected(new Error(`async-rej-${realm}`));
+                                });
+                                return chained.p;
+                            },
+                        },
+                        () => owned,
+                        { onSupersededValue: (v) => cleaned.push(v) }
+                    );
+                    await settle();
+                    assert.ok(chained.getSpeciesCalls() >= 1, `${realm}/1d/${kind}: Symbol.species bounced back`);
+                    assert.equal(res.superseded, true, `${realm}/1d/${kind}: sticky supersededObserved survived`);
+                    if (kind === "primitive") assert.deepEqual(cleaned, [true], `${realm}/1d/primitive: cleaned`);
+                    if (kind === "object") assert.deepEqual(cleaned, [lateStream], `${realm}/1d/object: cleaned`);
+                }
+
+                // 1e. observeSuperseded runs on fail() without extra reads on happy finish(primitive).
+                {
+                    let obsCalls = 0;
+                    let accessorSuperseded = false;
+                    const happy = await ctx.awaitOwnedMediaValue(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled("ok");
+                            },
+                        },
+                        () => true,
+                        {
+                            observeSuperseded: () => {
+                                obsCalls++;
+                                return accessorSuperseded;
+                            },
+                        }
+                    );
+                    assert.equal(happy.value, "ok", `${realm}/1e-happy: resolves value`);
+                    assert.equal(obsCalls, 0, `${realm}/1e-happy: observeSuperseded not read on happy finish`);
+
+                    const resFailObs = await ctx.awaitOwnedMediaValue(
+                        {
+                            then(_onFul, onRej) {
+                                accessorSuperseded = true;
+                                onRej(new Error("accessor-superseded-rej"));
+                            },
+                        },
+                        () => true,
+                        {
+                            observeSuperseded: () => {
+                                obsCalls++;
+                                return accessorSuperseded;
+                            },
+                        }
+                    );
+                    assert.equal(resFailObs.superseded, true, `${realm}/1e-fail: observeSuperseded settled superseded`);
+                    assert.equal(obsCalls, 1, `${realm}/1e-fail: observeSuperseded ran once`);
+                }
+
+                // 1f. Throwing isOwned() and settleSupersededNativePromise + owned positive controls.
+                {
+                    let calls = 0;
+                    await assert.rejects(
+                        () =>
+                            ctx.awaitOwnedMediaValue(
+                                {
+                                    then(_onFul, onRej) {
+                                        onRej(new Error("orig"));
+                                    },
+                                },
+                                () => {
+                                    calls++;
+                                    if (calls === 3) throw new Error(`media-own-fail-${realm}`);
+                                    return true;
+                                }
+                            ),
+                        new RegExp(`media-own-fail-${realm}`)
+                    );
+
+                    let ownedSettle = true;
+                    const pSettle = PromiseCtor.resolve("native-settled");
+                    Object.defineProperty(pSettle, "then", {
+                        configurable: true,
+                        value(_onFul, onRej) {
+                            ownedSettle = false;
+                            onRej(new Error("custom-ignored"));
+                        },
+                    });
+                    const resSettle = await ctx.awaitOwnedMediaValue(pSettle, () => ownedSettle, {
+                        settleSupersededNativePromise: true,
+                    });
+                    assert.equal(resSettle.superseded, true, `${realm}/1f-settle: marked superseded`);
+                    assert.equal(resSettle.value, "native-settled", `${realm}/1f-settle: preserved native value`);
+
+                    await assert.rejects(
+                        () =>
+                            ctx.awaitOwnedMediaValue(
+                                {
+                                    then(_onFul, onRej) {
+                                        onRej(new Error(`media-owned-rej-${realm}`));
+                                    },
+                                },
+                                () => true
+                            ),
+                        new RegExp(`media-owned-rej-${realm}`)
+                    );
+                }
+            }
+        }
+
+        // 2. End-to-end LiveVideoManager.startWebcam(): shadowed .then rejection + Symbol.species bounce-back.
+        {
+            const stoppedTracks = [];
+            const lateStream = {
+                getTracks: () => [{ stop: () => stoppedTracks.push("late") }],
+                getVideoTracks: () => [],
+            };
+            let mgr;
+            let native;
+            let thenCalls = 0;
+            const { LiveVideoManager, globalThis: vmGlobal } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoManager", "globalThis"],
+                {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => {
+                                const origGen = mgr.generation;
+                                native = makeBouncingPromise(
+                                    vmGlobal.Promise,
+                                    () => {
+                                        mgr.generation = origGen;
+                                    },
+                                    { value: lateStream }
+                                );
+                                Object.defineProperty(native.p, "then", {
+                                    configurable: true,
+                                    value(_onFul, onRej) {
+                                        thenCalls++;
+                                        mgr.generation = origGen + 9;
+                                        onRej(new Error("stale-webcam-rej"));
+                                    },
+                                });
+                                return native.p;
+                            },
+                        },
+                    },
+                }
+            );
+            const preview = { srcObject: null, play: () => Promise.resolve() };
+            mgr = new LiveVideoManager(preview, null);
+            const started = await mgr.startWebcam();
+            await settle();
+            assert.equal(thenCalls, 1, "2: shadowed .then ran");
+            assert.ok(native.getSpeciesCalls() >= 1, "2: Symbol.species bounced generation back");
+            assert.equal(started, false, "2: superseded startWebcam returned false without throwing");
+            assert.equal(mgr.stream, null, "2: did not attach stale stream");
+            assert.deepEqual(stoppedTracks, ["late"], "2: stopped late native stream");
         }
 
         await settle();

@@ -57287,7 +57287,7 @@ test("runWithErrorHandler() and awaitOwnedApiValue() observe isOwned() before re
                     assert.ok(customSpecies >= 1, `${realm}/await-custom: Symbol.species ran`);
                     assert.equal(resCustom.superseded, true, `${realm}/await-custom: settled superseded`);
 
-                    // Custom .then mutates sticky state and synchronously calls fail(err); isOwned latches before species bounce.
+                    // Custom .then mutates state and synchronously calls fail(err); settles superseded and latches sticky isOwned before species bounce.
                     let stickyFlag = false;
                     let currentState = "a";
                     let failSpecies = 0;
@@ -57314,10 +57314,9 @@ test("runWithErrorHandler() and awaitOwnedApiValue() observe isOwned() before re
                         if (currentState !== "a") stickyFlag = true;
                         return !stickyFlag;
                     };
-                    await assert.rejects(
-                        () => ctx.awaitOwnedApiValue(pFail, checkSticky, { fallbackNativePromise: true }),
-                        new RegExp(`api-custom-sync-fail-${realm}`)
-                    );
+                    const resFail = await ctx.awaitOwnedApiValue(pFail, checkSticky, { fallbackNativePromise: true });
+                    assert.equal(resFail.superseded, true, `${realm}/await-sync-fail: settled superseded`);
+                    assert.equal(resFail.value, undefined, `${realm}/await-sync-fail: value is undefined`);
                     assert.ok(failSpecies >= 1, `${realm}/await-sync-fail: Symbol.species bounced state back`);
                     assert.equal(stickyFlag, true, `${realm}/await-sync-fail: sticky isOwned latched before suppression`);
 
@@ -59170,6 +59169,279 @@ test("awaitOwnedApiValue() marks settleSupersededNativePromise and fallback-aban
             }
             assert.deepEqual(errors, [], `7 (${mode}): no console errors`);
             assert.deepEqual(reported, [], `7 (${mode}): no onErrorMessage`);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("awaitOwnedApiValue() checks isOwned() in finish(primitive)/fail() and latches sticky supersededObserved across post-.then bounce-backs (996-F1)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    try {
+        const makeBouncingPromise = (PromiseCtor, onSpecies, { value, rejected = false, error } = {}) => {
+            let speciesCalls = 0;
+            const p = rejected ? PromiseCtor.reject(error) : PromiseCtor.resolve(value);
+            const ctor = function BounceApiPromise(exec) {
+                return new PromiseCtor(exec);
+            };
+            Object.defineProperty(ctor, Symbol.species, {
+                get() {
+                    speciesCalls++;
+                    if (onSpecies) onSpecies();
+                    return PromiseCtor;
+                },
+            });
+            Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+            return { p, getSpeciesCalls: () => speciesCalls };
+        };
+
+        // 1. Direct awaitOwnedApiValue() across host and VM realms.
+        {
+            const ctx = loadScript("gemini-live-api.js", ["awaitOwnedApiValue", "globalThis"], {});
+            for (const [realm, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", ctx.globalThis.Promise],
+            ]) {
+                // 1a. Custom .then supersedes before fulfilling primitive + BouncingChained bounce-back.
+                {
+                    let owned = true;
+                    const chained = makeBouncingPromise(PromiseCtor, () => {
+                        owned = true;
+                    });
+                    const res = await ctx.awaitOwnedApiValue(
+                        {
+                            then(onFulfilled) {
+                                owned = false;
+                                onFulfilled(true);
+                                return chained.p;
+                            },
+                        },
+                        () => owned
+                    );
+                    await settle();
+                    assert.ok(chained.getSpeciesCalls() >= 1, `${realm}/1a: Symbol.species bounced back`);
+                    assert.equal(res.superseded, true, `${realm}/1a: marked superseded`);
+                    assert.equal(res.value, undefined, `${realm}/1a: value is undefined`);
+                }
+
+                // 1b. Fulfill primitive or object while owned, THEN supersede before BouncingChained.
+                {
+                    let ownedPrim = true;
+                    const chainedPrim = makeBouncingPromise(PromiseCtor, () => {
+                        ownedPrim = true;
+                    });
+                    const resPrim = await ctx.awaitOwnedApiValue(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled("prim-api");
+                                ownedPrim = false;
+                                return chainedPrim.p;
+                            },
+                        },
+                        () => ownedPrim
+                    );
+                    await settle();
+                    assert.ok(chainedPrim.getSpeciesCalls() >= 1, `${realm}/1b-prim: Symbol.species bounced back`);
+                    assert.equal(resPrim.superseded, true, `${realm}/1b-prim: overridden to superseded`);
+
+                    let ownedObj = true;
+                    const chainedObj = makeBouncingPromise(PromiseCtor, () => {
+                        ownedObj = true;
+                    });
+                    const resObj = await ctx.awaitOwnedApiValue(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled({ ok: true });
+                                ownedObj = false;
+                                return chainedObj.p;
+                            },
+                        },
+                        () => ownedObj
+                    );
+                    await settle();
+                    assert.ok(chainedObj.getSpeciesCalls() >= 1, `${realm}/1b-obj: Symbol.species bounced back`);
+                    assert.equal(resObj.superseded, true, `${realm}/1b-obj: overridden to superseded`);
+                }
+
+                // 1c. Shadowed .then rejects after superseding (and reject-then-supersede, return or throw) + bounce-back.
+                for (const mode of ["supersede-before-fail", "fail-then-supersede-return", "fail-then-supersede-throw"]) {
+                    let owned = true;
+                    const native = makeBouncingPromise(PromiseCtor, () => {
+                        owned = true;
+                    });
+                    Object.defineProperty(native.p, "then", {
+                        configurable: true,
+                        value(_onFulfilled, onRejected) {
+                            if (mode === "supersede-before-fail") {
+                                owned = false;
+                                onRejected(new Error(`api-rej-${mode}-${realm}`));
+                            } else {
+                                onRejected(new Error(`api-rej-${mode}-${realm}`));
+                                owned = false;
+                                if (mode === "fail-then-supersede-throw") {
+                                    throw new Error(`api-post-fail-${realm}`);
+                                }
+                            }
+                        },
+                    });
+                    const res = await ctx.awaitOwnedApiValue(native.p, () => owned, { fallbackNativePromise: true });
+                    await settle();
+                    assert.ok(native.getSpeciesCalls() >= 1, `${realm}/1c/${mode}: Symbol.species bounced back`);
+                    assert.equal(res.superseded, true, `${realm}/1c/${mode}: settled superseded`);
+                    assert.equal(res.value, undefined, `${realm}/1c/${mode}: value is undefined`);
+                }
+
+                // 1d. Async custom .then supersedes before BouncingChained bounce-back, settles later.
+                for (const kind of ["primitive", "object", "reject"]) {
+                    let owned = true;
+                    const chained = makeBouncingPromise(PromiseCtor, () => {
+                        owned = true;
+                    });
+                    const res = await ctx.awaitOwnedApiValue(
+                        {
+                            then(onFulfilled, onRejected) {
+                                owned = false;
+                                queueMicrotask(() => {
+                                    if (kind === "primitive") onFulfilled("late-api");
+                                    else if (kind === "object") onFulfilled({ late: true });
+                                    else onRejected(new Error(`async-api-rej-${realm}`));
+                                });
+                                return chained.p;
+                            },
+                        },
+                        () => owned
+                    );
+                    await settle();
+                    assert.ok(chained.getSpeciesCalls() >= 1, `${realm}/1d/${kind}: Symbol.species bounced back`);
+                    assert.equal(res.superseded, true, `${realm}/1d/${kind}: sticky supersededObserved survived`);
+                }
+
+                // 1e. Throwing isOwned(), settleSupersededNativePromise, superseded cycle, and owned positive controls.
+                {
+                    let calls = 0;
+                    await assert.rejects(
+                        () =>
+                            ctx.awaitOwnedApiValue(
+                                {
+                                    then(onFulfilled) {
+                                        onFulfilled("prim");
+                                    },
+                                },
+                                () => {
+                                    calls++;
+                                    if (calls === 3) throw new Error(`api-own-finish-${realm}`);
+                                    return true;
+                                }
+                            ),
+                        new RegExp(`api-own-finish-${realm}`)
+                    );
+
+                    let ownedSettle = true;
+                    const pSettle = PromiseCtor.resolve("native-api-val");
+                    Object.defineProperty(pSettle, "then", {
+                        configurable: true,
+                        value(_onFul, onRej) {
+                            ownedSettle = false;
+                            onRej(new Error("custom-ignored"));
+                        },
+                    });
+                    const resSettle = await ctx.awaitOwnedApiValue(pSettle, () => ownedSettle, {
+                        settleSupersededNativePromise: true,
+                    });
+                    assert.equal(resSettle.superseded, true, `${realm}/1e-settle: marked superseded`);
+                    assert.equal(resSettle.value, "native-api-val", `${realm}/1e-settle: preserved native value`);
+
+                    let ownedCycle = true;
+                    const cycle = {
+                        then(onFulfilled) {
+                            ownedCycle = false;
+                            onFulfilled(cycle);
+                        },
+                    };
+                    const resCycle = await ctx.awaitOwnedApiValue(cycle, () => ownedCycle);
+                    assert.equal(resCycle.superseded, true, `${realm}/1e-cycle: superseded cycle settles quietly`);
+
+                    const ownedOk = await ctx.awaitOwnedApiValue(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled("live-api");
+                            },
+                        },
+                        () => true
+                    );
+                    assert.equal(ownedOk.value, "live-api", `${realm}/1e-owned: resolves primitive`);
+                    assert.equal(ownedOk.superseded, undefined, `${realm}/1e-owned: not superseded`);
+
+                    await assert.rejects(
+                        () =>
+                            ctx.awaitOwnedApiValue(
+                                {
+                                    then(_onFul, onRej) {
+                                        onRej(new Error(`api-owned-rej-${realm}`));
+                                    },
+                                },
+                                () => true
+                            ),
+                        new RegExp(`api-owned-rej-${realm}`)
+                    );
+                }
+            }
+        }
+
+        // 2. End-to-end GeminiLiveAPI.prepare(): custom .then primitive fulfillment & rejection + Symbol.species bounce-back.
+        for (const mode of ["fulfill", "reject"]) {
+            const abandoned = [];
+            const reported = [];
+            let projectIdSet = 0;
+            const { GeminiLiveAPI, globalThis: vmGlobal } = loadScript(
+                "gemini-live-api.js",
+                ["GeminiLiveAPI", "globalThis"],
+                {
+                    setTimeout: () => 99,
+                    clearTimeout: () => {},
+                    console: { log() {}, warn() {}, error() {} },
+                }
+            );
+            const api = new GeminiLiveAPI("ws://x/ws");
+            api.sessionId = `sid-996-f1-${mode}`;
+            api.onErrorMessage = (msg) => reported.push(msg);
+            api.abandonSession = (sid) => abandoned.push(sid);
+            api.setProjectId = () => {
+                projectIdSet++;
+            };
+            let thenCalls = 0;
+            let chained;
+            api.initBackendService = () => {
+                const origAttempt = api.connectAttempt;
+                chained = makeBouncingPromise(vmGlobal.Promise, () => {
+                    api.connectAttempt = origAttempt;
+                });
+                return {
+                    then(onFulfilled, onRejected) {
+                        thenCalls++;
+                        api.connectAttempt = origAttempt + 5;
+                        if (mode === "fulfill") onFulfilled("stale-control");
+                        else onRejected(new Error("stale-init-rej"));
+                        return chained.p;
+                    },
+                };
+            };
+            const ok = await api.prepare(api.connectAttempt);
+            await settle();
+            assert.equal(thenCalls, 1, `2 (${mode}): custom .then ran`);
+            assert.ok(chained.getSpeciesCalls() >= 1, `2 (${mode}): Symbol.species bounced connectAttempt back`);
+            assert.equal(ok, false, `2 (${mode}): prepare() returned false on superseded bounce-back`);
+            assert.equal(projectIdSet, 0, `2 (${mode}): did not apply stale project_id`);
+            assert.deepEqual(abandoned, [`sid-996-f1-${mode}`], `2 (${mode}): abandoned superseded session`);
+            assert.deepEqual(reported, [], `2 (${mode}): did not report stale error`);
         }
 
         await settle();

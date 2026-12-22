@@ -1195,6 +1195,19 @@ function awaitOwnedApiValue(value, isOwned, options) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
         return Promise.resolve({ value });
     }
+    /** @type {WeakSet<object>} */
+    const supersededWrappers = new WeakSet();
+    /** @type {Set<unknown>} */
+    const ownershipErrors = new Set();
+    let supersededObserved = false;
+    const checkOwned = () => {
+        if (supersededObserved) return false;
+        const owned = Boolean(isOwned());
+        if (!owned) {
+            supersededObserved = true;
+        }
+        return owned;
+    };
     /**
      * Awaits a native Promise directly via `Promise.prototype.then` without
      * reading own or prototype `.then` getters. Returns `null` for non-Promise
@@ -1216,11 +1229,17 @@ function awaitOwnedApiValue(value, isOwned, options) {
         if (
             attachApiNativePromiseHandlers(
                 target,
-                (resolved) =>
-                    resolveNative &&
-                    resolveNative(
-                        markSuperseded ? { value: resolved, superseded: true } : { value: resolved }
-                    ),
+                (resolved) => {
+                    if (resolveNative) {
+                        const wrapped = markSuperseded
+                            ? { value: resolved, superseded: true }
+                            : { value: resolved };
+                        if (markSuperseded) {
+                            supersededWrappers.add(wrapped);
+                        }
+                        resolveNative(wrapped);
+                    }
+                },
                 (err) => rejectNative && rejectNative(err),
                 shouldRetry ? { shouldRetry } : null
             )
@@ -1241,7 +1260,9 @@ function awaitOwnedApiValue(value, isOwned, options) {
             }
         }
         suppressApiNativePromiseRejection(current);
-        return Promise.resolve({ value: undefined, superseded: true });
+        const supersededResult = { value: undefined, superseded: true };
+        supersededWrappers.add(supersededResult);
+        return Promise.resolve(supersededResult);
     };
     /**
      * @param {unknown} current
@@ -1254,8 +1275,9 @@ function awaitOwnedApiValue(value, isOwned, options) {
         }
         let owned;
         try {
-            owned = isOwned();
+            owned = checkOwned();
         } catch (error) {
+            ownershipErrors.add(error);
             suppressApiNativePromiseRejection(current);
             return Promise.reject(error);
         }
@@ -1268,8 +1290,9 @@ function awaitOwnedApiValue(value, isOwned, options) {
         } catch (error) {
             let stillOwned;
             try {
-                stillOwned = isOwned();
+                stillOwned = checkOwned();
             } catch (ownershipError) {
+                ownershipErrors.add(ownershipError);
                 suppressApiNativePromiseRejection(current);
                 return Promise.reject(ownershipError);
             }
@@ -1280,8 +1303,9 @@ function awaitOwnedApiValue(value, isOwned, options) {
             return Promise.reject(error);
         }
         try {
-            owned = isOwned();
+            owned = checkOwned();
         } catch (error) {
+            ownershipErrors.add(error);
             suppressApiNativePromiseRejection(current);
             return Promise.reject(error);
         }
@@ -1296,12 +1320,13 @@ function awaitOwnedApiValue(value, isOwned, options) {
                 let supersededDuringAttach = false;
                 const checkRetryOwned = () => {
                     try {
-                        const stillOwned = Boolean(isOwned());
+                        const stillOwned = checkOwned();
                         if (!stillOwned) {
                             supersededDuringAttach = true;
                         }
                         return stillOwned;
                     } catch (error) {
+                        ownershipErrors.add(error);
                         ownershipFailed = true;
                         ownershipError = error;
                         return false;
@@ -1320,8 +1345,9 @@ function awaitOwnedApiValue(value, isOwned, options) {
                 }
                 let stillOwned;
                 try {
-                    stillOwned = isOwned();
+                    stillOwned = checkOwned();
                 } catch (error) {
+                    ownershipErrors.add(error);
                     suppressApiNativePromiseRejection(current);
                     return Promise.reject(error);
                 }
@@ -1331,7 +1357,9 @@ function awaitOwnedApiValue(value, isOwned, options) {
             }
             const isNativePromise = suppressApiNativePromiseRejection(current);
             if (isNativePromise) {
-                return Promise.resolve({ value: undefined, superseded: true });
+                const supersededResult = { value: undefined, superseded: true };
+                supersededWrappers.add(supersededResult);
+                return Promise.resolve(supersededResult);
             }
             return Promise.resolve({ value: current });
         }
@@ -1346,12 +1374,13 @@ function awaitOwnedApiValue(value, isOwned, options) {
             let hasAttachError = false;
             const checkRetryOwned = () => {
                 try {
-                    const stillOwned = Boolean(isOwned());
+                    const stillOwned = checkOwned();
                     if (!stillOwned) {
                         supersededDuringAttach = true;
                     }
                     return stillOwned;
                 } catch (error) {
+                    ownershipErrors.add(error);
                     ownershipFailed = true;
                     ownershipError = error;
                     return false;
@@ -1390,8 +1419,9 @@ function awaitOwnedApiValue(value, isOwned, options) {
             }
             let stillOwned;
             try {
-                stillOwned = isOwned();
+                stillOwned = checkOwned();
             } catch (error) {
+                ownershipErrors.add(error);
                 suppressApiNativePromiseRejection(current);
                 return Promise.reject(error);
             }
@@ -1403,76 +1433,286 @@ function awaitOwnedApiValue(value, isOwned, options) {
         }
         return new Promise((resolve, reject) => {
             let settled = false;
+            let outerSettled = false;
+            let inThenCall = true;
+            /** @type {{kind: "primitive", resolved: unknown} | {kind: "superseded"} | {kind: "reject", error: unknown, isOwnershipError: boolean} | null} */
+            let deferredSyncOutcome = null;
+            /** @param {unknown} error */
+            const rejectNow = (error) => {
+                if (outerSettled) return;
+                outerSettled = true;
+                reject(error);
+            };
+            const resolveSupersededNow = () => {
+                if (outerSettled) return;
+                outerSettled = true;
+                const supersededResult = { value: undefined, superseded: true };
+                supersededWrappers.add(supersededResult);
+                resolve(supersededResult);
+            };
+            /** @param {unknown} target */
+            const resolveSupersededTarget = (target) => {
+                const superseded = settleSuperseded(target);
+                const chainedSuperseded = Promise.prototype.then.call(
+                    superseded,
+                    (wrapped) => {
+                        if (outerSettled) return;
+                        outerSettled = true;
+                        resolve(wrapped);
+                    },
+                    (supErr) => {
+                        rejectNow(supErr);
+                    }
+                );
+                if (chainedSuperseded !== superseded) {
+                    suppressApiNativePromiseRejection(chainedSuperseded);
+                }
+            };
             /** @param {unknown} resolved */
             const finish = (resolved) => {
                 if (settled) return;
                 settled = true;
+                if (outerSettled) {
+                    suppressApiNativePromiseRejection(resolved);
+                    return;
+                }
                 if (resolved && (typeof resolved === "object" || typeof resolved === "function")) {
                     if (resolved === current || (seen && seen.has(resolved))) {
-                        reject(new TypeError("Chaining cycle detected for thenable"));
+                        let stillOwned;
+                        try {
+                            stillOwned = checkOwned();
+                        } catch (ownershipError) {
+                            ownershipErrors.add(ownershipError);
+                            if (inThenCall) {
+                                deferredSyncOutcome = {
+                                    kind: "reject",
+                                    error: ownershipError,
+                                    isOwnershipError: true,
+                                };
+                            } else {
+                                rejectNow(ownershipError);
+                            }
+                            return;
+                        }
+                        if (!stillOwned) {
+                            if (inThenCall) {
+                                deferredSyncOutcome = { kind: "superseded" };
+                            } else if (options && options.settleSupersededNativePromise) {
+                                resolveSupersededTarget(current);
+                            } else {
+                                resolveSupersededNow();
+                            }
+                            return;
+                        }
+                        const cycleError = new TypeError("Chaining cycle detected for thenable");
+                        if (inThenCall) {
+                            deferredSyncOutcome = { kind: "reject", error: cycleError, isOwnershipError: false };
+                        } else {
+                            rejectNow(cycleError);
+                        }
                         return;
                     }
                     const nextSeen = seen ? new Set(seen) : new Set([current]);
                     nextSeen.add(resolved);
                     try {
                         const nested = awaitValue(resolved, nextSeen);
-                        const chainedNested = Promise.prototype.then.call(nested, resolve, reject);
+                        const chainedNested = Promise.prototype.then.call(
+                            nested,
+                            (wrapped) => {
+                                if (outerSettled) return;
+                                const wasSuperseded = Boolean(
+                                    wrapped && typeof wrapped === "object" && supersededWrappers.has(wrapped)
+                                );
+                                if (!wasSuperseded && supersededObserved) {
+                                    resolveSupersededNow();
+                                    return;
+                                }
+                                outerSettled = true;
+                                resolve(wrapped);
+                            },
+                            (error) => {
+                                if (outerSettled) return;
+                                if (
+                                    supersededObserved &&
+                                    !ownershipErrors.has(error) &&
+                                    !(options && options.settleSupersededNativePromise)
+                                ) {
+                                    resolveSupersededNow();
+                                    return;
+                                }
+                                rejectNow(error);
+                            }
+                        );
                         if (chainedNested !== nested) {
                             suppressApiNativePromiseRejection(chainedNested);
                         }
                     } catch (error) {
                         suppressApiNativePromiseRejection(resolved);
-                        reject(error);
+                        rejectNow(error);
                     }
                     return;
                 }
+                let stillOwned;
+                try {
+                    stillOwned = checkOwned();
+                } catch (ownershipError) {
+                    ownershipErrors.add(ownershipError);
+                    if (inThenCall) {
+                        deferredSyncOutcome = { kind: "reject", error: ownershipError, isOwnershipError: true };
+                    } else {
+                        rejectNow(ownershipError);
+                    }
+                    return;
+                }
+                if (!stillOwned) {
+                    if (inThenCall) {
+                        deferredSyncOutcome = { kind: "superseded" };
+                    } else if (options && options.settleSupersededNativePromise) {
+                        resolveSupersededTarget(current);
+                    } else {
+                        resolveSupersededNow();
+                    }
+                    return;
+                }
+                if (inThenCall) {
+                    deferredSyncOutcome = { kind: "primitive", resolved };
+                    return;
+                }
+                outerSettled = true;
                 resolve({ value: resolved });
             };
             /** @param {unknown} error */
             const fail = (error) => {
                 if (settled) return;
                 settled = true;
-                reject(error);
-            };
-            try {
-                const chained = then.call(current, finish, fail);
+                if (outerSettled) return;
+                let stillOwned;
                 try {
-                    isOwned();
-                } catch {
-                    // Best-effort sticky latch before suppression.
+                    stillOwned = checkOwned();
+                } catch (ownershipError) {
+                    ownershipErrors.add(ownershipError);
+                    if (inThenCall) {
+                        deferredSyncOutcome = { kind: "reject", error: ownershipError, isOwnershipError: true };
+                    } else {
+                        rejectNow(ownershipError);
+                    }
+                    return;
                 }
-                suppressApiNativePromiseRejection(current);
-                if (chained !== current) {
-                    suppressApiNativePromiseRejection(chained);
+                if (!stillOwned) {
+                    if (inThenCall) {
+                        deferredSyncOutcome = { kind: "superseded" };
+                    } else if (options && options.settleSupersededNativePromise) {
+                        resolveSupersededTarget(current);
+                    } else {
+                        resolveSupersededNow();
+                    }
+                    return;
                 }
+                if (inThenCall) {
+                    deferredSyncOutcome = { kind: "reject", error, isOwnershipError: false };
+                    return;
+                }
+                rejectNow(error);
+            };
+            const isDeferredOwnershipError = () =>
+                Boolean(
+                    deferredSyncOutcome &&
+                        deferredSyncOutcome.kind === "reject" &&
+                        deferredSyncOutcome.isOwnershipError
+                );
+            /**
+             * Flushes any synchronous `finish(primitive)` / `fail()` outcome
+             * captured during `then.call()` after post-`then.call()` ownership
+             * has been observed. Returns `true` when `current` was already
+             * handled by `settleSuperseded(current)`.
+             * @returns {boolean}
+             */
+            const flushDeferredSyncOutcome = () => {
+                const outcome = deferredSyncOutcome;
+                deferredSyncOutcome = null;
+                if (!outcome) return false;
+                if (outcome.kind === "reject" && outcome.isOwnershipError) {
+                    rejectNow(outcome.error);
+                    return false;
+                }
+                if (outcome.kind === "superseded" || supersededObserved) {
+                    if (options && options.settleSupersededNativePromise) {
+                        resolveSupersededTarget(current);
+                        return true;
+                    }
+                    resolveSupersededNow();
+                    return false;
+                }
+                if (outcome.kind === "reject") {
+                    rejectNow(outcome.error);
+                    return false;
+                }
+                outerSettled = true;
+                resolve({ value: outcome.resolved });
+                return false;
+            };
+            let chained;
+            try {
+                chained = then.call(current, finish, fail);
             } catch (error) {
+                inThenCall = false;
                 if (!settled) {
                     let stillOwned;
                     try {
-                        stillOwned = isOwned();
+                        stillOwned = checkOwned();
                     } catch (ownershipError) {
+                        ownershipErrors.add(ownershipError);
+                        settled = true;
                         suppressApiNativePromiseRejection(current);
-                        fail(ownershipError);
+                        rejectNow(ownershipError);
                         return;
                     }
                     if (!stillOwned) {
                         settled = true;
-                        const superseded = settleSuperseded(current);
-                        const chainedSuperseded = Promise.prototype.then.call(superseded, resolve, reject);
-                        if (chainedSuperseded !== superseded) {
-                            suppressApiNativePromiseRejection(chainedSuperseded);
-                        }
+                        resolveSupersededTarget(current);
                         return;
                     }
-                } else {
+                    settled = true;
+                    suppressApiNativePromiseRejection(current);
+                    rejectNow(error);
+                    return;
+                }
+                if (!isDeferredOwnershipError()) {
                     try {
-                        isOwned();
-                    } catch {
-                        // Already settled; best-effort sticky latch before suppression.
+                        checkOwned();
+                    } catch (ownershipError) {
+                        ownershipErrors.add(ownershipError);
+                        deferredSyncOutcome = null;
+                        suppressApiNativePromiseRejection(current);
+                        rejectNow(ownershipError);
+                        return;
                     }
                 }
+                if (!flushDeferredSyncOutcome()) {
+                    suppressApiNativePromiseRejection(current);
+                }
+                return;
+            }
+            inThenCall = false;
+            if (!isDeferredOwnershipError()) {
+                try {
+                    checkOwned();
+                } catch (ownershipError) {
+                    ownershipErrors.add(ownershipError);
+                    deferredSyncOutcome = null;
+                    rejectNow(ownershipError);
+                    suppressApiNativePromiseRejection(current);
+                    if (chained !== current) {
+                        suppressApiNativePromiseRejection(chained);
+                    }
+                    return;
+                }
+            }
+            if (!flushDeferredSyncOutcome()) {
                 suppressApiNativePromiseRejection(current);
-                fail(error);
+            }
+            if (chained !== current) {
+                suppressApiNativePromiseRejection(chained);
             }
         });
     };

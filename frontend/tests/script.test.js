@@ -79819,3 +79819,505 @@ test("awaitOwnedValue() callers honor .superseded and observe supersession befor
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedValue() checks isOwned() in finish(primitive)/fail() and latches sticky supersededObserved across post-.then bounce-backs (996-F1)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    try {
+        const makeBouncingPromise = (PromiseCtor, onSpecies, { value, rejected = false, error } = {}) => {
+            let speciesCalls = 0;
+            const p = rejected ? PromiseCtor.reject(error) : PromiseCtor.resolve(value);
+            const ctor = function BouncePromise(exec) {
+                return new PromiseCtor(exec);
+            };
+            Object.defineProperty(ctor, Symbol.species, {
+                get() {
+                    speciesCalls++;
+                    if (onSpecies) onSpecies();
+                    return PromiseCtor;
+                },
+            });
+            Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+            return { p, getSpeciesCalls: () => speciesCalls };
+        };
+
+        // 1. Direct awaitOwnedValue() across host and VM realms.
+        {
+            const app = loadApp();
+            const awaitOwned = app.context.globalThis.awaitOwnedValue;
+
+            for (const [realm, PromiseCtor] of [
+                ["host", Promise],
+                ["vm", app.context.globalThis.Promise],
+            ]) {
+                // 1a. Custom .then supersedes before fulfilling primitive + BouncingChained bounce-back.
+                {
+                    let owned = true;
+                    let thenCalls = 0;
+                    const cleaned = [];
+                    const chained = makeBouncingPromise(PromiseCtor, () => {
+                        owned = true;
+                    });
+                    const res = await awaitOwned(
+                        {
+                            then(onFulfilled) {
+                                thenCalls++;
+                                owned = false;
+                                onFulfilled(true);
+                                return chained.p;
+                            },
+                        },
+                        () => owned,
+                        { onSupersededValue: (v) => cleaned.push(v) }
+                    );
+                    await settle();
+                    assert.equal(thenCalls, 1, `${realm}/1a: custom .then ran`);
+                    assert.ok(chained.getSpeciesCalls() >= 1, `${realm}/1a: Symbol.species bounced back`);
+                    assert.equal(res.superseded, true, `${realm}/1a: marked superseded`);
+                    assert.equal(res.value, undefined, `${realm}/1a: value is undefined`);
+                    assert.deepEqual(cleaned, [true], `${realm}/1a: onSupersededValue cleaned primitive`);
+                }
+
+                // 1b. Custom .then fulfills primitive (and object) while owned, THEN supersedes before BouncingChained.
+                {
+                    let ownedPrim = true;
+                    const cleanedPrim = [];
+                    const chainedPrim = makeBouncingPromise(PromiseCtor, () => {
+                        ownedPrim = true;
+                    });
+                    const resPrim = await awaitOwned(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled("stale-json");
+                                ownedPrim = false;
+                                return chainedPrim.p;
+                            },
+                        },
+                        () => ownedPrim,
+                        { onSupersededValue: (v) => cleanedPrim.push(v) }
+                    );
+                    await settle();
+                    assert.ok(chainedPrim.getSpeciesCalls() >= 1, `${realm}/1b-prim: Symbol.species bounced back`);
+                    assert.equal(resPrim.superseded, true, `${realm}/1b-prim: post-then supersession overrides primitive`);
+                    assert.equal(resPrim.value, undefined, `${realm}/1b-prim: value is undefined`);
+                    assert.deepEqual(cleanedPrim, ["stale-json"], `${realm}/1b-prim: onSupersededValue ran`);
+
+                    let ownedObj = true;
+                    const cleanedObj = [];
+                    const staleObj = { id: `obj-${realm}` };
+                    const chainedObj = makeBouncingPromise(PromiseCtor, () => {
+                        ownedObj = true;
+                    });
+                    const resObj = await awaitOwned(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled(staleObj);
+                                ownedObj = false;
+                                return chainedObj.p;
+                            },
+                        },
+                        () => ownedObj,
+                        { onSupersededValue: (v) => cleanedObj.push(v) }
+                    );
+                    await settle();
+                    assert.ok(chainedObj.getSpeciesCalls() >= 1, `${realm}/1b-obj: Symbol.species bounced back`);
+                    assert.equal(resObj.superseded, true, `${realm}/1b-obj: post-then supersession overrides object`);
+                    assert.equal(resObj.value, undefined, `${realm}/1b-obj: value is undefined`);
+                    assert.deepEqual(cleanedObj, [staleObj], `${realm}/1b-obj: onSupersededValue cleaned object`);
+                }
+
+                // 1c. Shadowed .then rejects after superseding (and reject-then-supersede, return or throw) + bounce-back.
+                for (const mode of ["supersede-before-fail", "fail-then-supersede-return", "fail-then-supersede-throw"]) {
+                    let owned = true;
+                    let thenCalls = 0;
+                    const cleaned = [];
+                    const lateStream = { id: `late-${mode}-${realm}` };
+                    const native = makeBouncingPromise(
+                        PromiseCtor,
+                        () => {
+                            owned = true;
+                        },
+                        { value: lateStream }
+                    );
+                    Object.defineProperty(native.p, "then", {
+                        configurable: true,
+                        value(_onFulfilled, onRejected) {
+                            thenCalls++;
+                            if (mode === "supersede-before-fail") {
+                                owned = false;
+                                onRejected(new Error(`stale-rej-${mode}-${realm}`));
+                            } else {
+                                onRejected(new Error(`stale-rej-${mode}-${realm}`));
+                                owned = false;
+                                if (mode === "fail-then-supersede-throw") {
+                                    throw new Error(`post-fail-throw-${realm}`);
+                                }
+                            }
+                        },
+                    });
+                    const res = await awaitOwned(native.p, () => owned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    await settle();
+                    assert.equal(thenCalls, 1, `${realm}/1c/${mode}: shadowed .then ran`);
+                    assert.ok(native.getSpeciesCalls() >= 1, `${realm}/1c/${mode}: Symbol.species bounced back`);
+                    assert.equal(res.superseded, true, `${realm}/1c/${mode}: settled superseded instead of rejecting`);
+                    assert.equal(res.value, undefined, `${realm}/1c/${mode}: value is undefined`);
+                    assert.deepEqual(cleaned, [lateStream], `${realm}/1c/${mode}: watchAbandonedNative cleaned late stream`);
+                }
+
+                // 1d. Async custom .then supersedes synchronously before BouncingChained bounce-back, settles later.
+                for (const kind of ["primitive", "object", "reject"]) {
+                    let owned = true;
+                    const cleaned = [];
+                    const lateObj = { id: `async-obj-${realm}` };
+                    const chained = makeBouncingPromise(PromiseCtor, () => {
+                        owned = true;
+                    });
+                    const res = await awaitOwned(
+                        {
+                            then(onFulfilled, onRejected) {
+                                owned = false;
+                                queueMicrotask(() => {
+                                    if (kind === "primitive") onFulfilled("late-prim");
+                                    else if (kind === "object") onFulfilled(lateObj);
+                                    else onRejected(new Error(`late-rej-${realm}`));
+                                });
+                                return chained.p;
+                            },
+                        },
+                        () => owned,
+                        { onSupersededValue: (v) => cleaned.push(v) }
+                    );
+                    await settle();
+                    assert.ok(chained.getSpeciesCalls() >= 1, `${realm}/1d/${kind}: Symbol.species bounced back`);
+                    assert.equal(res.superseded, true, `${realm}/1d/${kind}: sticky supersededObserved survived bounce-back`);
+                    assert.equal(res.value, undefined, `${realm}/1d/${kind}: value is undefined`);
+                    if (kind === "primitive") {
+                        assert.deepEqual(cleaned, ["late-prim"], `${realm}/1d/primitive: cleaned late primitive`);
+                    } else if (kind === "object") {
+                        assert.deepEqual(cleaned, [lateObj], `${realm}/1d/object: cleaned late object`);
+                    }
+                }
+
+                // 1e. Throwing isOwned() inside finish(primitive), fail(error), and post-then rejects with ownership error.
+                for (const where of ["finish", "fail", "post-then"]) {
+                    let calls = 0;
+                    const cleaned = [];
+                    const target = {
+                        then(onFulfilled, onRejected) {
+                            if (where === "finish") onFulfilled("prim-val");
+                            else if (where === "fail") onRejected(new Error("orig-fail"));
+                        },
+                    };
+                    await assert.rejects(
+                        () =>
+                            awaitOwned(
+                                target,
+                                () => {
+                                    calls++;
+                                    if (calls === 3) throw new Error(`own-boom-${where}-${realm}`);
+                                    return true;
+                                },
+                                { onSupersededValue: (v) => cleaned.push(v) }
+                            ),
+                        new RegExp(`own-boom-${where}-${realm}`)
+                    );
+                    if (where === "finish") {
+                        assert.deepEqual(cleaned, ["prim-val"], `${realm}/1e/finish: cleaned primitive on ownership throw`);
+                    }
+                }
+
+                // 1f. settleSupersededNativePromise: true settles real native outcome on superseded fail(customErr);
+                //     chaining cycle after supersession settles superseded instead of rejecting TypeError.
+                {
+                    let ownedFul = true;
+                    const pFul = PromiseCtor.resolve("native-ok");
+                    Object.defineProperty(pFul, "then", {
+                        configurable: true,
+                        value(_onFul, onRej) {
+                            ownedFul = false;
+                            onRej(new Error("custom-ignored"));
+                        },
+                    });
+                    const resFul = await awaitOwned(pFul, () => ownedFul, { settleSupersededNativePromise: true });
+                    assert.equal(resFul.superseded, true, `${realm}/1f-ful: marked superseded`);
+                    assert.equal(resFul.value, "native-ok", `${realm}/1f-ful: preserved native fulfillment`);
+
+                    let ownedRej = true;
+                    const pRej = PromiseCtor.reject(new Error(`real-native-rej-${realm}`));
+                    Object.defineProperty(pRej, "then", {
+                        configurable: true,
+                        value(_onFul, onRej) {
+                            ownedRej = false;
+                            onRej(new Error("custom-ignored"));
+                        },
+                    });
+                    await assert.rejects(
+                        () => awaitOwned(pRej, () => ownedRej, { settleSupersededNativePromise: true }),
+                        new RegExp(`real-native-rej-${realm}`)
+                    );
+
+                    let ownedCycle = true;
+                    const cycle = {
+                        then(onFulfilled) {
+                            ownedCycle = false;
+                            onFulfilled(cycle);
+                        },
+                    };
+                    const resCycle = await awaitOwned(cycle, () => ownedCycle);
+                    assert.equal(resCycle.superseded, true, `${realm}/1f-cycle: superseded cycle settles quietly`);
+                }
+
+                // 1g. Positive controls: owned sync/async finish(primitive), fulfill-then-throw, and fail(error).
+                {
+                    const cleaned = [];
+                    const syncPrim = await awaitOwned(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled("live-prim");
+                            },
+                        },
+                        () => true,
+                        { onSupersededValue: (v) => cleaned.push(v) }
+                    );
+                    assert.equal(syncPrim.value, "live-prim", `${realm}/1g-sync: resolves primitive`);
+                    assert.equal(syncPrim.superseded, undefined, `${realm}/1g-sync: not superseded`);
+
+                    const fulfillThrow = await awaitOwned(
+                        {
+                            then(onFulfilled) {
+                                onFulfilled("keep-prim");
+                                throw new Error("ignored-post-fulfill");
+                            },
+                        },
+                        () => true,
+                        { onSupersededValue: (v) => cleaned.push(v) }
+                    );
+                    assert.equal(fulfillThrow.value, "keep-prim", `${realm}/1g-fulfill-throw: preserves fulfillment`);
+                    assert.equal(fulfillThrow.superseded, undefined, `${realm}/1g-fulfill-throw: not superseded`);
+                    assert.deepEqual(cleaned, [], `${realm}/1g: no stale cleanup on owned primitives`);
+
+                    const asyncPrim = await awaitOwned(
+                        {
+                            then(onFulfilled) {
+                                queueMicrotask(() => onFulfilled(42));
+                            },
+                        },
+                        () => true
+                    );
+                    assert.equal(asyncPrim.value, 42, `${realm}/1g-async: resolves async primitive`);
+                    assert.equal(asyncPrim.superseded, undefined, `${realm}/1g-async: not superseded`);
+
+                    await assert.rejects(
+                        () =>
+                            awaitOwned(
+                                {
+                                    then(_onFul, onRej) {
+                                        onRej(new Error(`owned-sync-rej-${realm}`));
+                                    },
+                                },
+                                () => true
+                            ),
+                        new RegExp(`owned-sync-rej-${realm}`)
+                    );
+                    await assert.rejects(
+                        () =>
+                            awaitOwned(
+                                {
+                                    then(_onFul, onRej) {
+                                        queueMicrotask(() => onRej(new Error(`owned-async-rej-${realm}`)));
+                                    },
+                                },
+                                () => true
+                            ),
+                        new RegExp(`owned-async-rej-${realm}`)
+                    );
+                }
+            }
+        }
+
+        // 2. End-to-end handleFcFileInputChange(): custom .then primitive fulfillment + Symbol.species bounce-back.
+        {
+            const modals = [];
+            const app = loadApp();
+            const VmPromise = app.context.globalThis.Promise;
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            let origAttempt = 0;
+            let thenCalls = 0;
+            let chained;
+            const file = {
+                name: "tools.json",
+                size: 64,
+                text() {
+                    origAttempt = app.context.AppState.fcAttempt;
+                    chained = makeBouncingPromise(VmPromise, () => {
+                        app.context.AppState.fcAttempt = origAttempt;
+                    });
+                    return {
+                        then(onFulfilled) {
+                            thenCalls++;
+                            app.context.AppState.fcAttempt = origAttempt + 99;
+                            onFulfilled('[{"name":"stale_tool","description":"bad"}]');
+                            return chained.p;
+                        },
+                    };
+                },
+            };
+            await app.context.handleFcFileInputChange({ target: { files: [file], value: "tools.json" } });
+            await settle();
+            assert.equal(thenCalls, 1, "2: custom .then ran");
+            assert.ok(chained.getSpeciesCalls() >= 1, "2: Symbol.species bounced fcAttempt back");
+            assert.equal(app.context.AppState.functionCallDefinition, null, "2: stale declarations not committed");
+            assert.deepEqual(modals, [], "2: no stale modal");
+        }
+
+        // 3. End-to-end startScreenCapture(): custom .then primitive true + Symbol.species bounce-back.
+        {
+            const app = loadApp();
+            const VmPromise = app.context.globalThis.Promise;
+            let origVideoAttempt = 0;
+            let thenCalls = 0;
+            let cameraStops = 0;
+            let screenStops = 0;
+            let chained;
+            app.context.AppState.videoOwner = "camera";
+            app.context.AppState.liveVideoManager = {
+                stopWebcam() {
+                    cameraStops++;
+                },
+            };
+            app.context.AppState.liveScreenManager = {
+                intervalMs: 0,
+                stream: null,
+                startCapture() {
+                    origVideoAttempt = app.context.AppState.videoAttempt;
+                    chained = makeBouncingPromise(VmPromise, () => {
+                        app.context.AppState.videoAttempt = origVideoAttempt;
+                    });
+                    return {
+                        then(onFulfilled) {
+                            thenCalls++;
+                            app.context.AppState.videoAttempt = origVideoAttempt + 50;
+                            onFulfilled(true);
+                            return chained.p;
+                        },
+                    };
+                },
+                stopCapture() {
+                    screenStops++;
+                },
+                startSendingFrames() {},
+            };
+            await app.context.startScreenCapture();
+            await settle();
+            assert.equal(thenCalls, 1, "3: custom .then ran");
+            assert.ok(chained.getSpeciesCalls() >= 1, "3: Symbol.species bounced videoAttempt back");
+            assert.equal(app.context.AppState.videoOwner, "camera", "3: did not claim videoOwner");
+            assert.equal(cameraStops, 0, "3: did not stop active camera");
+            assert.ok(screenStops >= 1, "3: stopped superseded screen capture");
+        }
+
+        // 4. End-to-end startCameraCapture(): shadowed .then rejection + Symbol.species bounce-back.
+        {
+            const modals = [];
+            const app = loadApp();
+            const VmPromise = app.context.globalThis.Promise;
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            app.context.AppState.liveScreenManager = { stopCapture() {} };
+            let origVideoAttempt = 0;
+            let thenCalls = 0;
+            let stopCalls = 0;
+            let native;
+            app.context.AppState.liveVideoManager = {
+                deviceId: null,
+                intervalMs: 0,
+                stopWebcam() {
+                    stopCalls++;
+                },
+                startWebcam() {
+                    origVideoAttempt = app.context.AppState.videoAttempt;
+                    native = makeBouncingPromise(
+                        VmPromise,
+                        () => {
+                            app.context.AppState.videoAttempt = origVideoAttempt;
+                        },
+                        { value: false }
+                    );
+                    Object.defineProperty(native.p, "then", {
+                        configurable: true,
+                        value(_onFulfilled, onRejected) {
+                            thenCalls++;
+                            app.context.AppState.videoAttempt = origVideoAttempt + 77;
+                            onRejected(new Error("stale webcam error"));
+                        },
+                    });
+                    return native.p;
+                },
+            };
+            await app.context.startCameraCapture();
+            await settle();
+            assert.equal(thenCalls, 1, "4: shadowed .then ran");
+            assert.ok(native.getSpeciesCalls() >= 1, "4: Symbol.species bounced videoAttempt back");
+            assert.equal(stopCalls, 1, "4: did not run second stale stopWebcam");
+            assert.deepEqual(modals, [], "4: no stale error modal");
+        }
+
+        // 5. End-to-end handleSessionResumptionReconnect(): shadowed .then rejection + Symbol.species bounce-back.
+        {
+            const modals = [];
+            const errors = [];
+            let replacementDisconnected = 0;
+            const app = loadApp({ console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) } });
+            const VmPromise = app.context.globalThis.Promise;
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const replacementApi = {
+                disconnect() {
+                    replacementDisconnected++;
+                },
+            };
+            let thenCalls = 0;
+            let native;
+            const api = {
+                transportMode: "webrtc",
+                latestResumptionHandle: "h-bounce-fail",
+                resume() {
+                    native = makeBouncingPromise(
+                        VmPromise,
+                        () => {
+                            app.context.AppState.geminiLiveApi = api;
+                        },
+                        { value: undefined }
+                    );
+                    Object.defineProperty(native.p, "then", {
+                        configurable: true,
+                        value(_onFulfilled, onRejected) {
+                            thenCalls++;
+                            app.context.AppState.geminiLiveApi = replacementApi;
+                            onRejected(new Error("old resume rejected"));
+                        },
+                    });
+                    return native.p;
+                },
+            };
+            app.context.AppState.geminiLiveApi = api;
+            await app.context.handleSessionResumptionReconnect();
+            await settle();
+            assert.equal(thenCalls, 1, "5: shadowed .then ran");
+            assert.ok(native.getSpeciesCalls() >= 1, "5: Symbol.species bounced geminiLiveApi back");
+            assert.equal(replacementDisconnected, 0, "5: did not end replacement session");
+            assert.deepEqual(modals, [], "5: no stale modal");
+            assert.deepEqual(errors, [], "5: no stale error log");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
