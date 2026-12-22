@@ -105047,3 +105047,858 @@ test("G3RtcWebRtcManager completeSession() connectTimer isTimerSuperseded() chec
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedMediaValue() returns superseded: true, startMicrophone()/attachVideoStream() latch sticky token supersession, and media callers honor .superseded (990-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const makeFakeTrack = (kind = "audio") => {
+        const track = {
+            kind,
+            readyState: "live",
+            stopped: false,
+            stop() {
+                track.stopped = true;
+                track.readyState = "ended";
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        return track;
+    };
+    const makeFakeStream = (track) => ({
+        getTracks: () => [track],
+        getAudioTracks: () => (track.kind === "audio" ? [track] : []),
+        getVideoTracks: () => (track.kind === "video" ? [track] : []),
+    });
+    const makeNullThenFallbackSupersededPromise = (resolvedValue) => {
+        let speciesCalls = 0;
+        const p = Promise.resolve(resolvedValue);
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            value: {
+                get [Symbol.species]() {
+                    speciesCalls++;
+                    if (speciesCalls <= 2) {
+                        throw new Error("one-shot species fail");
+                    }
+                    return Promise;
+                },
+            },
+        });
+        return { promise: p, getSpeciesCalls: () => speciesCalls };
+    };
+    const mutateToken = (mgr, field, kind, protoHolder) => {
+        const saved = mgr[field];
+        if (kind === "bump") {
+            mgr[field] = saved + 99;
+        } else if (kind === "delete-proto") {
+            delete mgr[field];
+            Object.defineProperty(protoHolder, field, {
+                configurable: true,
+                get() {
+                    return saved;
+                },
+            });
+        } else if (kind === "setter-only") {
+            Object.defineProperty(mgr, field, {
+                configurable: true,
+                set() {},
+            });
+        }
+        return saved;
+    };
+    const restoreToken = (mgr, field, saved, kind, protoHolder) => {
+        if (kind === "delete-proto") {
+            delete protoHolder[field];
+        }
+        Object.defineProperty(mgr, field, {
+            configurable: true,
+            writable: true,
+            enumerable: true,
+            value: saved,
+        });
+    };
+
+    try {
+        // 1. Direct awaitOwnedMediaValue() .superseded contract across all supersession paths.
+        {
+            const { awaitOwnedMediaValue } = loadScript("live-media-manager.js", ["awaitOwnedMediaValue"], {
+                Promise,
+            });
+            // 1a. Entry supersession returns { value: undefined, superseded: true }.
+            const entryRes = await awaitOwnedMediaValue(Promise.resolve("ok"), () => false, {
+                fallbackNativePromise: true,
+            });
+            assert.equal(entryRes.value, undefined, "1a: entry superseded value is undefined");
+            assert.equal(entryRes.superseded, true, "1a: entry superseded sets superseded: true");
+
+            // 1b. Post-.then supersession returns { value: undefined, superseded: true }.
+            let owned1b = true;
+            const p1b = Promise.resolve("ok");
+            Object.defineProperty(p1b, "then", {
+                configurable: true,
+                get() {
+                    owned1b = false;
+                    return Promise.prototype.then;
+                },
+            });
+            const res1b = await awaitOwnedMediaValue(p1b, () => owned1b, { fallbackNativePromise: true });
+            assert.equal(res1b.value, undefined, "1b: post-then superseded value is undefined");
+            assert.equal(res1b.superseded, true, "1b: post-then superseded sets superseded: true");
+
+            // 1c. Throwing .then getter after supersession returns { value: undefined, superseded: true }.
+            let owned1c = true;
+            const p1c = Promise.resolve("ok");
+            Object.defineProperty(p1c, "then", {
+                configurable: true,
+                get() {
+                    owned1c = false;
+                    throw new Error("superseded then boom");
+                },
+            });
+            const res1c = await awaitOwnedMediaValue(p1c, () => owned1c, { fallbackNativePromise: true });
+            assert.equal(res1c.value, undefined, "1c: throwing-then superseded value is undefined");
+            assert.equal(res1c.superseded, true, "1c: throwing-then superseded sets superseded: true");
+
+            // 1d. settleSupersededNativePromise preserves resolved value AND marks superseded: true.
+            const res1d = await awaitOwnedMediaValue(Promise.resolve("settled-val"), () => false, {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
+            });
+            assert.equal(res1d.value, "settled-val", "1d: settleSupersededNativePromise keeps resolved value");
+            assert.equal(res1d.superseded, true, "1d: settleSupersededNativePromise sets superseded: true");
+
+            // 1e. Non-function .then native Promise fallback failure + cleanupAbandonedNative marks superseded: true.
+            const { promise: p1e, getSpeciesCalls: species1e } = makeNullThenFallbackSupersededPromise("late");
+            let cleaned1e = null;
+            const res1e = await awaitOwnedMediaValue(p1e, () => true, {
+                fallbackNativePromise: true,
+                onSupersededValue: (v) => {
+                    cleaned1e = v;
+                },
+            });
+            await settle();
+            assert.ok(species1e() >= 3, "1e: Symbol.species ran through retry and cleanup");
+            assert.equal(res1e.value, undefined, "1e: fallback-abandoned native Promise resolves value undefined");
+            assert.equal(res1e.superseded, true, "1e: fallback-abandoned native Promise sets superseded: true");
+            assert.equal(cleaned1e, "late", "1e: onSupersededValue received late native resolution");
+
+            // 1f. Positive control: normal native Promise and custom thenable do not set superseded.
+            const res1fNative = await awaitOwnedMediaValue(Promise.resolve("live"), () => true, {
+                fallbackNativePromise: true,
+            });
+            assert.equal(res1fNative.value, "live", "1f: normal native Promise preserves value");
+            assert.equal(res1fNative.superseded, undefined, "1f: normal native Promise omits superseded");
+            const res1fThenable = await awaitOwnedMediaValue(
+                { then: (resolve) => resolve("custom") },
+                () => true,
+                { fallbackNativePromise: true }
+            );
+            assert.equal(res1fThenable.value, "custom", "1f: normal custom thenable preserves value");
+            assert.equal(res1fThenable.superseded, undefined, "1f: normal custom thenable omits superseded");
+        }
+
+        // 2. G3RtcWebRtcManager.startMicrophone(): sticky _micStartToken + streamResult.superseded + replaceResult.superseded.
+        for (const kind of ["bump", "delete-proto", "setter-only"]) {
+            // 2a. getUserMedia .then getter mutates _micStartToken and Symbol.species bounces it back (990-F3a).
+            {
+                let thenGetterCalls = 0;
+                let speciesBounces = 0;
+                let mgr;
+                const track = makeFakeTrack("audio");
+                const stream = makeFakeStream(track);
+                const streamPromise = Promise.resolve(stream);
+                let savedToken;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => streamPromise,
+                        },
+                    },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const proto = G3RtcWebRtcManager.prototype;
+                Object.defineProperty(streamPromise, "then", {
+                    configurable: true,
+                    get() {
+                        thenGetterCalls++;
+                        savedToken = mutateToken(mgr, "_micStartToken", kind, proto);
+                        return Promise.prototype.then;
+                    },
+                });
+                Object.defineProperty(streamPromise, "constructor", {
+                    configurable: true,
+                    value: {
+                        get [Symbol.species]() {
+                            speciesBounces++;
+                            restoreToken(mgr, "_micStartToken", savedToken, kind, proto);
+                            return Promise;
+                        },
+                    },
+                });
+                mgr = new G3RtcWebRtcManager(null);
+                await assert.doesNotReject(() => mgr.startMicrophone());
+                await settle();
+                assert.equal(thenGetterCalls, 1, `2a/${kind}: getUserMedia .then getter ran`);
+                assert.ok(speciesBounces >= 1, `2a/${kind}: Symbol.species bounced _micStartToken back`);
+                assert.equal(mgr.micStream, null, `2a/${kind}: micStream remained null`);
+                assert.equal(track.stopped, true, `2a/${kind}: late stream track was stopped`);
+            }
+
+            // 2b. getUserMedia rejection after _micStartToken mutation + Symbol.species bounce-back in catch.
+            {
+                let speciesBounces = 0;
+                let mgr;
+                let savedToken;
+                let rejectGum;
+                const streamPromise = new Promise((_, reject) => {
+                    rejectGum = reject;
+                });
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => streamPromise,
+                        },
+                    },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const proto = G3RtcWebRtcManager.prototype;
+                Object.defineProperty(streamPromise, "constructor", {
+                    configurable: true,
+                    value: {
+                        get [Symbol.species]() {
+                            if (savedToken !== undefined) {
+                                speciesBounces++;
+                                restoreToken(mgr, "_micStartToken", savedToken, kind, proto);
+                            }
+                            return Promise;
+                        },
+                    },
+                });
+                mgr = new G3RtcWebRtcManager(null);
+                const startPromise = mgr.startMicrophone();
+                savedToken = mutateToken(mgr, "_micStartToken", kind, proto);
+                rejectGum(new Error("superseded gum denial"));
+                await assert.doesNotReject(() => startPromise);
+                assert.ok(speciesBounces >= 1, `2b/${kind}: Symbol.species bounced _micStartToken back during catch`);
+                assert.equal(mgr.micStream, null, `2b/${kind}: micStream remained null`);
+            }
+
+            // 2c. startMicrophone() _replaceTrack .then getter mutates _micStartToken + Symbol.species bounce-back.
+            {
+                let thenGetterCalls = 0;
+                let speciesBounces = 0;
+                let clearSenderCalls = 0;
+                let postReplaceGenReads = 0;
+                const track = makeFakeTrack("audio");
+                const stream = makeFakeStream(track);
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => Promise.resolve(stream),
+                        },
+                    },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const proto = G3RtcWebRtcManager.prototype;
+                const mgr = new G3RtcWebRtcManager(null);
+                let savedToken;
+                let inPostReplace = false;
+                let micGenVal = 0;
+                Object.defineProperty(mgr, "micGeneration", {
+                    configurable: true,
+                    get() {
+                        if (inPostReplace) postReplaceGenReads++;
+                        return micGenVal;
+                    },
+                    set(v) {
+                        micGenVal = v;
+                    },
+                });
+                mgr.audioSender = { replaceTrack: () => Promise.resolve() };
+                mgr._clearSenderTrack = () => {
+                    clearSenderCalls++;
+                };
+                mgr._replaceTrack = () => {
+                    clearSenderCalls = 0;
+                    const p = Promise.resolve();
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenGetterCalls++;
+                            savedToken = mutateToken(mgr, "_micStartToken", kind, proto);
+                            inPostReplace = true;
+                            return Promise.prototype.then;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", {
+                        configurable: true,
+                        value: {
+                            get [Symbol.species]() {
+                                speciesBounces++;
+                                restoreToken(mgr, "_micStartToken", savedToken, kind, proto);
+                                return Promise;
+                            },
+                        },
+                    });
+                    return p;
+                };
+                await mgr.startMicrophone();
+                assert.equal(thenGetterCalls, 1, `2c/${kind}: _replaceTrack .then getter ran`);
+                assert.ok(speciesBounces >= 1, `2c/${kind}: Symbol.species bounced _micStartToken back`);
+                assert.equal(track.stopped, true, `2c/${kind}: superseded mic stream stopped`);
+                assert.equal(clearSenderCalls, 0, `2c/${kind}: newer-start contract skipped _clearSenderTrack`);
+                assert.equal(postReplaceGenReads, 0, `2c/${kind}: returned before reading postReplaceGeneration`);
+            }
+        }
+
+        // 2d. Accessor-getter _micStartToken one-shot mismatch latches sticky supersession.
+        {
+            let mismatchFired = 0;
+            let shouldMismatchOnce = false;
+            let tokenVal = 0;
+            const track = makeFakeTrack("audio");
+            const stream = makeFakeStream(track);
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            shouldMismatchOnce = true;
+                            return Promise.resolve(stream);
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            Object.defineProperty(mgr, "_micStartToken", {
+                configurable: true,
+                get() {
+                    if (shouldMismatchOnce) {
+                        shouldMismatchOnce = false;
+                        mismatchFired++;
+                        return tokenVal + 55;
+                    }
+                    return tokenVal;
+                },
+                set(v) {
+                    tokenVal = v;
+                },
+            });
+            await assert.doesNotReject(() => mgr.startMicrophone());
+            await settle();
+            assert.equal(mismatchFired, 1, "2d: _micStartToken getter fired one-shot mismatch");
+            assert.equal(mgr.micStream, null, "2d: sticky latch kept micStream null after getter bounce-back");
+            assert.equal(track.stopped, true, "2d: stopped late stream after getter bounce-back");
+
+            // 2d-ii: Accessor-getter _micStartToken one-shot mismatch during micStream setter throw
+            // latches sticky supersession so catch's !isSupersededByNewerStart() skips clobbering micStream.
+            let mismatchFired2 = 0;
+            let shouldMismatch2 = false;
+            let tokenVal2 = 0;
+            let micStreamReads = 0;
+            const track2 = makeFakeTrack("audio");
+            const stream2 = makeFakeStream(track2);
+            const { G3RtcWebRtcManager: G3Rtc2d } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => Promise.resolve(stream2),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr2 = new G3Rtc2d(null);
+            Object.defineProperty(mgr2, "_micStartToken", {
+                configurable: true,
+                get() {
+                    if (shouldMismatch2) {
+                        shouldMismatch2 = false;
+                        mismatchFired2++;
+                        return tokenVal2 + 77;
+                    }
+                    return tokenVal2;
+                },
+                set(v) {
+                    tokenVal2 = v;
+                },
+            });
+            let setCount2 = 0;
+            let storedMicStream2 = null;
+            Object.defineProperty(mgr2, "micStream", {
+                configurable: true,
+                get() {
+                    if (setCount2 > 0) micStreamReads++;
+                    return storedMicStream2;
+                },
+                set(v) {
+                    if (v === stream2) {
+                        setCount2++;
+                        storedMicStream2 = stream2;
+                        shouldMismatch2 = true;
+                        throw new Error("superseded micStream setter boom");
+                    }
+                    storedMicStream2 = v;
+                },
+            });
+            await assert.doesNotReject(() => mgr2.startMicrophone());
+            assert.equal(setCount2, 1, "2d-ii: micStream setter threw once");
+            assert.equal(mismatchFired2, 1, "2d-ii: _micStartToken getter fired one-shot mismatch in catch");
+            assert.equal(micStreamReads, 0, "2d-ii: sticky latch skipped clearOwnedMediaField() micStream read");
+            assert.equal(track2.stopped, true, "2d-ii: stopped stale stream tracks");
+        }
+
+        // 2e. startMicrophone() positive control.
+        {
+            let replaceCalls = 0;
+            const track = makeFakeTrack("audio");
+            const stream = makeFakeStream(track);
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => Promise.resolve(stream),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            mgr.audioSender = {
+                replaceTrack(t) {
+                    if (t === track) replaceCalls++;
+                    return Promise.resolve();
+                },
+            };
+            await mgr.startMicrophone();
+            assert.equal(mgr.micStream, stream, "2e: positive control stored micStream");
+            assert.equal(replaceCalls, 1, "2e: positive control sent audio track");
+            assert.equal(track.stopped, false, "2e: positive control kept track live");
+        }
+
+        // 3. G3RtcWebRtcManager.attachVideoStream(): sticky _videoAttachToken + replaceResult.superseded.
+        for (const kind of ["bump", "delete-proto", "setter-only"]) {
+            // 3a. _replaceTrack .then getter mutates _videoAttachToken + Symbol.species bounce-back (990-F3b).
+            {
+                let thenGetterCalls = 0;
+                let speciesBounces = 0;
+                let setParamsCalls = 0;
+                let postReplaceGenReads = 0;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const proto = G3RtcWebRtcManager.prototype;
+                const mgr = new G3RtcWebRtcManager(null);
+                const track = makeFakeTrack("video");
+                const stream = makeFakeStream(track);
+                let savedToken;
+                let inPostReplace = false;
+                let videoGenVal = 0;
+                Object.defineProperty(mgr, "videoGeneration", {
+                    configurable: true,
+                    get() {
+                        if (inPostReplace) postReplaceGenReads++;
+                        return videoGenVal;
+                    },
+                    set(v) {
+                        videoGenVal = v;
+                    },
+                });
+                mgr.videoSender = {
+                    replaceTrack: () => Promise.resolve(),
+                    getParameters: () => ({ encodings: [{}] }),
+                    setParameters: () => {
+                        setParamsCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                mgr._replaceTrack = () => {
+                    const p = Promise.resolve();
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            thenGetterCalls++;
+                            savedToken = mutateToken(mgr, "_videoAttachToken", kind, proto);
+                            inPostReplace = true;
+                            return Promise.prototype.then;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", {
+                        configurable: true,
+                        value: {
+                            get [Symbol.species]() {
+                                speciesBounces++;
+                                restoreToken(mgr, "_videoAttachToken", savedToken, kind, proto);
+                                return Promise;
+                            },
+                        },
+                    });
+                    return p;
+                };
+                await mgr.attachVideoStream(stream);
+                assert.equal(thenGetterCalls, 1, `3a/${kind}: _replaceTrack .then getter ran`);
+                assert.ok(speciesBounces >= 1, `3a/${kind}: Symbol.species bounced _videoAttachToken back`);
+                assert.equal(setParamsCalls, 0, `3a/${kind}: skipped _applyVideoSenderMaxFramerate`);
+                assert.equal(postReplaceGenReads, 0, `3a/${kind}: returned before reading postReplaceGeneration`);
+            }
+        }
+
+        // 3b. attachVideoStream() honors replaceResult.superseded even when _videoAttachToken is unchanged.
+        {
+            let setParamsCalls = 0;
+            let clearSenderCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            const track = makeFakeTrack("video");
+            const stream = makeFakeStream(track);
+            mgr.videoSender = {
+                replaceTrack: () => Promise.resolve(),
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters: () => {
+                    setParamsCalls++;
+                    return Promise.resolve();
+                },
+            };
+            mgr._clearSenderTrack = () => {
+                clearSenderCalls++;
+            };
+            const { promise, getSpeciesCalls } = makeNullThenFallbackSupersededPromise(undefined);
+            mgr._replaceTrack = () => promise;
+            await mgr.attachVideoStream(stream);
+            assert.ok(getSpeciesCalls() >= 3, "3b: fallback superseded path ran");
+            assert.equal(setParamsCalls, 0, "3b: replaceResult.superseded skipped setParameters()");
+            assert.equal(mgr.videoTrack, null, "3b: replaceResult.superseded cleared owned videoTrack");
+            assert.equal(clearSenderCalls, 1, "3b: replaceResult.superseded cleared videoSender track");
+        }
+
+        // 3c. attachVideoStream() positive control.
+        {
+            let replaceCalls = 0;
+            let setParamsCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            const track = makeFakeTrack("video");
+            const stream = makeFakeStream(track);
+            mgr.videoSender = {
+                replaceTrack(t) {
+                    replaceCalls++;
+                    assert.equal(t, track);
+                    return Promise.resolve();
+                },
+                getParameters: () => ({ encodings: [{}] }),
+                setParameters: () => {
+                    setParamsCalls++;
+                    return Promise.resolve();
+                },
+            };
+            await mgr.attachVideoStream(stream);
+            assert.equal(replaceCalls, 1, "3c: positive control replaced video track");
+            assert.equal(setParamsCalls, 1, "3c: positive control capped maxFramerate");
+            assert.equal(mgr.videoTrack, track, "3c: positive control retained videoTrack");
+        }
+
+        // 4. Other awaitOwnedMediaValue() callers honor .superseded directly.
+        // 4a. LiveAudioInputManager.connectMicrophone() honors streamResult.superseded and addModuleResult.superseded.
+        {
+            let closedCount = 0;
+            const track = makeFakeTrack("audio");
+            const stream = makeFakeStream(track);
+            const { promise: gumPromise, getSpeciesCalls: gumSpecies } = makeNullThenFallbackSupersededPromise(stream);
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                Promise,
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: () => Promise.resolve() };
+                    }
+                    close() {
+                        closedCount++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => gumPromise,
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const input = new LiveAudioInputManager(() => {});
+            await assert.doesNotReject(() => input.connectMicrophone());
+            await settle();
+            assert.ok(gumSpecies() >= 3, "4a-gum: fallback superseded path ran");
+            assert.equal(closedCount, 1, "4a-gum: pre-prompt AudioContext was closed on streamResult.superseded");
+            assert.equal(track.stopped, true, "4a-gum: late stream track stopped via onSupersededValue");
+            assert.equal(input.stream, null, "4a-gum: stream not stored");
+
+            let workletCtorCalls = 0;
+            let closedCount2 = 0;
+            const track2 = makeFakeTrack("audio");
+            const stream2 = makeFakeStream(track2);
+            const { promise: modPromise, getSpeciesCalls: modSpecies } = makeNullThenFallbackSupersededPromise(undefined);
+            const { LiveAudioInputManager: LiveAudioInputManager2 } = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioInputManager"],
+                {
+                    Promise,
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                            this.audioWorklet = { addModule: () => modPromise };
+                        }
+                        close() {
+                            closedCount2++;
+                            this.state = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                    AudioWorkletNode: class {
+                        constructor() {
+                            workletCtorCalls++;
+                        }
+                    },
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => Promise.resolve(stream2),
+                        },
+                    },
+                    console: { log() {}, warn() {}, error() {} },
+                }
+            );
+            const input2 = new LiveAudioInputManager2(() => {});
+            await assert.doesNotReject(() => input2.connectMicrophone());
+            assert.ok(modSpecies() >= 3, "4a-mod: fallback superseded path ran");
+            assert.equal(workletCtorCalls, 0, "4a-mod: skipped AudioWorkletNode on addModuleResult.superseded");
+            assert.equal(closedCount2, 1, "4a-mod: released AudioContext on addModuleResult.superseded");
+            assert.equal(track2.stopped, true, "4a-mod: stopped stream track on addModuleResult.superseded");
+        }
+
+        // 4b. LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() honor streamResult.superseded.
+        {
+            const camTrack = makeFakeTrack("video");
+            const camStream = makeFakeStream(camTrack);
+            const { promise: camPromise, getSpeciesCalls: camSpecies } =
+                makeNullThenFallbackSupersededPromise(camStream);
+            const scrTrack = makeFakeTrack("video");
+            const scrStream = makeFakeStream(scrTrack);
+            const { promise: scrPromise, getSpeciesCalls: scrSpecies } =
+                makeNullThenFallbackSupersededPromise(scrStream);
+            const { LiveVideoManager, LiveScreenManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoManager", "LiveScreenManager"],
+                {
+                    Promise,
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => camPromise,
+                            getDisplayMedia: () => scrPromise,
+                        },
+                    },
+                    console: { log() {}, warn() {}, error() {} },
+                }
+            );
+            const cam = new LiveVideoManager(null, null);
+            const camStarted = await cam.startWebcam();
+            await settle();
+            assert.ok(camSpecies() >= 3, "4b-cam: fallback superseded path ran");
+            assert.equal(camStarted, false, "4b-cam: startWebcam() returned false on streamResult.superseded");
+            assert.equal(camTrack.stopped, true, "4b-cam: stopped late camera track");
+
+            const scr = new LiveScreenManager(null, null);
+            const scrStarted = await scr.startCapture();
+            await settle();
+            assert.ok(scrSpecies() >= 3, "4b-scr: fallback superseded path ran");
+            assert.equal(scrStarted, false, "4b-scr: startCapture() returned false on streamResult.superseded");
+            assert.equal(scrTrack.stopped, true, "4b-scr: stopped late screen track");
+        }
+
+        // 4c. G3RtcWebRtcManager completeSession(), initiateSession(), and startStatsPolling() honor .superseded.
+        {
+            // completeSession() honors remoteDescResult.superseded.
+            let statsPollCalls = 0;
+            let connectTimerCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setTimeout() {
+                    connectTimerCalls++;
+                    return 1;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            const { promise: srdPromise, getSpeciesCalls: srdSpecies } =
+                makeNullThenFallbackSupersededPromise(undefined);
+            mgr.pc = {
+                connectionState: "connecting",
+                setRemoteDescription: () => srdPromise,
+            };
+            mgr.startStatsPolling = () => {
+                statsPollCalls++;
+            };
+            await mgr.completeSession("v=0\r\n");
+            assert.ok(srdSpecies() >= 3, "4c-srd: fallback superseded path ran");
+            assert.equal(statsPollCalls, 0, "4c-srd: skipped startStatsPolling on remoteDescResult.superseded");
+            assert.equal(connectTimerCalls, 0, "4c-srd: skipped connectTimer on remoteDescResult.superseded");
+
+            // initiateSession() honors videoReplaceSuperseded, localDescResult, iceResult, and finalLocalDescResult.
+            let setParamsCalls = 0;
+            let sldMode = "videoReplace";
+            let sldCalls = 0;
+            let iceCalls = 0;
+            const { G3RtcWebRtcManager: G3RtcInit } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                randomId: () => "id-1",
+                MediaStream: class {
+                    constructor() {
+                        this.id = "remote-1";
+                    }
+                    addTrack() {}
+                },
+                RTCPeerConnection: class {
+                    constructor() {
+                        this.iceGatheringState = "complete";
+                        this.localDescription = { sdp: "v=0\r\n" };
+                        this.connectionState = "new";
+                    }
+                    createDataChannel() {
+                        return { close() {} };
+                    }
+                    addTransceiver(kind, init) {
+                        if (init && init.direction === "sendonly") {
+                            return {
+                                mid: kind === "audio" ? "0" : "1",
+                                sender: {
+                                    replaceTrack: () => Promise.resolve(),
+                                    getParameters: () => ({ encodings: [{}] }),
+                                    setParameters: () => {
+                                        setParamsCalls++;
+                                        return Promise.resolve();
+                                    },
+                                },
+                            };
+                        }
+                        return {
+                            mid: kind === "audio" ? "2" : "3",
+                            receiver: { track: makeFakeTrack(kind) },
+                        };
+                    }
+                    setLocalDescription() {
+                        sldCalls++;
+                        if (sldMode === "sld" && sldCalls === 1) {
+                            return makeNullThenFallbackSupersededPromise(undefined).promise;
+                        }
+                        if (sldMode === "finalSld" && sldCalls === 2) {
+                            return makeNullThenFallbackSupersededPromise(undefined).promise;
+                        }
+                        return Promise.resolve();
+                    }
+                    addEventListener() {}
+                    removeEventListener() {}
+                    close() {}
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const initMgr = new G3RtcInit(null);
+            initMgr.videoTrack = makeFakeTrack("video");
+            initMgr._replaceTrack = () => makeNullThenFallbackSupersededPromise(undefined).promise;
+            const sdp = await initMgr.initiateSession({ wantsVideo: true });
+            assert.equal(sdp, "v=0\r\n", "4c-init-video: initiateSession still completed offer");
+            assert.equal(setParamsCalls, 0, "4c-init-video: skipped setParameters when videoReplaceSuperseded");
+
+            sldMode = "sld";
+            sldCalls = 0;
+            iceCalls = 0;
+            const initMgr2 = new G3RtcInit(null);
+            initMgr2.waitForIceGathering = () => {
+                iceCalls++;
+                return Promise.resolve();
+            };
+            await assert.rejects(
+                () => initMgr2.initiateSession({ wantsVideo: false }),
+                /The WebRTC session was closed/,
+                "4c-init-sld: rejected on localDescResult.superseded"
+            );
+            assert.equal(iceCalls, 0, "4c-init-sld: aborted before waitForIceGathering");
+
+            sldMode = "ice";
+            sldCalls = 0;
+            const initMgr3 = new G3RtcInit(null);
+            initMgr3.waitForIceGathering = () => makeNullThenFallbackSupersededPromise(undefined).promise;
+            await assert.rejects(
+                () => initMgr3.initiateSession({ wantsVideo: false }),
+                /The WebRTC session was closed/,
+                "4c-init-ice: rejected on iceResult.superseded"
+            );
+            assert.equal(sldCalls, 1, "4c-init-ice: aborted before final setLocalDescription");
+
+            sldMode = "finalSld";
+            sldCalls = 0;
+            const initMgr4 = new G3RtcInit(null);
+            await assert.rejects(
+                () => initMgr4.initiateSession({ wantsVideo: false }),
+                /The WebRTC session was closed/,
+                "4c-init-final-sld: rejected on finalLocalDescResult.superseded"
+            );
+            assert.equal(sldCalls, 2, "4c-init-final-sld: rejected right after final setLocalDescription");
+
+            // startStatsPolling() honors statsResult.superseded.
+            let tickFn = null;
+            let fpsUpdates = 0;
+            const { G3RtcWebRtcManager: G3RtcStats } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setInterval(fn) {
+                    tickFn = fn;
+                    return 42;
+                },
+                clearInterval() {},
+                document: {
+                    getElementById(id) {
+                        if (id === "webrtc-fps") {
+                            return {
+                                set textContent(_v) {
+                                    fpsUpdates++;
+                                },
+                            };
+                        }
+                        return null;
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const statsMgr = new G3RtcStats(null);
+            const { promise: statsPromise, getSpeciesCalls: statsSpecies } = makeNullThenFallbackSupersededPromise({
+                forEach(cb) {
+                    cb({ type: "inbound-rtp", framesPerSecond: 30 });
+                },
+            });
+            statsMgr.pc = { getStats: () => statsPromise };
+            statsMgr.startStatsPolling();
+            assert.equal(typeof tickFn, "function", "4c-stats: interval callback captured");
+            await tickFn();
+            assert.ok(statsSpecies() >= 3, "4c-stats: fallback superseded path ran");
+            assert.equal(fpsUpdates, 0, "4c-stats: skipped DOM updates on statsResult.superseded");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -716,7 +716,7 @@ function hasPossibleMediaThenProperty(target) {
  * @param {unknown} value
  * @param {() => boolean} isOwned
  * @param {{fallbackNativePromise?: boolean, settleSupersededNativePromise?: boolean, onSupersededValue?: ((resolved: unknown) => void) | null}} [options]
- * @returns {Promise<{value: unknown}>}
+ * @returns {Promise<{value: unknown, superseded?: boolean}>}
  */
 function awaitOwnedMediaValue(value, isOwned, options) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
@@ -750,10 +750,11 @@ function awaitOwnedMediaValue(value, isOwned, options) {
      * objects or hostile constructors.
      * @param {unknown} target
      * @param {(() => boolean) | null} [shouldRetry=null]
-     * @returns {Promise<{value: unknown}> | null}
+     * @param {boolean} [markSuperseded=false]
+     * @returns {Promise<{value: unknown, superseded?: boolean}> | null}
      */
-    const awaitNativePromise = (target, shouldRetry = null) => {
-        /** @type {((res: {value: unknown}) => void) | undefined} */
+    const awaitNativePromise = (target, shouldRetry = null, markSuperseded = false) => {
+        /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
         let resolveNative;
         /** @type {((err: unknown) => void) | undefined} */
         let rejectNative;
@@ -764,7 +765,17 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         if (
             attachMediaNativePromiseHandlers(
                 target,
-                (resolved) => resolveNative && resolveNative({ value: resolved }),
+                (resolved) => {
+                    if (resolveNative) {
+                        const wrapped = markSuperseded
+                            ? { value: resolved, superseded: true }
+                            : { value: resolved };
+                        if (markSuperseded) {
+                            supersededWrappers.add(wrapped);
+                        }
+                        resolveNative(wrapped);
+                    }
+                },
                 (err) => rejectNative && rejectNative(err),
                 shouldRetry ? { shouldRetry } : null
             )
@@ -797,11 +808,11 @@ function awaitOwnedMediaValue(value, isOwned, options) {
     /**
      * @param {unknown} current
      * @param {boolean} cleanupNonNative
-     * @returns {Promise<{value: unknown}>}
+     * @returns {Promise<{value: unknown, superseded?: boolean}>}
      */
     const settleSuperseded = (current, cleanupNonNative) => {
         if (options && options.settleSupersededNativePromise) {
-            const nativePromise = awaitNativePromise(current);
+            const nativePromise = awaitNativePromise(current, null, true);
             if (nativePromise) {
                 return nativePromise;
             }
@@ -809,7 +820,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         if (!cleanupAbandonedNative(current) && cleanupNonNative) {
             cleanupNonNativeResolved(current);
         }
-        const supersededResult = { value: undefined };
+        const supersededResult = { value: undefined, superseded: true };
         supersededWrappers.add(supersededResult);
         return Promise.resolve(supersededResult);
     };
@@ -817,7 +828,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
      * @param {unknown} current
      * @param {Set<unknown> | null} seen
      * @param {boolean} fromFinish
-     * @returns {Promise<{value: unknown}>}
+     * @returns {Promise<{value: unknown, superseded?: boolean}>}
      */
     const awaitValue = (current, seen, fromFinish) => {
         if (!current || (typeof current !== "object" && typeof current !== "function")) {
@@ -913,7 +924,12 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 }
             }
             const isNativePromise = cleanupAbandonedNative(current);
-            return Promise.resolve({ value: isNativePromise ? undefined : current });
+            if (isNativePromise) {
+                const supersededResult = { value: undefined, superseded: true };
+                supersededWrappers.add(supersededResult);
+                return Promise.resolve(supersededResult);
+            }
+            return Promise.resolve({ value: current });
         }
         const isNativeThen = then === Promise.prototype.then || isCrossRealmNativeMediaPromiseThen(current, then);
         if (isNativeThen) {
@@ -937,7 +953,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                     return false;
                 }
             };
-            /** @type {((res: {value: unknown}) => void) | undefined} */
+            /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
             let resolveNative;
             /** @type {((err: unknown) => void) | undefined} */
             let rejectNative;
@@ -5452,29 +5468,30 @@ class LiveAudioInputManager {
                 return;
             }
             streamPromise = getUserMedia.call(mediaDevices, constraints);
-            stream = /** @type {MediaStream} */ (
-                (
-                    await awaitOwnedMediaValue(
-                        streamPromise,
-                        () => !isDisconnected() && !isDataGenerationChanged(),
-                        {
-                            fallbackNativePromise: true,
-                            onSupersededValue: (lateStream) => {
-                                if (!lateStream) return;
-                                if (isWeakKey(lateStream)) {
-                                    if (releasedAudioInputResources.has(lateStream)) return;
-                                    releasedAudioInputResources.add(lateStream);
-                                }
-                                stopStreamTracks(
-                                    /** @type {MediaStream} */ (lateStream),
-                                    "microphone",
-                                    () => false
-                                );
-                            },
+            const streamResult = await awaitOwnedMediaValue(
+                streamPromise,
+                () => !isDisconnected() && !isDataGenerationChanged(),
+                {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (lateStream) => {
+                        if (!lateStream) return;
+                        if (isWeakKey(lateStream)) {
+                            if (releasedAudioInputResources.has(lateStream)) return;
+                            releasedAudioInputResources.add(lateStream);
                         }
-                    )
-                ).value
+                        stopStreamTracks(
+                            /** @type {MediaStream} */ (lateStream),
+                            "microphone",
+                            () => false
+                        );
+                    },
+                }
             );
+            if (streamResult.superseded) {
+                releasePreStreamResources(null);
+                return;
+            }
+            stream = /** @type {MediaStream} */ (streamResult.value);
         } catch (error) {
             isDataGenerationChanged();
             suppressNativePromiseRejection(streamPromise);
@@ -5660,11 +5677,15 @@ class LiveAudioInputManager {
                 return;
             }
             addModulePromise = addModule.call(audioWorklet, "/frontend/input-processor.js");
-            await awaitOwnedMediaValue(
+            const addModuleResult = await awaitOwnedMediaValue(
                 addModulePromise,
                 () => !isConnectSuperseded(),
                 { fallbackNativePromise: true }
             );
+            if (addModuleResult.superseded) {
+                releaseIfStillOwned();
+                return;
+            }
         } catch (error) {
             isDataGenerationChanged();
             suppressNativePromiseRejection(addModulePromise);
@@ -8382,20 +8403,20 @@ class LiveVideoManager extends LiveFrameSource {
             streamPromise = getUserMedia.call(mediaDevices, {
                 video: deviceId ? { deviceId: { exact: deviceId } } : true,
             });
-            stream = /** @type {MediaStream} */ (
-                (
-                    await awaitOwnedMediaValue(streamPromise, isOwned, {
-                        fallbackNativePromise: true,
-                        onSupersededValue: (lateStream) => {
-                            stopStreamTracks(
-                                /** @type {MediaStream | null | undefined} */ (lateStream),
-                                "video",
-                                () => false
-                            );
-                        },
-                    })
-                ).value
-            );
+            const streamResult = await awaitOwnedMediaValue(streamPromise, isOwned, {
+                fallbackNativePromise: true,
+                onSupersededValue: (lateStream) => {
+                    stopStreamTracks(
+                        /** @type {MediaStream | null | undefined} */ (lateStream),
+                        "video",
+                        () => false
+                    );
+                },
+            });
+            if (streamResult.superseded) {
+                return false;
+            }
+            stream = /** @type {MediaStream} */ (streamResult.value);
         } catch (error) {
             isDataGenerationChanged();
             suppressNativePromiseRejection(streamPromise);
@@ -8551,20 +8572,20 @@ class LiveScreenManager extends LiveFrameSource {
                 return false;
             }
             streamPromise = getDisplayMedia.call(mediaDevices);
-            stream = /** @type {MediaStream} */ (
-                (
-                    await awaitOwnedMediaValue(streamPromise, isOwned, {
-                        fallbackNativePromise: true,
-                        onSupersededValue: (lateStream) => {
-                            stopStreamTracks(
-                                /** @type {MediaStream | null | undefined} */ (lateStream),
-                                "screen",
-                                () => false
-                            );
-                        },
-                    })
-                ).value
-            );
+            const streamResult = await awaitOwnedMediaValue(streamPromise, isOwned, {
+                fallbackNativePromise: true,
+                onSupersededValue: (lateStream) => {
+                    stopStreamTracks(
+                        /** @type {MediaStream | null | undefined} */ (lateStream),
+                        "screen",
+                        () => false
+                    );
+                },
+            });
+            if (streamResult.superseded) {
+                return false;
+            }
+            stream = /** @type {MediaStream} */ (streamResult.value);
         } catch (error) {
             isDataGenerationChanged();
             suppressNativePromiseRejection(streamPromise);
@@ -11945,12 +11966,14 @@ class G3RtcWebRtcManager {
                 isVideoChanged();
                 ensureOpen();
                 if (!isVideoChanged()) {
+                    let videoReplaceSuperseded = false;
                     try {
-                        await awaitOwnedMediaValue(
+                        const replaceResult = await awaitOwnedMediaValue(
                             replaceTrack.call(this, sendVideoSender, videoTrack, isVideoChanged),
                             () => isSessionOpen() && !isVideoChanged(),
                             { fallbackNativePromise: true }
                         );
+                        videoReplaceSuperseded = Boolean(replaceResult.superseded);
                     } catch (error) {
                         isVideoChanged();
                         ensureOpen();
@@ -11960,7 +11983,7 @@ class G3RtcWebRtcManager {
                     }
                     isVideoChanged();
                     ensureOpen();
-                    if (!isVideoChanged()) {
+                    if (!videoReplaceSuperseded && !isVideoChanged()) {
                         await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
                             this,
                             sendVideoSender,
@@ -12021,14 +12044,17 @@ class G3RtcWebRtcManager {
 
             const setLocalDescription = /** @type {() => Promise<void>} */ (pc.setLocalDescription);
             ensureOpen();
-            await awaitOwnedMediaValue(setLocalDescription.call(pc), isSessionOpen, {
+            const localDescResult = await awaitOwnedMediaValue(setLocalDescription.call(pc), isSessionOpen, {
                 fallbackNativePromise: true,
                 settleSupersededNativePromise: true,
             });
+            if (localDescResult.superseded) {
+                throw new Error("The WebRTC session was closed.");
+            }
             ensureOpen();
             const waitForIceGathering = this.waitForIceGathering;
             ensureOpen();
-            await awaitOwnedMediaValue(
+            const iceResult = await awaitOwnedMediaValue(
                 waitForIceGathering.call(this, WEBRTC_ICE_GATHERING_TIMEOUT_MS),
                 isSessionOpen,
                 {
@@ -12036,15 +12062,21 @@ class G3RtcWebRtcManager {
                     settleSupersededNativePromise: true,
                 }
             );
+            if (iceResult.superseded) {
+                throw new Error("The WebRTC session was closed.");
+            }
             ensureOpen();
             const setFinalLocalDescription = /** @type {() => Promise<void>} */ (
                 pc.setLocalDescription
             );
             ensureOpen();
-            await awaitOwnedMediaValue(setFinalLocalDescription.call(pc), isSessionOpen, {
+            const finalLocalDescResult = await awaitOwnedMediaValue(setFinalLocalDescription.call(pc), isSessionOpen, {
                 fallbackNativePromise: true,
                 settleSupersededNativePromise: true,
             });
+            if (finalLocalDescResult.superseded) {
+                throw new Error("The WebRTC session was closed.");
+            }
             ensureOpen();
 
             const midToGroupId = new Map();
@@ -12502,7 +12534,7 @@ class G3RtcWebRtcManager {
         if (!isSessionStillOwned()) return;
         const fixedSdp = G3RtcWebRtcManager.fixAnswerSdp(answerSdp);
         if (!isSessionStillOwned()) return;
-        await awaitOwnedMediaValue(
+        const remoteDescResult = await awaitOwnedMediaValue(
             setRemoteDescription.call(pc, {
                 type: "answer",
                 sdp: fixedSdp,
@@ -12512,7 +12544,7 @@ class G3RtcWebRtcManager {
         );
         // close() (e.g. Disconnect) or a newer session ran meanwhile; don't
         // start polling or a connect timer for a connection that's gone.
-        if (!isSessionStillOwned()) return;
+        if (remoteDescResult.superseded || !isSessionStillOwned()) return;
 
         /** @type {HTMLVideoElement | null} */
         let videoEl = null;
@@ -13000,20 +13032,38 @@ class G3RtcWebRtcManager {
         }
         const micStartToken = nextMediaGenerationValue(prevMicStartToken, micStartCount);
         let micStartTokenStored = false;
+        let micStartTokenHadOwnData = false;
         try {
             this._micStartToken = micStartToken;
             micStartTokenStored = true;
+            micStartTokenHadOwnData = hasOwnDataProperty(this, "_micStartToken");
         } catch {
             // Best effort; fallback ownership checks still guard micStream.
         }
+        let supersededByNewerStart = false;
         const isSupersededByNewerStart = () => {
-            if (isNewerStart()) return true;
-            if (!micStartTokenStored) return false;
-            try {
-                return this._micStartToken !== micStartToken || isNewerStart();
-            } catch {
-                return isNewerStart();
+            if (supersededByNewerStart) return true;
+            if (isNewerStart()) {
+                supersededByNewerStart = true;
+                return true;
             }
+            if (!micStartTokenStored) return false;
+            if (isOwnDataFieldChanged(this, "_micStartToken", micStartToken, micStartTokenHadOwnData)) {
+                supersededByNewerStart = true;
+                return true;
+            }
+            try {
+                if (this._micStartToken !== micStartToken || isNewerStart()) {
+                    supersededByNewerStart = true;
+                    return true;
+                }
+            } catch {
+                if (isNewerStart()) {
+                    supersededByNewerStart = true;
+                    return true;
+                }
+            }
+            return false;
         };
         const isSupersededOrGenerationChanged = () => {
             if (isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart()) return true;
@@ -13055,30 +13105,32 @@ class G3RtcWebRtcManager {
             streamPromise = getUserMedia.call(mediaDevices, {
                 audio: audioConstraints,
             });
-            stream = /** @type {MediaStream} */ (
-                (
-                    await awaitOwnedMediaValue(
-                        streamPromise,
-                        () => !isStopped() && !isDataMicGenerationChanged() && !isSupersededByNewerStart(),
-                        {
-                            fallbackNativePromise: true,
-                            onSupersededValue: (lateStream) => {
-                                stopStreamTracks(
-                                    /** @type {MediaStream | null | undefined} */ (lateStream),
-                                    "microphone",
-                                    () => false
-                                );
-                            },
-                        }
-                    )
-                ).value
+            const streamResult = await awaitOwnedMediaValue(
+                streamPromise,
+                () => !isStopped() && !isDataMicGenerationChanged() && !isSupersededByNewerStart(),
+                {
+                    fallbackNativePromise: true,
+                    onSupersededValue: (lateStream) => {
+                        stopStreamTracks(
+                            /** @type {MediaStream | null | undefined} */ (lateStream),
+                            "microphone",
+                            () => false
+                        );
+                    },
+                }
             );
+            if (streamResult.superseded) {
+                return;
+            }
+            stream = /** @type {MediaStream} */ (streamResult.value);
         } catch (error) {
-            isDataMicGenerationChanged();
+            let superseded = isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart();
             suppressNativePromiseRejection(streamPromise);
             // Superseded while the prompt was open (see below); reporting the
             // refusal would make the caller turn off the newer mic.
-            let superseded = isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart();
+            if (!superseded) {
+                superseded = isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart();
+            }
             if (!superseded) {
                 try {
                     superseded = !isSameMediaGeneration(generation, this.micGeneration);
@@ -13278,6 +13330,7 @@ class G3RtcWebRtcManager {
                 let audioSender;
                 let closeCountBeforeSender = 0;
                 let initiateCountBeforeSender = 0;
+                let replaceSuperseded = false;
                 try {
                     closeCountBeforeSender = g3RtcCloseCounts.get(this) || 0;
                     initiateCountBeforeSender = g3RtcInitiateCounts.get(this) || 0;
@@ -13330,7 +13383,7 @@ class G3RtcWebRtcManager {
                             !isSupersededByNewerStart() &&
                             (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeSender &&
                             (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeSender;
-                        await awaitOwnedMediaValue(
+                        const replaceResult = await awaitOwnedMediaValue(
                             replaceTrack.call(
                                 this,
                                 audioSender,
@@ -13340,6 +13393,7 @@ class G3RtcWebRtcManager {
                             isReplaceOwned,
                             { fallbackNativePromise: true }
                         );
+                        replaceSuperseded = Boolean(replaceResult.superseded);
                     }
                 } catch (error) {
                     const isSenderDropped = () =>
@@ -13403,7 +13457,7 @@ class G3RtcWebRtcManager {
                             shouldRun: isAudioSenderStillOwned,
                         });
                     };
-                    if (isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart()) {
+                    if (replaceSuperseded || isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart()) {
                         clearOwnedAudioSender();
                         stopStreamOnce();
                         return;
@@ -13828,20 +13882,38 @@ class G3RtcWebRtcManager {
         }
         const attachToken = nextMediaGenerationValue(prevAttachToken, attachCount);
         let attachTokenStored = false;
+        let attachTokenHadOwnData = false;
         try {
             this._videoAttachToken = attachToken;
             attachTokenStored = true;
+            attachTokenHadOwnData = hasOwnDataProperty(this, "_videoAttachToken");
         } catch {
             // Best effort; fallback ownership checks still guard videoTrack.
         }
+        let supersededByNewerAttach = false;
         const isSupersededByNewerAttach = () => {
-            if (isNewerAttach()) return true;
-            if (!attachTokenStored) return false;
-            try {
-                return this._videoAttachToken !== attachToken || isNewerAttach();
-            } catch {
-                return isNewerAttach();
+            if (supersededByNewerAttach) return true;
+            if (isNewerAttach()) {
+                supersededByNewerAttach = true;
+                return true;
             }
+            if (!attachTokenStored) return false;
+            if (isOwnDataFieldChanged(this, "_videoAttachToken", attachToken, attachTokenHadOwnData)) {
+                supersededByNewerAttach = true;
+                return true;
+            }
+            try {
+                if (this._videoAttachToken !== attachToken || isNewerAttach()) {
+                    supersededByNewerAttach = true;
+                    return true;
+                }
+            } catch {
+                if (isNewerAttach()) {
+                    supersededByNewerAttach = true;
+                    return true;
+                }
+            }
+            return false;
         };
         const isSupersededOrGenerationChanged = () => {
             if (isDetached() || isDataVideoGenerationChanged() || isSupersededByNewerAttach()) return true;
@@ -13938,6 +14010,7 @@ class G3RtcWebRtcManager {
         let videoSenderDescBefore = null;
         let closeCountBeforeSender = 0;
         let initiateCountBeforeSender = 0;
+        let replaceSuperseded = false;
         try {
             closeCountBeforeSender = g3RtcCloseCounts.get(this) || 0;
             initiateCountBeforeSender = g3RtcInitiateCounts.get(this) || 0;
@@ -13992,7 +14065,7 @@ class G3RtcWebRtcManager {
                     !isSupersededByNewerAttach() &&
                     (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeSender &&
                     (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeSender;
-                await awaitOwnedMediaValue(
+                const replaceResult = await awaitOwnedMediaValue(
                     replaceTrack.call(
                         this,
                         videoSender,
@@ -14002,6 +14075,7 @@ class G3RtcWebRtcManager {
                     isReplaceOwned,
                     { fallbackNativePromise: true }
                 );
+                replaceSuperseded = Boolean(replaceResult.superseded);
             }
         } catch (error) {
             const isSenderDropped = () =>
@@ -14064,7 +14138,7 @@ class G3RtcWebRtcManager {
                     shouldRun: isVideoSenderStillOwned,
                 });
             };
-            if (isDetached() || isDataVideoGenerationChanged() || isSupersededByNewerAttach()) {
+            if (replaceSuperseded || isDetached() || isDataVideoGenerationChanged() || isSupersededByNewerAttach()) {
                 clearOwnedVideoSender();
                 return;
             }
@@ -14348,14 +14422,11 @@ class G3RtcWebRtcManager {
                         };
                         const getStats = pc.getStats;
                         if (!isTickCurrent()) return;
-                        const stats = /** @type {RTCStatsReport | null | undefined} */ (
-                            (
-                                await awaitOwnedMediaValue(getStats.call(pc), isTickCurrent, {
-                                    fallbackNativePromise: true,
-                                })
-                            ).value
-                        );
-                        if (!isTickCurrent()) return;
+                        const statsResult = await awaitOwnedMediaValue(getStats.call(pc), isTickCurrent, {
+                            fallbackNativePromise: true,
+                        });
+                        if (statsResult.superseded || !isTickCurrent()) return;
+                        const stats = /** @type {RTCStatsReport | null | undefined} */ (statsResult.value);
                         let bytesReceived = 0;
                         let hasBytesReceived = false;
                         let bytesSent = 0;
