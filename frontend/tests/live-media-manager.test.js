@@ -103525,3 +103525,816 @@ test("G3RtcWebRtcManager completeSession() and startStatsPolling() latch sticky 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager observes own-data generation/audioContext supersession before rejection suppression and latches sticky audioContextSwapped", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    const attachSpeciesBounce = (promise, onBounce) => {
+        Object.defineProperty(promise, "constructor", {
+            configurable: true,
+            value: {
+                get [Symbol.species]() {
+                    onBounce();
+                    return Promise;
+                },
+            },
+        });
+    };
+
+    const mutateOwnData = (obj, prop, mode, nextVal) => {
+        if (mode === "bump") {
+            obj[prop] = nextVal;
+        } else if (mode === "delete") {
+            delete obj[prop];
+        } else if (mode === "setter-only") {
+            Object.defineProperty(obj, prop, {
+                configurable: true,
+                enumerable: true,
+                set() {},
+            });
+        }
+    };
+
+    const restoreOwnData = (obj, prop, origVal) => {
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: origVal,
+        });
+    };
+
+    const makeAudioOutput = (extraGlobals = {}) =>
+        loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            Promise,
+            atob,
+            console: { log() {}, warn() {}, error() {} },
+            ...extraGlobals,
+        });
+
+    try {
+        // 1. playAudioChunk() shadowed ready.then mutates own-data generation (bump / delete / setter-only)
+        //    and Symbol.species bounces it back during suppressNativePromiseRejection(ready).
+        for (const mode of ["bump", "delete", "setter-only"]) {
+            let errorLogs = 0;
+            const { LiveAudioOutputManager } = makeAudioOutput({
+                console: { log() {}, warn() {}, error() { errorLogs++; } },
+            });
+            const ao = new LiveAudioOutputManager();
+            const origGen = ao.generation;
+            let thenCalls = 0;
+            let speciesBounces = 0;
+            let chainedCatchReads = 0;
+            let resumeCalls = 0;
+            ao._resumeAudioContext = () => {
+                resumeCalls++;
+            };
+            const ready = Promise.reject(new Error(`ready reject ${mode}`));
+            attachSpeciesBounce(ready, () => {
+                speciesBounces++;
+                restoreOwnData(ao, "generation", origGen);
+            });
+            ready.then = () => {
+                thenCalls++;
+                mutateOwnData(ao, "generation", mode, origGen + 1);
+                return {
+                    get catch() {
+                        chainedCatchReads++;
+                        return () => {};
+                    },
+                };
+            };
+            ao._initializeAudioContext = () => ({ ready, audioContext: { state: "suspended" } });
+            ao.playAudioChunk("AAAA");
+            assert.equal(thenCalls, 1, `1/${mode}: shadowed ready.then ran`);
+            assert.ok(speciesBounces >= 1, `1/${mode}: Symbol.species bounced generation back`);
+            assert.equal(chainedCatchReads, 0, `1/${mode}: did not read chained.catch after supersession`);
+            assert.equal(resumeCalls, 0, `1/${mode}: did not call _resumeAudioContext after supersession`);
+            assert.equal(errorLogs, 0, `1/${mode}: logged no errors`);
+        }
+
+        // 2. playAudioChunk() chained.catch paths (custom catch, throwing custom catch, native catch, non-function catch)
+        //    with Symbol.species bounce-back during suppression.
+        {
+            // 2a: custom chained.catch mutates generation; chained Symbol.species bounces it back;
+            //     also test chained Symbol.species mutating generation and catchResult Symbol.species bouncing back.
+            for (const stage of ["catch-fn", "chained-species"]) {
+                const { LiveAudioOutputManager } = makeAudioOutput();
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                let catchCalls = 0;
+                let speciesBounces = 0;
+                let resumeCalls = 0;
+                ao._resumeAudioContext = () => {
+                    resumeCalls++;
+                };
+                const chained = Promise.reject(new Error(`chained reject ${stage}`));
+                if (stage === "catch-fn") {
+                    attachSpeciesBounce(chained, () => {
+                        speciesBounces++;
+                        restoreOwnData(ao, "generation", origGen);
+                    });
+                    chained.catch = () => {
+                        catchCalls++;
+                        ao.generation = origGen + 1;
+                        return null;
+                    };
+                } else {
+                    const catchResult = Promise.reject(new Error(`catchResult reject ${stage}`));
+                    attachSpeciesBounce(chained, () => {
+                        ao.generation = origGen + 1;
+                    });
+                    attachSpeciesBounce(catchResult, () => {
+                        speciesBounces++;
+                        restoreOwnData(ao, "generation", origGen);
+                    });
+                    chained.catch = () => {
+                        catchCalls++;
+                        return catchResult;
+                    };
+                }
+                const ready = {
+                    then() {
+                        return chained;
+                    },
+                };
+                ao._initializeAudioContext = () => ({ ready, audioContext: { state: "suspended" } });
+                ao.playAudioChunk("AAAA");
+                assert.equal(catchCalls, 1, `2a/${stage}: custom chained.catch ran`);
+                assert.ok(speciesBounces >= 1, `2a/${stage}: Symbol.species bounced generation back`);
+                assert.equal(resumeCalls, 0, `2a/${stage}: skipped _resumeAudioContext after supersession`);
+            }
+
+            // 2b: custom chained.catch mutates generation and throws; chained Symbol.species bounces back in catch.
+            {
+                let errorLogs = 0;
+                let reportCalls = 0;
+                const { LiveAudioOutputManager } = makeAudioOutput({
+                    console: { log() {}, warn() {}, error() { errorLogs++; } },
+                });
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                ao.reportFailure = () => {
+                    reportCalls++;
+                };
+                let catchCalls = 0;
+                let speciesBounces = 0;
+                const chained = Promise.reject(new Error("chained throw reject"));
+                attachSpeciesBounce(chained, () => {
+                    speciesBounces++;
+                    restoreOwnData(ao, "generation", origGen);
+                });
+                chained.catch = () => {
+                    catchCalls++;
+                    ao.generation = origGen + 1;
+                    throw new Error("chained.catch boom");
+                };
+                const ready = {
+                    then() {
+                        return chained;
+                    },
+                };
+                ao._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                ao.playAudioChunk("AAAA");
+                assert.equal(catchCalls, 1, "2b: custom chained.catch threw");
+                assert.ok(speciesBounces >= 1, "2b: Symbol.species bounced generation back");
+                assert.equal(errorLogs, 0, "2b: suppressed stale console.error");
+                assert.equal(reportCalls, 0, "2b: suppressed stale reportFailure");
+            }
+
+            // 2c: native chained.catch and non-function chained.catch=null where chained Symbol.species mutates
+            //     generation and catchResult Symbol.species bounces it back.
+            for (const mode of ["native-catch", "non-fn-catch"]) {
+                const { LiveAudioOutputManager } = makeAudioOutput();
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                let resumeCalls = 0;
+                let speciesBounces = 0;
+                ao._resumeAudioContext = () => {
+                    resumeCalls++;
+                };
+                const chained = Promise.resolve();
+                if (mode === "non-fn-catch") {
+                    chained.catch = null;
+                }
+                let ctorCalls = 0;
+                Object.defineProperty(chained, "constructor", {
+                    configurable: true,
+                    value: {
+                        get [Symbol.species]() {
+                            ctorCalls++;
+                            ao.generation = origGen + 1;
+                            return function SpeciesPromise(exec) {
+                                const p = new Promise(exec);
+                                attachSpeciesBounce(p, () => {
+                                    speciesBounces++;
+                                    restoreOwnData(ao, "generation", origGen);
+                                });
+                                return p;
+                            };
+                        },
+                    },
+                });
+                const ready = {
+                    then() {
+                        return chained;
+                    },
+                };
+                ao._initializeAudioContext = () => ({ ready, audioContext: { state: "suspended" } });
+                ao.playAudioChunk("AAAA");
+                assert.ok(ctorCalls >= 1, `2c/${mode}: chained Symbol.species mutated generation`);
+                assert.ok(speciesBounces >= 1, `2c/${mode}: catchResult Symbol.species bounced generation back`);
+                assert.equal(resumeCalls, 0, `2c/${mode}: skipped _resumeAudioContext after supersession`);
+            }
+        }
+
+        // 3. playAudioChunk() catch block: throwing ready.then (thenInvoked=true), throwing ready.then getter
+        //    (!thenInvoked), and suppressReadyRejection() custom thenable bounce-back.
+        {
+            // 3a: throwing shadowed ready.then + Symbol.species bounce-back.
+            for (const mode of ["bump", "delete"]) {
+                let errorLogs = 0;
+                let reportCalls = 0;
+                const { LiveAudioOutputManager } = makeAudioOutput({
+                    console: { log() {}, warn() {}, error() { errorLogs++; } },
+                });
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                ao.reportFailure = () => {
+                    reportCalls++;
+                };
+                let thenCalls = 0;
+                let speciesBounces = 0;
+                const ready = Promise.reject(new Error(`3a reject ${mode}`));
+                attachSpeciesBounce(ready, () => {
+                    speciesBounces++;
+                    restoreOwnData(ao, "generation", origGen);
+                });
+                ready.then = () => {
+                    thenCalls++;
+                    mutateOwnData(ao, "generation", mode, origGen + 1);
+                    throw new Error("ready.then boom");
+                };
+                ao._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                ao.playAudioChunk("AAAA");
+                assert.equal(thenCalls, 1, `3a/${mode}: ready.then threw`);
+                assert.ok(speciesBounces >= 1, `3a/${mode}: Symbol.species bounced generation back`);
+                assert.equal(errorLogs, 0, `3a/${mode}: suppressed stale console.error`);
+                assert.equal(reportCalls, 0, `3a/${mode}: suppressed stale reportFailure`);
+            }
+
+            // 3b: throwing ready.then getter (!thenInvoked) + Symbol.species bounce-back.
+            {
+                let errorLogs = 0;
+                let reportCalls = 0;
+                const { LiveAudioOutputManager } = makeAudioOutput({
+                    console: { log() {}, warn() {}, error() { errorLogs++; } },
+                });
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                ao.reportFailure = () => {
+                    reportCalls++;
+                };
+                let getterCalls = 0;
+                let speciesBounces = 0;
+                const ready = Promise.reject(new Error("3b reject"));
+                attachSpeciesBounce(ready, () => {
+                    speciesBounces++;
+                    restoreOwnData(ao, "generation", origGen);
+                });
+                Object.defineProperty(ready, "then", {
+                    configurable: true,
+                    get() {
+                        getterCalls++;
+                        ao.generation = origGen + 1;
+                        throw new Error("ready.then getter boom");
+                    },
+                });
+                ao._initializeAudioContext = () => ({ ready, audioContext: { state: "running" } });
+                ao.playAudioChunk("AAAA");
+                assert.equal(getterCalls, 1, "3b: ready.then getter threw");
+                assert.ok(speciesBounces >= 1, "3b: Symbol.species bounced generation back");
+                assert.equal(errorLogs, 0, "3b: suppressed stale console.error");
+                assert.equal(reportCalls, 0, "3b: suppressed stale reportFailure");
+            }
+
+            // 3c: suppressReadyRejection() custom thenable mutates generation and returns chainedReady whose
+            //     Symbol.species bounces generation back.
+            {
+                let errorLogs = 0;
+                let reportCalls = 0;
+                const { LiveAudioOutputManager } = makeAudioOutput({
+                    console: { log() {}, warn() {}, error() { errorLogs++; } },
+                });
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                ao.reportFailure = () => {
+                    reportCalls++;
+                };
+                let suppressThenCalls = 0;
+                let speciesBounces = 0;
+                const chainedReady = Promise.reject(new Error("3c chainedReady reject"));
+                attachSpeciesBounce(chainedReady, () => {
+                    speciesBounces++;
+                    restoreOwnData(ao, "generation", origGen);
+                });
+                const ready = {
+                    then() {
+                        suppressThenCalls++;
+                        ao.generation = origGen + 1;
+                        return chainedReady;
+                    },
+                };
+                ao._initializeAudioContext = () => ({
+                    ready,
+                    get audioContext() {
+                        throw new Error("audioContext getter boom");
+                    },
+                });
+                ao.playAudioChunk("AAAA");
+                assert.equal(suppressThenCalls, 1, "3c: suppressReadyRejection invoked custom then");
+                assert.ok(speciesBounces >= 1, "3c: chainedReady Symbol.species bounced generation back");
+                assert.equal(errorLogs, 0, "3c: suppressed stale console.error");
+                assert.equal(reportCalls, 0, "3c: suppressed stale reportFailure");
+            }
+        }
+
+        // 4. clear() shadowed ready.then + Symbol.species bounce-back, native ready->result bounce-back,
+        //    and catch bounce-back.
+        {
+            // 4a: shadowed ready.then mutates generation and Symbol.species bounces it back -> skips result.catch().
+            for (const mode of ["bump", "delete"]) {
+                const { LiveAudioOutputManager } = makeAudioOutput();
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                let thenCalls = 0;
+                let speciesBounces = 0;
+                let resultCatchCalls = 0;
+                const ready = Promise.reject(new Error(`4a reject ${mode}`));
+                attachSpeciesBounce(ready, () => {
+                    speciesBounces++;
+                    restoreOwnData(ao, "generation", origGen);
+                });
+                ready.then = () => {
+                    thenCalls++;
+                    mutateOwnData(ao, "generation", mode, origGen + 1);
+                    return {
+                        catch() {
+                            resultCatchCalls++;
+                        },
+                    };
+                };
+                ao.ready = ready;
+                ao.audioContext = { state: "running" };
+                ao.clear();
+                assert.equal(thenCalls, 1, `4a/${mode}: shadowed ready.then ran`);
+                assert.ok(speciesBounces >= 1, `4a/${mode}: Symbol.species bounced generation back`);
+                assert.equal(resultCatchCalls, 0, `4a/${mode}: skipped superseded result.catch()`);
+            }
+
+            // 4b: native ready Symbol.species mutates generation during attach and returns result whose
+            //     Symbol.species bounces generation back -> late onWorkletReady does not post "clear".
+            {
+                const { LiveAudioOutputManager } = makeAudioOutput();
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                let clearPosts = 0;
+                let speciesBounces = 0;
+                const ready = Promise.resolve({
+                    port: {
+                        postMessage() {
+                            clearPosts++;
+                        },
+                    },
+                });
+                Object.defineProperty(ready, "constructor", {
+                    configurable: true,
+                    value: {
+                        get [Symbol.species]() {
+                            ao.generation = origGen + 1;
+                            return function ClearSpeciesPromise(exec) {
+                                const p = new Promise(exec);
+                                attachSpeciesBounce(p, () => {
+                                    speciesBounces++;
+                                    restoreOwnData(ao, "generation", origGen);
+                                });
+                                return p;
+                            };
+                        },
+                    },
+                });
+                ao.ready = ready;
+                ao.audioContext = { state: "running" };
+                ao.clear();
+                await settle();
+                assert.ok(speciesBounces >= 1, "4b: result Symbol.species bounced generation back");
+                assert.equal(clearPosts, 0, "4b: stale onWorkletReady skipped postMessage('clear')");
+            }
+
+            // 4c: shadowed ready.then captures onWorkletReady, mutates generation, and throws;
+            //     ready Symbol.species bounces generation back in catch -> calling onWorkletReady skips postMessage.
+            {
+                const { LiveAudioOutputManager } = makeAudioOutput();
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                let capturedOnReady = null;
+                let speciesBounces = 0;
+                let clearPosts = 0;
+                const ready = Promise.reject(new Error("4c reject"));
+                attachSpeciesBounce(ready, () => {
+                    speciesBounces++;
+                    restoreOwnData(ao, "generation", origGen);
+                });
+                ready.then = (onFulfilled) => {
+                    capturedOnReady = onFulfilled;
+                    ao.generation = origGen + 1;
+                    throw new Error("4c then boom");
+                };
+                ao.ready = ready;
+                ao.audioContext = { state: "running" };
+                ao.clear();
+                assert.equal(typeof capturedOnReady, "function", "4c: captured onWorkletReady");
+                assert.ok(speciesBounces >= 1, "4c: Symbol.species bounced generation back in catch");
+                capturedOnReady({
+                    port: {
+                        postMessage() {
+                            clearPosts++;
+                        },
+                    },
+                });
+                assert.equal(clearPosts, 0, "4c: stale onWorkletReady skipped postMessage('clear')");
+            }
+        }
+
+        // 5. resumeContext() init.ready getter & custom-thenable suppressPromiseRejection() bounce-back.
+        {
+            // 5a: init.ready getter mutates generation and native ready Symbol.species bounces it back.
+            for (const mode of ["bump", "delete"]) {
+                const { LiveAudioOutputManager } = makeAudioOutput();
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                let readyGetterCalls = 0;
+                let audioCtxGetterCalls = 0;
+                let speciesBounces = 0;
+                let resumeCalls = 0;
+                ao._resumeAudioContext = () => {
+                    resumeCalls++;
+                };
+                const ready = Promise.reject(new Error(`5a reject ${mode}`));
+                attachSpeciesBounce(ready, () => {
+                    speciesBounces++;
+                    restoreOwnData(ao, "generation", origGen);
+                });
+                ao._initializeAudioContext = () => ({
+                    get ready() {
+                        readyGetterCalls++;
+                        mutateOwnData(ao, "generation", mode, origGen + 1);
+                        return ready;
+                    },
+                    get audioContext() {
+                        audioCtxGetterCalls++;
+                        return { state: "suspended", resume: () => Promise.resolve() };
+                    },
+                });
+                ao.resumeContext();
+                assert.equal(readyGetterCalls, 1, `5a/${mode}: init.ready getter ran`);
+                assert.ok(speciesBounces >= 1, `5a/${mode}: Symbol.species bounced generation back`);
+                assert.equal(audioCtxGetterCalls, 0, `5a/${mode}: skipped init.audioContext read`);
+                assert.equal(resumeCalls, 0, `5a/${mode}: skipped _resumeAudioContext`);
+            }
+
+            // 5b: custom thenable init.ready.catch() mutates generation and chained Symbol.species bounces it back.
+            {
+                const { LiveAudioOutputManager } = makeAudioOutput();
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                let catchCalls = 0;
+                let speciesBounces = 0;
+                let resumeCalls = 0;
+                ao._resumeAudioContext = () => {
+                    resumeCalls++;
+                };
+                const chained = Promise.reject(new Error("5b chained reject"));
+                attachSpeciesBounce(chained, () => {
+                    speciesBounces++;
+                    restoreOwnData(ao, "generation", origGen);
+                });
+                ao._initializeAudioContext = () => ({
+                    ready: {
+                        catch() {
+                            catchCalls++;
+                            ao.generation = origGen + 1;
+                            return chained;
+                        },
+                    },
+                    audioContext: { state: "suspended", resume: () => Promise.resolve() },
+                });
+                ao.resumeContext();
+                assert.equal(catchCalls, 1, "5b: custom ready.catch ran");
+                assert.ok(speciesBounces >= 1, "5b: chained Symbol.species bounced generation back");
+                assert.equal(resumeCalls, 0, "5b: skipped _resumeAudioContext after supersession");
+            }
+        }
+
+        // 6. _resumeAudioContext() pre-suppress isSuperseded() & sticky audioContextSwapped across all branches.
+        {
+            // 6a: throwing result.then getter mutates generation or audioContext (swap / delete / setter-only /
+            //     replaced-getter / null-entry-to-other-to-null) and Symbol.species bounces it back.
+            for (const mode of [
+                "gen-bump",
+                "ctx-swap",
+                "ctx-delete",
+                "ctx-setter-only",
+                "ctx-replaced-getter",
+                "ctx-null-entry-swap",
+            ]) {
+                let warns = 0;
+                const { LiveAudioOutputManager } = makeAudioOutput({
+                    console: { log() {}, warn() { warns++; }, error() {} },
+                });
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                const otherCtx = { state: "running" };
+                let thenGetterCalls = 0;
+                let speciesBounces = 0;
+                const res = Promise.reject(new Error(`6a reject ${mode}`));
+                const ctx = {
+                    state: "suspended",
+                    resume: () => res,
+                };
+                if (mode === "ctx-null-entry-swap") {
+                    ao.audioContext = null;
+                } else {
+                    ao.audioContext = ctx;
+                }
+                Object.defineProperty(res, "then", {
+                    configurable: true,
+                    get() {
+                        thenGetterCalls++;
+                        if (mode === "gen-bump") {
+                            ao.generation = origGen + 1;
+                        } else if (mode === "ctx-swap" || mode === "ctx-null-entry-swap") {
+                            ao.audioContext = otherCtx;
+                        } else if (mode === "ctx-delete") {
+                            delete ao.audioContext;
+                        } else if (mode === "ctx-setter-only") {
+                            Object.defineProperty(ao, "audioContext", { configurable: true, set() {} });
+                        } else if (mode === "ctx-replaced-getter") {
+                            Object.defineProperty(ao, "audioContext", { configurable: true, get: () => otherCtx });
+                        }
+                        throw new Error(`6a then getter boom ${mode}`);
+                    },
+                });
+                attachSpeciesBounce(res, () => {
+                    speciesBounces++;
+                    if (mode === "gen-bump") {
+                        restoreOwnData(ao, "generation", origGen);
+                    } else if (mode === "ctx-null-entry-swap") {
+                        restoreOwnData(ao, "audioContext", null);
+                    } else {
+                        restoreOwnData(ao, "audioContext", ctx);
+                    }
+                });
+                ao._resumeAudioContext(ctx);
+                assert.equal(thenGetterCalls, 1, `6a/${mode}: result.then getter threw`);
+                assert.ok(speciesBounces >= 1, `6a/${mode}: Symbol.species bounced state back`);
+                assert.equal(warns, 0, `6a/${mode}: suppressed stale warning`);
+            }
+
+            // 6b: native attachMediaNativePromiseHandlers failure (isNativeThen branch) where Symbol.species
+            //     swaps audioContext (or bumps generation) and throws on attempt 1 (latched by shouldRetry)
+            //     or attempt 2 (latched by pre-suppress isSuperseded), then bounces back during suppression.
+            for (const mutateAttempt of [1, 2]) {
+                for (const field of ["audioContext", "generation"]) {
+                    let warns = 0;
+                    const { LiveAudioOutputManager } = makeAudioOutput({
+                        console: { log() {}, warn() { warns++; }, error() {} },
+                    });
+                    const ao = new LiveAudioOutputManager();
+                    const origGen = ao.generation;
+                    const otherCtx = { state: "running" };
+                    let ctorCalls = 0;
+                    let bounced = false;
+                    const res = Promise.reject(new Error(`6b reject ${mutateAttempt}/${field}`));
+                    const ctx = {
+                        state: "suspended",
+                        resume: () => res,
+                    };
+                    ao.audioContext = ctx;
+                    Object.defineProperty(res, "constructor", {
+                        configurable: true,
+                        value: {
+                            get [Symbol.species]() {
+                                ctorCalls++;
+                                if (ctorCalls < mutateAttempt) {
+                                    throw new Error("attach fail pre-mutate");
+                                }
+                                if (ctorCalls === mutateAttempt) {
+                                    if (field === "audioContext") {
+                                        ao.audioContext = otherCtx;
+                                    } else {
+                                        ao.generation = origGen + 1;
+                                    }
+                                    throw new Error("attach fail mutate");
+                                }
+                                if (ctorCalls === mutateAttempt + 1) {
+                                    bounced = true;
+                                    if (field === "audioContext") {
+                                        ao.audioContext = ctx;
+                                    } else {
+                                        ao.generation = origGen;
+                                    }
+                                }
+                                return Promise;
+                            },
+                        },
+                    });
+                    ao._resumeAudioContext(ctx);
+                    assert.ok(
+                        ctorCalls >= mutateAttempt + 1,
+                        `6b/${mutateAttempt}/${field}: Symbol.species ran on attach and suppression`
+                    );
+                    assert.equal(bounced, true, `6b/${mutateAttempt}/${field}: Symbol.species bounced ${field} back`);
+                    assert.equal(warns, 0, `6b/${mutateAttempt}/${field}: suppressed stale attach-fail warning`);
+                }
+            }
+
+            // 6c: custom result.then saves warnOnce, mutates audioContext/generation, returns chained;
+            //     Symbol.species bounces it back -> late warnOnce() call logs 0 warnings.
+            for (const field of ["audioContext", "generation"]) {
+                let warns = 0;
+                const { LiveAudioOutputManager } = makeAudioOutput({
+                    console: { log() {}, warn() { warns++; }, error() {} },
+                });
+                const ao = new LiveAudioOutputManager();
+                const origGen = ao.generation;
+                const otherCtx = { state: "running" };
+                let savedWarnOnce = null;
+                let speciesBounces = 0;
+                const res = Promise.reject(new Error(`6c reject ${field}`));
+                const ctx = {
+                    state: "suspended",
+                    resume: () => res,
+                };
+                ao.audioContext = ctx;
+                res.then = (_onFulfilled, onRejected) => {
+                    savedWarnOnce = onRejected;
+                    if (field === "audioContext") {
+                        ao.audioContext = otherCtx;
+                    } else {
+                        ao.generation = origGen + 1;
+                    }
+                    return null;
+                };
+                attachSpeciesBounce(res, () => {
+                    speciesBounces++;
+                    if (field === "audioContext") {
+                        ao.audioContext = ctx;
+                    } else {
+                        ao.generation = origGen;
+                    }
+                });
+                ao._resumeAudioContext(ctx);
+                assert.equal(typeof savedWarnOnce, "function", `6c/${field}: captured warnOnce`);
+                assert.ok(speciesBounces >= 1, `6c/${field}: Symbol.species bounced ${field} back`);
+                savedWarnOnce(new Error("late rejection"));
+                assert.equal(warns, 0, `6c/${field}: late warnOnce suppressed via sticky latch`);
+            }
+
+            // 6d: Proxy getOwnPropertyDescriptor throwing once on "audioContext" latches sticky audioContextSwapped.
+            {
+                let warns = 0;
+                const { LiveAudioOutputManager } = makeAudioOutput({
+                    console: { log() {}, warn() { warns++; }, error() {} },
+                });
+                const target = new LiveAudioOutputManager();
+                const res = Promise.reject(new Error("6d proxy reject"));
+                const ctx = {
+                    state: "suspended",
+                    resume: () => res,
+                };
+                target.audioContext = ctx;
+                let armThrow = false;
+                let threwOnce = false;
+                const proxy = new Proxy(target, {
+                    getOwnPropertyDescriptor(t, prop) {
+                        if (prop === "audioContext" && armThrow && !threwOnce) {
+                            threwOnce = true;
+                            throw new Error("one-shot descriptor boom");
+                        }
+                        return Reflect.getOwnPropertyDescriptor(t, prop);
+                    },
+                });
+                let speciesRan = 0;
+                Object.defineProperty(res, "then", {
+                    configurable: true,
+                    get() {
+                        armThrow = true;
+                        throw new Error("then boom after arming proxy");
+                    },
+                });
+                attachSpeciesBounce(res, () => {
+                    speciesRan++;
+                    armThrow = false;
+                });
+                LiveAudioOutputManager.prototype._resumeAudioContext.call(proxy, ctx);
+                assert.equal(threwOnce, true, "6d: Proxy getOwnPropertyDescriptor threw once before suppression");
+                assert.ok(speciesRan >= 1, "6d: Symbol.species ran during suppression");
+                assert.equal(warns, 0, "6d: sticky audioContextSwapped suppressed stale warning");
+            }
+        }
+
+        // 7. Positive controls: normal (non-superseded) paths still play, clear, resume, and log owned errors/warnings.
+        {
+            const errors = [];
+            const warns = [];
+            let reportCalls = 0;
+            const posted = [];
+            const { LiveAudioOutputManager } = makeAudioOutput({
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warns.push(args);
+                    },
+                    error(...args) {
+                        errors.push(args);
+                    },
+                },
+            });
+            const ao = new LiveAudioOutputManager();
+            ao.reportFailure = () => {
+                reportCalls++;
+            };
+            const worklet = {
+                port: {
+                    postMessage(msg) {
+                        posted.push(msg);
+                    },
+                },
+            };
+            let resumeCalls = 0;
+            const ctx = {
+                state: "suspended",
+                resume() {
+                    resumeCalls++;
+                    return Promise.resolve();
+                },
+            };
+            ao.audioContext = ctx;
+            ao.ready = Promise.resolve(worklet);
+            ao._initializeAudioContext = () => ({ ready: ao.ready, audioContext: ctx });
+
+            // Normal playAudioChunk() posts PCM and resumes suspended AudioContext.
+            ao.playAudioChunk("AAAA");
+            await settle();
+            assert.equal(posted.length, 1, "7: playAudioChunk posted PCM");
+            assert.equal(resumeCalls, 1, "7: playAudioChunk resumed AudioContext");
+
+            // Normal clear() posts "clear".
+            ao.clear();
+            await settle();
+            assert.equal(posted[1], "clear", "7: clear posted 'clear'");
+
+            // Normal resumeContext() suppresses rejected ready and resumes AudioContext.
+            const rejectedReady = Promise.reject(new Error("expected init fail"));
+            ao._initializeAudioContext = () => ({ ready: rejectedReady, audioContext: ctx });
+            ao.resumeContext();
+            assert.equal(resumeCalls, 2, "7: resumeContext called ctx.resume()");
+
+            // Owned throwing ready.then in playAudioChunk() still logs once and calls reportFailure().
+            const badReady = Promise.resolve(worklet);
+            badReady.then = () => {
+                throw new Error("owned then boom");
+            };
+            ao._initializeAudioContext = () => ({ ready: badReady, audioContext: { state: "running" } });
+            ao.playAudioChunk("AAAA");
+            assert.equal(errors.length, 1, "7: owned playAudioChunk throw logged error");
+            assert.equal(reportCalls, 1, "7: owned playAudioChunk throw called reportFailure");
+
+            // Owned throwing result.then in _resumeAudioContext() still logs warning (with data and null entry ctx).
+            const badRes = Promise.resolve();
+            Object.defineProperty(badRes, "then", {
+                configurable: true,
+                get() {
+                    throw new Error("owned resume then boom");
+                },
+            });
+            const warnCtx = { state: "suspended", resume: () => badRes };
+            ao.audioContext = warnCtx;
+            ao._resumeAudioContext(warnCtx);
+            assert.equal(warns.length, 1, "7: owned _resumeAudioContext throw logged warning (data ctx)");
+            ao.audioContext = null;
+            ao._resumeAudioContext(warnCtx);
+            assert.equal(warns.length, 2, "7: owned _resumeAudioContext throw logged warning (null entry ctx)");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
