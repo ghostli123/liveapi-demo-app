@@ -50756,7 +50756,7 @@ test("runGeminiTeardownMethodIf() caller shouldRun predicates ignore nested synt
     //    to prototype.disconnect and closes the WebSocket, while real prototype.disconnect skips duplicate.
     for (const trigger of ["onConnectionFailed", "idleTimeout"]) {
         const h = makeHarness({ withWebRtcCtor: true });
-        h.api.transportMode = "websocket";
+        h.api.transportMode = "webrtc";
         h.api.sendInitialSetupMessages = () => {};
         h.api.onErrorMessage = () => {};
         const rtc = h.api.webRtcManager;
@@ -50797,7 +50797,7 @@ test("runGeminiTeardownMethodIf() caller shouldRun predicates ignore nested synt
     // Control: real prototype.disconnect delegation inside throwing getter skips duplicate disconnect.
     {
         const h = makeHarness({ withWebRtcCtor: true });
-        h.api.transportMode = "websocket";
+        h.api.transportMode = "webrtc";
         h.api.sendInitialSetupMessages = () => {};
         h.api.onErrorMessage = () => {};
         const rtc = h.api.webRtcManager;
@@ -60862,6 +60862,545 @@ test("awaitOwnedApiValue() propagates non-callable .then ownership throws, defer
                     `${realm}/3e: positive control rejects with then.call error`
                 );
             }
+        }
+
+        await settleMicrotasks();
+        await settleMicrotasks();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("GeminiLiveAPI closes Cycle 1002 supersession and cleanup siblings (connect/resume custom prepare abandon, prepare own-getter connectAttempt, WebRTC deletion & transportMode, console suppression observers, and primitive awaitOwnedApiValue/sendPostRequest) (1002-F7)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settleMicrotasks = () => new Promise((resolve) => setTimeout(resolve, 15));
+
+    try {
+        // 1. 1002-F7a: connect() and resume() abandon superseded custom-thenable non-delegating prepare()
+        //    instead of short-circuiting on `!ready` with requireProtoSuccess=true.
+        for (const flow of ["connect", "resume"]) {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: { OPEN: 1, CLOSED: 3 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            const abandoned = [];
+            let openCalls = 0;
+            let prepareCalls = 0;
+            api.abandonSession = (sid) => abandoned.push(sid);
+            api.openPreparedWebSocket = () => {
+                openCalls++;
+            };
+            api.prepare = () => {
+                prepareCalls++;
+                return {
+                    then(onFulfilled) {
+                        api.disconnect();
+                        onFulfilled(true);
+                    },
+                };
+            };
+            if (flow === "connect") {
+                await api.connect();
+            } else {
+                await api.resume("h-f7a");
+            }
+            assert.equal(prepareCalls, 1, `1002-F7a/${flow}: custom prepare() ran`);
+            assert.equal(openCalls, 0, `1002-F7a/${flow}: WebSocket not opened`);
+            assert.deepEqual(
+                abandoned,
+                [api.sessionId],
+                `1002-F7a/${flow}: superseded custom-thenable prepare() abandoned backend session once`
+            );
+
+            // Control: non-delegating prepare() returning false (sync or async, active or superseded) does not spuriously abandon.
+            for (const mode of ["sync-false", "async-false", "superseded-sync-false"]) {
+                const ctrlApi = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const ctrlAbandoned = [];
+                ctrlApi.abandonSession = (sid) => ctrlAbandoned.push(sid);
+                ctrlApi.prepare = () => {
+                    if (mode === "superseded-sync-false") {
+                        ctrlApi.disconnect();
+                        return false;
+                    }
+                    return mode === "sync-false" ? false : Promise.resolve(false);
+                };
+                if (flow === "connect") {
+                    await ctrlApi.connect();
+                } else {
+                    await ctrlApi.resume("h-f7a-ctrl");
+                }
+                assert.deepEqual(ctrlAbandoned, [], `1002-F7a/${flow}/${mode}: no spurious abandon`);
+            }
+        }
+
+        // 2. 1002-F7b: prepare() detects own-data -> own-getter redefinition and deletion of own-data undefined connectAttempt.
+        {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                AbortController,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            for (const variant of ["redefine-getter", "delete-undefined-data"]) {
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                if (variant === "delete-undefined-data") {
+                    api.connectAttempt = undefined;
+                }
+                const abandoned = [];
+                let fcCalls = 0;
+                let mutated = 0;
+                api.abandonSession = (sid) => abandoned.push(sid);
+                api.initBackendService = () =>
+                    Promise.resolve({
+                        get project_id() {
+                            mutated++;
+                            if (variant === "redefine-getter") {
+                                Object.defineProperty(api, "connectAttempt", {
+                                    configurable: true,
+                                    get: () => 999,
+                                    set() {},
+                                });
+                            } else {
+                                delete api.connectAttempt;
+                            }
+                            return "stale-proj";
+                        },
+                        idle_timeout_s: 45,
+                    });
+                api.setupFuncDeclarationToService = () => {
+                    fcCalls++;
+                    return Promise.resolve();
+                };
+                api.functionCallDefinition = [{ name: "fn" }];
+                const ready = await api.prepare(variant === "redefine-getter" ? api.connectAttempt : undefined);
+                assert.equal(mutated, 1, `1002-F7b/${variant}: control.project_id getter ran`);
+                assert.equal(ready, false, `1002-F7b/${variant}: prepare() returned false`);
+                assert.equal(api.projectId, null, `1002-F7b/${variant}: stale projectId not applied`);
+                assert.equal(api.idleTimeoutMs, 0, `1002-F7b/${variant}: stale idleTimeoutMs not applied`);
+                assert.equal(fcCalls, 0, `1002-F7b/${variant}: setupFuncDeclarationToService skipped`);
+                assert.deepEqual(abandoned, [api.sessionId], `1002-F7b/${variant}: backend session abandoned`);
+            }
+
+            // Control: connectAttempt already defined as an own getter at entry still succeeds cleanly.
+            const getterApi = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            let getterReads = 0;
+            Object.defineProperty(getterApi, "connectAttempt", {
+                configurable: true,
+                get() {
+                    getterReads++;
+                    return 7;
+                },
+            });
+            getterApi.initBackendService = async () => ({ project_id: "ok-proj", idle_timeout_s: 0 });
+            getterApi.setupFuncDeclarationToService = async () => {};
+            assert.equal(await getterApi.prepare(7), true, "1002-F7b/control: pre-existing own getter succeeds");
+            assert.equal(getterApi.projectId, "ok-proj", "1002-F7b/control: projectId applied");
+            assert.ok(getterReads >= 1, "1002-F7b/control: getter read at explicit checkpoints");
+        }
+
+        // 3. 1002-F7c: sendInitialSetupMessages() rejects own-data webRtcManager deletion (no prototype fallthrough),
+        //    and constructor webRtcManager.onConnectionFailed checks transportMode === "webrtc" and own-data deletion.
+        {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: { OPEN: 1 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            const sent = [];
+            const ws = { readyState: 1, send: (p) => sent.push(JSON.parse(p)) };
+            api.webSocket = ws;
+            api.transportMode = "webrtc";
+            api.model = "gemini-3.8-live";
+            api.projectId = "proj";
+            api.location = "us-central1";
+            let deletedMgr = 0;
+            const rtcMgr = {
+                initiateSession() {
+                    deletedMgr++;
+                    delete api.webRtcManager;
+                    Object.defineProperty(Object.getPrototypeOf(api), "webRtcManager", {
+                        configurable: true,
+                        writable: true,
+                        value: rtcMgr,
+                    });
+                    return Promise.resolve("v=0\r\n");
+                },
+            };
+            api.webRtcManager = rtcMgr;
+            try {
+                await api.sendInitialSetupMessages(ws);
+                assert.equal(deletedMgr, 1, "1002-F7c(1): initiateSession() deleted own webRtcManager");
+                assert.equal(sent.length, 0, "1002-F7c(1): setup message not sent after own webRtcManager deletion");
+            } finally {
+                delete Object.getPrototypeOf(api).webRtcManager;
+            }
+
+            // 1002-F7c(2): constructor webRtcManager.onConnectionFailed ignores non-webrtc transportMode,
+            // mid-disconnect transportMode switch, and deleted own webRtcManager/transportMode with prototype fallback.
+            let lastRtc = null;
+            const ctx2 = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: { OPEN: 1, CLOSED: 3 },
+                console: { log() {}, warn() {}, error() {} },
+                G3RtcWebRtcManager: class FakeRtc {
+                    constructor() {
+                        this.onConnectionFailed = null;
+                        lastRtc = this;
+                    }
+                    close() {}
+                },
+            });
+
+            // (a) Active WebSocket session (transportMode === "websocket")
+            {
+                const apiWs = new ctx2.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const rtcWs = lastRtc;
+                const ws2 = { readyState: 1, closed: false, close() { this.closed = true; } };
+                apiWs.webSocket = ws2;
+                apiWs.transportMode = "websocket";
+                const errors = [];
+                apiWs.onErrorMessage = (m) => errors.push(m);
+                rtcWs.onConnectionFailed("late ice failure");
+                assert.equal(ws2.closed, false, "1002-F7c(2a): active WebSocket session kept open");
+                assert.deepEqual(errors, [], "1002-F7c(2a): no stale WebRTC error reported");
+            }
+
+            // (b) transportMode flipped to "websocket" inside throwing disconnect override suppresses fallback & report
+            {
+                const apiSwitch = new ctx2.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const rtcSwitch = lastRtc;
+                const ws2 = { readyState: 1, closed: false, close() { this.closed = true; } };
+                apiSwitch.webSocket = ws2;
+                apiSwitch.transportMode = "webrtc";
+                const errors = [];
+                apiSwitch.onErrorMessage = (m) => errors.push(m);
+                apiSwitch.disconnect = function () {
+                    this.transportMode = "websocket";
+                    throw new Error("switched to websocket");
+                };
+                rtcSwitch.onConnectionFailed();
+                assert.equal(ws2.closed, false, "1002-F7c(2b): fallback disconnect skipped after mode switch");
+                assert.deepEqual(errors, [], "1002-F7c(2b): _reportError skipped after mode switch");
+            }
+
+            // (c) Deleted own webRtcManager or transportMode does not fall through to prototype
+            for (const deletedProp of ["webRtcManager", "transportMode"]) {
+                const apiDel = new ctx2.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const rtcDel = lastRtc;
+                const ws2 = { readyState: 1, closed: false, close() { this.closed = true; } };
+                apiDel.webSocket = ws2;
+                const errors = [];
+                apiDel.onErrorMessage = (m) => errors.push(m);
+                const proto = Object.getPrototypeOf(apiDel);
+                delete apiDel[deletedProp];
+                Object.defineProperty(proto, deletedProp, {
+                    configurable: true,
+                    writable: true,
+                    value: deletedProp === "webRtcManager" ? rtcDel : "webrtc",
+                });
+                try {
+                    rtcDel.onConnectionFailed();
+                    assert.equal(ws2.closed, false, `1002-F7c(2c/${deletedProp}): deleted own prop ignored`);
+                    assert.deepEqual(errors, [], `1002-F7c(2c/${deletedProp}): no error reported`);
+                } finally {
+                    delete proto[deletedProp];
+                }
+            }
+
+            // (d) Positive control: owned webRtcManager with transportMode === "webrtc" still disconnects and reports.
+            {
+                const apiOk = new ctx2.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const rtcOk = lastRtc;
+                const ws2 = { readyState: 1, closed: false, close() { this.closed = true; } };
+                apiOk.webSocket = ws2;
+                apiOk.transportMode = "webrtc";
+                const errors = [];
+                apiOk.onErrorMessage = (m) => errors.push(m);
+                rtcOk.onConnectionFailed();
+                assert.equal(ws2.closed, true, "1002-F7c(2d): owned WebRTC failure closes socket");
+                assert.equal(errors.length, 1, "1002-F7c(2d): owned WebRTC failure reports error once");
+            }
+        }
+
+        // 4. 1002-F7d(1): callApiConsoleQuietlyWithObserver() catches Symbol.species bounce-backs across
+        //    sendInitialSetupMessages(), prepare(), fallBackToWebSocketMedia(), and postWithRetry() in host & VM realms.
+        for (const realm of ["host", "vm"]) {
+            // (a) sendInitialSetupMessages() "start setting up" console.log Symbol.species webSocket bounce-back
+            {
+                let api;
+                let ws1;
+                let ws2;
+                let armed = false;
+                let speciesCalls = 0;
+                let BasePromise;
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                    WebSocket: { OPEN: 1 },
+                    console: {
+                        log() {
+                            if (!armed) return undefined;
+                            class ConsoleBouncePromise extends BasePromise {
+                                static get [Symbol.species]() {
+                                    speciesCalls++;
+                                    if (speciesCalls === 1) {
+                                        api.webSocket = ws2;
+                                        return ConsoleBouncePromise;
+                                    }
+                                    if (speciesCalls === 2) {
+                                        api.webSocket = ws1;
+                                    }
+                                    return BasePromise;
+                                }
+                            }
+                            return new ConsoleBouncePromise((r) => r());
+                        },
+                        warn() {},
+                        error() {},
+                    },
+                });
+                BasePromise = realm === "host" ? Promise : ctx.globalThis.Promise;
+                api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const sent = [];
+                ws1 = { readyState: 1, send: (p) => sent.push(JSON.parse(p)) };
+                ws2 = { readyState: 1, send() {} };
+                api.webSocket = ws1;
+                api.transportMode = "websocket";
+                api.model = "gemini-3.8-live";
+                api.projectId = "proj";
+                api.location = "us-central1";
+                armed = true;
+                await api.sendInitialSetupMessages(ws1);
+                assert.ok(speciesCalls >= 2, `1002-F7d(1a)/${realm}: Symbol.species bounced webSocket`);
+                assert.equal(api.webSocket, ws1, `1002-F7d(1a)/${realm}: webSocket bounced back`);
+                assert.equal(sent.length, 0, `1002-F7d(1a)/${realm}: setup message suppressed after bounce-back`);
+            }
+
+            // (b) prepare() console.log Symbol.species connectAttempt bounce-back
+            {
+                let api;
+                let armed = false;
+                let speciesCalls = 0;
+                let BasePromise;
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                    AbortController,
+                    console: {
+                        log() {
+                            if (!armed) return undefined;
+                            class PrepBouncePromise extends BasePromise {
+                                static get [Symbol.species]() {
+                                    speciesCalls++;
+                                    if (speciesCalls === 1) {
+                                        api.connectAttempt = 99;
+                                        return PrepBouncePromise;
+                                    }
+                                    if (speciesCalls === 2) {
+                                        api.connectAttempt = 1;
+                                    }
+                                    return BasePromise;
+                                }
+                            }
+                            return new PrepBouncePromise((r) => r());
+                        },
+                        warn() {},
+                        error() {},
+                    },
+                });
+                BasePromise = realm === "host" ? Promise : ctx.globalThis.Promise;
+                api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                api.connectAttempt = 1;
+                let initCalls = 0;
+                api.initBackendService = async () => {
+                    initCalls++;
+                    return {};
+                };
+                armed = true;
+                const ready = await api.prepare(1);
+                assert.ok(speciesCalls >= 2, `1002-F7d(1b)/${realm}: Symbol.species bounced connectAttempt`);
+                assert.equal(ready, false, `1002-F7d(1b)/${realm}: prepare() returned false`);
+                assert.equal(initCalls, 0, `1002-F7d(1b)/${realm}: initBackendService skipped`);
+            }
+
+            // (c) fallBackToWebSocketMedia() console.warn Symbol.species webSocket bounce-back
+            {
+                let api;
+                let ws1;
+                let ws2;
+                let speciesCalls = 0;
+                let BasePromise;
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                    console: {
+                        log() {},
+                        warn() {
+                            class WarnBouncePromise extends BasePromise {
+                                static get [Symbol.species]() {
+                                    speciesCalls++;
+                                    if (speciesCalls === 1) {
+                                        api.webSocket = ws2;
+                                        return WarnBouncePromise;
+                                    }
+                                    if (speciesCalls === 2) {
+                                        api.webSocket = ws1;
+                                    }
+                                    return BasePromise;
+                                }
+                            }
+                            return new WarnBouncePromise((r) => r());
+                        },
+                        error() {},
+                    },
+                });
+                BasePromise = realm === "host" ? Promise : ctx.globalThis.Promise;
+                api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                ws1 = { readyState: 1 };
+                ws2 = { readyState: 1 };
+                api.webSocket = ws1;
+                api.transportMode = "webrtc";
+                let fallbackCalls = 0;
+                api.onTransportFallback = () => {
+                    fallbackCalls++;
+                };
+                api.fallBackToWebSocketMedia();
+                assert.ok(speciesCalls >= 2, `1002-F7d(1c)/${realm}: Symbol.species bounced webSocket`);
+                assert.equal(api.transportMode, "webrtc", `1002-F7d(1c)/${realm}: transportMode untouched`);
+                assert.equal(fallbackCalls, 0, `1002-F7d(1c)/${realm}: onTransportFallback skipped`);
+            }
+
+            // (d) postWithRetry() console.warn Symbol.species isCurrent bounce-back stops retry backoff
+            {
+                let current = true;
+                let speciesCalls = 0;
+                let BasePromise;
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                    setTimeout: (fn) => {
+                        fn();
+                        return 1;
+                    },
+                    clearTimeout() {},
+                    console: {
+                        log() {},
+                        warn() {
+                            class RetryBouncePromise extends BasePromise {
+                                static get [Symbol.species]() {
+                                    speciesCalls++;
+                                    if (speciesCalls === 1) {
+                                        current = false;
+                                        return RetryBouncePromise;
+                                    }
+                                    if (speciesCalls === 2) {
+                                        current = true;
+                                    }
+                                    return BasePromise;
+                                }
+                            }
+                            return new RetryBouncePromise((r) => r());
+                        },
+                        error() {},
+                    },
+                });
+                BasePromise = realm === "host" ? Promise : ctx.globalThis.Promise;
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                let attempts = 0;
+                api.sendPostRequest = async () => {
+                    attempts++;
+                    throw Object.assign(new Error("503"), { status: 503 });
+                };
+                await assert.rejects(
+                    () => api.postWithRetry("/api/control", {}, { isCurrent: () => current, attempts: 3 }),
+                    (err) => err && err.cancelled === true,
+                    `1002-F7d(1d)/${realm}: postWithRetry cancelled after console.warn bounce-back`
+                );
+                assert.ok(speciesCalls >= 2, `1002-F7d(1d)/${realm}: Symbol.species ran`);
+                assert.equal(attempts, 1, `1002-F7d(1d)/${realm}: retry skipped after bounce-back`);
+            }
+
+            // (e) Positive control: non-superseding Promise returned by console.log still sends setup cleanly.
+            {
+                let BasePromise;
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                    WebSocket: { OPEN: 1 },
+                    console: {
+                        log() {
+                            return BasePromise.reject(new Error("ignored-console-rej"));
+                        },
+                        warn() {},
+                        error() {},
+                    },
+                });
+                BasePromise = realm === "host" ? Promise : ctx.globalThis.Promise;
+                const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+                const sent = [];
+                const ws = { readyState: 1, send: (p) => sent.push(JSON.parse(p)) };
+                api.webSocket = ws;
+                api.transportMode = "websocket";
+                api.model = "gemini-3.8-live";
+                api.projectId = "proj";
+                api.location = "us-central1";
+                await api.sendInitialSetupMessages(ws);
+                assert.equal(sent.length, 1, `1002-F7d(1e)/${realm}: positive control sent setup message`);
+            }
+        }
+
+        // 5. 1002-F7d(2): awaitOwnedApiValue() checks isOwned() for primitives, and sendPostRequest()
+        //    with a pre-aborted signal rejects instead of resolving synchronous primitive fetchJson() returns.
+        {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "awaitOwnedApiValue"], {
+                AbortController,
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            // (a) Direct awaitOwnedApiValue() on primitives
+            assert.deepEqual(
+                plain(await ctx.awaitOwnedApiValue("ok-prim", () => true)),
+                { value: "ok-prim" },
+                "1002-F7d(2a): owned primitive resolves without superseded"
+            );
+            assert.deepEqual(
+                plain(await ctx.awaitOwnedApiValue("stale-prim", () => false)),
+                { value: "stale-prim", superseded: true },
+                "1002-F7d(2a): superseded primitive marks superseded: true"
+            );
+            assert.deepEqual(
+                plain(await ctx.awaitOwnedApiValue(null, () => false)),
+                { value: null, superseded: true },
+                "1002-F7d(2a): superseded null marks superseded: true"
+            );
+            const ownErr = new Error("prim-isOwned-boom");
+            await assert.rejects(
+                () =>
+                    ctx.awaitOwnedApiValue(42, () => {
+                        throw ownErr;
+                    }),
+                (err) => err === ownErr,
+                "1002-F7d(2a): throwing isOwned() on primitive rejects with ownership error"
+            );
+
+            // (b) sendPostRequest() with pre-aborted AbortController & plain signal + synchronous primitive fetchJson()
+            const api = new ctx.GeminiLiveAPI("ws://localhost/ws", "/api/control", "/api/post");
+            for (const prim of ["stale-primitive-ok", 0, false, null, undefined]) {
+                const controller = new AbortController();
+                const abortReason = new Error(`already-aborted-${String(prim)}`);
+                controller.abort(abortReason);
+                let fetchJsonCalls = 0;
+                api.fetchJson = () => {
+                    fetchJsonCalls++;
+                    return prim;
+                };
+                await assert.rejects(
+                    () => api.sendPostRequest("/api/control", {}, { signal: controller.signal }),
+                    (err) => err === abortReason,
+                    `1002-F7d(2b)/${String(prim)}: pre-aborted sendPostRequest rejects with abort reason`
+                );
+                assert.equal(fetchJsonCalls, 1, `1002-F7d(2b)/${String(prim)}: fetchJson ran`);
+            }
+
+            // (c) Positive control: un-aborted signal with synchronous primitive fetchJson() resolves the primitive.
+            const liveCtrl = new AbortController();
+            api.fetchJson = () => "live-prim-ok";
+            assert.equal(
+                await api.sendPostRequest("/api/control", {}, { signal: liveCtrl.signal }),
+                "live-prim-ok",
+                "1002-F7d(2c): un-aborted sendPostRequest resolves synchronous primitive"
+            );
         }
 
         await settleMicrotasks();

@@ -974,8 +974,9 @@ function isSameApiAttempt(a, b) {
 /**
  * Checks without invoking any property getter whether `target[fieldName]`
  * changed away from `expectedValue`. When `hadOwnData` is true, also detects
- * deleting the own property; own setter-only redefinitions are always detected
- * when `expectedValue !== undefined`.
+ * deleting the own property, redefining it to an own accessor (getter or
+ * setter-only), or descriptor lookup failures; own setter-only redefinitions
+ * are also detected when `expectedValue !== undefined`.
  * @param {unknown} target
  * @param {string} fieldName
  * @param {unknown} expectedValue
@@ -989,15 +990,18 @@ function isOwnApiDataFieldChanged(target, fieldName, expectedValue, hadOwnData) 
             if ("value" in desc) {
                 return !isSameApiAttempt(desc.value, expectedValue);
             }
+            if (hadOwnData) {
+                return true;
+            }
             if (typeof desc.get !== "function") {
                 return expectedValue !== undefined;
             }
             return false;
         }
-        return hadOwnData && expectedValue !== undefined;
+        return hadOwnData;
     } catch {
-        // Ignore descriptor lookup errors; explicit checks still guard below.
-        return false;
+        // If an own data property existed at entry, treat descriptor failure as superseded.
+        return hadOwnData;
     }
 }
 
@@ -1254,7 +1258,13 @@ function isCrossRealmNativeApiPromiseThen(target, then) {
  */
 function awaitOwnedApiValue(value, isOwned, options) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
-        return Promise.resolve({ value });
+        let owned;
+        try {
+            owned = Boolean(isOwned());
+        } catch (ownershipError) {
+            return Promise.reject(ownershipError);
+        }
+        return Promise.resolve(owned ? { value } : { value, superseded: true });
     }
     /** @type {WeakSet<object>} */
     const supersededWrappers = new WeakSet();
@@ -2108,10 +2118,14 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
 /**
  * Calls `console[method](...args)` on a best-effort basis without letting a
  * missing, non-object, or throwing `console` / method abort callers or teardown.
+ * Passes `onAfterThen` to `suppressApiNativePromiseRejection()` so callers can
+ * observe state changes caused by `.constructor` / `[Symbol.species]` before
+ * chained suppression can bounce state back.
  * @param {"log" | "warn" | "error"} method
+ * @param {(() => unknown) | null} onAfterThen
  * @param {...unknown} args
  */
-function callApiConsoleQuietly(method, ...args) {
+function callApiConsoleQuietlyWithObserver(method, onAfterThen, ...args) {
     try {
         const consoleObj = console;
         if (!consoleObj || (typeof consoleObj !== "object" && typeof consoleObj !== "function")) {
@@ -2119,11 +2133,21 @@ function callApiConsoleQuietly(method, ...args) {
         }
         const fn = consoleObj[method];
         if (typeof fn === "function") {
-            suppressApiNativePromiseRejection(fn.apply(consoleObj, args));
+            suppressApiNativePromiseRejection(fn.apply(consoleObj, args), onAfterThen);
         }
     } catch {
         // Best effort; ignore missing or throwing console methods.
     }
+}
+
+/**
+ * Calls `console[method](...args)` on a best-effort basis without letting a
+ * missing, non-object, or throwing `console` / method abort callers or teardown.
+ * @param {"log" | "warn" | "error"} method
+ * @param {...unknown} args
+ */
+function callApiConsoleQuietly(method, ...args) {
+    callApiConsoleQuietlyWithObserver(method, null, ...args);
 }
 
 /** @param {...unknown} args */
@@ -3362,19 +3386,51 @@ class GeminiLiveAPI {
         this.webRtcManager = webRtcManager;
         if (webRtcManager) {
             webRtcManager.onConnectionFailed = () => {
+                let webRtcManagerLost = false;
                 const isOwnWebRtcManager = () => {
+                    if (webRtcManagerLost) return false;
+                    let transportOk = false;
+                    try {
+                        const modeDesc = Object.getOwnPropertyDescriptor(this, "transportMode");
+                        if (modeDesc && "value" in modeDesc) {
+                            transportOk = modeDesc.value === "webrtc";
+                        } else if (modeDesc) {
+                            transportOk = readErrorProp(this, "transportMode") === "webrtc";
+                        }
+                    } catch {
+                        transportOk = false;
+                    }
+                    if (!transportOk) {
+                        webRtcManagerLost = true;
+                        return false;
+                    }
                     try {
                         const desc = Object.getOwnPropertyDescriptor(this, "webRtcManager");
                         if (desc && "value" in desc) {
-                            return desc.value === webRtcManager;
+                            if (desc.value === webRtcManager) {
+                                return true;
+                            }
+                            webRtcManagerLost = true;
+                            return false;
+                        }
+                        if (!desc) {
+                            webRtcManagerLost = true;
+                            return false;
                         }
                     } catch {
+                        webRtcManagerLost = true;
                         return false;
                     }
-                    return readErrorProp(this, "webRtcManager") === webRtcManager;
+                    if (readErrorProp(this, "webRtcManager") === webRtcManager) {
+                        return true;
+                    }
+                    webRtcManagerLost = true;
+                    return false;
                 };
-                if (!isOwnWebRtcManager()) return;
                 const teardownSnap = snapshotTeardownLifecycle(this);
+                if (!isOwnWebRtcManager() || isSupersededAfterTeardown(this, teardownSnap)) {
+                    return;
+                }
                 const teardownBefore = getRealApiCounter(sessionTeardownCounts, this);
                 const disconnectBefore = getRealApiCounter(disconnectCounts, this);
                 runGeminiTeardownMethodIf(
@@ -3855,7 +3911,11 @@ class GeminiLiveAPI {
             } else {
                 abortNextController();
             }
-            logApiQuietly("prepare(): Initializing backend service...");
+            callApiConsoleQuietlyWithObserver(
+                "log",
+                isPrepareAwaitSuperseded,
+                "prepare(): Initializing backend service..."
+            );
             if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 return false;
@@ -3920,7 +3980,11 @@ class GeminiLiveAPI {
                 return false;
             }
 
-            logApiQuietly("prepare(): Setting up function declarations...");
+            callApiConsoleQuietlyWithObserver(
+                "log",
+                isPrepareAwaitSuperseded,
+                "prepare(): Setting up function declarations..."
+            );
             if (isPrepareAwaitSuperseded()) {
                 abortNextController();
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
@@ -4983,12 +5047,6 @@ class GeminiLiveAPI {
                 );
                 return;
             }
-            if (!ready) {
-                if (shouldAbandonAfterPrepare(true)) {
-                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
-                }
-                return; // Cancelled by disconnect().
-            }
             const isSupersededAfterPrepare = () => {
                 if (isPrepareSuperseded(true)) {
                     return true;
@@ -4999,6 +5057,21 @@ class GeminiLiveAPI {
                     (currentAttemptAfterPrepare !== undefined && currentAttemptAfterPrepare !== attempt)
                 );
             };
+            if (prepareSuperseded && ready === undefined) {
+                const requireProtoSuccess =
+                    !isSupersededAfterPrepare() ||
+                    getApiCounter(prepareAttemptCounts, this) !== prepareAtEntry;
+                if (shouldAbandonAfterPrepare(requireProtoSuccess)) {
+                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                }
+                return;
+            }
+            if (!ready) {
+                if (shouldAbandonAfterPrepare(true)) {
+                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                }
+                return; // Cancelled by disconnect().
+            }
             if (prepareSuperseded || isSupersededAfterPrepare()) {
                 if (shouldAbandonAfterPrepare(false)) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
@@ -5948,6 +6021,15 @@ class GeminiLiveAPI {
                 throw error;
             } finally {
                 clearOwnedCancelResumeClose();
+            }
+            if (prepareSuperseded && ready === undefined) {
+                const requireProtoSuccess =
+                    !isResumePrepareSuperseded(true) ||
+                    getApiCounter(prepareAttemptCounts, this) !== prepareAtEntry;
+                if (shouldAbandonAfterPrepare(requireProtoSuccess)) {
+                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                }
+                return;
             }
             if (!ready) {
                 if (shouldAbandonAfterPrepare(true)) {
@@ -7296,12 +7378,22 @@ class GeminiLiveAPI {
                 message = step.value;
             } catch (error) {
                 if (!isCurrent()) return;
-                warnApiQuietly("Failed to read parsed WebSocket event value, ignoring:", error);
+                callApiConsoleQuietlyWithObserver(
+                    "warn",
+                    isCurrent,
+                    "Failed to read parsed WebSocket event value, ignoring:",
+                    error
+                );
                 continue;
             }
             if (!isCurrent()) return;
             if (!message || (typeof message !== "object" && typeof message !== "function")) {
-                warnApiQuietly("Ignoring malformed parsed WebSocket event:", message);
+                callApiConsoleQuietlyWithObserver(
+                    "warn",
+                    isCurrent,
+                    "Ignoring malformed parsed WebSocket event:",
+                    message
+                );
                 continue;
             }
             let messageType;
@@ -7309,7 +7401,12 @@ class GeminiLiveAPI {
                 messageType = message.type;
             } catch (error) {
                 if (!isCurrent()) return;
-                warnApiQuietly("Failed to read parsed WebSocket event type, ignoring:", error);
+                callApiConsoleQuietlyWithObserver(
+                    "warn",
+                    isCurrent,
+                    "Failed to read parsed WebSocket event type, ignoring:",
+                    error
+                );
                 continue;
             }
             if (!isCurrent()) return;
@@ -7333,7 +7430,12 @@ class GeminiLiveAPI {
                     this.isSetupComplete = true;
                 } catch (error) {
                     if (!isCurrent()) return;
-                    errorApiQuietly("Error recording setup completion:", error);
+                    callApiConsoleQuietlyWithObserver(
+                        "error",
+                        isCurrent,
+                        "Error recording setup completion:",
+                        error
+                    );
                     if (!isCurrent()) return;
                     runGeminiErrorTeardownAndReport(
                         this,
@@ -7346,7 +7448,12 @@ class GeminiLiveAPI {
                     answerSdp = /** @type {any} */ (message).answerSdp;
                 } catch (error) {
                     if (!isCurrent()) return;
-                    errorApiQuietly("[WebRTC] Failed to read answerSdp:", error);
+                    callApiConsoleQuietlyWithObserver(
+                        "error",
+                        isCurrent,
+                        "[WebRTC] Failed to read answerSdp:",
+                        error
+                    );
                     if (!isCurrent()) return;
                     runGeminiErrorTeardownAndReport(
                         this,
@@ -7373,7 +7480,12 @@ class GeminiLiveAPI {
                         },
                         (error) => {
                             if (!isCurrent()) return;
-                            errorApiQuietly("Error switching media to the WebSocket:", error);
+                            callApiConsoleQuietlyWithObserver(
+                                "error",
+                                isCurrent,
+                                "Error switching media to the WebSocket:",
+                                error
+                            );
                             if (!isCurrent()) return;
                             // Skip closing again if fallBackToWebSocketMedia() already closed WebRTC.
                             const closedWebRtc = getWebRtcCloseCount(this) !== closeCountBefore;
@@ -7507,7 +7619,9 @@ class GeminiLiveAPI {
                         if (typeof completeSession !== "function") {
                             throw new TypeError("completeSession is not a function");
                         }
-                        logApiQuietly(
+                        callApiConsoleQuietlyWithObserver(
+                            "log",
+                            isWebRtcManagerStillOwned,
                             "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
                         );
                         if (!isWebRtcManagerStillOwned()) return undefined;
@@ -7515,7 +7629,9 @@ class GeminiLiveAPI {
                     },
                     (err) => {
                         if (!isWebRtcManagerStillOwned()) return;
-                        errorApiQuietly(
+                        callApiConsoleQuietlyWithObserver(
+                            "error",
+                            isWebRtcManagerStillOwned,
                             "[WebRTC] Failed to complete session with answerSdp:",
                             err
                         );
@@ -7540,7 +7656,12 @@ class GeminiLiveAPI {
                 },
                 (error) => {
                     if (!isCurrent()) return;
-                    errorApiQuietly(`Error handling ${messageTypeLabel} event:`, error);
+                    callApiConsoleQuietlyWithObserver(
+                        "error",
+                        isCurrent,
+                        `Error handling ${messageTypeLabel} event:`,
+                        error
+                    );
                 },
                 isCurrent
             );
@@ -7559,7 +7680,12 @@ class GeminiLiveAPI {
                     },
                     (error) => {
                         if (!isCurrent()) return;
-                        errorApiQuietly("Error starting the connection:", error);
+                        callApiConsoleQuietlyWithObserver(
+                            "error",
+                            isCurrent,
+                            "Error starting the connection:",
+                            error
+                        );
                         if (!isCurrent()) return;
                         runGeminiErrorTeardownAndReport(
                             this,
@@ -7585,7 +7711,11 @@ class GeminiLiveAPI {
         const shouldCloseWebRtc = () =>
             !isFallbackSuperseded() &&
             getRealApiCounter(webRtcCloseCounts, this) === closeCountBefore;
-        warnApiQuietly("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
+        callApiConsoleQuietlyWithObserver(
+            "warn",
+            isFallbackSuperseded,
+            "[WebRTC] setupComplete has no SDP answer; using WebSocket media."
+        );
         if (isFallbackSuperseded()) return undefined;
         try {
             this.transportMode = "websocket";
@@ -7604,7 +7734,12 @@ class GeminiLiveAPI {
             }
         } catch (error) {
             if (!isFallbackSuperseded()) {
-                warnApiQuietly("Could not start bandwidth usage updates:", error);
+                callApiConsoleQuietlyWithObserver(
+                    "warn",
+                    isFallbackSuperseded,
+                    "Could not start bandwidth usage updates:",
+                    error
+                );
             }
         }
         if (isFallbackSuperseded()) return undefined;
@@ -7755,7 +7890,7 @@ class GeminiLiveAPI {
 
         const proxyUrl = this.proxyUrl;
         if (isSetupSuperseded()) return;
-        logApiQuietly("connecting: ", proxyUrl);
+        callApiConsoleQuietlyWithObserver("log", isSetupSuperseded, "connecting: ", proxyUrl);
         if (isSetupSuperseded()) return;
 
         const sessionId = this.sessionId;
@@ -8009,7 +8144,13 @@ class GeminiLiveAPI {
                 if (!isCloseWebSocketOwned()) {
                     return; // Superseded while reading close reason.
                 }
-                logApiQuietly("websocket closed: ", code, reason);
+                callApiConsoleQuietlyWithObserver(
+                    "log",
+                    isCloseWebSocketOwned,
+                    "websocket closed: ",
+                    code,
+                    reason
+                );
                 if (!isCloseWebSocketOwned()) {
                     return; // Superseded by disconnect() or resume().
                 }
@@ -8292,7 +8433,7 @@ class GeminiLiveAPI {
                     return; // Superseded by disconnect() or resume().
                 }
                 opened = true;
-                logApiQuietly("websocket open");
+                callApiConsoleQuietlyWithObserver("log", isOpenOwned, "websocket open");
                 if (!isOpenOwned()) {
                     return; // Superseded by disconnect() or resume().
                 }
@@ -8316,7 +8457,12 @@ class GeminiLiveAPI {
                     if (!isOpenOwned()) {
                         return; // Cancelled meanwhile.
                     }
-                    errorApiQuietly("Failed during initial setup:", err);
+                    callApiConsoleQuietlyWithObserver(
+                        "error",
+                        isOpenOwned,
+                        "Failed during initial setup:",
+                        err
+                    );
                     if (!isOpenOwned()) {
                         return; // Cancelled meanwhile.
                     }
@@ -8848,7 +8994,7 @@ class GeminiLiveAPI {
         }
         let isOwned = () => !isWebSocketSuperseded();
         if (!isOwned()) return;
-        logApiQuietly("start setting up");
+        callApiConsoleQuietlyWithObserver("log", isOwned, "start setting up");
         if (!isOwned()) return;
 
         let endPoint = normalizeEnvironment(this.endPoint);
@@ -8959,6 +9105,10 @@ class GeminiLiveAPI {
                             webRtcManagerSuperseded = true;
                             return false;
                         }
+                        if (webRtcManagerDescBefore && "value" in webRtcManagerDescBefore) {
+                            webRtcManagerSuperseded = true;
+                            return false;
+                        }
                         if (
                             desc &&
                             webRtcManagerDescBefore &&
@@ -8999,7 +9149,9 @@ class GeminiLiveAPI {
                     isSafeArray(responseModalities) &&
                     safeArrayItems(responseModalities, isWantsVideoSuperseded).includes("VIDEO");
                 if (isWantsVideoSuperseded()) return;
-                logApiQuietly(
+                callApiConsoleQuietlyWithObserver(
+                    "log",
+                    isOwned,
                     `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
                 );
                 if (!isOwned()) return;
@@ -9095,7 +9247,7 @@ class GeminiLiveAPI {
         }
         if (!isOwned()) return;
         if (logFailed) {
-            warnApiQuietly("Could not log setup message:", logError);
+            callApiConsoleQuietlyWithObserver("warn", isOwned, "Could not log setup message:", logError);
             if (!isOwned()) return;
         }
         const sendMessage = this.sendMessage;
@@ -9833,9 +9985,12 @@ class GeminiLiveAPI {
                     if (timedOut) {
                         throw makeTimeoutError();
                     }
-                    const newlyAborted =
-                        !abortedAtEntry && (callerAborted || fetchAborted || isSignalAborted(signal));
-                    if (ownedResult.superseded || newlyAborted) {
+                    if (
+                        ownedResult.superseded ||
+                        callerAborted ||
+                        fetchAborted ||
+                        isSignalAborted(signal)
+                    ) {
                         if (!callerAborted && isSignalAborted(signal)) {
                             forwardAbort();
                         }
@@ -10374,8 +10529,17 @@ class GeminiLiveAPI {
                 if (!isStillCurrent() || isSignalAborted(signal)) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
-                warnApiQuietly(`POST ${urlText} failed (${reason}); retrying...`);
-                if (!isStillCurrent() || isSignalAborted(signal)) {
+                let warnCancelled = false;
+                callApiConsoleQuietlyWithObserver(
+                    "warn",
+                    () => {
+                        if (!isStillCurrent() || isSignalAborted(signal)) {
+                            warnCancelled = true;
+                        }
+                    },
+                    `POST ${urlText} failed (${reason}); retrying...`
+                );
+                if (warnCancelled || !isStillCurrent() || isSignalAborted(signal)) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 let backoffFailed = false;
