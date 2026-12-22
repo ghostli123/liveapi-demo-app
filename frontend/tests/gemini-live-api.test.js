@@ -60440,3 +60440,127 @@ test("updateBandwidthUsage() and startIdleTimer() enforce sticky own-data connec
         }
     }
 });
+
+test("parseAll() routes untyped part.video as VIDEO, falls past empty inlineData, ignores non-media MIME types, and trims voiceActivity.type (1002-F1)", () => {
+    // 1. Untyped part.video -> VIDEO; explicit non-media MIME types -> ignored; empty/blank/throwing inlineData falls through.
+    {
+        let unusedSnakeReads = 0;
+        let unusedVideoReads = 0;
+        const shortCircuitPart = {
+            inlineData: { mimeType: "AUDIO/PCM; rate=24000", data: "  Q0ND  " },
+            get inline_data() {
+                unusedSnakeReads += 1;
+                return { mimeType: "video/mp4", data: "IGNORED" };
+            },
+            get video() {
+                unusedVideoReads += 1;
+                return { mimeType: "video/mp4", data: "IGNORED" };
+            },
+        };
+        const events = plain(
+            GeminiLiveResponseMessage.parseAll({
+                serverContent: {
+                    modelTurn: {
+                        parts: [
+                            { video: { data: "AAAA" } },
+                            { video: { mimeType: "   ", data: "AAAB" } },
+                            { inlineData: { mimeType: "application/pdf", data: "BBBB" } },
+                            { inlineData: { mimeType: "text/plain; charset=utf-8", data: "CCCC" } },
+                            { inline_data: { mime_type: "application/octet-stream", data: "CCCD" } },
+                            { inlineData: { mimeType: "audio", data: "CCCE" } },
+                            { video: { mimeType: "application/json", data: "CCCF" } },
+                            { inlineData: {}, video: { mimeType: "image/jpeg", data: "DDDD" } },
+                            { inlineData: { data: "   " }, inline_data: { mimeType: "audio/pcm", data: "EEEE" } },
+                            { inlineData: { data: { bad: 1 } }, video: { data: "FFFF" } },
+                            {
+                                inlineData: {
+                                    get data() {
+                                        throw new Error("inlineData.data boom");
+                                    },
+                                },
+                                video: { mime_type: "Image/PNG; q=1", data: "GGGG" },
+                            },
+                            { inlineData: { data: "HHHH" } },
+                            { inlineData: { mimeType: "   ", data: "HHHI" } },
+                            { video: { mimeType: "audio/pcm; rate=24000", data: "IIII" } },
+                            shortCircuitPart,
+                        ],
+                    },
+                },
+            })
+        );
+        assert.deepEqual(
+            events.map((e) => [e.type, e.data, e.mimeType]),
+            [
+                ["VIDEO", "AAAA", ""],
+                ["VIDEO", "AAAB", ""],
+                ["VIDEO", "DDDD", "image/jpeg"],
+                ["AUDIO", "EEEE", "audio/pcm"],
+                ["VIDEO", "FFFF", ""],
+                ["VIDEO", "GGGG", "Image/PNG; q=1"],
+                ["AUDIO", "HHHH", ""],
+                ["AUDIO", "HHHI", ""],
+                ["AUDIO", "IIII", "audio/pcm; rate=24000"],
+                ["AUDIO", "Q0ND", "AUDIO/PCM; rate=24000"],
+            ],
+            "1: media-part routing, empty fallback, and non-media MIME filtering"
+        );
+        assert.equal(unusedSnakeReads, 0, "1: populated inlineData short-circuits without reading inline_data");
+        assert.equal(unusedVideoReads, 0, "1: populated inlineData short-circuits without reading video");
+    }
+
+    // 2. voiceActivity.type trimming: whitespace-only is skipped; padded ACTIVITY_START/END postpones idle timer.
+    {
+        for (const blankType of ["", "   ", "\t\r\n"]) {
+            assert.deepEqual(
+                plain(GeminiLiveResponseMessage.parseAll({ voiceActivity: { type: blankType } })),
+                [],
+                `2: blank voiceActivity.type (${JSON.stringify(blankType)}) emits no event`
+            );
+            assert.deepEqual(
+                plain(GeminiLiveResponseMessage.parseAll({ voice_activity: { type: blankType } })),
+                [],
+                `2: blank snake_case voice_activity.type (${JSON.stringify(blankType)}) emits no event`
+            );
+        }
+
+        const trimmed = plain(
+            GeminiLiveResponseMessage.parseAll({
+                voiceActivity: { type: "  ACTIVITY_START\n", audioOffset: " 0.250s " },
+            })
+        );
+        assert.deepEqual(trimmed, [
+            { type: "VOICE_ACTIVITY", data: "ACTIVITY_START", audioOffset: "0.250s" },
+        ]);
+
+        const api = new GeminiLiveAPI("ws://localhost:8080/ws", false);
+        let activityNoted = 0;
+        const received = [];
+        api._noteActivityQuietly = () => {
+            activityNoted += 1;
+        };
+        api.onReceiveResponse = (ev) => received.push(plain(ev));
+        const ws = { readyState: 1 };
+        api.webSocket = ws;
+
+        api.onReceiveMessage({ data: JSON.stringify({ voiceActivity: { type: " ACTIVITY_START " } }) }, ws);
+        assert.equal(activityNoted, 1, "2: padded ACTIVITY_START postpones idle timer");
+        api.onReceiveMessage({ data: JSON.stringify({ voice_activity: { type: "\tACTIVITY_END\n" } }) }, ws);
+        assert.equal(activityNoted, 2, "2: padded ACTIVITY_END postpones idle timer");
+        api.onReceiveMessage(
+            { data: JSON.stringify({ voiceActivity: { type: " ACTIVITY_TYPE_UNSPECIFIED " } }) },
+            ws
+        );
+        assert.equal(activityNoted, 2, "2: padded unknown voiceActivity type does not postpone idle timer");
+        api.onReceiveMessage({ data: JSON.stringify({ voiceActivity: { type: "   " } }) }, ws);
+        assert.equal(activityNoted, 2, "2: whitespace-only voiceActivity does not postpone idle timer");
+        assert.deepEqual(
+            received.map((e) => [e.type, e.data]),
+            [
+                ["VOICE_ACTIVITY", "ACTIVITY_START"],
+                ["VOICE_ACTIVITY", "ACTIVITY_END"],
+                ["VOICE_ACTIVITY", "ACTIVITY_TYPE_UNSPECIFIED"],
+            ]
+        );
+    }
+});

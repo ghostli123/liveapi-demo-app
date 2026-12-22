@@ -3,6 +3,16 @@
 /* exported GeminiLiveAPI, randomId */
 
 /**
+ * Media-carrying fields checked in priority order on each `modelTurn.parts` entry.
+ * `video` defaults to `"VIDEO"` when untyped; `inlineData`/`inline_data` default to `"AUDIO"`.
+ */
+const PART_MEDIA_FIELDS = [
+    { key: "inlineData", fromVideoField: false },
+    { key: "inline_data", fromVideoField: false },
+    { key: "video", fromVideoField: true },
+];
+
+/**
  * One event from a Gemini Live API server message. A single server message can
  * hold several events (e.g. a transcript and the end of the turn), so messages
  * are parsed with GeminiLiveResponseMessage.parseAll().
@@ -103,7 +113,7 @@ class GeminiLiveResponseMessage {
         // "ACTIVITY_END", audioOffset: "20.640s"}, also echoed for the client's
         // own activity_start/activity_end when automatic detection is off.
         const voiceActivity = field(raw, "voiceActivity", "voice_activity");
-        const activityType = str(read(voiceActivity, "type"));
+        const activityType = trimmedStr(read(voiceActivity, "type"));
         if (activityType) {
             add("VOICE_ACTIVITY", activityType, {
                 audioOffset:
@@ -130,14 +140,32 @@ class GeminiLiveResponseMessage {
                 if (text) {
                     add("TEXT", text);
                 }
-                const inline = read(part, "inlineData") || read(part, "inline_data") || read(part, "video");
-                const data = str(read(inline, "data")).trim();
+                let inline = null;
+                let data = "";
+                let fromVideoField = false;
+                for (let j = 0; j < PART_MEDIA_FIELDS.length; j++) {
+                    const candidate = read(part, PART_MEDIA_FIELDS[j].key);
+                    const candidateData = str(read(candidate, "data")).trim();
+                    if (candidateData) {
+                        inline = candidate;
+                        data = candidateData;
+                        fromVideoField = PART_MEDIA_FIELDS[j].fromVideoField;
+                        break;
+                    }
+                }
                 if (data) {
                     const mimeType =
                         trimmedStr(read(inline, "mimeType")) || trimmedStr(read(inline, "mime_type"));
                     const baseMime = mimeType.split(";", 1)[0].trim().toLowerCase();
-                    const isVideo = baseMime.startsWith("video/") || baseMime.startsWith("image/");
-                    add(isVideo ? "VIDEO" : "AUDIO", data, { mimeType });
+                    if (
+                        baseMime.startsWith("video/") ||
+                        baseMime.startsWith("image/") ||
+                        (fromVideoField && !baseMime)
+                    ) {
+                        add("VIDEO", data, { mimeType });
+                    } else if (baseMime.startsWith("audio/") || (!fromVideoField && !baseMime)) {
+                        add("AUDIO", data, { mimeType });
+                    }
                 }
             }
             const outputTranscription = field(content, "outputTranscription", "output_transcription");
