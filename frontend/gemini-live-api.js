@@ -6574,16 +6574,21 @@ class GeminiLiveAPI {
         claimActiveStartIdleGen(this, startGen);
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
         const disconnectBefore = getApiCounter(disconnectCounts, this);
-        const sessionStartBefore = getApiCounter(sessionStartCounts, this);
-        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const isEntryLifecycleSuperseded = createSetupConfigSupersededChecker(this);
         const clearBeforeOptions = getApiCounter(idleTimerClearCounts, this);
         const realClearBeforeOptions = getRealApiCounter(idleTimerClearCounts, this);
-        const canContinueAfterClear = () =>
-            getApiCounter(sessionTeardownCounts, this) === teardownBefore &&
-            getApiCounter(disconnectCounts, this) === disconnectBefore &&
-            getApiCounter(idleTimerStartCounts, this) === startGen &&
-            getApiCounter(sessionStartCounts, this) === sessionStartBefore &&
-            getApiCounter(setupWsAttemptCounts, this) === setupWsBefore;
+        let entrySuperseded = false;
+        const canContinueAfterClear = () => {
+            if (entrySuperseded) return false;
+            if (
+                isEntryLifecycleSuperseded() ||
+                getApiCounter(idleTimerStartCounts, this) !== startGen
+            ) {
+                entrySuperseded = true;
+                return false;
+            }
+            return true;
+        };
         const canRunClearIdleTimer = () =>
             canContinueAfterClear() &&
             getRealApiCounter(idleTimerClearCounts, this) === realClearBeforeOptions;
@@ -6609,15 +6614,21 @@ class GeminiLiveAPI {
         ) {
             return;
         }
-        const isSuperseded = () =>
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(idleTimerStartCounts, this) !== startGen ||
-            getApiCounter(idleTimerClearCounts, this) !== clearCountBefore;
-        const isSyncSuperseded = () =>
-            isSuperseded() ||
-            getApiCounter(sessionStartCounts, this) !== sessionStartBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore;
+        let superseded = false;
+        const isSuperseded = () => {
+            if (superseded) return true;
+            if (
+                getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+                getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+                getApiCounter(idleTimerStartCounts, this) !== startGen ||
+                getApiCounter(idleTimerClearCounts, this) !== clearCountBefore
+            ) {
+                superseded = true;
+                return true;
+            }
+            return false;
+        };
+        const isSyncSuperseded = () => isSuperseded() || isEntryLifecycleSuperseded();
 
         // Even with the timeout off, so a resume that turns it on has a start.
         // Also seed lastActivityAt when keepActivity is requested on a fresh
@@ -6679,31 +6690,36 @@ class GeminiLiveAPI {
         /**
          * @param {number} ms
          * @param {((seq: number) => void)=} onArmSeq
+         * @param {(() => boolean)=} isArmSuperseded
          */
-        const arm = (ms, onArmSeq) => {
+        const arm = (ms, onArmSeq, isArmSuperseded = isSuperseded) => {
             hasArmedTimer = false;
-            if (isSuperseded()) return;
+            if (isArmSuperseded()) return;
             const armSeq = bumpApiCounter(idleTimerArmCounts, this);
             if (onArmSeq) {
                 onArmSeq(armSeq);
             }
             const armSuperseded = () =>
-                isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== armSeq;
+                isArmSuperseded() || getApiCounter(idleTimerArmCounts, this) !== armSeq;
             /** @type {{ api: unknown, cancelledTimers: Set<unknown> }} */
             const armRecord = { api: this, cancelledTimers: new Set() };
             activeIdleTimerArms.push(armRecord);
             try {
                 let timerFired = false;
                 let timerDisarmed = false;
+                let armSettled = false;
                 /** @type {ReturnType<typeof setTimeout>} */
                 let timer;
                 try {
                     timer = setTimeout(() => {
                         if (timerDisarmed) return;
+                        if (!armSettled && armSuperseded()) return;
                         timerFired = true;
                         check(armSeq);
                     }, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
+                    armSettled = true;
                 } catch (error) {
+                    armSettled = true;
                     timerDisarmed = true;
                     throw error;
                 }
@@ -6787,15 +6803,11 @@ class GeminiLiveAPI {
                     getRealApiCounter(disconnectCounts, this) === disconnectAtStop
             );
             if (isStopSuperseded()) return;
-            const teardownAfterStop = getApiCounter(sessionTeardownCounts, this);
-            const disconnectAfterStop = getApiCounter(disconnectCounts, this);
-            const cancelAfterStop = getApiCounter(cancelPrepareCounts, this);
+            const isPostStopLifecycleSuperseded = createSetupConfigSupersededChecker(this);
             const idleClearAfterStop = getApiCounter(idleTimerClearCounts, this);
             const isReportSuperseded = () =>
                 isStopSuperseded() ||
-                getApiCounter(sessionTeardownCounts, this) !== teardownAfterStop ||
-                getApiCounter(disconnectCounts, this) !== disconnectAfterStop ||
-                getApiCounter(cancelPrepareCounts, this) !== cancelAfterStop ||
+                isPostStopLifecycleSuperseded() ||
                 getApiCounter(idleTimerClearCounts, this) !== idleClearAfterStop;
             const message = typeof getMessage === "function" ? getMessage() : getMessage;
             if (isReportSuperseded()) return;
@@ -6812,9 +6824,15 @@ class GeminiLiveAPI {
             if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                 return;
             }
+            const isCheckLifecycleSuperseded = createSetupConfigSupersededChecker(this);
+            const isCheckSuperseded = () =>
+                isSuperseded() ||
+                isCheckLifecycleSuperseded() ||
+                getApiCounter(idleTimerArmCounts, this) !== checkArmSeq;
+            const isCheckReArmSuperseded = () => isSuperseded() || isCheckLifecycleSuperseded();
             if (hasArmedTimer && armedSeq === checkArmSeq) {
                 clearOwnedIdleTimer(armedTimer, checkArmSeq);
-                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
+                if (isCheckSuperseded()) {
                     return;
                 }
             }
@@ -6823,7 +6841,7 @@ class GeminiLiveAPI {
             try {
                 // A resume's prepare() may have turned the timeout off.
                 currentIdleTimeoutMs = this.idleTimeoutMs;
-                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
+                if (isCheckSuperseded()) {
                     return;
                 }
                 if (
@@ -6834,17 +6852,21 @@ class GeminiLiveAPI {
                     return;
                 }
                 const currentLastActivityAt = this.lastActivityAt;
-                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
+                if (isCheckSuperseded()) {
                     return;
                 }
                 const now = readApiPerformanceNow();
-                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
+                if (isCheckSuperseded()) {
                     return;
                 }
                 if (!Number.isFinite(now)) {
-                    arm(currentIdleTimeoutMs, (nextSeq) => {
-                        checkArmSeq = nextSeq;
-                    });
+                    arm(
+                        currentIdleTimeoutMs,
+                        (nextSeq) => {
+                            checkArmSeq = nextSeq;
+                        },
+                        isCheckReArmSuperseded
+                    );
                     return;
                 }
                 const last =
@@ -6853,17 +6875,21 @@ class GeminiLiveAPI {
                         : now;
                 const left = last + currentIdleTimeoutMs - now;
                 if (left > 0) {
-                    arm(left, (nextSeq) => {
-                        checkArmSeq = nextSeq;
-                    });
+                    arm(
+                        left,
+                        (nextSeq) => {
+                            checkArmSeq = nextSeq;
+                        },
+                        isCheckReArmSuperseded
+                    );
                     return;
                 }
             } catch (error) {
-                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
+                if (isCheckSuperseded()) {
                     return;
                 }
                 errorApiQuietly("Idle timer check failed:", error);
-                if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
+                if (isCheckSuperseded()) {
                     return;
                 }
                 stopSessionAndReport(
@@ -6884,7 +6910,7 @@ class GeminiLiveAPI {
             hasActivity && Number.isFinite(now)
                 ? /** @type {number} */ (lastActivityAt) + idleTimeoutMs - now
                 : idleTimeoutMs;
-        arm(left);
+        arm(left, undefined, isSyncSuperseded);
     }
 
     /**
@@ -8362,25 +8388,20 @@ class GeminiLiveAPI {
      * Starts periodic calculation and DOM reporting of upload/download bandwidth usage.
      */
     updateBandwidthUsage() {
-        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
-        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const isLifecycleSuperseded = createSetupConfigSupersededChecker(this);
         const stopBefore = getApiCounter(bandwidthStopCounts, this);
         const armBefore = getApiCounter(bandwidthArmCounts, this);
+        const isEntrySuperseded = () =>
+            isLifecycleSuperseded() ||
+            getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
+            getApiCounter(bandwidthArmCounts, this) !== armBefore;
         const interval = readErrorProp(this, "intervalId");
         if (interval !== null && interval !== undefined) return;
-        if (
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
-            getApiCounter(bandwidthArmCounts, this) !== armBefore
-        ) {
-            return;
-        }
+        if (isEntrySuperseded()) return;
 
         const armSeq = bumpApiCounter(bandwidthArmCounts, this);
         const isSuperseded = () =>
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            isLifecycleSuperseded() ||
             getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
             getApiCounter(bandwidthArmCounts, this) !== armSeq;
         let intervalDisarmed = false;

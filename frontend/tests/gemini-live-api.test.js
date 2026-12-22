@@ -59870,3 +59870,573 @@ test("awaitOwnedApiValue() cleanup, runWithErrorHandler() catch/fallback, and se
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("updateBandwidthUsage() and startIdleTimer() enforce sticky own-data connectAttempt/webSocket and full lifecycle supersession", () => {
+    // 1. updateBandwidthUsage(): entry intervalId getter, intervalMs getter, setInterval,
+    //    intervalId setter, and mid-tick getters honor sticky connectAttempt/webSocket and lifecycle supersession.
+    {
+        // 1a. intervalId getter mutating connectAttempt/webSocket or calling cancelPrepare()/abandonSession() skips intervalMs & setInterval.
+        for (const [label, mutate] of [
+            [
+                "connectAttempt bump",
+                (api) => {
+                    api.connectAttempt = 2;
+                },
+            ],
+            [
+                "webSocket delete",
+                (api) => {
+                    delete api.webSocket;
+                },
+            ],
+            [
+                "cancelPrepare()",
+                (api) => {
+                    api.cancelPrepare();
+                },
+            ],
+            [
+                "abandonSession()",
+                (api) => {
+                    api.abandonSession("s1");
+                },
+            ],
+        ]) {
+            let setIntervalCalls = 0;
+            let intervalMsReads = 0;
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: () => ++setIntervalCalls,
+                clearInterval() {},
+                setTimeout: () => 1,
+                clearTimeout() {},
+                fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.webSocket = { readyState: 1 };
+            let intervalIdReads = 0;
+            Object.defineProperty(api, "intervalId", {
+                configurable: true,
+                get() {
+                    intervalIdReads += 1;
+                    mutate(api);
+                    return null;
+                },
+                set() {},
+            });
+            Object.defineProperty(api, "intervalMs", {
+                configurable: true,
+                get() {
+                    intervalMsReads += 1;
+                    return 1000;
+                },
+            });
+            api.updateBandwidthUsage();
+            assert.equal(intervalIdReads, 1, `1a (${label}): intervalId getter ran`);
+            assert.equal(intervalMsReads, 0, `1a (${label}): skipped intervalMs read`);
+            assert.equal(setIntervalCalls, 0, `1a (${label}): skipped setInterval`);
+        }
+
+        // 1b. intervalMs getter mutating connectAttempt/webSocket or calling cancelPrepare()/abandonSession() skips setInterval.
+        for (const [label, mutate] of [
+            [
+                "connectAttempt bump",
+                (api) => {
+                    api.connectAttempt = 2;
+                },
+            ],
+            [
+                "connectAttempt delete",
+                (api) => {
+                    delete api.connectAttempt;
+                },
+            ],
+            [
+                "webSocket swap",
+                (api) => {
+                    api.webSocket = { readyState: 1 };
+                },
+            ],
+            [
+                "webSocket absent-to-own-data",
+                (api) => {
+                    api.webSocket = { readyState: 1 };
+                },
+            ],
+            [
+                "cancelPrepare()",
+                (api) => {
+                    api.cancelPrepare();
+                },
+            ],
+            [
+                "abandonSession()",
+                (api) => {
+                    api.abandonSession("s1");
+                },
+            ],
+        ]) {
+            let setIntervalCalls = 0;
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: () => ++setIntervalCalls,
+                clearInterval() {},
+                setTimeout: () => 1,
+                clearTimeout() {},
+                fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            if (label === "webSocket absent-to-own-data") {
+                delete api.webSocket;
+            } else {
+                api.webSocket = { readyState: 1 };
+            }
+            let intervalMsReads = 0;
+            Object.defineProperty(api, "intervalMs", {
+                configurable: true,
+                get() {
+                    intervalMsReads += 1;
+                    mutate(api);
+                    return 1000;
+                },
+            });
+            api.updateBandwidthUsage();
+            assert.equal(intervalMsReads, 1, `1b (${label}): intervalMs getter ran`);
+            assert.equal(setIntervalCalls, 0, `1b (${label}): skipped setInterval`);
+            assert.equal(api.intervalId, null, `1b (${label}): did not store intervalId`);
+        }
+
+        // 1c. setInterval() mutating connectAttempt + throwing suppresses stale warning;
+        //     setInterval() mutating connectAttempt + firing synchronously skips tick and cancels timer;
+        //     intervalId setter mutating connectAttempt rolls back and cancels timer.
+        {
+            const warns = [];
+            let api;
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: () => {
+                    api.connectAttempt = 2;
+                    throw new Error("setInterval boom");
+                },
+                clearInterval() {},
+                console: { log() {}, warn: (...args) => warns.push(args), error() {} },
+            });
+            api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.updateBandwidthUsage();
+            assert.deepEqual(warns, [], "1c: suppressed stale setInterval catch warning after connectAttempt bump");
+        }
+        {
+            const cleared = [];
+            const texts = [];
+            let api;
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: (cb) => {
+                    api.connectAttempt = 2;
+                    cb();
+                    api.connectAttempt = 1; // bounce back after sync tick
+                    return 77;
+                },
+                clearInterval: (id) => cleared.push(id),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.bytesOut = 2048;
+            api._setBandwidthText = (id, text) => texts.push([id, text]);
+            api.updateBandwidthUsage();
+            assert.deepEqual(texts, [], "1c: sync tick skipped after connectAttempt bump");
+            assert.deepEqual(cleared, [77], "1c: cancelled interval even after bounce-back");
+            assert.equal(api.intervalId, null, "1c: did not store intervalId after sticky supersession");
+        }
+        {
+            const cleared = [];
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: () => 88,
+                clearInterval: (id) => cleared.push(id),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            let stored = null;
+            Object.defineProperty(api, "intervalId", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set(v) {
+                    stored = v;
+                    if (v === 88) {
+                        api.cancelPrepare();
+                    }
+                },
+            });
+            api.updateBandwidthUsage();
+            assert.equal(stored, null, "1c: rolled back intervalId after cancelPrepare() in setter");
+            assert.deepEqual(cleared, [88], "1c: cleared interval after cancelPrepare() in setter");
+        }
+
+        // 1d. Async interval tick: bytesOut getter bumps connectAttempt and bounces back -> sticky supersession skips DOM & counter reset.
+        {
+            let tickFn = null;
+            const texts = [];
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: (cb) => {
+                    tickFn = cb;
+                    return 99;
+                },
+                clearInterval() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.bytesIn = 4096;
+            api._setBandwidthText = (id, text) => texts.push([id, text]);
+            Object.defineProperty(api, "bytesOut", {
+                configurable: true,
+                get() {
+                    api.connectAttempt = 2;
+                    return 2048;
+                },
+                set() {},
+            });
+            api.updateBandwidthUsage();
+            assert.equal(typeof tickFn, "function", "1d: armed interval");
+            tickFn();
+            api.connectAttempt = 1; // bounce back before second tick
+            tickFn();
+            assert.deepEqual(texts, [], "1d: skipped DOM updates on superseded & bounced-back ticks");
+            assert.equal(api.bytesIn, 4096, "1d: did not reset bytesIn after supersession");
+        }
+
+        // 1e. Positive control: live updateBandwidthUsage() arms, updates DOM, records history, and resets counters.
+        {
+            let tickFn = null;
+            const texts = [];
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: (cb) => {
+                    tickFn = cb;
+                    return 101;
+                },
+                clearInterval() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.bytesOut = 2048;
+            api.bytesIn = 4096;
+            api._setBandwidthText = (id, text) => texts.push([id, text]);
+            api.updateBandwidthUsage();
+            assert.equal(api.intervalId, 101, "1e: positive control stored intervalId");
+            tickFn();
+            assert.deepEqual(texts, [["upload-speed", "1.00"], ["download-speed", "2.00"]]);
+            assert.equal(api.bytesOut, 0);
+            assert.equal(api.bytesIn, 0);
+            assert.equal(api.history.length, 1);
+        }
+    }
+
+    // 2. startIdleTimer(): entry options/clearIdleTimer, sync arming (lastActivityAt, noteActivity,
+    //    idleTimeoutMs, performance.now, setTimeout, idleTimer setter), async check(), stopSessionAndReport(),
+    //    plus positive controls (normal expiry and in-flight resume()).
+    {
+        // 2a. options.keepActivity getter mutating connectAttempt or calling cancelPrepare() skips clearIdleTimer() and setTimeout().
+        for (const [label, mutate] of [
+            [
+                "connectAttempt bump",
+                (api) => {
+                    api.connectAttempt = 2;
+                },
+            ],
+            [
+                "webSocket delete",
+                (api) => {
+                    delete api.webSocket;
+                },
+            ],
+            [
+                "cancelPrepare()",
+                (api) => {
+                    api.cancelPrepare();
+                },
+            ],
+            [
+                "abandonSession()",
+                (api) => {
+                    api.abandonSession("s1");
+                },
+            ],
+        ]) {
+            let setTimeoutCalls = 0;
+            let clearCalls = 0;
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: () => ++setTimeoutCalls,
+                clearTimeout() {},
+                performance: { now: () => 1000 },
+                fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.webSocket = { readyState: 1 };
+            api.idleTimeoutMs = 5000;
+            api.clearIdleTimer = () => {
+                clearCalls += 1;
+            };
+            const opts = {};
+            Object.defineProperty(opts, "keepActivity", {
+                configurable: true,
+                get() {
+                    mutate(api);
+                    setTimeoutCalls = 0;
+                    return false;
+                },
+            });
+            api.startIdleTimer(opts);
+            assert.equal(clearCalls, 0, `2a (${label}): skipped clearIdleTimer`);
+            assert.equal(setTimeoutCalls, 0, `2a (${label}): skipped setTimeout`);
+            assert.equal(api.idleTimer, null, `2a (${label}): idleTimer stayed null`);
+        }
+
+        // 2b. clearIdleTimer override mutating connectAttempt skips arming even if a later step bounces back.
+        {
+            let setTimeoutCalls = 0;
+            let clearCalls = 0;
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: () => ++setTimeoutCalls,
+                clearTimeout() {},
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.idleTimeoutMs = 5000;
+            api.clearIdleTimer = function () {
+                clearCalls += 1;
+                this.connectAttempt = 2;
+                LocalAPI.prototype.clearIdleTimer.call(this);
+            };
+            api.startIdleTimer();
+            assert.equal(clearCalls, 1, "2b: custom clearIdleTimer ran");
+            assert.equal(setTimeoutCalls, 0, "2b: skipped setTimeout after connectAttempt bump in clearIdleTimer");
+        }
+
+        // 2c. idleTimeoutMs getter mutating connectAttempt/webSocket or calling cancelPrepare()/abandonSession() skips setTimeout.
+        for (const [label, mutate] of [
+            [
+                "connectAttempt bump",
+                (api) => {
+                    api.connectAttempt = 2;
+                },
+            ],
+            [
+                "connectAttempt delete",
+                (api) => {
+                    delete api.connectAttempt;
+                },
+            ],
+            [
+                "webSocket swap",
+                (api) => {
+                    api.webSocket = { readyState: 1 };
+                },
+            ],
+            [
+                "cancelPrepare()",
+                (api) => {
+                    api.cancelPrepare();
+                },
+            ],
+            [
+                "abandonSession()",
+                (api) => {
+                    api.abandonSession("s1");
+                },
+            ],
+        ]) {
+            let setTimeoutCalls = 0;
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: () => ++setTimeoutCalls,
+                clearTimeout() {},
+                performance: { now: () => 1000 },
+                fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.webSocket = { readyState: 1 };
+            let reads = 0;
+            Object.defineProperty(api, "idleTimeoutMs", {
+                configurable: true,
+                get() {
+                    reads += 1;
+                    mutate(api);
+                    setTimeoutCalls = 0;
+                    return 5000;
+                },
+            });
+            api.startIdleTimer();
+            assert.equal(reads, 1, `2c (${label}): idleTimeoutMs getter ran`);
+            assert.equal(setTimeoutCalls, 0, `2c (${label}): skipped setTimeout`);
+            assert.equal(api.idleTimer, null, `2c (${label}): idleTimer stayed null`);
+        }
+
+        // 2d. Synchronous setTimeout() bumping connectAttempt + firing callback synchronously bails without reporting;
+        //     idleTimer setter bumping connectAttempt/cancelPrepare rolls back and cancels timer.
+        {
+            const idleMsgs = [];
+            const cleared = [];
+            let api;
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (cb) => {
+                    api.connectAttempt = 2;
+                    cb();
+                    api.connectAttempt = 1; // bounce back
+                    return 55;
+                },
+                clearTimeout: (id) => cleared.push(id),
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.idleTimeoutMs = 5000;
+            api.onIdleTimeout = (m) => idleMsgs.push(m);
+            api.startIdleTimer();
+            assert.deepEqual(idleMsgs, [], "2d: sync setTimeout callback bailed after connectAttempt bump");
+            assert.deepEqual(cleared, [55], "2d: cancelled timer after sticky supersession");
+            assert.equal(api.idleTimer, null, "2d: did not store idleTimer");
+        }
+        {
+            const cleared = [];
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: () => 66,
+                clearTimeout: (id) => cleared.push(id),
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.idleTimeoutMs = 5000;
+            let stored = null;
+            Object.defineProperty(api, "idleTimer", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set(v) {
+                    stored = v;
+                    if (v === 66) {
+                        api.cancelPrepare();
+                    }
+                },
+            });
+            api.startIdleTimer();
+            assert.equal(stored, null, "2d: rolled back idleTimer after cancelPrepare() in setter");
+            assert.deepEqual(cleared, [66], "2d: cancelled timer after cancelPrepare() in setter");
+        }
+
+        // 2e. Async check(): mid-check idleTimeoutMs getter bumping connectAttempt aborts check();
+        //     stopSessionAndReport() error.message getter calling abandonSession() skips stale _reportError().
+        {
+            let now = 1000;
+            let scheduledCb = null;
+            const idleMsgs = [];
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (cb) => {
+                    scheduledCb = cb;
+                    return 71;
+                },
+                clearTimeout() {},
+                performance: { now: () => now },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            let reads = 0;
+            Object.defineProperty(api, "idleTimeoutMs", {
+                configurable: true,
+                get() {
+                    reads += 1;
+                    if (reads === 2) {
+                        api.connectAttempt = 2;
+                    }
+                    return 5000;
+                },
+            });
+            api.onIdleTimeout = (m) => idleMsgs.push(m);
+            api.startIdleTimer();
+            assert.equal(typeof scheduledCb, "function", "2e: armed idle timer");
+            now = 7000;
+            scheduledCb();
+            assert.deepEqual(idleMsgs, [], "2e: aborted check() after mid-check connectAttempt bump");
+        }
+        {
+            let now = 1000;
+            let scheduledCb = null;
+            const errorMsgs = [];
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (cb) => {
+                    scheduledCb = cb;
+                    return 72;
+                },
+                clearTimeout() {},
+                performance: { now: () => now },
+                fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            let reads = 0;
+            const hostileErr = {};
+            Object.defineProperty(hostileErr, "message", {
+                configurable: true,
+                get() {
+                    api.abandonSession("s1");
+                    return "hostile boom";
+                },
+            });
+            Object.defineProperty(api, "idleTimeoutMs", {
+                configurable: true,
+                get() {
+                    reads += 1;
+                    if (reads === 2) throw hostileErr;
+                    return 5000;
+                },
+            });
+            api.onErrorMessage = (m) => errorMsgs.push(m);
+            api.startIdleTimer();
+            now = 7000;
+            scheduledCb();
+            assert.deepEqual(errorMsgs, [], "2e: skipped stale _reportError after abandonSession() in error.message");
+        }
+
+        // 2f. Positive controls: normal expiry AND firing after an in-flight resume() bumps connectAttempt before check().
+        {
+            let now = 1000;
+            let scheduledCb = null;
+            const idleMsgs = [];
+            const { GeminiLiveAPI: LocalAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (cb) => {
+                    scheduledCb = cb;
+                    return 81;
+                },
+                clearTimeout() {},
+                performance: { now: () => now },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new LocalAPI("ws://localhost:8080/ws", false);
+            api.connectAttempt = 1;
+            api.idleTimeoutMs = 5000;
+            api.onIdleTimeout = (m) => idleMsgs.push(m);
+            api.startIdleTimer();
+            // Simulate an in-flight resume() advancing connectAttempt before the existing idle timer fires.
+            api.connectAttempt = 2;
+            now = 7000;
+            scheduledCb();
+            assert.equal(idleMsgs.length, 1, "2f: positive control still fired idle timeout during in-flight resume()");
+            assert.match(idleMsgs[0], /5 seconds/);
+        }
+    }
+});
