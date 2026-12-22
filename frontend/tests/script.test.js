@@ -80706,3 +80706,461 @@ test("attachScriptNativePromiseHandlers(), awaitOwnedValue(), and attachOwnedRej
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("setAvatarImage() and blobToBase64() latch sticky supersession across FileReader callbacks, bounce-backs, catch paths, and post-commit UI writes (996-F3)", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        await new Promise((r) => setImmediate(r));
+    };
+    try {
+        // 1. handleAvatarFileInputChange() and useSampleAvatar(): transient avatarAttempt supersession
+        //    during FileReader (onload, onerror, onabort) that bounces back must NOT throw "the image is empty."
+        //    or show a stale error modal.
+        for (const callback of ["onload", "onerror", "onabort"]) {
+            for (const via of ["fileInput", "sampleAvatar"]) {
+                let readCalls = 0;
+                const modals = [];
+                class BounceBackFileReader {
+                    constructor() {
+                        this.onload = null;
+                        this.onerror = null;
+                        this.onabort = null;
+                        this.result = "data:image/png;base64,QUJD";
+                        this.error = new Error("stale-read-error");
+                    }
+                    readAsDataURL() {
+                        readCalls++;
+                        const origAttempt = context.AppState.avatarAttempt;
+                        context.AppState.avatarAttempt = origAttempt + 17;
+                        if (typeof this[callback] === "function") {
+                            this[callback]();
+                        }
+                        context.AppState.avatarAttempt = origAttempt;
+                    }
+                }
+                const blob = { name: "avatar.png", type: "image/png", size: 128 };
+                const { context, element } = loadApp({
+                    FileReader: BounceBackFileReader,
+                    fetch: async () => ({
+                        ok: true,
+                        status: 200,
+                        async blob() {
+                            return blob;
+                        },
+                    }),
+                });
+                context.AppUI.showModal = (msg) => modals.push(msg);
+                element("avatarName").textContent = "Avatar: Piper (stock)";
+                element("avatarStockLink").hidden = true;
+
+                if (via === "fileInput") {
+                    await context.handleAvatarFileInputChange({ target: { files: [blob], value: "avatar.png" } });
+                } else {
+                    await context.useSampleAvatar();
+                }
+                await settle();
+
+                assert.equal(readCalls, 1, `${via}/${callback}: entry mock readAsDataURL ran`);
+                assert.deepEqual(modals, [], `${via}/${callback}: no stale error modal after bounce-back`);
+                assert.equal(context.AppState.customAvatar.image, "", `${via}/${callback}: kept stock avatar`);
+                assert.equal(
+                    element("avatarName").textContent,
+                    "Avatar: Piper (stock)",
+                    `${via}/${callback}: kept stock avatar label`
+                );
+                assert.equal(element("avatarStockLink").hidden, true, `${via}/${callback}: kept stock link hidden`);
+            }
+        }
+
+        // 2. Direct setAvatarImage(): transient supersession + bounce-back during FileReader stages
+        //    (result getter, result throw catch, error getter, and set onload + sync throw) resolves undefined.
+        for (const stage of ["resultGetter", "resultThrowCatch", "errorGetter", "onloadSetterThenThrow"]) {
+            let hitStage = 0;
+            let onerrorSet = 0;
+            let readCalls = 0;
+            class StageBounceReader {
+                constructor() {
+                    this._onload = null;
+                    this._onerror = null;
+                    this._onabort = null;
+                }
+                set onload(fn) {
+                    this._onload = fn;
+                    if (stage === "onloadSetterThenThrow") {
+                        hitStage++;
+                        const orig = context.AppState.avatarAttempt;
+                        context.AppState.avatarAttempt = orig + 23;
+                        fn();
+                        context.AppState.avatarAttempt = orig;
+                        throw new Error("post-supersede-setter-boom");
+                    }
+                }
+                get onload() {
+                    return this._onload;
+                }
+                set onerror(fn) {
+                    onerrorSet++;
+                    this._onerror = fn;
+                }
+                get onerror() {
+                    return this._onerror;
+                }
+                get result() {
+                    if (stage === "resultGetter") {
+                        hitStage++;
+                        context.AppState.avatarAttempt = attempt + 29;
+                        return "data:image/png;base64,QUJD";
+                    }
+                    if (stage === "resultThrowCatch") {
+                        hitStage++;
+                        context.AppState.avatarAttempt = attempt + 31;
+                        throw new Error("stale-result-getter-boom");
+                    }
+                    return "data:image/png;base64,QUJD";
+                }
+                get error() {
+                    if (stage === "errorGetter") {
+                        hitStage++;
+                        context.AppState.avatarAttempt = attempt + 37;
+                        return new Error("stale-error-getter-boom");
+                    }
+                    return null;
+                }
+                readAsDataURL() {
+                    readCalls++;
+                    if (stage === "errorGetter") {
+                        this._onerror();
+                        context.AppState.avatarAttempt = attempt;
+                    } else {
+                        this._onload();
+                        context.AppState.avatarAttempt = attempt;
+                    }
+                }
+            }
+            const { context, element } = loadApp({ FileReader: StageBounceReader });
+            element("avatarName").textContent = "Avatar: Piper (stock)";
+            element("avatarStockLink").hidden = true;
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+
+            const result = await context.setAvatarImage({ type: "image/png", size: 64 }, "hero.png", attempt, count);
+            await settle();
+
+            assert.equal(hitStage, 1, `direct/${stage}: stage ran`);
+            assert.equal(result, undefined, `direct/${stage}: resolved undefined without throwing`);
+            assert.equal(context.AppState.customAvatar.image, "", `direct/${stage}: did not overwrite customAvatar`);
+            if (stage === "onloadSetterThenThrow") {
+                assert.equal(onerrorSet, 0, "onloadSetterThenThrow: did not wire onerror after settlement");
+                assert.equal(readCalls, 0, "onloadSetterThenThrow: did not call readAsDataURL after settlement");
+            } else {
+                assert.equal(readCalls, 1, `direct/${stage}: readAsDataURL ran`);
+            }
+        }
+
+        // 3. setAvatarImage() post-commit sticky isAvatarOwned(): transient supersession during
+        //    setOwnedText(#avatarName) + bounce-back must skip setOwnedHidden(#avatarStockLink)
+        //    and swallow a throwing #avatarName setter without rethrowing.
+        for (const throwInTextSetter of [false, true]) {
+            const consoleErrors = [];
+            class HappyReader {
+                readAsDataURL() {
+                    this.result = "data:image/png;base64,QUFB";
+                    queueMicrotask(() => this.onload?.());
+                }
+            }
+            const { context, element } = loadApp({
+                FileReader: HappyReader,
+                console: { error: (...args) => consoleErrors.push(args), warn() {}, log() {} },
+            });
+            const avatarNameEl = element("avatarName");
+            const stockLinkEl = element("avatarStockLink");
+            avatarNameEl.textContent = "Avatar: Piper (stock)";
+            stockLinkEl.hidden = true;
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+
+            let textWrites = 0;
+            let bounceReads = 0;
+            let armBounce = false;
+            const origGetElement = context.AppUI.getElement.bind(context.AppUI);
+            context.AppUI.getElement = (id) => {
+                if (id === "avatarName" && !throwInTextSetter) {
+                    armBounce = true;
+                }
+                return origGetElement(id);
+            };
+            if (throwInTextSetter) {
+                Object.defineProperty(avatarNameEl, "textContent", {
+                    configurable: true,
+                    get() {
+                        return "Avatar: Piper (stock)";
+                    },
+                    set() {
+                        textWrites++;
+                        armBounce = true;
+                        throw new Error("avatarName-setter-boom");
+                    },
+                });
+            }
+            Object.defineProperty(context.AppState, "avatarAttempt", {
+                configurable: true,
+                get() {
+                    if (armBounce) {
+                        bounceReads++;
+                        if (bounceReads === 1) return attempt + 41;
+                        return attempt;
+                    }
+                    return attempt;
+                },
+            });
+
+            await context.setAvatarImage({ type: "image/png", size: 8 }, "portrait.png", attempt, count);
+            await settle();
+
+            assert.equal(bounceReads, 1, `post-commit(throw=${throwInTextSetter}): bounce-back getter ran once before latch`);
+            assert.equal(stockLinkEl.hidden, true, `post-commit(throw=${throwInTextSetter}): did not unhide #avatarStockLink`);
+            assert.deepEqual(consoleErrors, [], `post-commit(throw=${throwInTextSetter}): no stale error log`);
+            if (throwInTextSetter) {
+                assert.equal(textWrites, 1, "post-commit(throw=true): textContent setter ran");
+            } else {
+                assert.equal(
+                    avatarNameEl.textContent,
+                    "Avatar: Piper (stock)",
+                    "post-commit(throw=false): did not overwrite #avatarName"
+                );
+            }
+        }
+
+        // 3b. setAvatarImage() catch path and post-await checkOwned() do NOT re-read avatarAttempt
+        //     once checkOwned() latched superseded = true (even if avatarAttempt bounced back).
+        {
+            const { context } = loadApp();
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            let overrideRan = 0;
+            let bounceReads = 0;
+            let armBounce = false;
+            Object.defineProperty(context.AppState, "avatarAttempt", {
+                configurable: true,
+                get() {
+                    if (armBounce) {
+                        bounceReads++;
+                        return bounceReads === 1 ? attempt + 53 : attempt;
+                    }
+                    return attempt;
+                },
+            });
+            context.globalThis.blobToBase64 = async (_blob, isStillOwned) => {
+                overrideRan++;
+                armBounce = true;
+                assert.equal(isStillOwned(), false, "3b(catch): checkOwned observed transient supersession");
+                throw new Error("stale-after-latch-boom");
+            };
+            const res = await context.setAvatarImage({ type: "image/png", size: 16 }, "catch.png", attempt, count);
+            assert.equal(overrideRan, 1, "3b(catch): entry mock ran");
+            assert.equal(res, undefined, "3b(catch): catch returned undefined after sticky latch despite bounce-back");
+            assert.equal(bounceReads, 1, "3b(catch): catch did not re-read avatarAttempt once superseded latched");
+        }
+        {
+            const { context } = loadApp();
+            const { attempt, count } = context.nextAttempt("avatarAttempt");
+            let overrideRan = 0;
+            let bounceReads = 0;
+            let armBounce = false;
+            Object.defineProperty(context.AppState, "avatarAttempt", {
+                configurable: true,
+                get() {
+                    if (armBounce) {
+                        bounceReads++;
+                        return bounceReads === 1 ? attempt + 59 : attempt;
+                    }
+                    return attempt;
+                },
+            });
+            context.globalThis.blobToBase64 = async (_blob, isStillOwned) => {
+                overrideRan++;
+                armBounce = true;
+                assert.equal(isStillOwned(), false, "3b(resolve): checkOwned observed transient supersession");
+                return "QUFB";
+            };
+            const res = await context.setAvatarImage({ type: "image/png", size: 16 }, "resolve.png", attempt, count);
+            assert.equal(overrideRan, 1, "3b(resolve): entry mock ran");
+            assert.equal(res, undefined, "3b(resolve): post-await checkOwned returned early after sticky latch");
+            assert.equal(context.AppState.customAvatar.image, "", "3b(resolve): did not commit customAvatar");
+            assert.equal(bounceReads, 1, "3b(resolve): post-await checkOwned did not re-read avatarAttempt");
+        }
+
+        // 4. Direct blobToBase64(): early settled checks stop wiring/reading after sync handler
+        //    settlement (onload/onerror/onabort/readAsDataURL) and skip post-settlement isOwned() calls.
+        {
+            // 4a. Sync settlement during onload/onerror/onabort setters or readAsDataURL getter stops immediately.
+            for (const settleStage of ["onload", "onerror", "onabort", "readAsDataURLGetter"]) {
+                for (const throwAfter of [false, true]) {
+                    let owned = true;
+                    let ownCalls = 0;
+                    let onerrorSet = 0;
+                    let onabortSet = 0;
+                    let readGetterHits = 0;
+                    let readCalls = 0;
+                    class EarlySettleReader {
+                        set onload(fn) {
+                            this._onload = fn;
+                            if (settleStage === "onload") {
+                                owned = false;
+                                fn();
+                                owned = true;
+                                if (throwAfter) throw new Error("onload-setter-boom");
+                            }
+                        }
+                        set onerror(fn) {
+                            onerrorSet++;
+                            this._onerror = fn;
+                            if (settleStage === "onerror") {
+                                owned = false;
+                                fn();
+                                owned = true;
+                                if (throwAfter) throw new Error("onerror-setter-boom");
+                            }
+                        }
+                        set onabort(fn) {
+                            onabortSet++;
+                            this._onabort = fn;
+                            if (settleStage === "onabort") {
+                                owned = false;
+                                fn();
+                                owned = true;
+                                if (throwAfter) throw new Error("onabort-setter-boom");
+                            }
+                        }
+                        get readAsDataURL() {
+                            readGetterHits++;
+                            if (settleStage === "readAsDataURLGetter") {
+                                owned = false;
+                                this._onload();
+                                owned = true;
+                                if (throwAfter) throw new Error("readAsDataURL-getter-boom");
+                            }
+                            return () => {
+                                readCalls++;
+                            };
+                        }
+                    }
+                    const { context } = loadApp({ FileReader: EarlySettleReader });
+                    const res = await context.blobToBase64({}, () => {
+                        ownCalls++;
+                        return owned;
+                    });
+                    assert.equal(res, "", `blobToBase64(${settleStage}, throw=${throwAfter}): resolves empty string`);
+                    assert.equal(readCalls, 0, `blobToBase64(${settleStage}, throw=${throwAfter}): skips readAsDataURL`);
+                    const expectedOwnCalls =
+                        settleStage === "onload"
+                            ? 3
+                            : settleStage === "onerror"
+                              ? 4
+                              : settleStage === "onabort"
+                                ? 5
+                                : 6;
+                    assert.equal(
+                        ownCalls,
+                        expectedOwnCalls,
+                        `blobToBase64(${settleStage}, throw=${throwAfter}): no post-settle isOwned calls`
+                    );
+                    if (settleStage === "onload") {
+                        assert.equal(onerrorSet, 0, "onload settle: skips onerror");
+                        assert.equal(onabortSet, 0, "onload settle: skips onabort");
+                        assert.equal(readGetterHits, 0, "onload settle: skips readAsDataURL getter");
+                    } else if (settleStage === "onerror") {
+                        assert.equal(onabortSet, 0, "onerror settle: skips onabort");
+                        assert.equal(readGetterHits, 0, "onerror settle: skips readAsDataURL getter");
+                    } else if (settleStage === "onabort") {
+                        assert.equal(readGetterHits, 0, "onabort settle: skips readAsDataURL getter");
+                    }
+                }
+            }
+
+            // 4b. Re-entrant settle inside reader.result / reader.error getters skips post-getter isOwned calls.
+            for (const mode of ["resultCallsOnerror", "resultCallsOnerrorThenThrows", "errorCallsOnload"]) {
+                let owned = true;
+                let ownCalls = 0;
+                let getterHits = 0;
+                class ReentrantGetterReader {
+                    get result() {
+                        getterHits++;
+                        if (mode === "resultCallsOnerror" || mode === "resultCallsOnerrorThenThrows") {
+                            owned = false;
+                            this.onerror();
+                            owned = true;
+                            if (mode === "resultCallsOnerrorThenThrows") throw new Error("late-result-boom");
+                        }
+                        return "data:image/png;base64,QUJD";
+                    }
+                    get error() {
+                        getterHits++;
+                        if (mode === "errorCallsOnload") {
+                            owned = false;
+                            this.onload();
+                            owned = true;
+                        }
+                        return new Error("late-error");
+                    }
+                    readAsDataURL() {
+                        if (mode === "errorCallsOnload") this.onerror();
+                        else this.onload();
+                    }
+                }
+                const { context } = loadApp({ FileReader: ReentrantGetterReader });
+                const res = await context.blobToBase64({}, () => {
+                    ownCalls++;
+                    return owned;
+                });
+                assert.equal(getterHits, 1, `blobToBase64(${mode}): getter ran`);
+                assert.equal(res, "", `blobToBase64(${mode}): resolves empty string`);
+                // 6 pre-readAsDataURL + 1 outer callback entry + 1 re-entrant callback entry = 8; no 9th call.
+                assert.equal(ownCalls, 8, `blobToBase64(${mode}): skipped post-settlement isOwned call`);
+            }
+        }
+
+        // 5. Positive controls: live empty image still rejects and shows modal; live valid PNG still commits.
+        {
+            const modals = [];
+            let emptyReadCalls = 0;
+            class EmptyPngReader {
+                readAsDataURL() {
+                    emptyReadCalls++;
+                    this.result = "data:image/png;base64,";
+                    queueMicrotask(() => this.onload?.());
+                }
+            }
+            const emptyApp = loadApp({ FileReader: EmptyPngReader });
+            emptyApp.context.AppUI.showModal = (msg) => modals.push(msg);
+            const emptyFile = { name: "blank.png", type: "image/png", size: 12 };
+            await emptyApp.context.handleAvatarFileInputChange({ target: { files: [emptyFile], value: "blank.png" } });
+            await settle();
+            assert.equal(emptyReadCalls, 1, "positive(empty): readAsDataURL ran");
+            assert.deepEqual(modals, ['Could not use "blank.png" as the avatar: the image is empty.']);
+
+            let validReadCalls = 0;
+            class ValidPngReader {
+                readAsDataURL() {
+                    validReadCalls++;
+                    this.result = "data:image/png;base64,QUFB";
+                    queueMicrotask(() => this.onload?.());
+                }
+            }
+            const validApp = loadApp({ FileReader: ValidPngReader });
+            validApp.element("avatarStockLink").hidden = true;
+            const validFile = { name: "ok.png", type: "image/png", size: 12 };
+            await validApp.context.handleAvatarFileInputChange({ target: { files: [validFile], value: "ok.png" } });
+            await settle();
+            assert.equal(validReadCalls, 1, "positive(valid): readAsDataURL ran");
+            assert.equal(validApp.context.AppState.customAvatar.image, "QUFB");
+            assert.equal(validApp.element("avatarName").textContent, "Avatar: ok.png");
+            assert.equal(validApp.element("avatarStockLink").hidden, false);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

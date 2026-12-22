@@ -2485,6 +2485,7 @@ function blobToBase64(blob, isStillOwned) {
                 try {
                     rawResult = reader.result;
                 } catch (error) {
+                    if (settled) return;
                     try {
                         if (!isOwned()) {
                             finishResolve("");
@@ -2496,6 +2497,7 @@ function blobToBase64(blob, isStillOwned) {
                     finishReject(error || new Error("could not read the file."));
                     return;
                 }
+                if (settled) return;
                 try {
                     if (!isOwned()) {
                         finishResolve("");
@@ -2509,6 +2511,7 @@ function blobToBase64(blob, isStillOwned) {
                 const comma = result.indexOf(",");
                 finishResolve(comma === -1 ? "" : result.slice(comma + 1));
             };
+            if (settled) return;
             if (!checkOwned()) {
                 finishResolve("");
                 return;
@@ -2533,6 +2536,7 @@ function blobToBase64(blob, isStillOwned) {
                 } catch (readError) {
                     error = readError;
                 }
+                if (settled) return;
                 try {
                     if (!isOwned()) {
                         finishResolve("");
@@ -2545,16 +2549,19 @@ function blobToBase64(blob, isStillOwned) {
                 finishReject(error || new Error(fallbackMessage));
             };
             reader.onerror = () => handleFailure("could not read the file.");
+            if (settled) return;
             if (!checkOwned()) {
                 finishResolve("");
                 return;
             }
             reader.onabort = () => handleFailure("the file read was aborted.");
+            if (settled) return;
             if (!checkOwned()) {
                 finishResolve("");
                 return;
             }
             const readAsDataURL = reader.readAsDataURL;
+            if (settled) return;
             if (!checkOwned()) {
                 finishResolve("");
                 return;
@@ -3002,12 +3009,25 @@ function selectBrandedVoice(selectedValue) {
 /** Sets the avatar image, unless a later avatar choice than `attempt` was made meanwhile. */
 async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemptCounts.avatarAttempt) {
     const isAvatarNotStale = () => !isAttemptStale("avatarAttempt", attempt, attemptCount);
+    let superseded = false;
     let ownershipThrew = false;
     const checkOwned = () => {
+        if (superseded) return false;
         ownershipThrew = true;
         const owned = isAvatarNotStale();
         ownershipThrew = false;
+        if (!owned) {
+            superseded = true;
+        }
         return owned;
+    };
+    const isAvatarOwned = () => {
+        if (superseded) return false;
+        if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) {
+            superseded = true;
+            return false;
+        }
+        return true;
     };
     try {
         if (!checkOwned()) return;
@@ -3033,16 +3053,19 @@ async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemp
             throw new Error("the image is empty.");
         }
         setAppState("customAvatar", { image: base64, mimeType });
-        const isAvatarOwned = () => !isAttemptSuperseded("avatarAttempt", attempt, attemptCount);
         if (!isAvatarOwned()) return;
         const avatarLabel = typeof name === "string" && name.trim() ? name : "custom";
         setOwnedText(AppUI, "avatarName", `Avatar: ${avatarLabel}`, isAvatarOwned);
         if (!isAvatarOwned()) return;
         setOwnedHidden(AppUI, "avatarStockLink", false, isAvatarOwned);
     } catch (error) {
+        if (superseded) return;
         if (!ownershipThrew) {
             try {
-                if (!isAvatarNotStale()) return;
+                if (!isAvatarNotStale()) {
+                    superseded = true;
+                    return;
+                }
             } catch {
                 // Preserve the original error if isAvatarNotStale() also throws.
             }
