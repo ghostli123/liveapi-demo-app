@@ -1201,9 +1201,10 @@ function awaitOwnedApiValue(value, isOwned, options) {
      * objects or hostile constructors.
      * @param {unknown} target
      * @param {(() => boolean) | null} [shouldRetry=null]
+     * @param {boolean} [markSuperseded=false]
      * @returns {Promise<{value: unknown, superseded?: boolean}> | null}
      */
-    const awaitNativePromise = (target, shouldRetry = null) => {
+    const awaitNativePromise = (target, shouldRetry = null, markSuperseded = false) => {
         /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
         let resolveNative;
         /** @type {((err: unknown) => void) | undefined} */
@@ -1215,7 +1216,11 @@ function awaitOwnedApiValue(value, isOwned, options) {
         if (
             attachApiNativePromiseHandlers(
                 target,
-                (resolved) => resolveNative && resolveNative({ value: resolved }),
+                (resolved) =>
+                    resolveNative &&
+                    resolveNative(
+                        markSuperseded ? { value: resolved, superseded: true } : { value: resolved }
+                    ),
                 (err) => rejectNative && rejectNative(err),
                 shouldRetry ? { shouldRetry } : null
             )
@@ -1230,7 +1235,7 @@ function awaitOwnedApiValue(value, isOwned, options) {
      */
     const settleSuperseded = (current) => {
         if (options && options.settleSupersededNativePromise) {
-            const nativePromise = awaitNativePromise(current);
+            const nativePromise = awaitNativePromise(current, null, true);
             if (nativePromise) {
                 return nativePromise;
             }
@@ -1325,7 +1330,10 @@ function awaitOwnedApiValue(value, isOwned, options) {
                 }
             }
             const isNativePromise = suppressApiNativePromiseRejection(current);
-            return Promise.resolve({ value: isNativePromise ? undefined : current });
+            if (isNativePromise) {
+                return Promise.resolve({ value: undefined, superseded: true });
+            }
+            return Promise.resolve({ value: current });
         }
         const isNativeThen = then === Promise.prototype.then || isCrossRealmNativeApiPromiseThen(current, then);
         if (isNativeThen) {
@@ -4381,6 +4389,7 @@ class GeminiLiveAPI {
             };
             let invokingPrepare = false;
             let ready;
+            let prepareSuperseded = false;
             try {
                 const prepareFn = this.prepare;
                 if (isPrepareSuperseded(false)) {
@@ -4391,12 +4400,12 @@ class GeminiLiveAPI {
                 }
                 invokingPrepare = true;
                 const preparePromise = prepareFn.call(this, attempt);
-                ready = (
-                    await awaitOwnedApiValue(preparePromise, () => !isPrepareSuperseded(true), {
-                        fallbackNativePromise: true,
-                        settleSupersededNativePromise: true,
-                    })
-                ).value;
+                const prepareResult = await awaitOwnedApiValue(preparePromise, () => !isPrepareSuperseded(true), {
+                    fallbackNativePromise: true,
+                    settleSupersededNativePromise: true,
+                });
+                ready = prepareResult.value;
+                prepareSuperseded = Boolean(prepareResult.superseded);
             } catch (error) {
                 if (getApiCounter(supersededErrorCounts, this) !== supersededBeforePrepare) {
                     return;
@@ -4451,7 +4460,7 @@ class GeminiLiveAPI {
                     (currentAttemptAfterPrepare !== undefined && currentAttemptAfterPrepare !== attempt)
                 );
             };
-            if (isSupersededAfterPrepare()) {
+            if (prepareSuperseded || isSupersededAfterPrepare()) {
                 if (shouldAbandonAfterPrepare(false)) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 }
@@ -5335,6 +5344,7 @@ class GeminiLiveAPI {
             };
             let invokingPrepare = false;
             let ready;
+            let prepareSuperseded = false;
             try {
                 const prepareFn = this.prepare;
                 if (isResumePrepareSuperseded(false)) {
@@ -5360,7 +5370,9 @@ class GeminiLiveAPI {
                         settleSupersededNativePromise: true,
                     }
                 );
-                [, { value: ready }] = await Promise.all([closed, ownedPrepare]);
+                const [, prepareResult] = await Promise.all([closed, ownedPrepare]);
+                ready = prepareResult.value;
+                prepareSuperseded = Boolean(prepareResult.superseded);
             } catch (error) {
                 finishClose();
                 if (getApiCounter(supersededErrorCounts, this) !== supersededBeforePrepare) {
@@ -5404,7 +5416,7 @@ class GeminiLiveAPI {
                 }
                 return; // Cancelled by disconnect().
             }
-            if (isResumePrepareSuperseded(true)) {
+            if (prepareSuperseded || isResumePrepareSuperseded(true)) {
                 // Cancelled while the old connection was still closing.
                 if (shouldAbandonAfterPrepare(false)) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
@@ -7729,9 +7741,12 @@ class GeminiLiveAPI {
                         throw new TypeError("sendInitialSetupMessages is not a function");
                     }
                     const setupPromise = sendInitialSetupMessages.call(this, webSocket);
-                    await awaitOwnedApiValue(setupPromise, isOpenOwned, {
+                    const setupResult = await awaitOwnedApiValue(setupPromise, isOpenOwned, {
                         fallbackNativePromise: true,
                     });
+                    if (setupResult.superseded) {
+                        return;
+                    }
                 } catch (err) {
                     if (!isOpenOwned()) {
                         return; // Cancelled meanwhile.
@@ -8438,11 +8453,11 @@ class GeminiLiveAPI {
                     const offerPromise = initiateSession.call(webRtcManager, {
                         wantsVideo,
                     });
-                    offerSdp = (
-                        await awaitOwnedApiValue(offerPromise, isOwned, {
-                            fallbackNativePromise: true,
-                        })
-                    ).value;
+                    const offerResult = await awaitOwnedApiValue(offerPromise, isOwned, {
+                        fallbackNativePromise: true,
+                    });
+                    if (offerResult.superseded) return;
+                    offerSdp = offerResult.value;
                 } catch (error) {
                     if (!isOwned()) return;
                     throw error;
@@ -9087,13 +9102,13 @@ class GeminiLiveAPI {
                         throw new TypeError("fetchJson is not a function");
                     }
                     const fetchPromise = fetchJson.call(this, url, data, undefined);
-                    return /** @type {Object} */ (
-                        (
-                            await awaitOwnedApiValue(fetchPromise, () => true, {
-                                fallbackNativePromise: true,
-                            })
-                        ).value
-                    );
+                    const ownedResult = await awaitOwnedApiValue(fetchPromise, () => true, {
+                        fallbackNativePromise: true,
+                    });
+                    if (ownedResult.superseded) {
+                        throw signalAbortError(signal);
+                    }
+                    return /** @type {Object} */ (ownedResult.value);
                 }
                 const effectiveTimeoutMs = hasTimeout ? Math.min(timeoutMs, MAX_TIMEOUT_MS) : 0;
                 const callStartSeq = recordSignalRequestStart(signal);
@@ -9372,27 +9387,24 @@ class GeminiLiveAPI {
             body,
             signal,
         });
-        const response = /** @type {Response} */ (
-            (
-                await awaitOwnedApiValue(
-                    fetchPromise,
-                    () => {
-                        if (isSignalAborted(signal)) {
-                            fetchAborted = true;
-                            return false;
-                        }
-                        return true;
-                    },
-                    {
-                        fallbackNativePromise: true,
-                        settleSupersededNativePromise: true,
-                    }
-                )
-            ).value
+        const fetchResult = await awaitOwnedApiValue(
+            fetchPromise,
+            () => {
+                if (isSignalAborted(signal)) {
+                    fetchAborted = true;
+                    return false;
+                }
+                return true;
+            },
+            {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
+            }
         );
-        if (fetchAborted || isSignalAborted(signal)) {
+        if (fetchResult.superseded || fetchAborted || isSignalAborted(signal)) {
             throw markPostFetchError(signalAbortError(signal));
         }
+        const response = /** @type {Response} */ (fetchResult.value);
 
         const abortSentinel = Symbol("fetchJsonAbort");
         try {
@@ -9405,22 +9417,21 @@ class GeminiLiveAPI {
                 }
                 let jsonAborted = false;
                 const jsonPromise = readJson.call(response);
-                receivedData = (
-                    await awaitOwnedApiValue(
-                        jsonPromise,
-                        () => {
-                            if (isSignalAborted(signal)) {
-                                jsonAborted = true;
-                                return false;
-                            }
-                            return true;
-                        },
-                        { fallbackNativePromise: true }
-                    )
-                ).value;
-                if (jsonAborted || isSignalAborted(signal)) {
+                const jsonResult = await awaitOwnedApiValue(
+                    jsonPromise,
+                    () => {
+                        if (isSignalAborted(signal)) {
+                            jsonAborted = true;
+                            return false;
+                        }
+                        return true;
+                    },
+                    { fallbackNativePromise: true }
+                );
+                if (jsonResult.superseded || jsonAborted || isSignalAborted(signal)) {
                     throw abortSentinel;
                 }
+                receivedData = jsonResult.value;
             } catch (error) {
                 if (error === abortSentinel || isSignalAborted(signal)) {
                     throw abortSentinel;
@@ -9631,6 +9642,8 @@ class GeminiLiveAPI {
             const hasOwnCallerAbort = () => getOwnStates().some((s) => s.callerAborted);
             /** @type {unknown} */
             let response;
+            /** @type {boolean} */
+            let sendSuperseded;
             try {
                 sendPostRequestStatesByOptions.set(sendOptions, optionStates);
                 activePostSendCalls.push(sendCallRecord);
@@ -9642,38 +9655,38 @@ class GeminiLiveAPI {
                     removeActiveRecord(activePostSendCalls, sendCallRecord);
                 }
                 sendState = getSendPostRequestState(sendPromise);
-                response = (
-                    await awaitOwnedApiValue(
-                        sendPromise,
-                        () => {
-                            if (
-                                isSignalAborted(signal) ||
-                                hasOwnCallerAbort() ||
-                                hasSignalAbortedInSend()
-                            ) {
-                                abortedDuringSend = true;
-                                return false;
-                            }
-                            if (!isStillCurrent()) {
-                                supersededDuringSend = true;
-                                return false;
-                            }
-                            if (
-                                isSignalAborted(signal) ||
-                                hasOwnCallerAbort() ||
-                                hasSignalAbortedInSend()
-                            ) {
-                                abortedDuringSend = true;
-                                return false;
-                            }
-                            return true;
-                        },
-                        {
-                            fallbackNativePromise: true,
-                            settleSupersededNativePromise: true,
+                const sendResult = await awaitOwnedApiValue(
+                    sendPromise,
+                    () => {
+                        if (
+                            isSignalAborted(signal) ||
+                            hasOwnCallerAbort() ||
+                            hasSignalAbortedInSend()
+                        ) {
+                            abortedDuringSend = true;
+                            return false;
                         }
-                    )
-                ).value;
+                        if (!isStillCurrent()) {
+                            supersededDuringSend = true;
+                            return false;
+                        }
+                        if (
+                            isSignalAborted(signal) ||
+                            hasOwnCallerAbort() ||
+                            hasSignalAbortedInSend()
+                        ) {
+                            abortedDuringSend = true;
+                            return false;
+                        }
+                        return true;
+                    },
+                    {
+                        fallbackNativePromise: true,
+                        settleSupersededNativePromise: true,
+                    }
+                );
+                response = sendResult.value;
+                sendSuperseded = Boolean(sendResult.superseded);
             } catch (error) {
                 const ownStates = getOwnStates();
                 const abortEntry = getCallerAbortedPostErrorEntry(error, signal);
@@ -9891,7 +9904,7 @@ class GeminiLiveAPI {
                     timeouts,
                 });
             }
-            if (supersededDuringSend) {
+            if (sendSuperseded || supersededDuringSend) {
                 throw Object.assign(new Error("cancelled"), {
                     cancelled: true,
                     abortedInFlight: true,

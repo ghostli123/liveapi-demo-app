@@ -58591,3 +58591,591 @@ test("onReceiveMessage() uses createSetupConfigSupersededChecker and latches sti
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedApiValue() marks settleSupersededNativePromise and fallback-abandoned native Promises as superseded and callers honor .superseded", async () => {
+    const settle = async () => {
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+    };
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeNullThenFallbackPromise = (PromiseCtor, { value, error, rejected = false } = {}) => {
+        let speciesCalls = 0;
+        const p = rejected ? PromiseCtor.reject(error) : PromiseCtor.resolve(value);
+        Object.defineProperty(p, "then", { configurable: true, value: null });
+        Object.defineProperty(p, "constructor", {
+            configurable: true,
+            value: {
+                get [Symbol.species]() {
+                    speciesCalls++;
+                    if (speciesCalls <= 2) {
+                        throw new Error("two-shot species fail");
+                    }
+                    return PromiseCtor;
+                },
+            },
+        });
+        return { promise: p, getSpeciesCalls: () => speciesCalls };
+    };
+
+    try {
+        // 1. Direct awaitOwnedApiValue() across host and VM realms.
+        for (const realm of ["host", "vm"]) {
+            const ctx = loadScript("gemini-live-api.js", ["awaitOwnedApiValue", "globalThis"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const PromiseCtor = realm === "host" ? Promise : ctx.globalThis.Promise;
+
+            // 1a. settleSupersededNativePromise: true sets superseded: true alongside the settled value.
+            const resPreSup = await ctx.awaitOwnedApiValue(PromiseCtor.resolve("pre-sup"), () => false, {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
+            });
+            assert.equal(resPreSup.value, "pre-sup", `1a (${realm}): pre-sup value preserved`);
+            assert.equal(resPreSup.superseded, true, `1a (${realm}): pre-sup marked superseded`);
+
+            // Superseded inside .then getter + settleSupersededNativePromise: true.
+            let ownedAfterThen = true;
+            const pAfterThen = PromiseCtor.resolve("after-then");
+            Object.defineProperty(pAfterThen, "then", {
+                configurable: true,
+                get() {
+                    ownedAfterThen = false;
+                    return PromiseCtor.prototype.then;
+                },
+            });
+            const resAfterThen = await ctx.awaitOwnedApiValue(pAfterThen, () => ownedAfterThen, {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
+            });
+            assert.equal(resAfterThen.value, "after-then", `1a (${realm}): post-.then value preserved`);
+            assert.equal(resAfterThen.superseded, true, `1a (${realm}): post-.then marked superseded`);
+
+            // Superseded on throwing .then getter + settleSupersededNativePromise: true.
+            let ownedThrowThen = true;
+            const pThrowThen = PromiseCtor.resolve("throw-then");
+            Object.defineProperty(pThrowThen, "then", {
+                configurable: true,
+                get() {
+                    ownedThrowThen = false;
+                    throw new Error("getter-boom");
+                },
+            });
+            const resThrowThen = await ctx.awaitOwnedApiValue(pThrowThen, () => ownedThrowThen, {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
+            });
+            assert.equal(resThrowThen.value, "throw-then", `1a (${realm}): throwing .then value preserved`);
+            assert.equal(resThrowThen.superseded, true, `1a (${realm}): throwing .then marked superseded`);
+
+            // Superseded on custom .then throw + settleSupersededNativePromise: true.
+            let ownedCustomThrow = true;
+            const pCustomThrow = PromiseCtor.resolve("custom-throw");
+            Object.defineProperty(pCustomThrow, "then", {
+                configurable: true,
+                value() {
+                    ownedCustomThrow = false;
+                    throw new Error("custom-then-boom");
+                },
+            });
+            const resCustomThrow = await ctx.awaitOwnedApiValue(pCustomThrow, () => ownedCustomThrow, {
+                fallbackNativePromise: true,
+                settleSupersededNativePromise: true,
+            });
+            assert.equal(resCustomThrow.value, "custom-throw", `1a (${realm}): custom-then-throw value preserved`);
+            assert.equal(resCustomThrow.superseded, true, `1a (${realm}): custom-then-throw marked superseded`);
+
+            // 1b. Non-function .then fallback-abandoned native Promises return { value: undefined, superseded: true }.
+            const fbFul = makeNullThenFallbackPromise(PromiseCtor, { value: "abandoned-ful" });
+            const resFbFul = await ctx.awaitOwnedApiValue(fbFul.promise, () => true, {
+                fallbackNativePromise: true,
+            });
+            assert.ok(fbFul.getSpeciesCalls() >= 3, `1b (${realm}): fulfilled fallback hit suppression`);
+            assert.equal(resFbFul.value, undefined, `1b (${realm}): fulfilled fallback value undefined`);
+            assert.equal(resFbFul.superseded, true, `1b (${realm}): fulfilled fallback marked superseded`);
+
+            const fbRej = makeNullThenFallbackPromise(PromiseCtor, {
+                error: new Error(`abandoned-rej-${realm}`),
+                rejected: true,
+            });
+            const resFbRej = await ctx.awaitOwnedApiValue(fbRej.promise, () => true, {
+                fallbackNativePromise: true,
+            });
+            assert.ok(fbRej.getSpeciesCalls() >= 3, `1b (${realm}): rejected fallback hit suppression`);
+            assert.equal(resFbRej.value, undefined, `1b (${realm}): rejected fallback value undefined`);
+            assert.equal(resFbRej.superseded, true, `1b (${realm}): rejected fallback marked superseded`);
+
+            // Without fallbackNativePromise, a null-.then native Promise is also abandoned with superseded: true.
+            const pNoFallback = PromiseCtor.resolve("no-fb");
+            Object.defineProperty(pNoFallback, "then", { configurable: true, value: null });
+            const resNoFb = await ctx.awaitOwnedApiValue(pNoFallback, () => true);
+            assert.equal(resNoFb.value, undefined, `1b (${realm}): no-fallback native Promise value undefined`);
+            assert.equal(resNoFb.superseded, true, `1b (${realm}): no-fallback native Promise marked superseded`);
+
+            // 1c. Positive controls: plain non-Promise objects and owned native Promises have superseded: undefined.
+            const plainObj = { ok: 1, then: null };
+            const resPlain = await ctx.awaitOwnedApiValue(plainObj, () => true, { fallbackNativePromise: true });
+            assert.equal(resPlain.value, plainObj, `1c (${realm}): plain object preserved`);
+            assert.equal(resPlain.superseded, undefined, `1c (${realm}): plain object not marked superseded`);
+
+            const resOwned = await ctx.awaitOwnedApiValue(PromiseCtor.resolve("owned-ok"), () => true, {
+                fallbackNativePromise: true,
+            });
+            assert.equal(resOwned.value, "owned-ok", `1c (${realm}): owned native Promise preserved`);
+            assert.equal(resOwned.superseded, undefined, `1c (${realm}): owned native Promise not marked superseded`);
+        }
+
+        // 2. sendInitialSetupMessages(): honors offerResult.superseded on fallback-abandoned native offerPromise.
+        for (const mode of ["abandoned-fulfilled", "abandoned-rejected", "positive"]) {
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                WebSocket: { OPEN: 1 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new GeminiLiveAPI();
+            api.transportMode = "webrtc";
+            const sentFrames = [];
+            api.webSocket = {
+                readyState: 1,
+                send(frame) {
+                    sentFrames.push(JSON.parse(frame));
+                },
+            };
+            let initiateCalls = 0;
+            const fb =
+                mode === "abandoned-fulfilled"
+                    ? makeNullThenFallbackPromise(Promise, { value: "v=0\r\n" })
+                    : mode === "abandoned-rejected"
+                      ? makeNullThenFallbackPromise(Promise, { error: new Error("offer-boom"), rejected: true })
+                      : null;
+            api.webRtcManager = {
+                initiateSession() {
+                    initiateCalls++;
+                    return fb ? fb.promise : Promise.resolve("v=0\r\n");
+                },
+            };
+            await api.sendInitialSetupMessages();
+            assert.equal(initiateCalls, 1, `2 (${mode}): initiateSession invoked`);
+            if (fb) {
+                assert.ok(fb.getSpeciesCalls() >= 3, `2 (${mode}): fallback suppression ran`);
+                assert.equal(sentFrames.length, 0, `2 (${mode}): did not send setup frame with undefined offer_sdp`);
+            } else {
+                assert.equal(sentFrames.length, 1, "2 (positive): sent setup frame");
+                assert.equal(sentFrames[0].setup.rtc_setup.offer_sdp, "v=0\r\n", "2 (positive): offer_sdp intact");
+            }
+        }
+
+        // 3. fetchJson(): honors fetchResult.superseded and jsonResult.superseded.
+        {
+            // 3a. Fallback-abandoned fetchPromise rejects with Error("aborted") instead of undefined.ok TypeError.
+            let fetchCalls = 0;
+            const fbFetch = makeNullThenFallbackPromise(Promise, {
+                value: { ok: true, status: 200, json: async () => ({ ok: true }) },
+            });
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                fetch: () => {
+                    fetchCalls++;
+                    return fbFetch.promise;
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new GeminiLiveAPI();
+            await assert.rejects(
+                () => api.fetchJson("/api/control", { a: 1 }, null),
+                (err) => err && err.name === "Error" && err.message === "aborted",
+                "3a: fetchJson rejects with aborted instead of undefined.ok TypeError"
+            );
+            assert.equal(fetchCalls, 1, "3a: fetch called once");
+            assert.ok(fbFetch.getSpeciesCalls() >= 3, "3a: fallback suppression ran");
+
+            // 3b. Superseded native fetchPromise with settleSupersededNativePromise + bounce-back aborts before response.json().
+            let jsonReads = 0;
+            const signal = { aborted: false, reason: new Error("bounce-abort") };
+            const pBounce = Promise.resolve({
+                ok: true,
+                status: 200,
+                get json() {
+                    jsonReads++;
+                    return async () => ({ ok: true });
+                },
+            });
+            Object.defineProperty(pBounce, "then", {
+                configurable: true,
+                get() {
+                    signal.aborted = true;
+                    return Promise.prototype.then;
+                },
+            });
+            Object.defineProperty(pBounce, "constructor", {
+                configurable: true,
+                value: {
+                    get [Symbol.species]() {
+                        signal.aborted = false;
+                        return Promise;
+                    },
+                },
+            });
+            const { GeminiLiveAPI: Api3b } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                fetch: () => pBounce,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api3b = new Api3b();
+            await assert.rejects(
+                () => api3b.fetchJson("/api/control", { a: 1 }, signal),
+                (err) => err === signal.reason,
+                "3b: fetchJson rejects with signal reason on settleSupersededNativePromise bounce-back"
+            );
+            assert.equal(jsonReads, 0, "3b: response.json was not touched");
+
+            // 3c. Fallback-abandoned jsonPromise rejects with Error("aborted") instead of "wasn't JSON".
+            const fbJson = makeNullThenFallbackPromise(Promise, { value: { session_id: "s1" } });
+            let jsonCalls = 0;
+            const { GeminiLiveAPI: Api3c } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                fetch: async () => ({
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json() {
+                        jsonCalls++;
+                        return fbJson.promise;
+                    },
+                }),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api3c = new Api3c();
+            await assert.rejects(
+                () => api3c.fetchJson("/api/control", { a: 1 }, null),
+                (err) => err && err.name === "Error" && err.message === "aborted",
+                "3c: fetchJson rejects with aborted instead of non-JSON error"
+            );
+            assert.equal(jsonCalls, 1, "3c: response.json called once");
+            assert.ok(fbJson.getSpeciesCalls() >= 3, "3c: fallback suppression ran");
+
+            // 3d. Positive control: normal fetchJson() resolves JSON object.
+            const { GeminiLiveAPI: Api3d } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                fetch: async () => ({
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ session_id: "ok-3d" }),
+                }),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api3d = new Api3d();
+            assert.deepEqual(await api3d.fetchJson("/api/control", { a: 1 }, null), { session_id: "ok-3d" });
+        }
+
+        // 4. sendPostRequest(): honors .superseded in both no-timeout/no-signal and timeout/signal branches.
+        {
+            // 4a. No timeout, no signal: fallback-abandoned fetchJson() rejects Error("aborted") instead of undefined.
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api4a = new GeminiLiveAPI();
+            const fb4a = makeNullThenFallbackPromise(Promise, { value: { ok: true } });
+            let calls4a = 0;
+            api4a.fetchJson = () => {
+                calls4a++;
+                return fb4a.promise;
+            };
+            await assert.rejects(
+                () => api4a.sendPostRequest("/api/control", { a: 1 }),
+                (err) => err && err.name === "Error" && err.message === "aborted",
+                "4a: sendPostRequest() without timeout/signal rejects aborted on abandoned fetchJson Promise"
+            );
+            assert.equal(calls4a, 1, "4a: fetchJson invoked once");
+            assert.ok(fb4a.getSpeciesCalls() >= 3, "4a: fallback suppression ran");
+
+            // 4b. With timeoutMs: fallback-abandoned fetchJson() rejects Error("aborted") and clears timer.
+            let clearedTimers = 0;
+            const { GeminiLiveAPI: Api4b } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                setTimeout: () => 42,
+                clearTimeout: (id) => {
+                    if (id === 42) clearedTimers++;
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api4b = new Api4b();
+            const fb4b = makeNullThenFallbackPromise(Promise, { value: { ok: true } });
+            api4b.fetchJson = () => fb4b.promise;
+            await assert.rejects(
+                () => api4b.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000 }),
+                (err) => err && err.name === "Error" && err.message === "aborted",
+                "4b: sendPostRequest() with timeout rejects aborted on abandoned fetchJson Promise"
+            );
+            assert.equal(clearedTimers, 1, "4b: timeout timer cleared");
+
+            // 4c. Pre-aborted signal where fetchJson override ignores signal and resolves: ownedResult.superseded rejects with abort reason.
+            const api4c = new GeminiLiveAPI();
+            api4c.fetchJson = () => Promise.resolve({ stale: true });
+            await assert.rejects(
+                () =>
+                    api4c.sendPostRequest(
+                        "/api/control",
+                        { a: 1 },
+                        { signal: { aborted: true, reason: "pre-aborted-4c" } }
+                    ),
+                (err) => err === "pre-aborted-4c",
+                "4c: sendPostRequest() rejects pre-aborted signal even when fetchJson override resolves"
+            );
+
+            // 4d. Positive controls: normal sendPostRequest() with and without timeout resolves payload.
+            const api4d = new Api4b();
+            api4d.fetchJson = async () => ({ ok: "4d" });
+            assert.deepEqual(await api4d.sendPostRequest("/api/control", { a: 1 }), { ok: "4d" });
+            assert.deepEqual(
+                await api4d.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000 }),
+                { ok: "4d" }
+            );
+        }
+
+        // 5. postWithRetry(): honors sendResult.superseded on fallback-abandoned and settleSupersededNativePromise.
+        {
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            // 5a. Fallback-abandoned sendPostRequest() rejects cancelled + abortedInFlight without retrying.
+            const api5a = new GeminiLiveAPI();
+            const fb5a = makeNullThenFallbackPromise(Promise, { value: { session_id: "s5a" } });
+            let sendCalls5a = 0;
+            api5a.sendPostRequest = () => {
+                sendCalls5a++;
+                return fb5a.promise;
+            };
+            await assert.rejects(
+                () => api5a.postWithRetry("/api/control", { command: "connect" }, { attempts: 3 }),
+                (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                "5a: postWithRetry rejects cancelled + abortedInFlight on abandoned sendPromise"
+            );
+            assert.equal(sendCalls5a, 1, "5a: did not retry abandoned sendPromise");
+            assert.ok(fb5a.getSpeciesCalls() >= 3, "5a: fallback suppression ran");
+
+            // 5b. Superseded native sendPromise with settleSupersededNativePromise + isCurrent bounce-back rejects cancelled.
+            const api5b = new GeminiLiveAPI();
+            let current5b = true;
+            const p5b = Promise.resolve({ session_id: "stale-5b" });
+            Object.defineProperty(p5b, "then", {
+                configurable: true,
+                get() {
+                    current5b = false;
+                    return Promise.prototype.then;
+                },
+            });
+            Object.defineProperty(p5b, "constructor", {
+                configurable: true,
+                value: {
+                    get [Symbol.species]() {
+                        current5b = true;
+                        return Promise;
+                    },
+                },
+            });
+            api5b.sendPostRequest = () => p5b;
+            await assert.rejects(
+                () =>
+                    api5b.postWithRetry("/api/control", { command: "connect" }, {
+                        attempts: 3,
+                        isCurrent: () => current5b,
+                    }),
+                (err) => err && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0,
+                "5b: postWithRetry honors superseded on settleSupersededNativePromise bounce-back"
+            );
+
+            // 5c. Positive control: normal postWithRetry resolves payload.
+            const api5c = new GeminiLiveAPI();
+            api5c.sendPostRequest = async () => ({ session_id: "ok-5c" });
+            assert.deepEqual(await api5c.postWithRetry("/api/control", { command: "connect" }), {
+                session_id: "ok-5c",
+            });
+        }
+
+        // 6. connect() and resume(): honor prepareResult.superseded on fallback-abandoned and settleSupersededNativePromise.
+        {
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                WebSocket: { OPEN: 1, CLOSED: 3 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            // 6a. connect() with fallback-abandoned preparePromise skips setupWebSocketToService and abandonSession (stub).
+            const api6a = new GeminiLiveAPI();
+            const fb6a = makeNullThenFallbackPromise(Promise, { value: true });
+            let wsCalls6a = 0;
+            let abandonCalls6a = 0;
+            api6a.prepare = () => fb6a.promise;
+            api6a.setupWebSocketToService = () => {
+                wsCalls6a++;
+            };
+            api6a.abandonSession = () => {
+                abandonCalls6a++;
+            };
+            await api6a.connect();
+            assert.ok(fb6a.getSpeciesCalls() >= 3, "6a: fallback suppression ran");
+            assert.equal(wsCalls6a, 0, "6a: setupWebSocketToService skipped");
+            assert.equal(abandonCalls6a, 0, "6a: stub prepare did not spuriously abandon");
+
+            // 6b. connect() with superseded native preparePromise (settleSupersededNativePromise: true, value: true):
+            //     honors prepareSuperseded without reading connectAttempt in isSupersededAfterPrepare, abandons session, skips WS.
+            const api6b = new GeminiLiveAPI();
+            let wsCalls6b = 0;
+            const abandoned6b = [];
+            let connectAttemptReadsAfterPrepare = 0;
+            let prepareDone = false;
+            let attemptVal = 0;
+            Object.defineProperty(api6b, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (prepareDone) connectAttemptReadsAfterPrepare++;
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+            api6b.prepare = () => {
+                const p = Promise.resolve(true);
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    get() {
+                        api6b.cancelPrepare();
+                        prepareDone = true;
+                        return Promise.prototype.then;
+                    },
+                });
+                return p;
+            };
+            api6b.setupWebSocketToService = () => {
+                wsCalls6b++;
+            };
+            api6b.abandonSession = (sid) => {
+                abandoned6b.push(sid);
+            };
+            await api6b.connect();
+            assert.equal(wsCalls6b, 0, "6b: setupWebSocketToService skipped when prepareSuperseded");
+            assert.equal(abandoned6b.length, 1, "6b: abandoned session created by overridden prepare");
+            assert.equal(
+                connectAttemptReadsAfterPrepare,
+                0,
+                "6b: short-circuited on prepareSuperseded before reading connectAttempt"
+            );
+
+            // 6c. resume() with fallback-abandoned and superseded native preparePromise skips setupWebSocketToService.
+            for (const mode of ["abandoned", "superseded-true", "positive"]) {
+                const api6c = new GeminiLiveAPI();
+                let wsCalls6c = 0;
+                const abandoned6c = [];
+                api6c.latestResumptionHandle = "h-6c";
+                api6c.webSocket = { readyState: 3, close() {} };
+                api6c.setupWebSocketToService = () => {
+                    wsCalls6c++;
+                };
+                api6c.abandonSession = (sid) => {
+                    abandoned6c.push(sid);
+                };
+                const fb6c = mode === "abandoned" ? makeNullThenFallbackPromise(Promise, { value: true }) : null;
+                api6c.prepare = () => {
+                    if (fb6c) return fb6c.promise;
+                    if (mode === "superseded-true") {
+                        const p = Promise.resolve(true);
+                        Object.defineProperty(p, "then", {
+                            configurable: true,
+                            get() {
+                                api6c.cancelPrepare();
+                                return Promise.prototype.then;
+                            },
+                        });
+                        return p;
+                    }
+                    return Promise.resolve(true);
+                };
+                await api6c.resume();
+                if (mode === "abandoned") {
+                    assert.ok(fb6c.getSpeciesCalls() >= 3, "6c (abandoned): fallback suppression ran");
+                    assert.equal(wsCalls6c, 0, "6c (abandoned): setupWebSocketToService skipped");
+                    assert.equal(abandoned6c.length, 0, "6c (abandoned): stub prepare did not spuriously abandon");
+                } else if (mode === "superseded-true") {
+                    assert.equal(wsCalls6c, 0, "6c (superseded-true): setupWebSocketToService skipped");
+                    assert.equal(abandoned6c.length, 1, "6c (superseded-true): abandoned session");
+                } else {
+                    assert.equal(wsCalls6c, 1, "6c (positive): setupWebSocketToService ran");
+                }
+            }
+
+            // 6d. Positive control: normal connect() calls setupWebSocketToService().
+            const api6d = new GeminiLiveAPI();
+            let wsCalls6d = 0;
+            api6d.prepare = async () => true;
+            api6d.setupWebSocketToService = () => {
+                wsCalls6d++;
+            };
+            await api6d.connect();
+            assert.equal(wsCalls6d, 1, "6d (positive): connect reached setupWebSocketToService");
+        }
+
+        // 7. setupWebSocketToService() webSocket.onopen: honors setupResult.superseded with 0 errors/unhandled rejections.
+        for (const mode of ["abandoned-fulfilled", "abandoned-rejected", "positive"]) {
+            const errors = [];
+            const reported = [];
+            let createdWs = null;
+            class FakeWS {
+                constructor() {
+                    this.readyState = 1;
+                    createdWs = this;
+                }
+                send() {}
+                close() {}
+            }
+            FakeWS.OPEN = 1;
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                Promise,
+                WebSocket: FakeWS,
+                setTimeout: () => 99,
+                clearTimeout: () => {},
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args);
+                    },
+                },
+            });
+            const api = new GeminiLiveAPI("ws://x/ws");
+            api.sessionId = "sid-7";
+            api.onErrorMessage = (msg) => reported.push(msg);
+            const fb =
+                mode === "abandoned-fulfilled"
+                    ? makeNullThenFallbackPromise(Promise, { value: undefined })
+                    : mode === "abandoned-rejected"
+                      ? makeNullThenFallbackPromise(Promise, { error: new Error("setup-boom"), rejected: true })
+                      : null;
+            let setupCalls = 0;
+            api.sendInitialSetupMessages = () => {
+                setupCalls++;
+                return fb ? fb.promise : Promise.resolve();
+            };
+            api.setupWebSocketToService();
+            await createdWs.onopen();
+            assert.equal(setupCalls, 1, `7 (${mode}): sendInitialSetupMessages invoked`);
+            if (fb) {
+                assert.ok(fb.getSpeciesCalls() >= 3, `7 (${mode}): fallback suppression ran`);
+            }
+            assert.deepEqual(errors, [], `7 (${mode}): no console errors`);
+            assert.deepEqual(reported, [], `7 (${mode}): no onErrorMessage`);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
