@@ -80321,3 +80321,388 @@ test("awaitOwnedValue() checks isOwned() in finish(primitive)/fail() and latches
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("attachScriptNativePromiseHandlers(), awaitOwnedValue(), and attachOwnedRejectionHandler() observe ownership between target and chained Symbol.species calls (996-F2)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    const makeSpeciesPromise = (
+        PromiseCtor,
+        { fulfilled = true, value = "ok", errorMsg = "stale-species-err", nullThen = false, onSpecies = null } = {}
+    ) => {
+        let speciesCalls = 0;
+        class TrackedSpeciesPromise extends PromiseCtor {
+            static get [Symbol.species]() {
+                speciesCalls++;
+                if (onSpecies) onSpecies(speciesCalls);
+                return TrackedSpeciesPromise;
+            }
+        }
+        const p = fulfilled
+            ? new TrackedSpeciesPromise((resolve) => resolve(value))
+            : new TrackedSpeciesPromise((_resolve, reject) => reject(new Error(errorMsg)));
+        if (nullThen) {
+            Object.defineProperty(p, "then", { configurable: true, value: null });
+        }
+        return { p, getSpeciesCalls: () => speciesCalls };
+    };
+
+    try {
+        const app = loadApp();
+        const attach = app.context.globalThis.attachScriptNativePromiseHandlers;
+        const awaitOwned = app.context.awaitOwnedValue;
+        const attachRej = app.context.attachOwnedRejectionHandler;
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", app.context.globalThis.Promise],
+        ]) {
+            // 1. Direct attachScriptNativePromiseHandlers(): onAfterAttach runs between target and chained Symbol.species calls; throws still suppress chained.
+            {
+                const order = [];
+                const s = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `direct-order-${realm}`,
+                    onSpecies: (n) => order.push(`species-${n}`),
+                });
+                const seen = [];
+                const ok = attach(
+                    s.p,
+                    () => {},
+                    (err) => seen.push(err.message),
+                    {
+                        onAfterAttach: () => order.push("afterAttach"),
+                    }
+                );
+                assert.equal(ok, true, `${realm}/1-order: attached`);
+                assert.equal(order[0], "species-1", `${realm}/1-order: target species first`);
+                assert.equal(order[1], "afterAttach", `${realm}/1-order: observed ownership before chained suppression`);
+                assert.equal(order[2], "species-2", `${realm}/1-order: chained species after observation`);
+                assert.equal(order[3], "afterAttach", `${realm}/1-order: observed ownership after chained suppression`);
+                await settle();
+                assert.deepEqual(seen, [`direct-order-${realm}`], `${realm}/1-order: handler received rejection`);
+
+                const sThrow = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `direct-throw-${realm}`,
+                });
+                const okThrow = attach(
+                    sThrow.p,
+                    () => {},
+                    () => {
+                        throw new Error(`chained-reject-${realm}`);
+                    },
+                    {
+                        onAfterAttach: () => {
+                            throw new Error("afterAttach-boom");
+                        },
+                    }
+                );
+                assert.equal(okThrow, true, `${realm}/1-throw: throwing onAfterAttach still returns true`);
+                await settle();
+            }
+
+            // 2. Direct awaitOwnedValue(): 2-shot and 3-shot Symbol.species bounce-back, settleSupersededNativePromise, throwing isOwned, and positive control.
+            for (const nullThen of [false, true]) {
+                const tag = `${realm}/${nullThen ? "null-then" : "native-then"}`;
+
+                // 2a. Rejected Promise: call #1 supersedes, call #2 bounces back.
+                {
+                    let owned = true;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: false,
+                        errorMsg: `await-rej-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    const res = await awaitOwned(s.p, () => owned, { fallbackNativePromise: true });
+                    await settle();
+                    assert.ok(s.getSpeciesCalls() >= 2, `${tag}/2a: both species calls ran`);
+                    assert.equal(res.superseded, true, `${tag}/2a: marked superseded despite bounce-back`);
+                    assert.equal(res.value, undefined, `${tag}/2a: value is undefined`);
+                }
+
+                // 2b. Fulfilled Promise with onSupersededValue: call #1 supersedes, call #2 bounces back -> cleans up late value.
+                {
+                    let owned = true;
+                    const cleaned = [];
+                    const lateStream = { id: `late-${tag}` };
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: lateStream,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    const res = await awaitOwned(s.p, () => owned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    await settle();
+                    assert.ok(s.getSpeciesCalls() >= 2, `${tag}/2b: both species calls ran`);
+                    assert.equal(res.superseded, true, `${tag}/2b: marked superseded`);
+                    assert.equal(res.value, undefined, `${tag}/2b: value is undefined`);
+                    assert.deepEqual(cleaned, [lateStream], `${tag}/2b: cleaned up late fulfilled value`);
+                }
+
+                // 2c. 3-shot Symbol.species: call #1 stays owned, call #2 supersedes during chained suppression, call #3 bounces back.
+                {
+                    let owned = true;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: `stale-3shot-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 2) owned = false;
+                            else if (n === 3) owned = true;
+                        },
+                    });
+                    const res = await awaitOwned(s.p, () => owned, { fallbackNativePromise: true });
+                    await settle();
+                    assert.ok(s.getSpeciesCalls() >= 3, `${tag}/2c: three species calls ran`);
+                    assert.equal(res.superseded, true, `${tag}/2c: marked superseded across call #2->#3 bounce-back`);
+                    assert.equal(res.value, undefined, `${tag}/2c: value is undefined`);
+                }
+
+                // 2d. settleSupersededNativePromise: true preserves fulfilled value while marking superseded: true.
+                {
+                    let owned = true;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: `kept-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    const res = await awaitOwned(s.p, () => owned, {
+                        fallbackNativePromise: true,
+                        settleSupersededNativePromise: true,
+                    });
+                    await settle();
+                    assert.equal(res.superseded, true, `${tag}/2d: marked superseded`);
+                    assert.equal(res.value, `kept-${tag}`, `${tag}/2d: preserved native value`);
+                }
+
+                // 2e. Throwing isOwned() during onAfterAttach rejects with ownershipError and cleans up late fulfilled value.
+                {
+                    let shouldThrow = false;
+                    const cleaned = [];
+                    const lateVal = { id: `throw-${tag}` };
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: lateVal,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) shouldThrow = true;
+                        },
+                    });
+                    await assert.rejects(
+                        () =>
+                            awaitOwned(
+                                s.p,
+                                () => {
+                                    if (shouldThrow) throw new Error(`own-after-boom-${tag}`);
+                                    return true;
+                                },
+                                {
+                                    fallbackNativePromise: true,
+                                    onSupersededValue: (v) => cleaned.push(v),
+                                }
+                            ),
+                        new RegExp(`own-after-boom-${tag}`)
+                    );
+                    await settle();
+                    assert.deepEqual(cleaned, [lateVal], `${tag}/2e: cleaned up late value on ownership throw`);
+                }
+
+                // 2f. Positive control: stays owned across all species calls -> fulfills/rejects normally.
+                {
+                    const sOk = makeSpeciesPromise(PromiseCtor, { fulfilled: true, value: `live-${tag}`, nullThen });
+                    const resOk = await awaitOwned(sOk.p, () => true, { fallbackNativePromise: true });
+                    assert.equal(resOk.value, `live-${tag}`, `${tag}/2f-ok: resolved value`);
+                    assert.equal(resOk.superseded, undefined, `${tag}/2f-ok: not marked superseded`);
+
+                    const sRej = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: false,
+                        errorMsg: `live-rej-${tag}`,
+                        nullThen,
+                    });
+                    await assert.rejects(
+                        () => awaitOwned(sRej.p, () => true, { fallbackNativePromise: true }),
+                        new RegExp(`live-rej-${tag}`)
+                    );
+                }
+            }
+
+            // 3. Direct attachOwnedRejectionHandler(): 2-shot bounce-back skips onRejected; throwing isOwned throws and skips onRejected; positive control runs.
+            for (const nullThen of [false, true]) {
+                const tag = `${realm}/${nullThen ? "null-then" : "native-then"}`;
+                {
+                    let owned = true;
+                    const seen = [];
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: false,
+                        errorMsg: `aorh-bounce-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    attachRej(
+                        s.p,
+                        () => owned,
+                        (err) => seen.push(err.message)
+                    );
+                    await settle();
+                    assert.ok(s.getSpeciesCalls() >= 2, `${tag}/3a: both species calls ran`);
+                    assert.deepEqual(seen, [], `${tag}/3a: skipped onRejected despite bounce-back`);
+                }
+                {
+                    let shouldThrow = false;
+                    const seen = [];
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: false,
+                        errorMsg: `aorh-throw-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) shouldThrow = true;
+                        },
+                    });
+                    assert.throws(
+                        () =>
+                            attachRej(
+                                s.p,
+                                () => {
+                                    if (shouldThrow) throw new Error(`aorh-after-boom-${tag}`);
+                                    return true;
+                                },
+                                (err) => seen.push(err.message)
+                            ),
+                        new RegExp(`aorh-after-boom-${tag}`)
+                    );
+                    await settle();
+                    assert.deepEqual(seen, [], `${tag}/3b: skipped onRejected on ownership throw`);
+                }
+                {
+                    const seen = [];
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: false,
+                        errorMsg: `aorh-live-${tag}`,
+                        nullThen,
+                    });
+                    attachRej(
+                        s.p,
+                        () => true,
+                        (err) => seen.push(err.message)
+                    );
+                    await settle();
+                    assert.deepEqual(seen, [`aorh-live-${tag}`], `${tag}/3c: positive control invoked onRejected`);
+                }
+            }
+        }
+
+        // 4. End-to-end handleAudioFileInputChange(), handleFcFileInputChange(), and handleSessionResumptionReconnect() (audit996 996-F2).
+        {
+            const modals = [];
+            const e2eApp = loadApp();
+            const VmPromise = e2eApp.context.globalThis.Promise;
+            e2eApp.context.AppUI.showModal = (msg) => modals.push(msg);
+
+            // 4a. handleAudioFileInputChange() rejected TwoShotSpeciesPromise -> no stale error modal.
+            let voiceSpecies = 0;
+            let origVoiceAttempt = 0;
+            const voiceFile = {
+                name: "voice.wav",
+                size: 128,
+                arrayBuffer() {
+                    origVoiceAttempt = e2eApp.context.AppState.voiceAttempt;
+                    return makeSpeciesPromise(VmPromise, {
+                        fulfilled: false,
+                        errorMsg: "stale decode failure",
+                        onSpecies: (n) => {
+                            voiceSpecies = n;
+                            if (n === 1) e2eApp.context.AppState.voiceAttempt = origVoiceAttempt + 42;
+                            else if (n === 2) e2eApp.context.AppState.voiceAttempt = origVoiceAttempt;
+                        },
+                    }).p;
+                },
+            };
+            await e2eApp.context.handleAudioFileInputChange({ target: { files: [voiceFile], value: "voice.wav" } });
+            await settle();
+            assert.ok(voiceSpecies >= 2, "4a: both species calls ran");
+            assert.deepEqual(modals, [], "4a: no stale modal in handleAudioFileInputChange");
+
+            // 4b. handleFcFileInputChange() fulfilled TwoShotSpeciesPromise -> does not commit stale declarations.
+            let fcSpecies = 0;
+            let origFcAttempt = 0;
+            const fcFile = {
+                name: "fc.json",
+                size: 64,
+                text() {
+                    origFcAttempt = e2eApp.context.AppState.fcAttempt;
+                    return makeSpeciesPromise(VmPromise, {
+                        fulfilled: true,
+                        value: '[{"name":"stale_species_fn","description":"bad"}]',
+                        onSpecies: (n) => {
+                            fcSpecies = n;
+                            if (n === 1) e2eApp.context.AppState.fcAttempt = origFcAttempt + 88;
+                            else if (n === 2) e2eApp.context.AppState.fcAttempt = origFcAttempt;
+                        },
+                    }).p;
+                },
+            };
+            await e2eApp.context.handleFcFileInputChange({ target: { files: [fcFile], value: "fc.json" } });
+            await settle();
+            assert.ok(fcSpecies >= 2, "4b: both species calls ran");
+            assert.equal(e2eApp.context.AppState.functionCallDefinition, null, "4b: did not commit stale FC defs");
+            assert.deepEqual(modals, [], "4b: no stale modal in handleFcFileInputChange");
+
+            // 4c. handleSessionResumptionReconnect() null-.then rejected TwoShotSpeciesPromise -> does not end replacement session.
+            let resumeSpecies = 0;
+            let replacementDisconnected = 0;
+            const replacementApi = {
+                disconnect() {
+                    replacementDisconnected++;
+                },
+            };
+            const api = {
+                transportMode: "webrtc",
+                latestResumptionHandle: "h-species-null-then",
+                resume() {
+                    return makeSpeciesPromise(VmPromise, {
+                        fulfilled: false,
+                        errorMsg: "stale resume failure",
+                        nullThen: true,
+                        onSpecies: (n) => {
+                            resumeSpecies = n;
+                            if (n === 1) e2eApp.context.AppState.geminiLiveApi = replacementApi;
+                            else if (n === 2) e2eApp.context.AppState.geminiLiveApi = api;
+                        },
+                    }).p;
+                },
+            };
+            e2eApp.context.AppState.geminiLiveApi = api;
+            await e2eApp.context.handleSessionResumptionReconnect();
+            await settle();
+            assert.ok(resumeSpecies >= 2, "4c: both species calls ran");
+            assert.equal(replacementDisconnected, 0, "4c: did not end replacement session");
+            assert.deepEqual(modals, [], "4c: no stale modal in handleSessionResumptionReconnect");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

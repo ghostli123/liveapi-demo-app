@@ -107077,3 +107077,399 @@ test("awaitOwnedMediaValue() checks isOwned() in finish(primitive)/fail() and la
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("attachMediaNativePromiseHandlers(), awaitOwnedMediaValue(), toSafePromise(), and media rejection helpers observe ownership between target and chained Symbol.species calls (996-F2)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    const makeSpeciesPromise = (
+        PromiseCtor,
+        { fulfilled = true, value = "ok", errorMsg = "media-species-err", nullThen = false, onSpecies = null } = {}
+    ) => {
+        let speciesCalls = 0;
+        class TrackedSpeciesPromise extends PromiseCtor {
+            static get [Symbol.species]() {
+                speciesCalls++;
+                if (onSpecies) onSpecies(speciesCalls);
+                return TrackedSpeciesPromise;
+            }
+        }
+        const p = fulfilled
+            ? new TrackedSpeciesPromise((resolve) => resolve(value))
+            : new TrackedSpeciesPromise((_resolve, reject) => reject(new Error(errorMsg)));
+        if (nullThen) {
+            Object.defineProperty(p, "then", { configurable: true, value: null });
+        }
+        return { p, getSpeciesCalls: () => speciesCalls };
+    };
+
+    try {
+        const errors = [];
+        const warns = [];
+        const ctx = loadScript(
+            "live-media-manager.js",
+            [
+                "attachMediaNativePromiseHandlers",
+                "awaitOwnedMediaValue",
+                "toSafePromise",
+                "invokeMediaCallbackIf",
+                "playVideoElement",
+                "LiveAudioOutputManager",
+                "globalThis",
+            ],
+            {
+                console: {
+                    log() {},
+                    warn: (...a) => warns.push(a.join(" ")),
+                    error: (...a) => errors.push(a.join(" ")),
+                },
+            }
+        );
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. Direct attachMediaNativePromiseHandlers(): onAfterAttach runs between target and chained Symbol.species calls.
+            {
+                const order = [];
+                const s = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `media-order-${realm}`,
+                    onSpecies: (n) => order.push(`species-${n}`),
+                });
+                const seen = [];
+                const ok = ctx.attachMediaNativePromiseHandlers(
+                    s.p,
+                    () => {},
+                    (err) => seen.push(err.message),
+                    {
+                        onAfterAttach: () => order.push("afterAttach"),
+                    }
+                );
+                assert.equal(ok, true, `${realm}/1: attached`);
+                assert.equal(order[0], "species-1", `${realm}/1: target species first`);
+                assert.equal(order[1], "afterAttach", `${realm}/1: observed ownership before chained suppression`);
+                assert.equal(order[2], "species-2", `${realm}/1: chained species second`);
+                assert.equal(order[3], "afterAttach", `${realm}/1: observed ownership after chained suppression`);
+                await settle();
+                assert.deepEqual(seen, [`media-order-${realm}`], `${realm}/1: handler received rejection`);
+
+                const sThrow = makeSpeciesPromise(PromiseCtor, { fulfilled: false, errorMsg: `media-throw-${realm}` });
+                const okThrow = ctx.attachMediaNativePromiseHandlers(
+                    sThrow.p,
+                    () => {},
+                    () => {
+                        throw new Error(`media-chained-rej-${realm}`);
+                    },
+                    {
+                        onAfterAttach: () => {
+                            throw new Error("media-afterAttach-boom");
+                        },
+                    }
+                );
+                assert.equal(okThrow, true, `${realm}/1-throw: throwing onAfterAttach still suppresses chained`);
+                await settle();
+            }
+
+            // 2. Direct awaitOwnedMediaValue(): 2-shot & 3-shot bounce-backs, onSupersededValue cleanup, settleSupersededNativePromise, throwing isOwned, positive control.
+            for (const nullThen of [false, true]) {
+                const tag = `${realm}/${nullThen ? "null-then" : "native-then"}`;
+
+                {
+                    let owned = true;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: false,
+                        errorMsg: `media-await-rej-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    const res = await ctx.awaitOwnedMediaValue(s.p, () => owned, { fallbackNativePromise: true });
+                    await settle();
+                    assert.ok(s.getSpeciesCalls() >= 2, `${tag}/2a: both species calls ran`);
+                    assert.equal(res.superseded, true, `${tag}/2a: marked superseded`);
+                    assert.equal(res.value, undefined, `${tag}/2a: value is undefined`);
+                }
+
+                {
+                    let owned = true;
+                    const cleaned = [];
+                    const lateStream = { id: `media-late-${tag}` };
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: lateStream,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    const res = await ctx.awaitOwnedMediaValue(s.p, () => owned, {
+                        fallbackNativePromise: true,
+                        onSupersededValue: (v) => cleaned.push(v),
+                    });
+                    await settle();
+                    assert.equal(res.superseded, true, `${tag}/2b: marked superseded`);
+                    assert.deepEqual(cleaned, [lateStream], `${tag}/2b: cleaned late fulfilled stream`);
+                }
+
+                {
+                    let owned = true;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: `media-3shot-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 2) owned = false;
+                            else if (n === 3) owned = true;
+                        },
+                    });
+                    const res = await ctx.awaitOwnedMediaValue(s.p, () => owned, { fallbackNativePromise: true });
+                    await settle();
+                    assert.ok(s.getSpeciesCalls() >= 3, `${tag}/2c: three species calls ran`);
+                    assert.equal(res.superseded, true, `${tag}/2c: call #2->#3 bounce-back marked superseded`);
+                }
+
+                {
+                    let owned = true;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: `media-kept-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    const res = await ctx.awaitOwnedMediaValue(s.p, () => owned, {
+                        fallbackNativePromise: true,
+                        settleSupersededNativePromise: true,
+                    });
+                    await settle();
+                    assert.equal(res.superseded, true, `${tag}/2d: settleSupersededNativePromise marked superseded`);
+                    assert.equal(res.value, `media-kept-${tag}`, `${tag}/2d: preserved native value`);
+                }
+
+                {
+                    let shouldThrow = false;
+                    const cleaned = [];
+                    const lateVal = { id: `media-throw-${tag}` };
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: lateVal,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) shouldThrow = true;
+                        },
+                    });
+                    await assert.rejects(
+                        () =>
+                            ctx.awaitOwnedMediaValue(
+                                s.p,
+                                () => {
+                                    if (shouldThrow) throw new Error(`media-own-after-${tag}`);
+                                    return true;
+                                },
+                                {
+                                    fallbackNativePromise: true,
+                                    onSupersededValue: (v) => cleaned.push(v),
+                                }
+                            ),
+                        new RegExp(`media-own-after-${tag}`)
+                    );
+                    await settle();
+                    assert.deepEqual(cleaned, [lateVal], `${tag}/2e: cleaned late value on ownership throw`);
+                }
+
+                {
+                    const sOk = makeSpeciesPromise(PromiseCtor, { fulfilled: true, value: `live-${tag}`, nullThen });
+                    const resOk = await ctx.awaitOwnedMediaValue(sOk.p, () => true, { fallbackNativePromise: true });
+                    assert.equal(resOk.value, `live-${tag}`, `${tag}/2f: positive control resolved`);
+                    assert.equal(resOk.superseded, undefined, `${tag}/2f: not marked superseded`);
+                }
+            }
+
+            // 3. Direct toSafePromise(): 2-shot bounce-back resolves undefined; throwing isOwned rejects; positive control resolves value.
+            {
+                let ownedFul = true;
+                const sFul = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: `safe-stale-${realm}`,
+                    onSpecies: (n) => {
+                        if (n === 1) ownedFul = false;
+                        else if (n === 2) ownedFul = true;
+                    },
+                });
+                const resFul = await ctx.toSafePromise(sFul.p, () => ownedFul);
+                await settle();
+                assert.ok(sFul.getSpeciesCalls() >= 2, `${realm}/3-ful: both species calls ran`);
+                assert.equal(resFul, undefined, `${realm}/3-ful: superseded toSafePromise resolved undefined`);
+
+                let ownedRej = true;
+                const sRej = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `safe-stale-rej-${realm}`,
+                    onSpecies: (n) => {
+                        if (n === 1) ownedRej = false;
+                        else if (n === 2) ownedRej = true;
+                    },
+                });
+                const resRej = await ctx.toSafePromise(sRej.p, () => ownedRej);
+                await settle();
+                assert.ok(sRej.getSpeciesCalls() >= 2, `${realm}/3-rej: both species calls ran`);
+                assert.equal(resRej, undefined, `${realm}/3-rej: superseded rejected toSafePromise resolved undefined`);
+
+                let shouldThrow = false;
+                const sThrow = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: true,
+                    value: "ignored",
+                    onSpecies: (n) => {
+                        if (n === 1) shouldThrow = true;
+                    },
+                });
+                await assert.rejects(
+                    () =>
+                        ctx.toSafePromise(sThrow.p, () => {
+                            if (shouldThrow) throw new Error(`safe-after-boom-${realm}`);
+                            return true;
+                        }),
+                    new RegExp(`safe-after-boom-${realm}`)
+                );
+
+                const sLive = makeSpeciesPromise(PromiseCtor, { fulfilled: true, value: `safe-live-${realm}` });
+                const resLive = await ctx.toSafePromise(sLive.p, () => true);
+                assert.equal(resLive, `safe-live-${realm}`, `${realm}/3-live: positive control resolved`);
+            }
+
+            // 4. Direct invokeMediaCallbackIf() and playVideoElement(): 2-shot bounce-back suppresses stale rejection; positive control reports.
+            for (const nullThen of [false, true]) {
+                const tag = `${realm}/${nullThen ? "null-then" : "native-then"}`;
+
+                errors.length = 0;
+                let ownedCb = true;
+                const sCb = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `cb-bounce-${tag}`,
+                    nullThen,
+                    onSpecies: (n) => {
+                        if (n === 1) ownedCb = false;
+                        else if (n === 2) ownedCb = true;
+                    },
+                });
+                ctx.invokeMediaCallbackIf({ onEvent: () => sCb.p }, "onEvent", () => ownedCb);
+                await settle();
+                assert.ok(sCb.getSpeciesCalls() >= 2, `${tag}/4-cb: both species calls ran`);
+                assert.deepEqual(errors, [], `${tag}/4-cb: suppressed stale callback error`);
+
+                let ownedPlay = true;
+                const playErrs = [];
+                const sPlay = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `play-bounce-${tag}`,
+                    nullThen,
+                    onSpecies: (n) => {
+                        if (n === 1) ownedPlay = false;
+                        else if (n === 2) ownedPlay = true;
+                    },
+                });
+                ctx.playVideoElement(
+                    { play: () => sPlay.p },
+                    (err) => playErrs.push(err.message),
+                    () => ownedPlay
+                );
+                await settle();
+                assert.ok(sPlay.getSpeciesCalls() >= 2, `${tag}/4-play: both species calls ran`);
+                assert.deepEqual(playErrs, [], `${tag}/4-play: suppressed stale play error`);
+
+                const livePlayErrs = [];
+                const sPlayLive = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `play-live-${tag}`,
+                    nullThen,
+                });
+                ctx.playVideoElement(
+                    { play: () => sPlayLive.p },
+                    (err) => livePlayErrs.push(err.message),
+                    () => true
+                );
+                await settle();
+                assert.deepEqual(livePlayErrs, [`play-live-${tag}`], `${tag}/4-play-live: positive control reported`);
+            }
+        }
+
+        // 5. End-to-end LiveVideoManager.startWebcam() and LiveAudioOutputManager._resumeAudioContext() 2-shot bounce-backs.
+        {
+            const stoppedTracks = [];
+            const lateStream = {
+                getTracks: () => [{ stop: () => stoppedTracks.push("late-species") }],
+                getVideoTracks: () => [],
+            };
+            let mgr;
+            let webcamSpecies = 0;
+            const { LiveVideoManager, globalThis: vmGlobal } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoManager", "globalThis"],
+                {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => {
+                                const origGen = mgr.generation;
+                                return makeSpeciesPromise(vmGlobal.Promise, {
+                                    fulfilled: true,
+                                    value: lateStream,
+                                    onSpecies: (n) => {
+                                        webcamSpecies = n;
+                                        if (n === 1) mgr.generation = origGen + 9;
+                                        else if (n === 2) mgr.generation = origGen;
+                                    },
+                                }).p;
+                            },
+                        },
+                    },
+                }
+            );
+            const preview = { srcObject: null, play: () => Promise.resolve() };
+            mgr = new LiveVideoManager(preview, null);
+            const started = await mgr.startWebcam();
+            await settle();
+            assert.ok(webcamSpecies >= 2, "5-webcam: both species calls ran");
+            assert.equal(started, false, "5-webcam: superseded startWebcam returned false");
+            assert.equal(mgr.stream, null, "5-webcam: did not attach stale stream");
+            assert.deepEqual(stoppedTracks, ["late-species"], "5-webcam: stopped late stream");
+
+            warns.length = 0;
+            const out = new ctx.LiveAudioOutputManager();
+            const origGen = out.generation;
+            let resumeSpecies = 0;
+            const audioCtx = {
+                state: "suspended",
+                resume: () =>
+                    makeSpeciesPromise(ctx.globalThis.Promise, {
+                        fulfilled: false,
+                        errorMsg: "stale-resume-species",
+                        onSpecies: (n) => {
+                            resumeSpecies = n;
+                            if (n === 1) out.generation = origGen + 7;
+                            else if (n === 2) out.generation = origGen;
+                        },
+                    }).p,
+            };
+            out.audioContext = audioCtx;
+            out._resumeAudioContext(audioCtx);
+            await settle();
+            assert.ok(resumeSpecies >= 2, "5-resume: both species calls ran");
+            assert.deepEqual(warns, [], "5-resume: suppressed stale resume warning across bounce-back");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -1054,13 +1054,26 @@ function createEntryOwnConnectAttemptChangeChecker(target) {
  * Suppresses unhandled rejections on a native Promise without reading
  * own or prototype `.then`/`.catch` getters on the value, retrying once on
  * catch when a one-shot throwing `.constructor` getter succeeds on read #2
- * (and likewise for any chained species Promise). Returns `true` when handled
- * as a native Promise.
+ * (and likewise for any chained species Promise). When `onAfterThen` is
+ * provided, invokes it after each `Promise.prototype.then` call so callers can
+ * observe state changes caused by `.constructor` / `[Symbol.species]` before
+ * any subsequent suppression call can bounce state back. Returns `true` when
+ * handled as a native Promise.
  * @param {unknown} value
+ * @param {(() => unknown) | null} [onAfterThen=null]
  * @returns {boolean}
  */
-function suppressApiNativePromiseRejection(value) {
+function suppressApiNativePromiseRejection(value, onAfterThen = null) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) return false;
+    const observeAfterThen = typeof onAfterThen === "function" ? onAfterThen : null;
+    const notifyAfterThen = () => {
+        if (!observeAfterThen) return;
+        try {
+            observeAfterThen();
+        } catch {
+            // Best effort; ignore throwing post-then observer during suppression.
+        }
+    };
     for (let attempt = 0; attempt < 2; attempt += 1) {
         let chained;
         try {
@@ -1070,9 +1083,11 @@ function suppressApiNativePromiseRejection(value) {
                 () => {}
             );
         } catch {
+            notifyAfterThen();
             // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
             continue;
         }
+        notifyAfterThen();
         if (chained && chained !== value && (typeof chained === "object" || typeof chained === "function")) {
             for (let chainedAttempt = 0; chainedAttempt < 2; chainedAttempt += 1) {
                 try {
@@ -1081,8 +1096,10 @@ function suppressApiNativePromiseRejection(value) {
                         () => {},
                         () => {}
                     );
+                    notifyAfterThen();
                     break;
                 } catch {
+                    notifyAfterThen();
                     // Retry once in case a one-shot throwing .constructor getter on the chained species Promise succeeds on read #2.
                 }
             }
@@ -1094,19 +1111,21 @@ function suppressApiNativePromiseRejection(value) {
 
 /**
  * Attaches handlers directly to a native Promise via `Promise.prototype.then`
- * without reading `.then`, suppressing any rejected chained Promise and
- * retrying once on catch when a one-shot throwing `.constructor` getter
- * succeeds on read #2. Returns `true` when the handlers were attached.
+ * without reading `.then`, observing ownership via optional `onAfterAttach`
+ * before suppressing any rejected chained Promise and retrying once on catch
+ * when a one-shot throwing `.constructor` getter succeeds on read #2. Returns
+ * `true` when the handlers were attached.
  * @param {unknown} target
  * @param {(value: unknown) => unknown} onFulfilled
  * @param {(error: unknown) => unknown} onRejected
- * @param {{ onError?: (error: unknown) => void, shouldRetry?: () => boolean } | null} [options=null]
+ * @param {{ onError?: (error: unknown) => void, shouldRetry?: () => boolean, onAfterAttach?: () => unknown } | null} [options=null]
  * @returns {boolean}
  */
 function attachApiNativePromiseHandlers(target, onFulfilled, onRejected, options = null) {
     if (!target || (typeof target !== "object" && typeof target !== "function")) return false;
     const opts = options && (typeof options === "object" || typeof options === "function") ? options : null;
     const shouldRetry = opts && typeof opts.shouldRetry === "function" ? opts.shouldRetry : null;
+    const onAfterAttach = opts && typeof opts.onAfterAttach === "function" ? opts.onAfterAttach : null;
     const onError = opts && typeof opts.onError === "function" ? opts.onError : null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
         if (attempt > 0 && shouldRetry) {
@@ -1130,8 +1149,15 @@ function attachApiNativePromiseHandlers(target, onFulfilled, onRejected, options
             // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
             continue;
         }
+        if (onAfterAttach) {
+            try {
+                onAfterAttach();
+            } catch {
+                // Best effort; still suppress any chained rejection below.
+            }
+        }
         if (chained !== target) {
-            suppressApiNativePromiseRejection(chained);
+            suppressApiNativePromiseRejection(chained, onAfterAttach);
         }
         return true;
     }
@@ -1215,36 +1241,58 @@ function awaitOwnedApiValue(value, isOwned, options) {
      * @param {unknown} target
      * @param {(() => boolean) | null} [shouldRetry=null]
      * @param {boolean} [markSuperseded=false]
-     * @returns {Promise<{value: unknown, superseded?: boolean}> | null}
+     * @param {(() => unknown) | null} [onAfterAttach=null]
+     * @returns {{promise: Promise<{value: unknown, superseded?: boolean}>, markSuperseded: () => void, ignore: () => void} | null}
      */
-    const awaitNativePromise = (target, shouldRetry = null, markSuperseded = false) => {
+    const awaitNativePromise = (target, shouldRetry = null, markSuperseded = false, onAfterAttach = null) => {
         /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
         let resolveNative;
         /** @type {((err: unknown) => void) | undefined} */
         let rejectNative;
+        let effectiveMarkSuperseded = markSuperseded;
+        let ignoreLateSettlement = false;
         const nativePromise = new Promise((resolve, reject) => {
             resolveNative = resolve;
             rejectNative = reject;
         });
+        const attachOptions =
+            shouldRetry || onAfterAttach
+                ? {
+                      ...(shouldRetry ? { shouldRetry } : null),
+                      ...(onAfterAttach ? { onAfterAttach } : null),
+                  }
+                : null;
         if (
             attachApiNativePromiseHandlers(
                 target,
                 (resolved) => {
+                    if (ignoreLateSettlement) return;
                     if (resolveNative) {
-                        const wrapped = markSuperseded
+                        const wrapped = effectiveMarkSuperseded
                             ? { value: resolved, superseded: true }
                             : { value: resolved };
-                        if (markSuperseded) {
+                        if (effectiveMarkSuperseded) {
                             supersededWrappers.add(wrapped);
                         }
                         resolveNative(wrapped);
                     }
                 },
-                (err) => rejectNative && rejectNative(err),
-                shouldRetry ? { shouldRetry } : null
+                (err) => {
+                    if (ignoreLateSettlement) return;
+                    if (rejectNative) rejectNative(err);
+                },
+                attachOptions
             )
         ) {
-            return nativePromise;
+            return {
+                promise: nativePromise,
+                markSuperseded() {
+                    effectiveMarkSuperseded = true;
+                },
+                ignore() {
+                    ignoreLateSettlement = true;
+                },
+            };
         }
         return null;
     };
@@ -1254,9 +1302,9 @@ function awaitOwnedApiValue(value, isOwned, options) {
      */
     const settleSuperseded = (current) => {
         if (options && options.settleSupersededNativePromise) {
-            const nativePromise = awaitNativePromise(current, null, true);
-            if (nativePromise) {
-                return nativePromise;
+            const attachedNative = awaitNativePromise(current, null, true);
+            if (attachedNative) {
+                return attachedNative.promise;
             }
         }
         suppressApiNativePromiseRejection(current);
@@ -1319,6 +1367,7 @@ function awaitOwnedApiValue(value, isOwned, options) {
                 let ownershipError;
                 let supersededDuringAttach = false;
                 const checkRetryOwned = () => {
+                    if (ownershipFailed || supersededDuringAttach) return false;
                     try {
                         const stillOwned = checkOwned();
                         if (!stillOwned) {
@@ -1332,9 +1381,23 @@ function awaitOwnedApiValue(value, isOwned, options) {
                         return false;
                     }
                 };
-                const nativePromise = awaitNativePromise(current, checkRetryOwned);
-                if (nativePromise) {
-                    return nativePromise;
+                const attachedNative = awaitNativePromise(current, checkRetryOwned, false, checkRetryOwned);
+                if (attachedNative) {
+                    if (ownershipFailed) {
+                        attachedNative.ignore();
+                        return Promise.reject(ownershipError);
+                    }
+                    if (supersededDuringAttach) {
+                        if (options && options.settleSupersededNativePromise) {
+                            attachedNative.markSuperseded();
+                            return attachedNative.promise;
+                        }
+                        attachedNative.ignore();
+                        const supersededResult = { value: undefined, superseded: true };
+                        supersededWrappers.add(supersededResult);
+                        return Promise.resolve(supersededResult);
+                    }
+                    return attachedNative.promise;
                 }
                 if (ownershipFailed) {
                     suppressApiNativePromiseRejection(current);
@@ -1369,10 +1432,13 @@ function awaitOwnedApiValue(value, isOwned, options) {
             /** @type {unknown} */
             let ownershipError;
             let supersededDuringAttach = false;
+            let ignoreLateSettlement = false;
+            let markSuperseded = false;
             /** @type {unknown} */
             let attachError;
             let hasAttachError = false;
             const checkRetryOwned = () => {
+                if (ownershipFailed || supersededDuringAttach) return false;
                 try {
                     const stillOwned = checkOwned();
                     if (!stillOwned) {
@@ -1397,10 +1463,25 @@ function awaitOwnedApiValue(value, isOwned, options) {
             if (
                 attachApiNativePromiseHandlers(
                     current,
-                    (resolved) => resolveNative && resolveNative({ value: resolved }),
-                    (err) => rejectNative && rejectNative(err),
+                    (resolved) => {
+                        if (ignoreLateSettlement) return;
+                        if (resolveNative) {
+                            const wrapped = markSuperseded
+                                ? { value: resolved, superseded: true }
+                                : { value: resolved };
+                            if (markSuperseded) {
+                                supersededWrappers.add(wrapped);
+                            }
+                            resolveNative(wrapped);
+                        }
+                    },
+                    (err) => {
+                        if (ignoreLateSettlement) return;
+                        if (rejectNative) rejectNative(err);
+                    },
                     {
                         shouldRetry: checkRetryOwned,
+                        onAfterAttach: checkRetryOwned,
                         onError: (error) => {
                             hasAttachError = true;
                             attachError = error;
@@ -1408,6 +1489,20 @@ function awaitOwnedApiValue(value, isOwned, options) {
                     }
                 )
             ) {
+                if (ownershipFailed) {
+                    ignoreLateSettlement = true;
+                    return Promise.reject(ownershipError);
+                }
+                if (supersededDuringAttach) {
+                    if (options && options.settleSupersededNativePromise) {
+                        markSuperseded = true;
+                        return nativePromise;
+                    }
+                    ignoreLateSettlement = true;
+                    const supersededResult = { value: undefined, superseded: true };
+                    supersededWrappers.add(supersededResult);
+                    return Promise.resolve(supersededResult);
+                }
                 return nativePromise;
             }
             if (ownershipFailed) {
@@ -1793,6 +1888,7 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
                 if (
                     !attachApiNativePromiseHandlers(result, () => {}, handleRejection, {
                         shouldRetry: isOwned,
+                        onAfterAttach: isOwned,
                         onError: (error) => {
                             hasAttachError = true;
                             attachError = error;
@@ -1808,11 +1904,16 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
             } else if (typeof then === "function") {
                 const chained = then.call(result, () => {}, handleRejection);
                 isOwned();
-                suppressApiNativePromiseRejection(result);
+                suppressApiNativePromiseRejection(result, isOwned);
                 if (chained !== result) {
-                    suppressApiNativePromiseRejection(chained);
+                    suppressApiNativePromiseRejection(chained, isOwned);
                 }
-            } else if (!attachApiNativePromiseHandlers(result, () => {}, handleRejection, { shouldRetry: isOwned })) {
+            } else if (
+                !attachApiNativePromiseHandlers(result, () => {}, handleRejection, {
+                    shouldRetry: isOwned,
+                    onAfterAttach: isOwned,
+                })
+            ) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
                 isOwned();
                 suppressApiNativePromiseRejection(result);
@@ -3733,13 +3834,22 @@ class GeminiLiveAPI {
         const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
-        const isSuperseded = () =>
-            getApiCounter(abandonSessionCounts, this) !== abandonGen ||
-            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
-            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore;
+        let superseded = false;
+        const isSuperseded = () => {
+            if (superseded) return true;
+            if (
+                getApiCounter(abandonSessionCounts, this) !== abandonGen ||
+                getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+                getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+                getApiCounter(sessionStartCounts, this) !== startBefore ||
+                getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore
+            ) {
+                superseded = true;
+                return true;
+            }
+            return false;
+        };
         markAbandonedSession(this, sessionId);
         /** @param {unknown} error */
         const warnReleaseFailure = (error) => {
@@ -3788,6 +3898,9 @@ class GeminiLiveAPI {
                                 },
                                 {
                                     shouldRetry: () => !isSuperseded(),
+                                    onAfterAttach: () => {
+                                        isSuperseded();
+                                    },
                                     onError: (error) => {
                                         hasAttachError = true;
                                         attachError = error;
@@ -3812,9 +3925,13 @@ class GeminiLiveAPI {
                             }
                         );
                         attachedRejectionHandler = true;
-                        suppressNative();
+                        const observeSuperseded = () => {
+                            isSuperseded();
+                        };
+                        observeSuperseded();
+                        suppressApiNativePromiseRejection(request, observeSuperseded);
                         if (chained !== request) {
-                            suppressApiNativePromiseRejection(chained);
+                            suppressApiNativePromiseRejection(chained, observeSuperseded);
                         }
                     } else if (
                         !attachApiNativePromiseHandlers(
@@ -3823,10 +3940,16 @@ class GeminiLiveAPI {
                             (error) => {
                                 warnReleaseFailure(error);
                             },
-                            { shouldRetry: () => !isSuperseded() }
+                            {
+                                shouldRetry: () => !isSuperseded(),
+                                onAfterAttach: () => {
+                                    isSuperseded();
+                                },
+                            }
                         )
                     ) {
                         // Non-Promise value or hostile constructor: fall back to no-op suppression.
+                        isSuperseded();
                         suppressNative();
                     }
                 } catch (error) {

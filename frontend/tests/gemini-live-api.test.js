@@ -59451,3 +59451,266 @@ test("awaitOwnedApiValue() checks isOwned() in finish(primitive)/fail() and latc
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("attachApiNativePromiseHandlers(), awaitOwnedApiValue(), and runWithErrorHandler() observe ownership between target and chained Symbol.species calls (996-F2)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    const makeSpeciesPromise = (
+        PromiseCtor,
+        { fulfilled = true, value = "ok", errorMsg = "api-species-err", nullThen = false, onSpecies = null } = {}
+    ) => {
+        let speciesCalls = 0;
+        class TrackedSpeciesPromise extends PromiseCtor {
+            static get [Symbol.species]() {
+                speciesCalls++;
+                if (onSpecies) onSpecies(speciesCalls);
+                return TrackedSpeciesPromise;
+            }
+        }
+        const p = fulfilled
+            ? new TrackedSpeciesPromise((resolve) => resolve(value))
+            : new TrackedSpeciesPromise((_resolve, reject) => reject(new Error(errorMsg)));
+        if (nullThen) {
+            Object.defineProperty(p, "then", { configurable: true, value: null });
+        }
+        return { p, getSpeciesCalls: () => speciesCalls };
+    };
+
+    try {
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "attachApiNativePromiseHandlers", "awaitOwnedApiValue", "runWithErrorHandler", "globalThis"],
+            {
+                setTimeout: () => 99,
+                clearTimeout: () => {},
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+
+        for (const [realm, PromiseCtor] of [
+            ["host", Promise],
+            ["vm", ctx.globalThis.Promise],
+        ]) {
+            // 1. Direct attachApiNativePromiseHandlers(): onAfterAttach runs between target and chained Symbol.species calls.
+            {
+                const order = [];
+                const s = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `api-order-${realm}`,
+                    onSpecies: (n) => order.push(`species-${n}`),
+                });
+                const seen = [];
+                const ok = ctx.attachApiNativePromiseHandlers(
+                    s.p,
+                    () => {},
+                    (err) => seen.push(err.message),
+                    {
+                        onAfterAttach: () => order.push("afterAttach"),
+                    }
+                );
+                assert.equal(ok, true, `${realm}/1: attached`);
+                assert.equal(order[0], "species-1", `${realm}/1: target species first`);
+                assert.equal(order[1], "afterAttach", `${realm}/1: observed ownership before chained suppression`);
+                assert.equal(order[2], "species-2", `${realm}/1: chained species second`);
+                assert.equal(order[3], "afterAttach", `${realm}/1: observed ownership after chained suppression`);
+                await settle();
+                assert.deepEqual(seen, [`api-order-${realm}`], `${realm}/1: handler received rejection`);
+
+                const sThrow = makeSpeciesPromise(PromiseCtor, { fulfilled: false, errorMsg: `api-throw-${realm}` });
+                const okThrow = ctx.attachApiNativePromiseHandlers(
+                    sThrow.p,
+                    () => {},
+                    () => {
+                        throw new Error(`api-chained-rej-${realm}`);
+                    },
+                    {
+                        onAfterAttach: () => {
+                            throw new Error("api-afterAttach-boom");
+                        },
+                    }
+                );
+                assert.equal(okThrow, true, `${realm}/1-throw: throwing onAfterAttach still suppresses chained`);
+                await settle();
+            }
+
+            // 2. Direct awaitOwnedApiValue(): 2-shot and 3-shot bounce-backs, settleSupersededNativePromise, throwing isOwned, and positive control.
+            for (const nullThen of [false, true]) {
+                const tag = `${realm}/${nullThen ? "null-then" : "native-then"}`;
+
+                {
+                    let owned = true;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: false,
+                        errorMsg: `api-await-rej-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    const res = await ctx.awaitOwnedApiValue(s.p, () => owned, { fallbackNativePromise: true });
+                    await settle();
+                    assert.ok(s.getSpeciesCalls() >= 2, `${tag}/2a: both species calls ran`);
+                    assert.equal(res.superseded, true, `${tag}/2a: marked superseded`);
+                    assert.equal(res.value, undefined, `${tag}/2a: value is undefined`);
+                }
+
+                {
+                    let owned = true;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: `stale-3shot-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 2) owned = false;
+                            else if (n === 3) owned = true;
+                        },
+                    });
+                    const res = await ctx.awaitOwnedApiValue(s.p, () => owned, { fallbackNativePromise: true });
+                    await settle();
+                    assert.ok(s.getSpeciesCalls() >= 3, `${tag}/2b: three species calls ran`);
+                    assert.equal(res.superseded, true, `${tag}/2b: call #2->#3 bounce-back marked superseded`);
+                    assert.equal(res.value, undefined, `${tag}/2b: value is undefined`);
+                }
+
+                {
+                    let owned = true;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: `kept-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    const res = await ctx.awaitOwnedApiValue(s.p, () => owned, {
+                        fallbackNativePromise: true,
+                        settleSupersededNativePromise: true,
+                    });
+                    await settle();
+                    assert.equal(res.superseded, true, `${tag}/2c: settleSupersededNativePromise marked superseded`);
+                    assert.equal(res.value, `kept-${tag}`, `${tag}/2c: preserved native value`);
+                }
+
+                {
+                    let shouldThrow = false;
+                    const s = makeSpeciesPromise(PromiseCtor, {
+                        fulfilled: true,
+                        value: `throw-${tag}`,
+                        nullThen,
+                        onSpecies: (n) => {
+                            if (n === 1) shouldThrow = true;
+                        },
+                    });
+                    await assert.rejects(
+                        () =>
+                            ctx.awaitOwnedApiValue(
+                                s.p,
+                                () => {
+                                    if (shouldThrow) throw new Error(`api-own-after-${tag}`);
+                                    return true;
+                                },
+                                { fallbackNativePromise: true }
+                            ),
+                        new RegExp(`api-own-after-${tag}`)
+                    );
+                    await settle();
+                }
+
+                {
+                    const sOk = makeSpeciesPromise(PromiseCtor, { fulfilled: true, value: `live-${tag}`, nullThen });
+                    const resOk = await ctx.awaitOwnedApiValue(sOk.p, () => true, { fallbackNativePromise: true });
+                    assert.equal(resOk.value, `live-${tag}`, `${tag}/2e: positive control resolved`);
+                    assert.equal(resOk.superseded, undefined, `${tag}/2e: not marked superseded`);
+                }
+            }
+
+            // 3. Direct runWithErrorHandler(): 2-shot bounce-back skips stale onError; positive control invokes onError.
+            for (const nullThen of [false, true]) {
+                const tag = `${realm}/${nullThen ? "null-then" : "native-then"}`;
+                let owned = true;
+                const seen = [];
+                const s = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `rweh-bounce-${tag}`,
+                    nullThen,
+                    onSpecies: (n) => {
+                        if (n === 1) owned = false;
+                        else if (n === 2) owned = true;
+                    },
+                });
+                ctx.runWithErrorHandler(
+                    () => s.p,
+                    (err) => seen.push(err.message),
+                    () => owned
+                );
+                await settle();
+                assert.ok(s.getSpeciesCalls() >= 2, `${tag}/3a: both species calls ran`);
+                assert.deepEqual(seen, [], `${tag}/3a: skipped onError despite bounce-back`);
+
+                const liveSeen = [];
+                const sLive = makeSpeciesPromise(PromiseCtor, {
+                    fulfilled: false,
+                    errorMsg: `rweh-live-${tag}`,
+                    nullThen,
+                });
+                ctx.runWithErrorHandler(
+                    () => sLive.p,
+                    (err) => liveSeen.push(err.message),
+                    () => true
+                );
+                await settle();
+                assert.deepEqual(liveSeen, [`rweh-live-${tag}`], `${tag}/3b: positive control invoked onError`);
+            }
+        }
+
+        // 4. End-to-end GeminiLiveAPI.prepare(): 2-shot Symbol.species bounce-back returns false and abandons superseded session.
+        for (const mode of ["fulfill", "reject"]) {
+            const abandoned = [];
+            const reported = [];
+            let projectIdSet = 0;
+            const api = new ctx.GeminiLiveAPI("ws://x/ws");
+            api.sessionId = `sid-996-f2-${mode}`;
+            api.onErrorMessage = (msg) => reported.push(msg);
+            api.abandonSession = (sid) => abandoned.push(sid);
+            api.setProjectId = () => {
+                projectIdSet++;
+            };
+            let speciesCalls = 0;
+            api.initBackendService = () => {
+                const origAttempt = api.connectAttempt;
+                return makeSpeciesPromise(ctx.globalThis.Promise, {
+                    fulfilled: mode === "fulfill",
+                    value: { project_id: "stale-proj" },
+                    errorMsg: "stale-init-species-err",
+                    onSpecies: (n) => {
+                        speciesCalls = n;
+                        if (n === 1) api.connectAttempt = origAttempt + 9;
+                        else if (n === 2) api.connectAttempt = origAttempt;
+                    },
+                }).p;
+            };
+            const ok = await api.prepare(api.connectAttempt);
+            await settle();
+            assert.ok(speciesCalls >= 2, `4 (${mode}): both species calls ran`);
+            assert.equal(ok, false, `4 (${mode}): prepare() returned false on species bounce-back`);
+            assert.equal(projectIdSet, 0, `4 (${mode}): did not apply stale project_id`);
+            assert.deepEqual(
+                abandoned,
+                mode === "fulfill" ? [`sid-996-f2-${mode}`] : [],
+                `4 (${mode}): ${mode === "fulfill" ? "abandoned created superseded session" : "did not abandon failed uncreated session"}`
+            );
+            assert.deepEqual(reported, [], `4 (${mode}): did not report stale error`);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -1478,10 +1478,18 @@ window.addEventListener("load", () => {
         const modalOpenAtStart = modalOpenAttemptCount;
         const dialogGenAtStart = showModalGeneration;
         const modalStateAtStart = modalStateChangeCount;
-        const isInsecureNoticeOwned = () =>
-            modalOpenAttemptCount === modalOpenAtStart &&
-            showModalGeneration === dialogGenAtStart &&
-            modalStateChangeCount === modalStateAtStart;
+        let insecureNoticeSuperseded = false;
+        const isInsecureNoticeOwned = () => {
+            if (insecureNoticeSuperseded) return false;
+            const owned =
+                modalOpenAttemptCount === modalOpenAtStart &&
+                showModalGeneration === dialogGenAtStart &&
+                modalStateChangeCount === modalStateAtStart;
+            if (!owned) {
+                insecureNoticeSuperseded = true;
+            }
+            return owned;
+        };
         const showInsecureNotice = () => {
             if (!isInsecureNoticeOwned()) return;
             try {
@@ -1528,6 +1536,7 @@ window.addEventListener("load", () => {
                                                 reject,
                                                 {
                                                     shouldRetry: isInsecureNoticeOwned,
+                                                    onAfterAttach: isInsecureNoticeOwned,
                                                     onError: (error) => {
                                                         hasAttachError = true;
                                                         attachError = error;
@@ -1580,7 +1589,10 @@ window.addEventListener("load", () => {
                                         defined,
                                         () => resolveNative && resolveNative(undefined),
                                         (error) => rejectNative && rejectNative(error),
-                                        { shouldRetry: isInsecureNoticeOwned }
+                                        {
+                                            shouldRetry: isInsecureNoticeOwned,
+                                            onAfterAttach: isInsecureNoticeOwned,
+                                        }
                                     )
                                 ) {
                                     waitingForDialog = true;
@@ -3632,15 +3644,28 @@ function tryReadProp(obj, key) {
  * `.then` property (which may throw or trigger side effects on a hostile or
  * superseded thenable), retrying once on catch when a one-shot throwing
  * `.constructor` getter succeeds on read #2 (and likewise for any chained
- * species Promise). Returns `true` when `value` was handled as a native
+ * species Promise). When `onAfterThen` is provided, invokes it after each
+ * `Promise.prototype.then` call so callers can observe state changes caused by
+ * `.constructor` / `[Symbol.species]` before any subsequent suppression call
+ * can bounce state back. Returns `true` when `value` was handled as a native
  * Promise.
  * @param {unknown} value
+ * @param {(() => unknown) | null} [onAfterThen=null]
  * @returns {boolean}
  */
-function suppressScriptNativePromiseRejection(value) {
+function suppressScriptNativePromiseRejection(value, onAfterThen = null) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
         return false;
     }
+    const observeAfterThen = typeof onAfterThen === "function" ? onAfterThen : null;
+    const notifyAfterThen = () => {
+        if (!observeAfterThen) return;
+        try {
+            observeAfterThen();
+        } catch {
+            // Best effort; ignore throwing post-then observer during suppression.
+        }
+    };
     for (let attempt = 0; attempt < 2; attempt += 1) {
         let chained;
         try {
@@ -3650,9 +3675,11 @@ function suppressScriptNativePromiseRejection(value) {
                 () => {}
             );
         } catch {
+            notifyAfterThen();
             // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
             continue;
         }
+        notifyAfterThen();
         if (chained && chained !== value && (typeof chained === "object" || typeof chained === "function")) {
             for (let chainedAttempt = 0; chainedAttempt < 2; chainedAttempt += 1) {
                 try {
@@ -3661,8 +3688,10 @@ function suppressScriptNativePromiseRejection(value) {
                         () => {},
                         () => {}
                     );
+                    notifyAfterThen();
                     break;
                 } catch {
+                    notifyAfterThen();
                     // Retry once in case a one-shot throwing .constructor getter on the chained species Promise succeeds on read #2.
                 }
             }
@@ -3674,13 +3703,14 @@ function suppressScriptNativePromiseRejection(value) {
 
 /**
  * Attaches handlers directly to a native Promise via `Promise.prototype.then`
- * without reading `.then`, suppressing any rejected chained Promise and
- * retrying once on catch when a one-shot throwing `.constructor` getter
- * succeeds on read #2. Returns `true` when the handlers were attached.
+ * without reading `.then`, observing ownership via optional `onAfterAttach`
+ * before suppressing any rejected chained Promise and retrying once on catch
+ * when a one-shot throwing `.constructor` getter succeeds on read #2. Returns
+ * `true` when the handlers were attached.
  * @param {unknown} target
  * @param {(value: unknown) => unknown} onFulfilled
  * @param {(error: unknown) => unknown} onRejected
- * @param {{ onError?: (error: unknown) => void, shouldRetry?: () => boolean } | null} [options=null]
+ * @param {{ onError?: (error: unknown) => void, shouldRetry?: () => boolean, onAfterAttach?: () => unknown } | null} [options=null]
  * @returns {boolean}
  */
 function attachScriptNativePromiseHandlers(target, onFulfilled, onRejected, options = null) {
@@ -3689,6 +3719,7 @@ function attachScriptNativePromiseHandlers(target, onFulfilled, onRejected, opti
     }
     const opts = options && (typeof options === "object" || typeof options === "function") ? options : null;
     const shouldRetry = opts && typeof opts.shouldRetry === "function" ? opts.shouldRetry : null;
+    const onAfterAttach = opts && typeof opts.onAfterAttach === "function" ? opts.onAfterAttach : null;
     const onError = opts && typeof opts.onError === "function" ? opts.onError : null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
         if (attempt > 0 && shouldRetry) {
@@ -3712,8 +3743,15 @@ function attachScriptNativePromiseHandlers(target, onFulfilled, onRejected, opti
             // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
             continue;
         }
+        if (onAfterAttach) {
+            try {
+                onAfterAttach();
+            } catch {
+                // Best effort; still suppress any chained rejection below.
+            }
+        }
         if (chained !== target) {
-            suppressScriptNativePromiseRejection(chained);
+            suppressScriptNativePromiseRejection(chained, onAfterAttach);
         }
         return true;
     }
@@ -3886,36 +3924,61 @@ function awaitOwnedValue(value, isOwned, options) {
      * @param {unknown} target
      * @param {(() => boolean) | null} [shouldRetry=null]
      * @param {boolean} [markSuperseded=false]
-     * @returns {Promise<{value: unknown, superseded?: boolean}> | null}
+     * @param {(() => unknown) | null} [onAfterAttach=null]
+     * @returns {{promise: Promise<{value: unknown, superseded?: boolean}>, markSuperseded: () => void, ignore: () => void} | null}
      */
-    const awaitNativePromise = (target, shouldRetry = null, markSuperseded = false) => {
+    const awaitNativePromise = (target, shouldRetry = null, markSuperseded = false, onAfterAttach = null) => {
         /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
         let resolveNative;
         /** @type {((err: unknown) => void) | undefined} */
         let rejectNative;
+        let effectiveMarkSuperseded = markSuperseded;
+        let ignoreLateSettlement = false;
         const nativePromise = new Promise((resolve, reject) => {
             resolveNative = resolve;
             rejectNative = reject;
         });
+        const attachOptions =
+            shouldRetry || onAfterAttach
+                ? {
+                      ...(shouldRetry ? { shouldRetry } : null),
+                      ...(onAfterAttach ? { onAfterAttach } : null),
+                  }
+                : null;
         if (
             attachScriptNativePromiseHandlers(
                 target,
                 (resolved) => {
+                    if (ignoreLateSettlement) {
+                        cleanupNonNativeResolved(resolved);
+                        return;
+                    }
                     if (resolveNative) {
-                        const wrapped = markSuperseded
+                        const wrapped = effectiveMarkSuperseded
                             ? { value: resolved, superseded: true }
                             : { value: resolved };
-                        if (markSuperseded) {
+                        if (effectiveMarkSuperseded) {
                             supersededWrappers.add(wrapped);
                         }
                         resolveNative(wrapped);
                     }
                 },
-                (err) => rejectNative && rejectNative(err),
-                shouldRetry ? { shouldRetry } : null
+                (err) => {
+                    if (ignoreLateSettlement) return;
+                    if (rejectNative) rejectNative(err);
+                },
+                attachOptions
             )
         ) {
-            return nativePromise;
+            return {
+                promise: nativePromise,
+                markSuperseded() {
+                    effectiveMarkSuperseded = true;
+                },
+                ignore() {
+                    ignoreLateSettlement = true;
+                },
+            };
         }
         return null;
     };
@@ -3947,9 +4010,9 @@ function awaitOwnedValue(value, isOwned, options) {
      */
     const settleSuperseded = (current, cleanupNonNative) => {
         if (options && options.settleSupersededNativePromise) {
-            const nativePromise = awaitNativePromise(current, null, true);
-            if (nativePromise) {
-                return nativePromise;
+            const attachedNative = awaitNativePromise(current, null, true);
+            if (attachedNative) {
+                return attachedNative.promise;
             }
         }
         if (!cleanupAbandonedNative(current) && cleanupNonNative) {
@@ -4023,6 +4086,7 @@ function awaitOwnedValue(value, isOwned, options) {
                 let ownershipError;
                 let supersededDuringAttach = false;
                 const checkRetryOwned = () => {
+                    if (ownershipFailed || supersededDuringAttach) return false;
                     try {
                         const stillOwned = checkOwned();
                         if (!stillOwned) {
@@ -4036,9 +4100,23 @@ function awaitOwnedValue(value, isOwned, options) {
                         return false;
                     }
                 };
-                const nativePromise = awaitNativePromise(current, checkRetryOwned);
-                if (nativePromise) {
-                    return nativePromise;
+                const attachedNative = awaitNativePromise(current, checkRetryOwned, false, checkRetryOwned);
+                if (attachedNative) {
+                    if (ownershipFailed) {
+                        attachedNative.ignore();
+                        return Promise.reject(ownershipError);
+                    }
+                    if (supersededDuringAttach) {
+                        if (options && options.settleSupersededNativePromise) {
+                            attachedNative.markSuperseded();
+                            return attachedNative.promise;
+                        }
+                        attachedNative.ignore();
+                        const supersededResult = { value: undefined, superseded: true };
+                        supersededWrappers.add(supersededResult);
+                        return Promise.resolve(supersededResult);
+                    }
+                    return attachedNative.promise;
                 }
                 if (ownershipFailed) {
                     if (!cleanupAbandonedNative(current)) {
@@ -4077,10 +4155,13 @@ function awaitOwnedValue(value, isOwned, options) {
             /** @type {unknown} */
             let ownershipError;
             let supersededDuringAttach = false;
+            let ignoreLateSettlement = false;
+            let markSuperseded = false;
             /** @type {unknown} */
             let attachError;
             let hasAttachError = false;
             const checkRetryOwned = () => {
+                if (ownershipFailed || supersededDuringAttach) return false;
                 try {
                     const stillOwned = checkOwned();
                     if (!stillOwned) {
@@ -4094,7 +4175,7 @@ function awaitOwnedValue(value, isOwned, options) {
                     return false;
                 }
             };
-            /** @type {((res: {value: unknown}) => void) | undefined} */
+            /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
             let resolveNative;
             /** @type {((err: unknown) => void) | undefined} */
             let rejectNative;
@@ -4105,10 +4186,28 @@ function awaitOwnedValue(value, isOwned, options) {
             if (
                 attachScriptNativePromiseHandlers(
                     current,
-                    (resolved) => resolveNative && resolveNative({ value: resolved }),
-                    (err) => rejectNative && rejectNative(err),
+                    (resolved) => {
+                        if (ignoreLateSettlement) {
+                            cleanupNonNativeResolved(resolved);
+                            return;
+                        }
+                        if (resolveNative) {
+                            const wrapped = markSuperseded
+                                ? { value: resolved, superseded: true }
+                                : { value: resolved };
+                            if (markSuperseded) {
+                                supersededWrappers.add(wrapped);
+                            }
+                            resolveNative(wrapped);
+                        }
+                    },
+                    (err) => {
+                        if (ignoreLateSettlement) return;
+                        if (rejectNative) rejectNative(err);
+                    },
                     {
                         shouldRetry: checkRetryOwned,
+                        onAfterAttach: checkRetryOwned,
                         onError: (error) => {
                             hasAttachError = true;
                             attachError = error;
@@ -4116,6 +4215,20 @@ function awaitOwnedValue(value, isOwned, options) {
                     }
                 )
             ) {
+                if (ownershipFailed) {
+                    ignoreLateSettlement = true;
+                    return Promise.reject(ownershipError);
+                }
+                if (supersededDuringAttach) {
+                    if (options && options.settleSupersededNativePromise) {
+                        markSuperseded = true;
+                        return nativePromise;
+                    }
+                    ignoreLateSettlement = true;
+                    const supersededResult = { value: undefined, superseded: true };
+                    supersededWrappers.add(supersededResult);
+                    return Promise.resolve(supersededResult);
+                }
                 return nativePromise;
             }
             if (ownershipFailed) {
@@ -4553,8 +4666,38 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
     if (!result || (typeof result !== "object" && typeof result !== "function")) {
         return;
     }
+    let supersededDuringAttach = false;
+    let ownershipFailed = false;
+    /** @type {unknown} */
+    let ownershipError;
+    let attachedNative = false;
+    const checkAttachOwned = () => {
+        if (ownershipFailed || supersededDuringAttach) return false;
+        try {
+            const stillOwned = Boolean(isOwned());
+            if (!stillOwned) {
+                supersededDuringAttach = true;
+            }
+            return stillOwned;
+        } catch (error) {
+            ownershipFailed = true;
+            ownershipError = error;
+            return false;
+        }
+    };
+    const observeAttachSuperseded = () => {
+        if (supersededDuringAttach) return;
+        try {
+            if (!isOwned()) {
+                supersededDuringAttach = true;
+            }
+        } catch {
+            // Best-effort sticky latch before suppression.
+        }
+    };
     /** @param {unknown} error */
     const handleRejection = (error) => {
+        if (supersededDuringAttach || ownershipFailed) return;
         if (typeof onRejected !== "function") return;
         try {
             suppressScriptNativePromiseRejection(onRejected(error));
@@ -4585,29 +4728,13 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
             typeof then === "function" &&
             (then === Promise.prototype.then || isCrossRealmNativeScriptPromiseThen(result, then));
         if (isNativeThen) {
-            let ownershipFailed = false;
-            /** @type {unknown} */
-            let ownershipError;
-            let supersededDuringAttach = false;
             /** @type {unknown} */
             let attachError;
             let hasAttachError = false;
-            const shouldRetry = () => {
-                try {
-                    const stillOwned = Boolean(isOwned());
-                    if (!stillOwned) {
-                        supersededDuringAttach = true;
-                    }
-                    return stillOwned;
-                } catch (error) {
-                    ownershipFailed = true;
-                    ownershipError = error;
-                    return false;
-                }
-            };
             if (
                 !attachScriptNativePromiseHandlers(result, () => {}, handleRejection, {
-                    shouldRetry,
+                    shouldRetry: checkAttachOwned,
+                    onAfterAttach: checkAttachOwned,
                     onError: (error) => {
                         hasAttachError = true;
                         attachError = error;
@@ -4627,6 +4754,10 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
                 }
                 throw hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers");
             }
+            attachedNative = true;
+            if (ownershipFailed) {
+                throw ownershipError;
+            }
         } else if (typeof then === "function") {
             let chained;
             try {
@@ -4638,43 +4769,35 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
                 }
                 throw error;
             }
-            try {
-                isOwned();
-            } catch {
-                // Best-effort sticky latch before suppression.
-            }
-            suppressScriptNativePromiseRejection(result);
+            observeAttachSuperseded();
+            suppressScriptNativePromiseRejection(result, observeAttachSuperseded);
             if (chained !== result) {
-                suppressScriptNativePromiseRejection(chained);
+                suppressScriptNativePromiseRejection(chained, observeAttachSuperseded);
             }
         } else {
-            let ownershipFailed = false;
-            /** @type {unknown} */
-            let ownershipError;
-            const shouldRetry = () => {
-                try {
-                    return Boolean(isOwned());
-                } catch (error) {
-                    ownershipFailed = true;
-                    ownershipError = error;
-                    return false;
-                }
-            };
-            if (!attachScriptNativePromiseHandlers(result, () => {}, handleRejection, { shouldRetry })) {
+            if (
+                !attachScriptNativePromiseHandlers(result, () => {}, handleRejection, {
+                    shouldRetry: checkAttachOwned,
+                    onAfterAttach: checkAttachOwned,
+                })
+            ) {
                 if (ownershipFailed) {
                     throw ownershipError;
                 }
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
-                try {
-                    isOwned();
-                } catch {
-                    // Best-effort sticky latch before suppression.
-                }
+                observeAttachSuperseded();
                 suppressScriptNativePromiseRejection(result);
+            } else {
+                attachedNative = true;
+                if (ownershipFailed) {
+                    throw ownershipError;
+                }
             }
         }
     } catch (error) {
-        suppressScriptNativePromiseRejection(result);
+        if (!attachedNative) {
+            suppressScriptNativePromiseRejection(result);
+        }
         throw error;
     }
 }
