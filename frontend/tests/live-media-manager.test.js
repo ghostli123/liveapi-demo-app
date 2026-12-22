@@ -109018,3 +109018,775 @@ test("LiveAudioOutputManager bounds queued PCM while AudioContext stays suspende
         assert.equal(posted2[2].length, 30000, "full oversized chunk posted once clear transitioned context to running");
     }
 });
+
+test("LiveAudioOutputManager playAudioChunk(), clear(), and _initializeAudioContext() observe supersession across shadowed suppression, self-species attach, and sync-catch accessors (1002-F5)", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const pcmChunk = Buffer.from(new Int16Array([1000, -1000, 500, -500]).buffer).toString("base64");
+
+    // 1a. playAudioChunk(): shadowed custom .then on native Promise passes isFailureSuperseded
+    // to suppressNativePromiseRejection(ready, isFailureSuperseded), latching Symbol.species bounce-back.
+    {
+        for (const bounce of [true, false]) {
+            const posted = [];
+            let resumeCalls = 0;
+            const vmCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                window: { atob },
+            });
+            const VmPromise = vmCtx.Promise;
+            const out = new vmCtx.LiveAudioOutputManager();
+            const gen0 = out.generation;
+            let speciesCalls = 0;
+            class BounceReadyPromise extends VmPromise {
+                static get [Symbol.species]() {
+                    speciesCalls++;
+                    if (bounce && speciesCalls === 1) {
+                        out.generation = gen0 + 1;
+                        return BounceReadyPromise;
+                    }
+                    if (bounce && speciesCalls === 2) {
+                        out.generation = gen0;
+                    }
+                    return VmPromise;
+                }
+            }
+            const worklet = {
+                port: {
+                    postMessage(msg) {
+                        posted.push(msg);
+                    },
+                },
+                disconnect() {},
+            };
+            const fakeCtx = {
+                state: "suspended",
+                resume() {
+                    resumeCalls++;
+                    return Promise.resolve();
+                },
+                close() {
+                    return Promise.resolve();
+                },
+            };
+            let capturedFulfill = null;
+            const ready = new BounceReadyPromise((r) => r(worklet));
+            Object.defineProperty(ready, "then", {
+                configurable: true,
+                value(onFulfilled) {
+                    capturedFulfill = onFulfilled;
+                    return Promise.resolve();
+                },
+            });
+            out.audioContext = fakeCtx;
+            out.workletNode = worklet;
+            out.ready = ready;
+            out._initializeAudioContext = () => ({ audioContext: fakeCtx, ready });
+
+            out.playAudioChunk(pcmChunk);
+            assert.ok(speciesCalls >= (bounce ? 2 : 1), `1a(${bounce}): Symbol.species ran`);
+            assert.equal(
+                resumeCalls,
+                bounce ? 0 : 1,
+                `1a(${bounce}): _resumeAudioContext ${bounce ? "skipped" : "called"}`
+            );
+            capturedFulfill(worklet);
+            assert.equal(
+                posted.length,
+                bounce ? 0 : 1,
+                `1a(${bounce}): PCM chunk ${bounce ? "suppressed" : "posted"}`
+            );
+        }
+    }
+
+    // 1b. clear(): attachMediaNativePromiseHandlers() passes onAfterAttach so self-returning
+    // Symbol.species (chained === ready) latches generation supersession before a bounce-back.
+    {
+        for (const bounce of [true, false]) {
+            const posted = [];
+            const vmCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                window: { atob },
+            });
+            const VmPromise = vmCtx.Promise;
+            const out = new vmCtx.LiveAudioOutputManager();
+            const gen0 = out.generation;
+            const worklet = {
+                port: {
+                    postMessage(msg) {
+                        posted.push(msg);
+                    },
+                },
+                disconnect() {},
+            };
+            const fakeCtx = { state: "running", close: () => Promise.resolve() };
+            let speciesCalls = 0;
+            let readyRef = null;
+            class SelfSpeciesPromise extends VmPromise {
+                static get [Symbol.species]() {
+                    speciesCalls++;
+                    if (bounce) {
+                        out.generation = gen0 + 1;
+                    }
+                    return function SelfCtor(exec) {
+                        exec(
+                            () => {},
+                            () => {}
+                        );
+                        return readyRef;
+                    };
+                }
+            }
+            readyRef = new SelfSpeciesPromise((r) => r(worklet));
+            out.audioContext = fakeCtx;
+            out.workletNode = worklet;
+            out.ready = readyRef;
+
+            out.clear();
+            if (bounce) {
+                out.generation = gen0;
+            }
+            await settle();
+            assert.equal(speciesCalls, 1, `1b(${bounce}): self-returning Symbol.species ran`);
+            assert.deepEqual(
+                posted,
+                bounce ? [] : ["clear"],
+                `1b(${bounce}): clear ${bounce ? "suppressed after bounce-back" : "posted normally"}`
+            );
+        }
+    }
+
+    // 1c. _initializeAudioContext() AudioContext ctor sync catch checks accessor this.generation
+    // (skipping stale log and backOff when bumped; logging and backing off when unchanged or throwing).
+    {
+        for (const mode of ["bump", "unchanged", "throwingGetter"]) {
+            const errors = [];
+            let backingGen = 0;
+            let readCount = 0;
+            class ThrowingAudioContext {
+                constructor() {
+                    if (mode === "bump") {
+                        backingGen += 1;
+                    }
+                    throw new Error("ctor boom");
+                }
+            }
+            const vmCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                window: { AudioContext: ThrowingAudioContext, atob },
+                performance: { now: () => 5000 },
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args);
+                    },
+                },
+            });
+            const out = new vmCtx.LiveAudioOutputManager();
+            Object.defineProperty(out, "generation", {
+                configurable: true,
+                get() {
+                    readCount++;
+                    if (mode === "throwingGetter" && readCount > 1) {
+                        throw new Error("gen getter boom");
+                    }
+                    return backingGen;
+                },
+                set(v) {
+                    backingGen = v;
+                },
+            });
+            const { ready } = out._initializeAudioContext();
+            ready.catch(() => {});
+            await settle();
+            if (mode === "bump") {
+                assert.equal(errors.length, 0, "1c(bump): sync catch suppressed stale error log");
+                assert.equal(out.failed, null, "1c(bump): sync catch skipped stale backOff()");
+            } else {
+                assert.equal(errors.length, 1, `1c(${mode}): owned sync catch logged error`);
+                assert.ok(out.failed !== null, `1c(${mode}): owned sync catch applied backOff()`);
+            }
+        }
+    }
+
+    // 1d. _initializeAudioContext() addModule/audioWorklet sync catch checks accessor this.generation.
+    {
+        for (const mode of ["bump", "getterBump", "unchanged"]) {
+            const errors = [];
+            let backingGen = 0;
+            const vmCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                performance: { now: () => 5000 },
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args);
+                    },
+                },
+                window: {
+                    atob,
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                            if (mode === "getterBump") {
+                                Object.defineProperty(this, "audioWorklet", {
+                                    configurable: true,
+                                    get() {
+                                        backingGen += 1;
+                                        throw new Error("audioWorklet getter boom");
+                                    },
+                                });
+                            } else {
+                                this.audioWorklet = {
+                                    addModule() {
+                                        if (mode === "bump") {
+                                            backingGen += 1;
+                                        }
+                                        throw new Error("addModule sync boom");
+                                    },
+                                };
+                            }
+                        }
+                        close() {
+                            return Promise.resolve();
+                        }
+                    },
+                },
+            });
+            const out = new vmCtx.LiveAudioOutputManager();
+            Object.defineProperty(out, "generation", {
+                configurable: true,
+                get: () => backingGen,
+                set(v) {
+                    backingGen = v;
+                },
+            });
+            const { ready } = out._initializeAudioContext();
+            ready.catch(() => {});
+            await settle();
+            if (mode === "unchanged") {
+                assert.equal(errors.length, 1, "1d(unchanged): owned addModule sync catch logged error");
+                assert.ok(out.failed !== null, "1d(unchanged): owned addModule sync catch applied backOff()");
+            } else {
+                assert.equal(errors.length, 0, `1d(${mode}): superseded addModule sync catch logged no stale error`);
+                assert.equal(out.failed, null, `1d(${mode}): superseded addModule sync catch skipped stale backOff()`);
+            }
+        }
+    }
+});
+
+test("live-media-manager teardown pre-bump generation checks, Proxy pc descriptor throws, replaceTrack accessor observeSuperseded, and cleanupOnFailure generation checks (1002-F6)", async () => {
+    const fakeTrack = (kind = "audio") => {
+        const track = {
+            kind,
+            readyState: "live",
+            stop() {
+                track.readyState = "ended";
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        return track;
+    };
+
+    // 2a. Pre-bump own-data generation mutations via Proxy get trap during bumpMediaGeneration()
+    // in close(), disconnectMicrophone(), stopMicrophone(), and detachVideoStream().
+    {
+        // LiveAudioOutputManager.close()
+        for (const mutate of [true, false]) {
+            const vmCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {});
+            const target = new vmCtx.LiveAudioOutputManager();
+            let disconnected = 0;
+            let closed = 0;
+            const worklet = {
+                port: { postMessage() {} },
+                disconnect() {
+                    disconnected++;
+                },
+            };
+            const ctx = {
+                state: "running",
+                close() {
+                    closed++;
+                    return Promise.resolve();
+                },
+            };
+            target.workletNode = worklet;
+            target.audioContext = ctx;
+            let trapRan = 0;
+            const proxy = new Proxy(target, {
+                get(t, prop, receiver) {
+                    if (prop === "generation" && trapRan === 0) {
+                        trapRan++;
+                        const oldVal = t.generation;
+                        if (mutate) t.generation = oldVal + 5;
+                        return oldVal;
+                    }
+                    return Reflect.get(t, prop, receiver);
+                },
+            });
+            proxy.close();
+            assert.equal(trapRan, 1, `2a-close(${mutate}): Proxy trap ran`);
+            assert.equal(disconnected, mutate ? 0 : 1, `2a-close(${mutate}): worklet disconnect`);
+            assert.equal(closed, mutate ? 0 : 1, `2a-close(${mutate}): context close`);
+            assert.equal(target.audioContext, mutate ? ctx : null, `2a-close(${mutate}): audioContext field`);
+        }
+
+        // LiveAudioInputManager.disconnectMicrophone()
+        for (const mutate of [true, false]) {
+            const vmCtx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                clearInterval() {},
+            });
+            const target = new vmCtx.LiveAudioInputManager();
+            const track = fakeTrack("audio");
+            const stream = { getTracks: () => [track] };
+            target.stream = stream;
+            let trapRan = 0;
+            const proxy = new Proxy(target, {
+                get(t, prop, receiver) {
+                    if (prop === "generation" && trapRan === 0) {
+                        trapRan++;
+                        const oldVal = t.generation;
+                        if (mutate) t.generation = oldVal + 5;
+                        return oldVal;
+                    }
+                    return Reflect.get(t, prop, receiver);
+                },
+            });
+            proxy.disconnectMicrophone();
+            assert.equal(trapRan, 1, `2a-disconnectMic(${mutate}): Proxy trap ran`);
+            assert.equal(track.readyState, mutate ? "live" : "ended", `2a-disconnectMic(${mutate}): track state`);
+            assert.equal(target.stream, mutate ? stream : null, `2a-disconnectMic(${mutate}): stream field`);
+        }
+
+        // G3RtcWebRtcManager.stopMicrophone()
+        for (const mutate of [true, false]) {
+            const vmCtx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {});
+            const target = new vmCtx.G3RtcWebRtcManager(null);
+            const track = fakeTrack("audio");
+            const stream = { getTracks: () => [track] };
+            let senderCleared = 0;
+            target.micStream = stream;
+            target.audioSender = {
+                replaceTrack(t) {
+                    if (t === null) senderCleared++;
+                    return Promise.resolve();
+                },
+            };
+            let trapRan = 0;
+            const proxy = new Proxy(target, {
+                get(t, prop, receiver) {
+                    if (prop === "micGeneration" && trapRan === 0) {
+                        trapRan++;
+                        const oldVal = t.micGeneration;
+                        if (mutate) t.micGeneration = oldVal + 5;
+                        return oldVal;
+                    }
+                    return Reflect.get(t, prop, receiver);
+                },
+            });
+            proxy.stopMicrophone();
+            assert.equal(trapRan, 1, `2a-stopMic(${mutate}): Proxy trap ran`);
+            assert.equal(track.readyState, mutate ? "live" : "ended", `2a-stopMic(${mutate}): track state`);
+            assert.equal(target.micStream, mutate ? stream : null, `2a-stopMic(${mutate}): micStream field`);
+            assert.equal(senderCleared, mutate ? 0 : 1, `2a-stopMic(${mutate}): audioSender cleared`);
+        }
+
+        // G3RtcWebRtcManager.detachVideoStream()
+        for (const mutate of [true, false]) {
+            const vmCtx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {});
+            const target = new vmCtx.G3RtcWebRtcManager(null);
+            const track = fakeTrack("video");
+            let senderCleared = 0;
+            target.videoTrack = track;
+            target.videoSender = {
+                replaceTrack(t) {
+                    if (t === null) senderCleared++;
+                    return Promise.resolve();
+                },
+            };
+            let trapRan = 0;
+            const proxy = new Proxy(target, {
+                get(t, prop, receiver) {
+                    if (prop === "videoGeneration" && trapRan === 0) {
+                        trapRan++;
+                        const oldVal = t.videoGeneration;
+                        if (mutate) t.videoGeneration = oldVal + 5;
+                        return oldVal;
+                    }
+                    return Reflect.get(t, prop, receiver);
+                },
+            });
+            proxy.detachVideoStream();
+            assert.equal(trapRan, 1, `2a-detachVideo(${mutate}): Proxy trap ran`);
+            assert.equal(target.videoTrack, mutate ? track : null, `2a-detachVideo(${mutate}): videoTrack field`);
+            assert.equal(senderCleared, mutate ? 0 : 1, `2a-detachVideo(${mutate}): videoSender cleared`);
+        }
+    }
+
+    // 2b. Proxy getOwnPropertyDescriptor(this, "pc") throw latches pcSwapped in
+    // waitForIceGathering(), completeSession(), and startStatsPolling().
+    {
+        // waitForIceGathering(): throws on call #1 (before this.pc) and call #2 (after this.pc)
+        for (const throwOnCall of [1, 2, 0]) {
+            let listenersAdded = 0;
+            let timersArmed = 0;
+            const vmCtx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout(fn) {
+                    timersArmed++;
+                    if (throwOnCall === 0) fn();
+                    return 7;
+                },
+                clearTimeout() {},
+            });
+            const target = new vmCtx.G3RtcWebRtcManager(null);
+            target.pc = {
+                iceGatheringState: "gathering",
+                addEventListener() {
+                    listenersAdded++;
+                },
+                removeEventListener() {},
+            };
+            let gopdCalls = 0;
+            const proxy = new Proxy(target, {
+                getOwnPropertyDescriptor(t, prop) {
+                    if (prop === "pc") {
+                        gopdCalls++;
+                        if (gopdCalls === throwOnCall) {
+                            throw new Error("pc descriptor boom");
+                        }
+                    }
+                    return Reflect.getOwnPropertyDescriptor(t, prop);
+                },
+            });
+            await proxy.waitForIceGathering(500);
+            assert.ok(gopdCalls >= (throwOnCall || 2), `2b-ice(${throwOnCall}): gopd trap ran`);
+            assert.equal(listenersAdded, throwOnCall ? 0 : 1, `2b-ice(${throwOnCall}): listener count`);
+            assert.equal(timersArmed, throwOnCall ? 0 : 1, `2b-ice(${throwOnCall}): timer count`);
+        }
+
+        // completeSession(): throws on initial pc descriptor snapshot
+        for (const shouldThrow of [true, false]) {
+            let setRemoteCalls = 0;
+            const vmCtx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout: () => 11,
+                clearTimeout() {},
+                setInterval: () => 12,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+            });
+            const target = new vmCtx.G3RtcWebRtcManager(null);
+            target.pc = {
+                connectionState: "connected",
+                setRemoteDescription() {
+                    setRemoteCalls++;
+                    return Promise.resolve();
+                },
+                getStats: () => Promise.resolve(new Map()),
+            };
+            let gopdThrows = 0;
+            const proxy = new Proxy(target, {
+                getOwnPropertyDescriptor(t, prop) {
+                    if (prop === "pc" && shouldThrow && gopdThrows === 0) {
+                        gopdThrows++;
+                        throw new Error("pc descriptor boom");
+                    }
+                    return Reflect.getOwnPropertyDescriptor(t, prop);
+                },
+            });
+            await proxy.completeSession("v=0\r\n");
+            assert.equal(gopdThrows, shouldThrow ? 1 : 0, `2b-complete(${shouldThrow}): gopd throw count`);
+            assert.equal(setRemoteCalls, shouldThrow ? 0 : 1, `2b-complete(${shouldThrow}): setRemoteDescription count`);
+            proxy.close();
+        }
+
+        // startStatsPolling(): throws on initial pc descriptor snapshot
+        for (const shouldThrow of [true, false]) {
+            let intervalCreated = 0;
+            const vmCtx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval() {
+                    intervalCreated++;
+                    return 99;
+                },
+                clearInterval() {},
+                performance: { now: () => 1000 },
+            });
+            const target = new vmCtx.G3RtcWebRtcManager(null);
+            target.pc = { getStats: () => Promise.resolve(new Map()) };
+            target.lastBytesReceived = 42;
+            let gopdThrows = 0;
+            const proxy = new Proxy(target, {
+                getOwnPropertyDescriptor(t, prop) {
+                    if (prop === "pc" && shouldThrow && gopdThrows === 0) {
+                        gopdThrows++;
+                        throw new Error("pc descriptor boom");
+                    }
+                    return Reflect.getOwnPropertyDescriptor(t, prop);
+                },
+            });
+            proxy.startStatsPolling();
+            assert.equal(gopdThrows, shouldThrow ? 1 : 0, `2b-stats(${shouldThrow}): gopd throw count`);
+            assert.equal(intervalCreated, shouldThrow ? 0 : 1, `2b-stats(${shouldThrow}): interval count`);
+            assert.equal(
+                target.lastBytesReceived,
+                shouldThrow ? 42 : 0,
+                `2b-stats(${shouldThrow}): lastBytesReceived preserved on throw`
+            );
+            proxy.stopStatsPolling();
+        }
+    }
+
+    // 2c. G3RtcWebRtcManager.startMicrophone() and attachVideoStream() pass accessor
+    // observeSuperseded for _replaceTrack await so Symbol.species bounce-back returns quietly.
+    {
+        for (const bounce of [true, false]) {
+            const track = fakeTrack("audio");
+            const stream = {
+                getTracks: () => [track],
+                getAudioTracks: () => [track],
+            };
+            const vmCtx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "Promise"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => Promise.resolve(stream),
+                    },
+                },
+            });
+            const VmPromise = vmCtx.Promise;
+            const rtc = new vmCtx.G3RtcWebRtcManager(null);
+            let backingGen = 0;
+            Object.defineProperty(rtc, "micGeneration", {
+                configurable: true,
+                get: () => backingGen,
+                set(v) {
+                    backingGen = v;
+                },
+            });
+            let speciesCalls = 0;
+            class BounceReplacePromise extends VmPromise {
+                static get [Symbol.species]() {
+                    speciesCalls++;
+                    if (bounce && speciesCalls === 1) {
+                        backingGen += 1;
+                        return BounceReplacePromise;
+                    }
+                    if (bounce && speciesCalls === 2) {
+                        backingGen -= 1;
+                    }
+                    return VmPromise;
+                }
+            }
+            const replaceP = new BounceReplacePromise((_, rej) => rej(new Error("inner")));
+            Object.defineProperty(replaceP, "then", {
+                configurable: true,
+                get() {
+                    throw new Error("replaceTrack then boom");
+                },
+            });
+            rtc.audioSender = {
+                replaceTrack: () => Promise.resolve(),
+            };
+            rtc._replaceTrack = () => replaceP;
+
+            let caught = null;
+            try {
+                await rtc.startMicrophone();
+            } catch (err) {
+                caught = err;
+            }
+            assert.ok(speciesCalls >= (bounce ? 2 : 1), `2c-mic(${bounce}): Symbol.species ran`);
+            if (bounce) {
+                assert.equal(caught, null, "2c-mic(true): superseded replaceTrack returned quietly");
+            } else {
+                assert.equal(caught && caught.message, "replaceTrack then boom", "2c-mic(false): owned error rethrown");
+            }
+        }
+
+        // Sibling: attachVideoStream()
+        for (const bounce of [true, false]) {
+            const track = fakeTrack("video");
+            const stream = {
+                getTracks: () => [track],
+                getVideoTracks: () => [track],
+            };
+            const vmCtx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "Promise"], {});
+            const VmPromise = vmCtx.Promise;
+            const rtc = new vmCtx.G3RtcWebRtcManager(null);
+            let backingGen = 0;
+            Object.defineProperty(rtc, "videoGeneration", {
+                configurable: true,
+                get: () => backingGen,
+                set(v) {
+                    backingGen = v;
+                },
+            });
+            let speciesCalls = 0;
+            class BounceReplacePromise extends VmPromise {
+                static get [Symbol.species]() {
+                    speciesCalls++;
+                    if (bounce && speciesCalls === 1) {
+                        backingGen += 1;
+                        return BounceReplacePromise;
+                    }
+                    if (bounce && speciesCalls === 2) {
+                        backingGen -= 1;
+                    }
+                    return VmPromise;
+                }
+            }
+            const replaceP = new BounceReplacePromise((_, rej) => rej(new Error("inner")));
+            Object.defineProperty(replaceP, "then", {
+                configurable: true,
+                get() {
+                    throw new Error("video replaceTrack then boom");
+                },
+            });
+            rtc.videoSender = {
+                replaceTrack: () => Promise.resolve(),
+            };
+            rtc._replaceTrack = () => replaceP;
+
+            let caught = null;
+            try {
+                await rtc.attachVideoStream(stream);
+            } catch (err) {
+                caught = err;
+            }
+            assert.ok(speciesCalls >= (bounce ? 2 : 1), `2c-video(${bounce}): Symbol.species ran`);
+            if (bounce) {
+                assert.equal(caught, null, "2c-video(true): superseded video replaceTrack returned quietly");
+            } else {
+                assert.equal(
+                    caught && caught.message,
+                    "video replaceTrack then boom",
+                    "2c-video(false): owned video error rethrown"
+                );
+            }
+        }
+    }
+
+    // 2d. LiveAudioInputManager.connectMicrophone() cleanupOnFailure() checks isDataGenerationChanged()
+    // in canRunCleanupDisconnect and field clears when this.disconnectMicrophone getter bumps generation.
+    {
+        for (const bumpInGetter of [true, false]) {
+            const track = fakeTrack("audio");
+            const stream = {
+                getTracks: () => [track],
+                getAudioTracks: () => [track],
+            };
+            const replacementStream = { getTracks: () => [] };
+            let localClosed = 0;
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: () => Promise.resolve() };
+                }
+                createMediaStreamSource() {
+                    throw new Error("source boom");
+                }
+                close() {
+                    localClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const vmCtx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                window: { AudioContext: FakeAudioContext, btoa },
+                AudioWorkletNode: class {},
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => Promise.resolve(stream),
+                    },
+                },
+                setInterval: () => 1,
+                clearInterval() {},
+            });
+            const input = new vmCtx.LiveAudioInputManager();
+            let disconnectOverrideCalls = 0;
+            let disconnectReads = 0;
+            const origDisconnect = vmCtx.LiveAudioInputManager.prototype.disconnectMicrophone;
+            Object.defineProperty(input, "disconnectMicrophone", {
+                configurable: true,
+                get() {
+                    disconnectReads++;
+                    if (disconnectReads === 2) {
+                        if (bumpInGetter) {
+                            input.generation += 1;
+                            input.stream = replacementStream;
+                        }
+                        return () => {
+                            disconnectOverrideCalls++;
+                        };
+                    }
+                    return origDisconnect;
+                },
+            });
+            await assert.rejects(() => input.connectMicrophone(), /source boom/);
+            assert.equal(disconnectReads, 2, `2d(${bumpInGetter}): cleanupOnFailure read disconnectMicrophone`);
+            assert.equal(
+                disconnectOverrideCalls,
+                bumpInGetter ? 0 : 1,
+                `2d(${bumpInGetter}): disconnectMicrophone override invocation`
+            );
+            assert.equal(localClosed, 1, `2d(${bumpInGetter}): failed local AudioContext still closed`);
+            assert.equal(track.readyState, "ended", `2d(${bumpInGetter}): failed local stream track still stopped`);
+            if (bumpInGetter) {
+                assert.equal(input.stream, replacementStream, "2d(true): replacement stream preserved");
+            }
+        }
+
+        // finishEndedTrack() cleanupOnFailure(true, { onSuperseded }): generation bump in
+        // disconnectMicrophone getter triggers onSuperseded and skips stale onMicrophoneEnded.
+        {
+            const track = fakeTrack("audio");
+            track.readyState = "ended";
+            const stream = {
+                getTracks: () => [track],
+                getAudioTracks: () => [track],
+            };
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: () => Promise.resolve() };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const vmCtx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                window: { AudioContext: FakeAudioContext, btoa },
+                AudioWorkletNode: class {},
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => Promise.resolve(stream),
+                    },
+                },
+                setInterval: () => 1,
+                clearInterval() {},
+            });
+            const input = new vmCtx.LiveAudioInputManager();
+            let micEndedCalls = 0;
+            let disconnectOverrideCalls = 0;
+            let disconnectReads = 0;
+            const origDisconnect = vmCtx.LiveAudioInputManager.prototype.disconnectMicrophone;
+            input.onMicrophoneEnded = () => {
+                micEndedCalls++;
+            };
+            Object.defineProperty(input, "disconnectMicrophone", {
+                configurable: true,
+                get() {
+                    disconnectReads++;
+                    if (disconnectReads === 2) {
+                        input.generation += 1;
+                        return () => {
+                            disconnectOverrideCalls++;
+                        };
+                    }
+                    return origDisconnect;
+                },
+            });
+            await input.connectMicrophone();
+            assert.equal(disconnectReads, 2, "2d-ended: cleanupOnFailure read disconnectMicrophone");
+            assert.equal(disconnectOverrideCalls, 0, "2d-ended: superseded disconnectMicrophone skipped");
+            assert.equal(micEndedCalls, 0, "2d-ended: onSuperseded suppressed stale onMicrophoneEnded");
+        }
+    }
+});

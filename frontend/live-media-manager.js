@@ -3015,6 +3015,7 @@ class LiveAudioOutputManager {
                 const attached = attachMediaNativePromiseHandlers(ready, onReadyFulfilled, onReadyRejected, {
                     suppressChained: false,
                     shouldRetry: () => !isFailureSuperseded(),
+                    onAfterAttach: isFailureSuperseded,
                     onChained: (value) => {
                         chained = value;
                     },
@@ -3037,13 +3038,14 @@ class LiveAudioOutputManager {
                 chained = thenFn.call(ready, onReadyFulfilled, onReadyRejected);
                 thenReturned = true;
                 isFailureSuperseded();
-                suppressNativePromiseRejection(ready);
+                suppressNativePromiseRejection(ready, isFailureSuperseded);
             } else {
                 /** @type {unknown} */
                 let attachError;
                 const attached = attachMediaNativePromiseHandlers(ready, onReadyFulfilled, onReadyRejected, {
                     suppressChained: false,
                     shouldRetry: () => !isFailureSuperseded(),
+                    onAfterAttach: isFailureSuperseded,
                     onChained: (value) => {
                         chained = value;
                     },
@@ -3118,6 +3120,7 @@ class LiveAudioOutputManager {
                     const attached = attachMediaNativePromiseHandlers(chained, () => {}, logChunkError, {
                         suppressChained: false,
                         shouldRetry: () => !isFailureSuperseded(),
+                        onAfterAttach: isFailureSuperseded,
                         onChained: (value) => {
                             catchResult = value;
                         },
@@ -3156,6 +3159,7 @@ class LiveAudioOutputManager {
                     const attached = attachMediaNativePromiseHandlers(chained, () => {}, logChunkError, {
                         suppressChained: false,
                         shouldRetry: () => !isFailureSuperseded(),
+                        onAfterAttach: isFailureSuperseded,
                         onChained: (value) => {
                             catchResult = value;
                         },
@@ -3345,6 +3349,7 @@ class LiveAudioOutputManager {
                 attachMediaNativePromiseHandlers(ready, onWorkletReady, onWorkletRejected, {
                     suppressChained: false,
                     shouldRetry: () => !isReadySuperseded(),
+                    onAfterAttach: isReadySuperseded,
                     onChained: (chained) => {
                         result = chained;
                     },
@@ -3384,7 +3389,7 @@ class LiveAudioOutputManager {
         const crashCount = audioOutputCrashCounts.get(this) || 0;
         const backOffCount = audioOutputBackOffCounts.get(this) || 0;
         const reportCount = audioOutputReportCounts.get(this) || 0;
-        let isDataGenerationChanged = () => false;
+        let isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         let supersededByGeneration = false;
         const isGenerationSuperseded = () => {
             if (isDataGenerationChanged()) {
@@ -4235,6 +4240,18 @@ class LiveAudioOutputManager {
         const hadOwnDataGeneration = hasOwnDataProperty(this, "generation");
         isDataGenerationChanged = () =>
             isOwnDataFieldChanged(this, "generation", generation, hadOwnDataGeneration);
+        const observeGenerationSuperseded = () => {
+            if (isLifecycleOrGenerationSuperseded()) return true;
+            try {
+                if (!isSameMediaGeneration(this.generation, generation)) {
+                    supersededByGeneration = true;
+                    return true;
+                }
+            } catch {
+                // Treat unreadable generation as still current so the error surfaces.
+            }
+            return isLifecycleOrGenerationSuperseded();
+        };
         const isInitOwned = () => !isSyncInitSuperseded();
         let audioContext;
         try {
@@ -4251,19 +4268,19 @@ class LiveAudioOutputManager {
             // E.g. no audio device, an unsupported sample rate, or a browser
             // without Web Audio. Callers get a rejection rather than a throw,
             // so Connect still opens the session.
-            let wasSuperseded = isSyncInitSuperseded();
+            let wasSuperseded = isSyncInitSuperseded() || observeGenerationSuperseded();
             if (!wasSuperseded) {
                 errorMediaQuietly("Could not create the audio player:", error);
-                wasSuperseded = isSyncInitSuperseded();
+                wasSuperseded = isSyncInitSuperseded() || observeGenerationSuperseded();
             }
             aborted = true;
             const failed = Promise.reject(error);
             failed.catch(() => {});
             if (wasSuperseded) {
                 supersededAudioOutputPromises.add(failed);
-            } else if (runAudioOutputSelfBackOff(this, () => !isLifecycleOrGenerationSuperseded(), failed)) {
+            } else if (runAudioOutputSelfBackOff(this, () => !observeGenerationSuperseded(), failed)) {
                 expectedBackOffCount += 1;
-            } else if (isLifecycleOrGenerationSuperseded()) {
+            } else if (observeGenerationSuperseded()) {
                 supersededAudioOutputPromises.add(failed);
             }
             return { ready: failed, audioContext: null };
@@ -4333,23 +4350,24 @@ class LiveAudioOutputManager {
                 loaded = Promise.reject(new Error("AudioWorklet is unavailable: the page needs HTTPS or localhost"));
             }
         } catch (error) {
-            const wasSupersededBeforeSuppress = isSyncInitSuperseded();
-            suppressNativePromiseRejection(moduleResult, isSyncInitSuperseded);
-            const wasSupersededBeforeLog = wasSupersededBeforeSuppress || isSyncInitSuperseded();
+            const wasSupersededBeforeSuppress = isSyncInitSuperseded() || observeGenerationSuperseded();
+            suppressNativePromiseRejection(moduleResult, () => isSyncInitSuperseded() || observeGenerationSuperseded());
+            const wasSupersededBeforeLog =
+                wasSupersededBeforeSuppress || isSyncInitSuperseded() || observeGenerationSuperseded();
             if (!wasSupersededBeforeLog) {
                 errorMediaQuietly("Could not load the audio player:", error);
             }
-            const wasSuperseded = wasSupersededBeforeLog || isSyncInitSuperseded();
+            const wasSuperseded = wasSupersededBeforeLog || isSyncInitSuperseded() || observeGenerationSuperseded();
             aborted = true;
             closeOnce();
             unregisterAudioOutputInit(this, initRecord);
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            if (wasSuperseded || isLifecycleOrGenerationSuperseded()) {
+            if (wasSuperseded || observeGenerationSuperseded()) {
                 supersededAudioOutputPromises.add(failed);
-            } else if (runAudioOutputSelfBackOff(this, () => !isLifecycleOrGenerationSuperseded(), failed)) {
+            } else if (runAudioOutputSelfBackOff(this, () => !observeGenerationSuperseded(), failed)) {
                 expectedBackOffCount += 1;
-            } else if (!isInitOwnedForLog()) {
+            } else if (!isInitOwnedForLog() || observeGenerationSuperseded()) {
                 supersededAudioOutputPromises.add(failed);
             }
             return { ready: failed, audioContext: null };
@@ -5951,20 +5969,21 @@ class LiveAudioInputManager {
                 (audioInputConnectCounts.get(this) || 0) !== connectBeforeCleanup;
             const canRunCleanupDisconnect = () =>
                 readAudioInputRealDisconnectCount(this) === realDisconnectBeforeCleanup &&
-                (audioInputConnectCounts.get(this) || 0) === connectBeforeCleanup;
+                (audioInputConnectCounts.get(this) || 0) === connectBeforeCleanup &&
+                !isDataGenerationChanged();
             const disconnectedBefore = disconnectBeforeCleanup !== disconnectCount;
             const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-            if (isCurrentGeneration) isDataGenerationChanged();
+            isDataGenerationChanged();
             const streamState = stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
-            if (isCurrentGeneration) isDataGenerationChanged();
+            isDataGenerationChanged();
             const procState = createdProcessor ? readOwnedFieldState(() => this.processor, createdProcessor) : "empty";
-            if (isCurrentGeneration) isDataGenerationChanged();
+            isDataGenerationChanged();
             const ownsAudioContext = ctxState === "match";
             const ownsStream = Boolean(stream && streamState === "match");
             const ownsProcessor = Boolean(createdProcessor && procState === "match");
             const peerReplaced = ctxState === "replaced" || streamState === "replaced" || procState === "replaced";
             let ownedByDisconnect = false;
-            if (cleanupLifecycleChanged() || (isCurrentGeneration && isDataGenerationChanged())) {
+            if (cleanupLifecycleChanged() || isDataGenerationChanged()) {
                 if (onSuperseded) onSuperseded();
             } else if (isCurrentGeneration || ownsAudioContext || ownsStream || ownsProcessor) {
                 ownedByDisconnect = runAudioInputMethod(this, "disconnectMicrophone", {
@@ -5981,7 +6000,7 @@ class LiveAudioInputManager {
                 (ownedByDisconnect
                     ? disconnectAfterOwnDisconnect === disconnectBeforeCleanup + 1 &&
                       (audioInputDisconnectCounts.get(this) || 0) === disconnectAfterOwnDisconnect
-                    : !cleanupLifecycleChanged());
+                    : !cleanupLifecycleChanged() && !isDataGenerationChanged());
             if (
                 createdProcessor &&
                 !(
@@ -5993,7 +6012,7 @@ class LiveAudioInputManager {
             ) {
                 if (
                     !connectReplacedDuringCleanup &&
-                    (ownedByDisconnect || !cleanupLifecycleChanged()) &&
+                    (ownedByDisconnect || (!cleanupLifecycleChanged() && !isDataGenerationChanged())) &&
                     (procState === "match" ||
                         (processorAttempted && procState === "unreadable" && !disconnectedBefore && !peerReplaced))
                 ) {
@@ -6006,11 +6025,13 @@ class LiveAudioInputManager {
             const clearContextField =
                 !ownedByDisconnect &&
                 !cleanupLifecycleChanged() &&
+                !isDataGenerationChanged() &&
                 (ctxState === "match" ||
                     (audioContextAttempted && ctxState === "unreadable" && !disconnectedBefore && !peerReplaced));
             const clearStreamField =
                 !ownedByDisconnect &&
                 !cleanupLifecycleChanged() &&
+                !isDataGenerationChanged() &&
                 (streamState === "match" ||
                     (streamAttempted && streamState === "unreadable" && !disconnectedBefore && !peerReplaced));
             const remainingContext =
@@ -7004,7 +7025,7 @@ class LiveAudioInputManager {
         const nextDisconnectCount = (audioInputDisconnectCounts.get(this) || 0) + 1;
         audioInputDisconnectCounts.set(this, nextDisconnectCount);
         const connectCount = audioInputConnectCounts.get(this) || 0;
-        let isDataGenerationChanged = () => false;
+        let isDataGenerationChanged = createOwnDataChangeChecker(this, "generation");
         let supersededByGeneration = false;
         const isGenerationSuperseded = () => {
             if (isDataGenerationChanged()) {
@@ -13046,13 +13067,29 @@ class G3RtcWebRtcManager {
         const isClosed = () =>
             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
             (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
-        const pcHadOwnDataBefore = hasOwnDataProperty(this, "pc");
+        let pcSwapped = false;
+        let pcHadOwnDataBefore = false;
+        try {
+            const pcDescBefore = Object.getOwnPropertyDescriptor(this, "pc");
+            pcHadOwnDataBefore = Boolean(pcDescBefore && "value" in pcDescBefore);
+        } catch {
+            pcSwapped = true;
+        }
+        if (pcSwapped || isClosed()) {
+            return Promise.resolve();
+        }
         const pc = this.pc;
         if (!pc || isClosed()) {
             return Promise.resolve();
         }
-        const pcHadOwnData = pcHadOwnDataBefore || hasOwnDataProperty(this, "pc");
-        let pcSwapped = false;
+        let pcHadOwnDataAfter = false;
+        try {
+            const pcDescAfter = Object.getOwnPropertyDescriptor(this, "pc");
+            pcHadOwnDataAfter = Boolean(pcDescAfter && "value" in pcDescAfter);
+        } catch {
+            pcSwapped = true;
+        }
+        const pcHadOwnData = pcHadOwnDataBefore || pcHadOwnDataAfter;
         const isPcSwapped = () => {
             if (pcSwapped) return true;
             // Check a plain own data property without re-invoking a one-shot
@@ -13063,6 +13100,9 @@ class G3RtcWebRtcManager {
             }
             return false;
         };
+        if (isPcSwapped()) {
+            return Promise.resolve();
+        }
         let initialState;
         try {
             initialState = pc.iceGatheringState;
@@ -13291,8 +13331,14 @@ class G3RtcWebRtcManager {
         if (!pc) {
             throw new Error("RTCPeerConnection is not initialized");
         }
-        const pcHadOwnData = hasOwnDataProperty(this, "pc");
+        let pcHadOwnData = false;
         let pcSwapped = false;
+        try {
+            const pcDesc = Object.getOwnPropertyDescriptor(this, "pc");
+            pcHadOwnData = Boolean(pcDesc && "value" in pcDesc);
+        } catch {
+            pcSwapped = true;
+        }
         const isDataPcChanged = () => {
             if (pcSwapped) return true;
             if (isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData, true)) {
@@ -14170,7 +14216,10 @@ class G3RtcWebRtcManager {
                                 () => isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart()
                             ),
                             isReplaceOwned,
-                            { fallbackNativePromise: true }
+                            {
+                                fallbackNativePromise: true,
+                                observeSuperseded: isSupersededOrGenerationChanged,
+                            }
                         );
                         replaceSuperseded = Boolean(replaceResult.superseded);
                     }
@@ -14577,7 +14626,7 @@ class G3RtcWebRtcManager {
         const stopCount = (g3RtcMicStopCounts.get(this) || 0) + 1;
         g3RtcMicStopCounts.set(this, stopCount);
         const startCount = g3RtcMicStartCounts.get(this) || 0;
-        let isDataMicGenerationChanged = () => false;
+        let isDataMicGenerationChanged = createOwnDataChangeChecker(this, "micGeneration");
         let supersededByMicGeneration = false;
         const isMicGenerationSuperseded = () => {
             if (isDataMicGenerationChanged()) {
@@ -14953,7 +15002,10 @@ class G3RtcWebRtcManager {
                         return isDetached() || isDataVideoGenerationChanged() || isSupersededByNewerAttach();
                     }),
                     isReplaceOwned,
-                    { fallbackNativePromise: true }
+                    {
+                        fallbackNativePromise: true,
+                        observeSuperseded: isSupersededOrGenerationChanged,
+                    }
                 );
                 replaceSuperseded = Boolean(replaceResult.superseded);
             }
@@ -15075,7 +15127,7 @@ class G3RtcWebRtcManager {
         const detachCount = (g3RtcVideoDetachCounts.get(this) || 0) + 1;
         g3RtcVideoDetachCounts.set(this, detachCount);
         const attachCount = g3RtcVideoAttachCounts.get(this) || 0;
-        let isDataVideoGenerationChanged = () => false;
+        let isDataVideoGenerationChanged = createOwnDataChangeChecker(this, "videoGeneration");
         let supersededByVideoGeneration = false;
         const isVideoGenerationSuperseded = () => {
             if (isDataVideoGenerationChanged()) {
@@ -15155,9 +15207,18 @@ class G3RtcWebRtcManager {
             // Direct callers may install a throwing pc getter; rely on lifecycle counters.
         }
         if (!isPollOwned()) return;
-        const pcHadOwnData = hasInitialPc && !!initialPc && hasOwnDataProperty(this, "pc");
-        g3RtcStatsOwnerPcs.delete(this);
+        let pcHadOwnData = false;
         let pcSwapped = false;
+        if (hasInitialPc && initialPc) {
+            try {
+                const pcDesc = Object.getOwnPropertyDescriptor(this, "pc");
+                pcHadOwnData = Boolean(pcDesc && "value" in pcDesc);
+            } catch {
+                pcSwapped = true;
+            }
+        }
+        if (pcSwapped) return;
+        g3RtcStatsOwnerPcs.delete(this);
         const isDataPcChanged = () => {
             if (pcSwapped) return true;
             if (!hasInitialPc || !initialPc) return false;
