@@ -78842,3 +78842,980 @@ test("awaitOwnedValue(), attachOwnedRejectionHandler(), startCameraCapture(), an
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedValue() callers honor .superseded and observe supersession before catch rejection suppression", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+    const attachSpeciesBounce = (promise, PromiseCtor, onBounce) => {
+        const ctor = function BouncePromise(exec) {
+            return new PromiseCtor(exec);
+        };
+        Object.defineProperty(ctor, Symbol.species, {
+            get() {
+                onBounce();
+                return PromiseCtor;
+            },
+        });
+        Object.defineProperty(promise, "constructor", { configurable: true, value: ctor });
+    };
+    const makeBouncePromise = (value, onBump, onBounce, PromiseCtor = Promise) => {
+        const p = PromiseCtor.resolve(value);
+        let thenReads = 0;
+        let speciesReads = 0;
+        Object.defineProperty(p, "then", {
+            configurable: true,
+            get() {
+                thenReads++;
+                onBump();
+                return PromiseCtor.prototype.then;
+            },
+        });
+        attachSpeciesBounce(p, PromiseCtor, () => {
+            speciesReads++;
+            onBounce();
+        });
+        return { p, getThenReads: () => thenReads, getSpeciesReads: () => speciesReads };
+    };
+    const makeCatchBounceRejected = (err, onBump, onBounce, PromiseCtor = Promise) => {
+        let rejectFn;
+        const p = new PromiseCtor((_, rej) => {
+            rejectFn = rej;
+        });
+        let speciesReads = 0;
+        let bounceArmed = false;
+        attachSpeciesBounce(p, PromiseCtor, () => {
+            speciesReads++;
+            if (bounceArmed) onBounce();
+        });
+        const trigger = () => {
+            onBump();
+            bounceArmed = true;
+            rejectFn(err);
+        };
+        return { p, trigger, getSpeciesReads: () => speciesReads };
+    };
+    try {
+        // 1. awaitOwnedValue(): settleSupersededNativePromise marks superseded: true and tracks supersededWrappers.
+        for (const realm of ["outer", "vm"]) {
+            const app = loadApp();
+            const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+            const pNative = PromiseCtor.resolve(`settled-${realm}`);
+            const res = await app.context.awaitOwnedValue(pNative, () => false, {
+                settleSupersededNativePromise: true,
+            });
+            assert.equal(res.value, `settled-${realm}`, `1 (${realm}): preserved settled value`);
+            assert.equal(res.superseded, true, `1 (${realm}): marked superseded: true`);
+
+            // Nested null-.then native Promise inside shadowed outer native Promise (resolving undefined)
+            // still invokes onSupersededValue for outer payload via supersededWrappers.
+            const innerNullThen = PromiseCtor.resolve(`inner-${realm}`);
+            Object.defineProperty(innerNullThen, "then", { configurable: true, value: null });
+            const outerNative = PromiseCtor.resolve(undefined);
+            Object.defineProperty(outerNative, "then", {
+                configurable: true,
+                value(onFulfilled) {
+                    onFulfilled(innerNullThen);
+                },
+            });
+            const cleaned = [];
+            const nestedRes = await app.context.awaitOwnedValue(outerNative, () => true, {
+                onSupersededValue: (v) => cleaned.push(v),
+            });
+            await settle();
+            assert.equal(nestedRes.superseded, true, `1 (${realm}): nested null-.then native marked superseded`);
+            assert.deepEqual(
+                cleaned,
+                [`inner-${realm}`, undefined],
+                `1 (${realm}): outer undefined payload cleaned via supersededWrappers`
+            );
+        }
+
+        // 2. useSampleAvatar(): .then bounce-back on fetchPromise & blobPromise, catch suppression bounce-back, and positive control.
+        for (const stage of ["fetch", "blob"]) {
+            const modals = [];
+            let savedAttempt;
+            let app;
+            let bounce;
+            app = loadApp({
+                fetch: () => {
+                    if (stage === "fetch") {
+                        bounce = makeBouncePromise(
+                            { ok: true, blob: () => Promise.resolve({}) },
+                            () => {
+                                savedAttempt = app.context.AppState.avatarAttempt;
+                                app.context.AppState.avatarAttempt = savedAttempt + 1;
+                            },
+                            () => {
+                                app.context.AppState.avatarAttempt = savedAttempt;
+                            }
+                        );
+                        return bounce.p;
+                    }
+                    return Promise.resolve({
+                        ok: true,
+                        blob: () => {
+                            bounce = makeBouncePromise(
+                                { size: 4, type: "image/png" },
+                                () => {
+                                    savedAttempt = app.context.AppState.avatarAttempt;
+                                    app.context.AppState.avatarAttempt = savedAttempt + 1;
+                                },
+                                () => {
+                                    app.context.AppState.avatarAttempt = savedAttempt;
+                                }
+                            );
+                            return bounce.p;
+                        },
+                    });
+                },
+            });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            await app.context.useSampleAvatar();
+            assert.equal(bounce.getThenReads(), 1, `2 (${stage}): .then getter ran`);
+            assert.ok(bounce.getSpeciesReads() >= 1, `2 (${stage}): Symbol.species bounced avatarAttempt back`);
+            assert.deepEqual(modals, [], `2 (${stage}): no stale error modal`);
+        }
+        for (const stage of ["fetch-catch", "blob-catch"]) {
+            const modals = [];
+            let savedAttempt;
+            let app;
+            let rej;
+            app = loadApp({
+                fetch: () => {
+                    if (stage === "fetch-catch") {
+                        rej = makeCatchBounceRejected(
+                            new Error("fetch-fail"),
+                            () => {
+                                savedAttempt = app.context.AppState.avatarAttempt;
+                                app.context.AppState.avatarAttempt = savedAttempt + 1;
+                            },
+                            () => {
+                                app.context.AppState.avatarAttempt = savedAttempt;
+                            }
+                        );
+                        queueMicrotask(() => rej.trigger());
+                        return rej.p;
+                    }
+                    return Promise.resolve({
+                        ok: true,
+                        blob: () => {
+                            rej = makeCatchBounceRejected(
+                                new Error("blob-fail"),
+                                () => {
+                                    savedAttempt = app.context.AppState.avatarAttempt;
+                                    app.context.AppState.avatarAttempt = savedAttempt + 1;
+                                },
+                                () => {
+                                    app.context.AppState.avatarAttempt = savedAttempt;
+                                }
+                            );
+                            queueMicrotask(() => rej.trigger());
+                            return rej.p;
+                        },
+                    });
+                },
+            });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            await app.context.useSampleAvatar();
+            await settle();
+            assert.ok(rej.getSpeciesReads() >= 1, `2 (${stage}): Symbol.species bounced avatarAttempt in catch`);
+            assert.deepEqual(modals, [], `2 (${stage}): catch observed supersession before suppression`);
+        }
+        {
+            const modals = [];
+            const app = loadApp({ fetch: () => Promise.reject(new Error("live-avatar-fail")) });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            await app.context.useSampleAvatar();
+            assert.equal(modals.length, 1, "2 (positive): live fetch error still shows modal");
+            assert.match(modals[0], /Could not load the sample avatar image: live-avatar-fail/);
+        }
+
+        // 3. handleFcFileInputChange(): .then bounce-back, catch suppression bounce-back, and positive control.
+        {
+            const modals = [];
+            let savedAttempt;
+            let app;
+            let bounce;
+            app = loadApp();
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const file = {
+                name: "tools.json",
+                size: 12,
+                text: () => {
+                    bounce = makeBouncePromise(
+                        '{"tools":[]}',
+                        () => {
+                            savedAttempt = app.context.AppState.fcAttempt;
+                            app.context.AppState.fcAttempt = savedAttempt + 1;
+                        },
+                        () => {
+                            app.context.AppState.fcAttempt = savedAttempt;
+                        }
+                    );
+                    return bounce.p;
+                },
+            };
+            await app.context.handleFcFileInputChange({ target: { files: [file], value: "tools.json" } });
+            assert.equal(bounce.getThenReads(), 1, "3 (then): textPromise .then ran");
+            assert.ok(bounce.getSpeciesReads() >= 1, "3 (then): Symbol.species bounced fcAttempt back");
+            assert.deepEqual(modals, [], "3 (then): no stale JSON.parse error modal");
+        }
+        {
+            const modals = [];
+            let savedAttempt;
+            let app;
+            let rej;
+            app = loadApp();
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const file = {
+                name: "tools.json",
+                size: 12,
+                text: () => {
+                    rej = makeCatchBounceRejected(
+                        new Error("disk-gone"),
+                        () => {
+                            savedAttempt = app.context.AppState.fcAttempt;
+                            app.context.AppState.fcAttempt = savedAttempt + 1;
+                        },
+                        () => {
+                            app.context.AppState.fcAttempt = savedAttempt;
+                        }
+                    );
+                    queueMicrotask(() => rej.trigger());
+                    return rej.p;
+                },
+            };
+            await app.context.handleFcFileInputChange({ target: { files: [file], value: "tools.json" } });
+            await settle();
+            assert.ok(rej.getSpeciesReads() >= 1, "3 (catch): Symbol.species bounced fcAttempt in catch");
+            assert.deepEqual(modals, [], "3 (catch): catch observed supersession before suppression");
+        }
+        {
+            const modals = [];
+            const app = loadApp();
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const file = { name: "tools.json", size: 12, text: () => Promise.reject(new Error("live-fc-fail")) };
+            await app.context.handleFcFileInputChange({ target: { files: [file], value: "tools.json" } });
+            assert.equal(modals.length, 1, "3 (positive): live file.text error still shows modal");
+            assert.match(modals[0], /Could not use "tools\.json"/);
+        }
+
+        // 4. handleAudioFileInputChange() & toVoiceSample(): bufferPromise, decodePromise, renderPromise bounce-backs,
+        //    catch suppression bounce-backs, and positive control.
+        {
+            const modals = [];
+            let savedAttempt;
+            let app;
+            let bounce;
+            let decodeCalls = 0;
+            app = loadApp();
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            app.context.toVoiceSample = async () => {
+                decodeCalls++;
+                return { base64: "AAAA", durationS: 12 };
+            };
+            const file = {
+                name: "voice.wav",
+                size: 16,
+                arrayBuffer: () => {
+                    bounce = makeBouncePromise(
+                        new ArrayBuffer(16),
+                        () => {
+                            savedAttempt = app.context.AppState.voiceAttempt;
+                            app.context.AppState.voiceAttempt = savedAttempt + 1;
+                        },
+                        () => {
+                            app.context.AppState.voiceAttempt = savedAttempt;
+                        }
+                    );
+                    return bounce.p;
+                },
+            };
+            await app.context.handleAudioFileInputChange({ target: { files: [file], value: "voice.wav" } });
+            assert.equal(bounce.getThenReads(), 1, "4 (buffer): arrayBuffer .then ran");
+            assert.ok(bounce.getSpeciesReads() >= 1, "4 (buffer): Symbol.species bounced voiceAttempt back");
+            assert.equal(decodeCalls, 0, "4 (buffer): did not call toVoiceSample() on superseded bufferPromise");
+            assert.deepEqual(modals, [], "4 (buffer): no stale error modal");
+        }
+        for (const stage of ["decode-then", "render-then", "decode-catch", "render-catch"]) {
+            const modals = [];
+            let savedAttempt;
+            let app;
+            let hook;
+            class BounceOfflineAudioContext {
+                decodeAudioData() {
+                    if (stage === "decode-then") {
+                        hook = makeBouncePromise(
+                            { duration: 12 },
+                            () => {
+                                savedAttempt = app.context.AppState.voiceAttempt;
+                                app.context.AppState.voiceAttempt = savedAttempt + 1;
+                            },
+                            () => {
+                                app.context.AppState.voiceAttempt = savedAttempt;
+                            }
+                        );
+                        return hook.p;
+                    }
+                    if (stage === "decode-catch") {
+                        hook = makeCatchBounceRejected(
+                            new Error("decode-boom"),
+                            () => {
+                                savedAttempt = app.context.AppState.voiceAttempt;
+                                app.context.AppState.voiceAttempt = savedAttempt + 1;
+                            },
+                            () => {
+                                app.context.AppState.voiceAttempt = savedAttempt;
+                            }
+                        );
+                        queueMicrotask(() => hook.trigger());
+                        return hook.p;
+                    }
+                    return Promise.resolve({ duration: 12 });
+                }
+                createBufferSource() {
+                    return { connect() {}, start() {} };
+                }
+                get destination() {
+                    return {};
+                }
+                startRendering() {
+                    if (stage === "render-then") {
+                        hook = makeBouncePromise(
+                            { numberOfChannels: 1, length: 4, sampleRate: 24000, getChannelData: () => new Float32Array(4) },
+                            () => {
+                                savedAttempt = app.context.AppState.voiceAttempt;
+                                app.context.AppState.voiceAttempt = savedAttempt + 1;
+                            },
+                            () => {
+                                app.context.AppState.voiceAttempt = savedAttempt;
+                            }
+                        );
+                        return hook.p;
+                    }
+                    hook = makeCatchBounceRejected(
+                        new Error("render-boom"),
+                        () => {
+                            savedAttempt = app.context.AppState.voiceAttempt;
+                            app.context.AppState.voiceAttempt = savedAttempt + 1;
+                        },
+                        () => {
+                            app.context.AppState.voiceAttempt = savedAttempt;
+                        }
+                    );
+                    queueMicrotask(() => hook.trigger());
+                    return hook.p;
+                }
+            }
+            app = loadApp({ OfflineAudioContext: BounceOfflineAudioContext });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const file = { name: "voice.wav", size: 16, arrayBuffer: () => Promise.resolve(new ArrayBuffer(16)) };
+            await app.context.handleAudioFileInputChange({ target: { files: [file], value: "voice.wav" } });
+            await settle();
+            assert.ok(hook.getSpeciesReads() >= 1, `4 (${stage}): Symbol.species bounced voiceAttempt back`);
+            assert.deepEqual(modals, [], `4 (${stage}): no stale modal or voice added`);
+        }
+        // Direct toVoiceSample(): 2-shot hostile-constructor null-.then native Promise hits decodeResult/renderResult.superseded.
+        for (const stage of ["decode-abandoned", "render-abandoned"]) {
+            const makeTwoShotNullThen = (val) => {
+                const p = Promise.resolve(val);
+                Object.defineProperty(p, "then", { configurable: true, value: null });
+                let ctorReads = 0;
+                Object.defineProperty(p, "constructor", {
+                    configurable: true,
+                    get() {
+                        ctorReads++;
+                        if (ctorReads <= 2) throw new Error(`hostile-${stage}`);
+                        return Promise;
+                    },
+                });
+                return p;
+            };
+            class AbandonedOfflineAudioContext {
+                decodeAudioData() {
+                    if (stage === "decode-abandoned") return makeTwoShotNullThen({ duration: 12 });
+                    return Promise.resolve({ duration: 12 });
+                }
+                createBufferSource() {
+                    return { connect() {}, start() {} };
+                }
+                get destination() {
+                    return {};
+                }
+                startRendering() {
+                    return makeTwoShotNullThen({
+                        numberOfChannels: 1,
+                        length: 4,
+                        sampleRate: 24000,
+                        getChannelData: () => new Float32Array(4),
+                    });
+                }
+            }
+            const app = loadApp({ OfflineAudioContext: AbandonedOfflineAudioContext });
+            const res = plainJson(await app.context.toVoiceSample(new ArrayBuffer(8), {}, () => true));
+            assert.deepEqual(res, { base64: "", durationS: 0 }, `4 (${stage}): returned empty result on .superseded`);
+        }
+        {
+            const modals = [];
+            let savedAttempt;
+            let app;
+            let rej;
+            app = loadApp();
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const file = {
+                name: "voice.wav",
+                size: 16,
+                arrayBuffer: () => {
+                    rej = makeCatchBounceRejected(
+                        new Error("read-fail"),
+                        () => {
+                            savedAttempt = app.context.AppState.voiceAttempt;
+                            app.context.AppState.voiceAttempt = savedAttempt + 1;
+                        },
+                        () => {
+                            app.context.AppState.voiceAttempt = savedAttempt;
+                        }
+                    );
+                    queueMicrotask(() => rej.trigger());
+                    return rej.p;
+                },
+            };
+            await app.context.handleAudioFileInputChange({ target: { files: [file], value: "voice.wav" } });
+            await settle();
+            assert.ok(rej.getSpeciesReads() >= 1, "4 (buffer-catch): Symbol.species bounced voiceAttempt in catch");
+            assert.deepEqual(modals, [], "4 (buffer-catch): catch observed supersession before suppression");
+        }
+        {
+            const modals = [];
+            const app = loadApp();
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const file = { name: "voice.wav", size: 16, arrayBuffer: () => Promise.reject(new Error("live-voice-fail")) };
+            await app.context.handleAudioFileInputChange({ target: { files: [file], value: "voice.wav" } });
+            assert.equal(modals.length, 1, "4 (positive): live arrayBuffer error still shows modal");
+            assert.match(modals[0], /Could not use "voice\.wav" as a voice sample: live-voice-fail/);
+        }
+
+        // 5. startAudioInput(): .then bounce-back on WebRTC startMicrophone() & WebSocket updateAudioInterval().
+        for (const mode of ["webrtc", "websocket"]) {
+            let savedAttempt;
+            let bounce;
+            let meterStarts = 0;
+            const app = loadApp();
+            app.element("micBtn").hidden = false;
+            app.element("micOffBtn").hidden = true;
+            app.context.AppState.micLevelMeter = {
+                start: () => meterStarts++,
+                stop() {},
+            };
+            if (mode === "webrtc") {
+                app.context.AppState.geminiLiveApi = {
+                    transportMode: "webrtc",
+                    isSetupComplete: true,
+                    webRtcManager: {
+                        micStream: { id: "rtc-mic" },
+                        startMicrophone: () => {
+                            bounce = makeBouncePromise(
+                                undefined,
+                                () => {
+                                    savedAttempt = app.context.AppState.micAttempt;
+                                    app.context.AppState.micAttempt = savedAttempt + 1;
+                                },
+                                () => {
+                                    app.context.AppState.micAttempt = savedAttempt;
+                                }
+                            );
+                            return bounce.p;
+                        },
+                    },
+                };
+            } else {
+                app.context.AppState.geminiLiveApi = {
+                    transportMode: "websocket",
+                    isSetupComplete: true,
+                };
+                app.context.AppState.liveAudioInputManager = {
+                    stream: { id: "ws-mic" },
+                    processor: {},
+                    recordChunk() {},
+                    updateAudioInterval: () => {
+                        bounce = makeBouncePromise(
+                            undefined,
+                            () => {
+                                savedAttempt = app.context.AppState.micAttempt;
+                                app.context.AppState.micAttempt = savedAttempt + 1;
+                            },
+                            () => {
+                                app.context.AppState.micAttempt = savedAttempt;
+                            }
+                        );
+                        return bounce.p;
+                    },
+                };
+            }
+            const ok = await app.context.startAudioInput();
+            assert.equal(bounce.getThenReads(), 1, `5 (${mode}): .then getter ran`);
+            assert.ok(bounce.getSpeciesReads() >= 1, `5 (${mode}): Symbol.species bounced micAttempt back`);
+            assert.equal(ok, false, `5 (${mode}): startAudioInput() returned false on superseded awaitOwnedValue`);
+            assert.equal(meterStarts, 0, `5 (${mode}): did not start MicLevelMeter`);
+        }
+
+        // 6. startCameraCapture() & startScreenCapture(): attachPromise bounce-back, catch bounce-back,
+        //    and positive control that session resume mid-attach keeps active camera/screen running.
+        for (const kind of ["camera", "screen"]) {
+            for (const variant of ["attach-then-bounce", "attach-abandoned", "attach-catch-bounce", "start-catch-bounce"]) {
+                const modals = [];
+                let savedAttempt;
+                let hook;
+                let stopCalls = 0;
+                let sendFramesCalls = 0;
+                const app = loadApp();
+                app.context.AppUI.showModal = (msg) => modals.push(msg);
+                const stream = { id: `${kind}-stream` };
+                const manager =
+                    kind === "camera"
+                        ? {
+                              stream,
+                              startWebcam: () => {
+                                  if (variant === "start-catch-bounce") {
+                                      hook = makeCatchBounceRejected(
+                                          new Error("cam-start-fail"),
+                                          () => {
+                                              savedAttempt = app.context.AppState.videoAttempt;
+                                              app.context.AppState.videoAttempt = savedAttempt + 1;
+                                          },
+                                          () => {
+                                              app.context.AppState.videoAttempt = savedAttempt;
+                                          }
+                                      );
+                                      queueMicrotask(() => hook.trigger());
+                                      return hook.p;
+                                  }
+                                  return Promise.resolve(true);
+                              },
+                              stopWebcam: () => stopCalls++,
+                              startSendingFrames: () => sendFramesCalls++,
+                          }
+                        : {
+                              stream,
+                              startCapture: () => {
+                                  if (variant === "start-catch-bounce") {
+                                      hook = makeCatchBounceRejected(
+                                          new Error("screen-start-fail"),
+                                          () => {
+                                              savedAttempt = app.context.AppState.videoAttempt;
+                                              app.context.AppState.videoAttempt = savedAttempt + 1;
+                                          },
+                                          () => {
+                                              app.context.AppState.videoAttempt = savedAttempt;
+                                          }
+                                      );
+                                      queueMicrotask(() => hook.trigger());
+                                      return hook.p;
+                                  }
+                                  return Promise.resolve(true);
+                              },
+                              stopCapture: () => stopCalls++,
+                              startSendingFrames: () => sendFramesCalls++,
+                          };
+                if (kind === "camera") {
+                    app.context.AppState.liveVideoManager = manager;
+                    app.context.AppState.liveScreenManager = { stopCapture() {} };
+                } else {
+                    app.context.AppState.liveScreenManager = manager;
+                    app.context.AppState.liveVideoManager = { stopWebcam() {} };
+                }
+                app.context.AppState.geminiLiveApi = {
+                    transportMode: "webrtc",
+                    webRtcManager: {
+                        attachVideoStream: () => {
+                            if (variant === "attach-abandoned") {
+                                const p = Promise.resolve();
+                                Object.defineProperty(p, "then", { configurable: true, value: null });
+                                let ctorReads = 0;
+                                Object.defineProperty(p, "constructor", {
+                                    configurable: true,
+                                    get() {
+                                        ctorReads++;
+                                        if (ctorReads <= 2) throw new Error(`hostile-${kind}-attach`);
+                                        return Promise;
+                                    },
+                                });
+                                hook = { getSpeciesReads: () => ctorReads };
+                                return p;
+                            }
+                            if (variant === "attach-then-bounce") {
+                                hook = makeBouncePromise(
+                                    undefined,
+                                    () => {
+                                        savedAttempt = app.context.AppState.videoAttempt;
+                                        app.context.AppState.videoAttempt = savedAttempt + 1;
+                                    },
+                                    () => {
+                                        app.context.AppState.videoAttempt = savedAttempt;
+                                    }
+                                );
+                                return hook.p;
+                            }
+                            hook = makeCatchBounceRejected(
+                                new Error(`${kind}-attach-fail`),
+                                () => {
+                                    savedAttempt = app.context.AppState.videoAttempt;
+                                    app.context.AppState.videoAttempt = savedAttempt + 1;
+                                },
+                                () => {
+                                    app.context.AppState.videoAttempt = savedAttempt;
+                                }
+                            );
+                            queueMicrotask(() => hook.trigger());
+                            return hook.p;
+                        },
+                    },
+                };
+                if (kind === "camera") {
+                    await app.context.startCameraCapture();
+                } else {
+                    await app.context.startScreenCapture();
+                }
+                await settle();
+                assert.ok(hook.getSpeciesReads() >= 1, `6 (${kind}/${variant}): Symbol.species bounced videoAttempt`);
+                assert.deepEqual(modals, [], `6 (${kind}/${variant}): no stale modal`);
+                assert.equal(sendFramesCalls, 0, `6 (${kind}/${variant}): did not start sending frames`);
+                if (variant !== "start-catch-bounce") {
+                    const expectedStops = kind === "camera" ? 2 : 1;
+                    assert.equal(stopCalls, expectedStops, `6 (${kind}/${variant}): stopped stale capture`);
+                }
+            }
+            // Positive control: session resume during attachVideoStream() keeps active capture running.
+            {
+                let stopCalls = 0;
+                const app = loadApp();
+                const stream = { id: `${kind}-resume-stream` };
+                const manager =
+                    kind === "camera"
+                        ? {
+                              stream,
+                              startWebcam: () => Promise.resolve(true),
+                              stopWebcam: () => stopCalls++,
+                              startSendingFrames() {},
+                          }
+                        : {
+                              stream,
+                              startCapture: () => Promise.resolve(true),
+                              stopCapture: () => stopCalls++,
+                              startSendingFrames() {},
+                          };
+                if (kind === "camera") {
+                    app.context.AppState.liveVideoManager = manager;
+                    app.context.AppState.liveScreenManager = { stopCapture() {} };
+                } else {
+                    app.context.AppState.liveScreenManager = manager;
+                    app.context.AppState.liveVideoManager = { stopWebcam() {} };
+                }
+                const api = {
+                    transportMode: "webrtc",
+                    latestResumptionHandle: "h1",
+                    resume: () => Promise.resolve(),
+                    webRtcManager: {
+                        attachVideoStream: () => {
+                            const p = Promise.resolve();
+                            Object.defineProperty(p, "then", {
+                                configurable: true,
+                                get() {
+                                    // Trigger a session resume mid-attach while videoAttempt stays owned.
+                                    app.context.handleSessionResumptionReconnect();
+                                    return Promise.prototype.then;
+                                },
+                            });
+                            return p;
+                        },
+                    },
+                };
+                app.context.AppState.geminiLiveApi = api;
+                if (kind === "camera") {
+                    await app.context.startCameraCapture();
+                } else {
+                    await app.context.startScreenCapture();
+                }
+                await settle();
+                const expectedStops = kind === "camera" ? 1 : 0; // camera has pre-start stopWebcam()
+                assert.equal(stopCalls, expectedStops, `6 (${kind}/resume-control): kept capture running across resume`);
+            }
+        }
+
+        // 7. simulateFunctionResponse(): hostile-constructor fallback-abandoned postPromise & catch cancel bounce-back.
+        {
+            const sent = [];
+            const errors = [];
+            let postCalls = 0;
+            const app = loadApp({
+                setTimeout,
+                clearTimeout,
+                AbortController,
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            });
+            const ws = { readyState: 1 };
+            app.context.AppState.geminiLiveApi = {
+                sessionId: "s-fc-sup",
+                webSocket: ws,
+                frUrl: "/api/post_endpoint",
+                sendPostRequest: () => {
+                    postCalls++;
+                    const p = Promise.resolve({ response: "should-be-abandoned" });
+                    Object.defineProperty(p, "then", { configurable: true, value: null });
+                    let ctorReads = 0;
+                    Object.defineProperty(p, "constructor", {
+                        configurable: true,
+                        get() {
+                            ctorReads++;
+                            if (ctorReads <= 2) {
+                                throw new Error("hostile-post-ctor");
+                            }
+                            return Promise;
+                        },
+                    });
+                    return p;
+                },
+                sendMessage: (m) => sent.push(m),
+            };
+            await app.context.handleFunctionCallRequest([{ id: "c1", name: "lookup", args: {} }]);
+            await settle();
+            assert.equal(postCalls, 1, "7 (fallback-abandoned): sendPostRequest ran");
+            assert.deepEqual(sent, [], "7 (fallback-abandoned): did not send toolResponse with undefined result");
+            assert.deepEqual(errors, [], "7 (fallback-abandoned): logged no error");
+        }
+        {
+            const sent = [];
+            const errors = [];
+            let postCalls = 0;
+            let rej;
+            let currentSignal;
+            class BounceAbortController {
+                constructor() {
+                    this.signal = { aborted: false, reason: undefined };
+                    currentSignal = this.signal;
+                }
+                abort(reason) {
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                }
+            }
+            const app = loadApp({
+                setTimeout,
+                clearTimeout,
+                AbortController: BounceAbortController,
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            });
+            const ws = { readyState: 1 };
+            app.context.AppState.geminiLiveApi = {
+                sessionId: "s-fc-catch",
+                webSocket: ws,
+                frUrl: "/api/post_endpoint",
+                sendPostRequest: () => {
+                    postCalls++;
+                    rej = makeCatchBounceRejected(
+                        new Error("post-fail"),
+                        () => {
+                            currentSignal.reason = "cancelled";
+                        },
+                        () => {
+                            currentSignal.reason = undefined;
+                            currentSignal.aborted = false;
+                        }
+                    );
+                    queueMicrotask(() => rej.trigger());
+                    return rej.p;
+                },
+                sendMessage: (m) => sent.push(m),
+            };
+            await app.context.handleFunctionCallRequest([{ id: "c2", name: "lookup", args: {} }]);
+            await settle();
+            assert.equal(postCalls, 1, "7 (catch): sendPostRequest ran");
+            assert.ok(rej.getSpeciesReads() >= 1, "7 (catch): Symbol.species bounced signal.reason in catch");
+            assert.deepEqual(sent, [], "7 (catch): suppressed stale toolResponse after catch cancel bounce-back");
+            assert.deepEqual(errors, [], "7 (catch): logged no stale simulator error");
+        }
+
+        // 8. getAvailableDevices(): .then bounce-back and catch suppression bounce-back.
+        {
+            let owned = true;
+            let bounced = false;
+            let ownedCallsAfterBounce = 0;
+            let bounce;
+            const app = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () => {
+                            bounce = makeBouncePromise(
+                                [{ kind: "audioinput", deviceId: "d1", label: "Mic" }],
+                                () => {
+                                    owned = false;
+                                },
+                                () => {
+                                    bounced = true;
+                                    owned = true;
+                                }
+                            );
+                            return bounce.p;
+                        },
+                    },
+                },
+            });
+            const devices = plainJson(
+                await app.context.getAvailableDevices("audioinput", "Mic", () => {
+                    if (bounced) ownedCallsAfterBounce++;
+                    return owned;
+                })
+            );
+            assert.equal(bounce.getThenReads(), 1, "8 (then): devicesPromise .then ran");
+            assert.ok(bounce.getSpeciesReads() >= 1, "8 (then): Symbol.species bounced isStillOwned back");
+            assert.equal(ownedCallsAfterBounce, 0, "8 (then): short-circuited on devicesResult.superseded");
+            assert.deepEqual(devices, [], "8 (then): returned empty list on superseded devicesPromise");
+        }
+        {
+            let owned = true;
+            let rej;
+            const errors = [];
+            const app = loadApp({
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () => {
+                            rej = makeCatchBounceRejected(
+                                new Error("enum-fail"),
+                                () => {
+                                    owned = false;
+                                },
+                                () => {
+                                    owned = true;
+                                }
+                            );
+                            queueMicrotask(() => rej.trigger());
+                            return rej.p;
+                        },
+                    },
+                },
+            });
+            const devices = plainJson(await app.context.getAvailableDevices("audioinput", "Mic", () => owned));
+            await settle();
+            assert.ok(rej.getSpeciesReads() >= 1, "8 (catch): Symbol.species bounced isStillOwned in catch");
+            assert.deepEqual(devices, [], "8 (catch): returned empty list");
+            assert.deepEqual(errors, [], "8 (catch): logged no stale enumeration error");
+        }
+
+        // 9. handleRecordClick() recorder.onstop: rawAudioPromise .then bounce-back & catch suppression bounce-back.
+        for (const variant of ["then-bounce", "catch-bounce"]) {
+            const modals = [];
+            let savedAttempt;
+            let hook;
+            let decodeCalls = 0;
+            let activeRecorder = null;
+            class FakeRecorder {
+                constructor(stream) {
+                    this.stream = stream;
+                    this.mimeType = "audio/webm";
+                    this.state = "inactive";
+                    activeRecorder = this;
+                }
+                start() {
+                    this.state = "recording";
+                }
+                stop() {
+                    this.state = "inactive";
+                }
+            }
+            class FakeBlob {
+                arrayBuffer() {
+                    if (variant === "then-bounce") {
+                        hook = makeBouncePromise(
+                            new ArrayBuffer(16),
+                            () => {
+                                savedAttempt = app.context.AppState.recordingAttempt;
+                                app.context.AppState.recordingAttempt = savedAttempt + 1;
+                            },
+                            () => {
+                                app.context.AppState.recordingAttempt = savedAttempt;
+                            }
+                        );
+                        return hook.p;
+                    }
+                    hook = makeCatchBounceRejected(
+                        new Error("blob-read-fail"),
+                        () => {
+                            savedAttempt = app.context.AppState.recordingAttempt;
+                            app.context.AppState.recordingAttempt = savedAttempt + 1;
+                        },
+                        () => {
+                            app.context.AppState.recordingAttempt = savedAttempt;
+                        }
+                    );
+                    queueMicrotask(() => hook.trigger());
+                    return hook.p;
+                }
+            }
+            const app = loadApp({
+                setTimeout,
+                clearTimeout,
+                MediaRecorder: FakeRecorder,
+                Blob: FakeBlob,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => Promise.resolve({ getTracks: () => [{ kind: "audio", stop() {} }] }),
+                    },
+                },
+            });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            app.context.toVoiceSample = async () => {
+                decodeCalls++;
+                return { base64: "AAAA", durationS: 12 };
+            };
+            app.element("newVoiceName").value = "My Voice";
+            await app.context.handleRecordClick();
+            assert.ok(activeRecorder && typeof activeRecorder.onstop === "function", `9 (${variant}): recorder started`);
+            await activeRecorder.onstop();
+            await settle();
+            assert.ok(hook.getSpeciesReads() >= 1, `9 (${variant}): Symbol.species bounced recordingAttempt back`);
+            assert.equal(decodeCalls, 0, `9 (${variant}): did not call toVoiceSample()`);
+            assert.deepEqual(modals, [], `9 (${variant}): no stale error modal`);
+        }
+
+        // 10. handleSessionResumptionReconnect(): resumePromise .then bounce-back settles quietly.
+        {
+            const modals = [];
+            const errors = [];
+            let bounce;
+            const app = loadApp({ console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) } });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const api = {
+                transportMode: "webrtc",
+                latestResumptionHandle: "h-bounce",
+                resume: () => {
+                    bounce = makeBouncePromise(
+                        undefined,
+                        () => {
+                            app.context.AppState.geminiLiveApi = {};
+                        },
+                        () => {
+                            app.context.AppState.geminiLiveApi = api;
+                        }
+                    );
+                    return bounce.p;
+                },
+            };
+            app.context.AppState.geminiLiveApi = api;
+            await app.context.handleSessionResumptionReconnect();
+            await settle();
+            assert.equal(bounce.getThenReads(), 1, "10: resumePromise .then ran");
+            assert.ok(bounce.getSpeciesReads() >= 1, "10: Symbol.species bounced geminiLiveApi back");
+            assert.deepEqual(modals, [], "10: no stale modal");
+            assert.deepEqual(errors, [], "10: no stale error log");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

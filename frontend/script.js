@@ -1227,8 +1227,9 @@ async function restoreSettings() {
                     defined = activeWhenDefined.call(activeRegistry, name);
                     await awaitOwnedValue(defined, isStillOwned);
                 } catch (error) {
+                    const supersededBeforeSuppress = !isStillOwned();
                     suppressScriptNativePromiseRejection(defined);
-                    if (!isStillOwned()) return;
+                    if (supersededBeforeSuppress || !isStillOwned()) return;
                     warnScriptQuietly(`Waiting for custom element "${name}" failed:`, error);
                 }
             })
@@ -1338,8 +1339,9 @@ async function restoreSettings() {
                 element.value = value;
             }
         } catch (error) {
+            const supersededBeforeSuppress = !isStillOwned();
             suppressScriptNativePromiseRejection(updateComplete);
-            if (!isStillOwned()) return;
+            if (supersededBeforeSuppress || !isStillOwned()) return;
             warnScriptQuietly(`Could not restore setting "${id}":`, error);
         }
         if (!isStillOwned()) return;
@@ -2620,10 +2622,16 @@ function getOfflineAudioContextConstructor() {
 async function toVoiceSample(audioData, options, isStillOwned) {
     const isOwned = typeof isStillOwned === "function" ? isStillOwned : () => true;
     let ownershipThrew = false;
+    let catchOwnershipThrew = false;
+    let superseded = false;
     const checkOwned = () => {
+        if (superseded) return false;
         ownershipThrew = true;
         const owned = Boolean(isOwned());
         ownershipThrew = false;
+        if (!owned) {
+            superseded = true;
+        }
         return owned;
     };
     try {
@@ -2652,11 +2660,26 @@ async function toVoiceSample(audioData, options, isStillOwned) {
                 suppressScriptNativePromiseRejection(decodePromise);
                 return { base64: "", durationS: 0 };
             }
-            decoded = /** @type {AudioBuffer} */ (
-                (await awaitOwnedValue(decodePromise, checkOwned, { fallbackNativePromise: true })).value
-            );
+            const decodeResult = await awaitOwnedValue(decodePromise, checkOwned, { fallbackNativePromise: true });
+            if (decodeResult.superseded) {
+                return { base64: "", durationS: 0 };
+            }
+            decoded = /** @type {AudioBuffer} */ (decodeResult.value);
         } catch (error) {
+            if (decodePromise !== undefined && !superseded && !ownershipThrew) {
+                try {
+                    if (!isOwned()) {
+                        superseded = true;
+                    }
+                } catch {
+                    catchOwnershipThrew = true;
+                    // Preserve the original error if isOwned() also throws.
+                }
+            }
             suppressScriptNativePromiseRejection(decodePromise);
+            if (superseded) {
+                return { base64: "", durationS: 0 };
+            }
             throw error;
         }
         if (!checkOwned()) return { base64: "", durationS: 0 };
@@ -2723,11 +2746,26 @@ async function toVoiceSample(audioData, options, isStillOwned) {
                 suppressScriptNativePromiseRejection(renderPromise);
                 return { base64: "", durationS: 0 };
             }
-            rendered = /** @type {AudioBuffer} */ (
-                (await awaitOwnedValue(renderPromise, checkOwned, { fallbackNativePromise: true })).value
-            );
+            const renderResult = await awaitOwnedValue(renderPromise, checkOwned, { fallbackNativePromise: true });
+            if (renderResult.superseded) {
+                return { base64: "", durationS: 0 };
+            }
+            rendered = /** @type {AudioBuffer} */ (renderResult.value);
         } catch (error) {
+            if (renderPromise !== undefined && !superseded && !ownershipThrew) {
+                try {
+                    if (!isOwned()) {
+                        superseded = true;
+                    }
+                } catch {
+                    catchOwnershipThrew = true;
+                    // Preserve the original error if isOwned() also throws.
+                }
+            }
             suppressScriptNativePromiseRejection(renderPromise);
+            if (superseded) {
+                return { base64: "", durationS: 0 };
+            }
             throw error;
         }
         if (!checkOwned()) return { base64: "", durationS: 0 };
@@ -2743,7 +2781,10 @@ async function toVoiceSample(audioData, options, isStillOwned) {
         }
         return { base64, durationS };
     } catch (error) {
-        if (!ownershipThrew) {
+        if (superseded) {
+            return { base64: "", durationS: 0 };
+        }
+        if (!ownershipThrew && !catchOwnershipThrew) {
             try {
                 if (!isOwned()) {
                     return { base64: "", durationS: 0 };
@@ -3093,10 +3134,9 @@ async function useSampleAvatar() {
             suppressScriptNativePromiseRejection(fetchPromise);
             return;
         }
-        const response = /** @type {Response} */ (
-            (await awaitOwnedValue(fetchPromise, isAvatarOwned, { fallbackNativePromise: true })).value
-        );
-        if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
+        const fetchResult = await awaitOwnedValue(fetchPromise, isAvatarOwned, { fallbackNativePromise: true });
+        if (fetchResult.superseded || isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
+        const response = /** @type {Response} */ (fetchResult.value);
         const ok = response.ok;
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         if (!ok) {
@@ -3120,15 +3160,16 @@ async function useSampleAvatar() {
             suppressScriptNativePromiseRejection(blobPromise);
             return;
         }
-        const blob = /** @type {Blob} */ (
-            (await awaitOwnedValue(blobPromise, isAvatarNotStale, { fallbackNativePromise: true })).value
-        );
-        if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
+        const blobResult = await awaitOwnedValue(blobPromise, isAvatarNotStale, { fallbackNativePromise: true });
+        if (blobResult.superseded || isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
+        const blob = /** @type {Blob} */ (blobResult.value);
         await setAvatarImage(blob, "sample image", attempt, attemptCount);
     } catch (error) {
+        let superseded = isCatchSuperseded();
         suppressScriptNativePromiseRejection(fetchPromise);
+        if (!superseded) superseded = isCatchSuperseded();
         suppressScriptNativePromiseRejection(blobPromise);
-        if (isCatchSuperseded()) return;
+        if (superseded || isCatchSuperseded()) return;
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
         const reason = errorReason(error);
@@ -3169,6 +3210,7 @@ async function handleAudioFileInputChange(event) {
             : AppStateAttemptCounts.voiceAttempt !== expectedCount;
 
     let bufferPromise;
+    let voiceStale = false;
     try {
         ({ attempt, count: attemptCount } = nextAttempt("voiceAttempt"));
         hasAttempt = true;
@@ -3186,18 +3228,24 @@ async function handleAudioFileInputChange(event) {
         if (typeof readArrayBuffer !== "function") {
             throw new TypeError("file.arrayBuffer is not a function");
         }
-        const isVoiceNotStale = () => !isAttemptStale("voiceAttempt", attempt, attemptCount);
+        const isVoiceNotStale = () => {
+            if (voiceStale) return false;
+            if (isAttemptStale("voiceAttempt", attempt, attemptCount)) {
+                voiceStale = true;
+                return false;
+            }
+            return true;
+        };
         bufferPromise = readArrayBuffer.call(file);
         if (!isVoiceNotStale()) {
             suppressScriptNativePromiseRejection(bufferPromise);
             return;
         }
-        const buffer = /** @type {ArrayBuffer} */ (
-            (await awaitOwnedValue(bufferPromise, isVoiceNotStale, { fallbackNativePromise: true })).value
-        );
-        if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
+        const bufferResult = await awaitOwnedValue(bufferPromise, isVoiceNotStale, { fallbackNativePromise: true });
+        if (bufferResult.superseded || !isVoiceNotStale()) return;
+        const buffer = /** @type {ArrayBuffer} */ (bufferResult.value);
         const { base64, durationS } = await toVoiceSample(buffer, undefined, isVoiceNotStale);
-        if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
+        if (!base64 || !isVoiceNotStale()) return;
         const selectionGenBeforeAdd = brandedVoiceSelectionGeneration;
         const modalOpenBeforeAdd = modalOpenAttemptCount;
         const dialogGenBeforeAdd = showModalGeneration;
@@ -3248,8 +3296,9 @@ async function handleAudioFileInputChange(event) {
                 : `Branded voice "${fileName}" is selected. It applies from the next connection.`
         );
     } catch (error) {
+        const supersededBeforeSuppress = voiceStale || isCatchSuperseded();
         suppressScriptNativePromiseRejection(bufferPromise);
-        if (isCatchSuperseded()) return;
+        if (supersededBeforeSuppress || isCatchSuperseded()) return;
         const selectionGenBeforeReason = brandedVoiceSelectionGeneration;
         const addGenBeforeReason = addBrandedVoiceGeneration;
         const modalOpenBeforeReason = modalOpenAttemptCount;
@@ -3312,12 +3361,13 @@ async function handleFcFileInputChange(event) {
                 suppressScriptNativePromiseRejection(textPromise);
                 return;
             }
-            text = /** @type {string} */ (
-                (await awaitOwnedValue(textPromise, isFcNotStale, { fallbackNativePromise: true })).value
-            );
+            const textResult = await awaitOwnedValue(textPromise, isFcNotStale, { fallbackNativePromise: true });
+            if (textResult.superseded || isAttemptStale("fcAttempt", attempt, attemptCount)) return;
+            text = /** @type {string} */ (textResult.value);
         } catch (error) {
+            const supersededBeforeSuppress = isAttemptSuperseded("fcAttempt", attempt, attemptCount);
             suppressScriptNativePromiseRejection(textPromise);
-            if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
+            if (supersededBeforeSuppress || isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
             const modalOpenBeforeReadError = modalOpenAttemptCount;
             const dialogGenBeforeReadError = showModalGeneration;
             const reason = errorReason(error);
@@ -3824,10 +3874,11 @@ function awaitOwnedValue(value, isOwned, options) {
      * objects or hostile constructors.
      * @param {unknown} target
      * @param {(() => boolean) | null} [shouldRetry=null]
-     * @returns {Promise<{value: unknown}> | null}
+     * @param {boolean} [markSuperseded=false]
+     * @returns {Promise<{value: unknown, superseded?: boolean}> | null}
      */
-    const awaitNativePromise = (target, shouldRetry = null) => {
-        /** @type {((res: {value: unknown}) => void) | undefined} */
+    const awaitNativePromise = (target, shouldRetry = null, markSuperseded = false) => {
+        /** @type {((res: {value: unknown, superseded?: boolean}) => void) | undefined} */
         let resolveNative;
         /** @type {((err: unknown) => void) | undefined} */
         let rejectNative;
@@ -3838,7 +3889,17 @@ function awaitOwnedValue(value, isOwned, options) {
         if (
             attachScriptNativePromiseHandlers(
                 target,
-                (resolved) => resolveNative && resolveNative({ value: resolved }),
+                (resolved) => {
+                    if (resolveNative) {
+                        const wrapped = markSuperseded
+                            ? { value: resolved, superseded: true }
+                            : { value: resolved };
+                        if (markSuperseded) {
+                            supersededWrappers.add(wrapped);
+                        }
+                        resolveNative(wrapped);
+                    }
+                },
                 (err) => rejectNative && rejectNative(err),
                 shouldRetry ? { shouldRetry } : null
             )
@@ -3875,7 +3936,7 @@ function awaitOwnedValue(value, isOwned, options) {
      */
     const settleSuperseded = (current, cleanupNonNative) => {
         if (options && options.settleSupersededNativePromise) {
-            const nativePromise = awaitNativePromise(current);
+            const nativePromise = awaitNativePromise(current, null, true);
             if (nativePromise) {
                 return nativePromise;
             }
@@ -3987,7 +4048,12 @@ function awaitOwnedValue(value, isOwned, options) {
                 }
             }
             const isNativePromise = cleanupAbandonedNative(current);
-            return Promise.resolve(isNativePromise ? { value: undefined, superseded: true } : { value: current });
+            if (isNativePromise) {
+                const supersededResult = { value: undefined, superseded: true };
+                supersededWrappers.add(supersededResult);
+                return Promise.resolve(supersededResult);
+            }
+            return Promise.resolve({ value: current });
         }
         const isNativeThen = then === Promise.prototype.then || isCrossRealmNativeScriptPromiseThen(current, then);
         if (isNativeThen) {
@@ -5383,7 +5449,8 @@ async function handleSessionResumptionReconnect() {
     }
     try {
         const resumePromise = /** @type {unknown} */ (resumeFn.call(api, resumptionHandle));
-        await awaitOwnedValue(resumePromise, isSessionUnended, { fallbackNativePromise: true });
+        const resumeResult = await awaitOwnedValue(resumePromise, isSessionUnended, { fallbackNativePromise: true });
+        if (resumeResult.superseded) return;
     } catch (error) {
         // resume() normally reports the error and ends the session via
         // onErrorMessage(); if it rejected without ending the session (e.g.
@@ -5664,20 +5731,24 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             },
             { signal }
         );
-        const result = (
-            await awaitOwnedValue(postPromise, () => !checkAbortedOrCancelled(signal), {
-                fallbackNativePromise: true,
-            })
-        ).value;
-        if (checkAbortedOrCancelled(signal)) {
+        const postResult = await awaitOwnedValue(postPromise, () => !checkAbortedOrCancelled(signal), {
+            fallbackNativePromise: true,
+        });
+        if (postResult.superseded || checkAbortedOrCancelled(signal)) {
             return null;
         }
+        const result = postResult.value;
         return { result };
     } catch (error) {
         timerDisarmed = true;
-        suppressScriptNativePromiseRejection(postPromise);
         const activeSignal = signal ?? readProp(controller, "signal");
-        const { cancelled, reason } = readCancelState(activeSignal);
+        const { cancelled: cancelledBeforeSuppress, reason: reasonBeforeSuppress } = readCancelState(activeSignal);
+        suppressScriptNativePromiseRejection(postPromise);
+        if (cancelledBeforeSuppress) {
+            return null;
+        }
+        const { cancelled, reason: reasonAfterSuppress } = readCancelState(activeSignal);
+        const reason = reasonBeforeSuppress ?? reasonAfterSuppress;
         if (cancelled) {
             return null;
         }
@@ -6836,7 +6907,10 @@ async function startAudioInput() {
                 throw new Error("Microphone input is not available");
             }
             const startMicPromise = /** @type {unknown} */ (startMicrophone.call(webRtcManager, deviceId));
-            await awaitOwnedValue(startMicPromise, () => !isStale(), { fallbackNativePromise: true });
+            const startMicResult = await awaitOwnedValue(startMicPromise, () => !isStale(), {
+                fallbackNativePromise: true,
+            });
+            if (startMicResult.superseded) return false;
         } else {
             const currentAudioInput = AppState.liveAudioInputManager;
             if (isStale()) return false;
@@ -6884,7 +6958,10 @@ async function startAudioInput() {
             const updateIntervalPromise = /** @type {unknown} */ (
                 updateAudioInterval.call(currentAudioInput, audioInterval)
             );
-            await awaitOwnedValue(updateIntervalPromise, () => !isStale(), { fallbackNativePromise: true });
+            const updateIntervalResult = await awaitOwnedValue(updateIntervalPromise, () => !isStale(), {
+                fallbackNativePromise: true,
+            });
+            if (updateIntervalResult.superseded) return false;
         }
         if (isStale()) return false;
         if (!isMicOn()) {
@@ -8081,8 +8158,15 @@ async function startCameraCapture() {
         // Re-check after the prompt: media may have fallen back to WebSocket
         // while the user answered it, so don't attach to a closed manager.
         const resumeAtRtc = resumeAttempt;
-        const isSameRtcNotStale = () =>
-            resumeAttempt === resumeAtRtc && isNotStale() && resumeAttempt === resumeAtRtc;
+        let staleDuringAttach = false;
+        const isSameRtcNotStale = () => {
+            if (staleDuringAttach || resumeAttempt !== resumeAtRtc) return false;
+            if (!isNotStale()) {
+                staleDuringAttach = true;
+                return false;
+            }
+            return resumeAttempt === resumeAtRtc;
+        };
         const webRtcManager = webRtcManagerIfActive();
         if (isStale()) {
             stopStaleCameraCapture();
@@ -8107,12 +8191,19 @@ async function startCameraCapture() {
                                 throw new Error("WebRTC video attachment is not available");
                             }
                             attachPromise = attachVideoStream.call(webRtcManager, stream);
-                            await awaitOwnedValue(attachPromise, isSameRtcNotStale, { fallbackNativePromise: true });
-                            if (isStale()) {
+                            const attachResult = await awaitOwnedValue(attachPromise, isSameRtcNotStale, {
+                                fallbackNativePromise: true,
+                            });
+                            if (staleDuringAttach || isStale()) {
                                 stopStaleCameraCapture();
                                 return;
                             }
-                            if (resumeAttempt === resumeAtRtc) {
+                            if (attachResult.superseded) {
+                                if (resumeAttempt === resumeAtRtc) {
+                                    stopStaleCameraCapture();
+                                    return;
+                                }
+                            } else if (resumeAttempt === resumeAtRtc) {
                                 sendFramesIfWebSocket(camera);
                             }
                         }
@@ -8121,8 +8212,9 @@ async function startCameraCapture() {
                     sendFramesIfWebSocket(camera, null);
                 }
             } catch (attachErr) {
+                const supersededBeforeSuppress = staleDuringAttach || isSuperseded();
                 suppressScriptNativePromiseRejection(attachPromise);
-                if (isSuperseded()) {
+                if (supersededBeforeSuppress || isSuperseded()) {
                     stopStaleCameraCapture(true);
                     return;
                 }
@@ -8137,9 +8229,11 @@ async function startCameraCapture() {
         }
         refreshDeviceListsSafely();
     } catch (err) {
+        let superseded = isSuperseded();
         suppressScriptNativePromiseRejection(startPromise);
+        if (!superseded) superseded = isSuperseded();
         suppressScriptNativePromiseRejection(attachPromise);
-        if (isSuperseded()) {
+        if (superseded || isSuperseded()) {
             if (cameraStarted) stopStaleCameraCapture(true);
             return;
         }
@@ -8300,22 +8394,23 @@ async function startScreenCapture() {
             }
             return;
         }
-        const started = (
-            await awaitOwnedValue(startPromise, isPrePickerOwned, {
-                fallbackNativePromise: true,
-                onSupersededValue: (lateStarted) => {
-                    if (lateStarted) stopStaleScreenCapture();
-                },
-            })
-        ).value;
+        const startResult = await awaitOwnedValue(startPromise, isPrePickerOwned, {
+            fallbackNativePromise: true,
+            onSupersededValue: (lateStarted) => {
+                if (lateStarted) stopStaleScreenCapture();
+            },
+        });
+        const started = startResult.value;
+        if (startResult.superseded) return;
         if (!started) return;
         if (isPrePickerStale()) {
             stopStaleScreenCapture();
             return;
         }
     } catch (err) {
+        const staleBeforeSuppress = isPrePickerStale();
         suppressScriptNativePromiseRejection(startPromise);
-        if (isPrePickerStale()) return;
+        if (staleBeforeSuppress || isPrePickerStale()) return;
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
         const name = errorName(err);
@@ -8397,8 +8492,15 @@ async function startScreenCapture() {
         // Re-check after the picker: media may have fallen back to WebSocket while
         // it was open, so don't attach to a closed manager.
         const resumeAtRtc = resumeAttempt;
-        const isSameRtcNotStale = () =>
-            resumeAttempt === resumeAtRtc && isNotStale() && resumeAttempt === resumeAtRtc;
+        let staleDuringAttach = false;
+        const isSameRtcNotStale = () => {
+            if (staleDuringAttach || resumeAttempt !== resumeAtRtc) return false;
+            if (!isNotStale()) {
+                staleDuringAttach = true;
+                return false;
+            }
+            return resumeAttempt === resumeAtRtc;
+        };
         const webRtcManager = webRtcManagerIfActive();
         if (isStale()) {
             stopStaleScreenCapture();
@@ -8423,12 +8525,19 @@ async function startScreenCapture() {
                                 throw new Error("WebRTC video attachment is not available");
                             }
                             attachPromise = attachVideoStream.call(webRtcManager, stream);
-                            await awaitOwnedValue(attachPromise, isSameRtcNotStale, { fallbackNativePromise: true });
-                            if (isStale()) {
+                            const attachResult = await awaitOwnedValue(attachPromise, isSameRtcNotStale, {
+                                fallbackNativePromise: true,
+                            });
+                            if (staleDuringAttach || isStale()) {
                                 stopStaleScreenCapture();
                                 return;
                             }
-                            if (resumeAttempt === resumeAtRtc) {
+                            if (attachResult.superseded) {
+                                if (resumeAttempt === resumeAtRtc) {
+                                    stopStaleScreenCapture();
+                                    return;
+                                }
+                            } else if (resumeAttempt === resumeAtRtc) {
                                 sendFramesIfWebSocket(screen);
                             }
                         }
@@ -8437,8 +8546,9 @@ async function startScreenCapture() {
                     sendFramesIfWebSocket(screen, null);
                 }
             } catch (attachErr) {
+                const supersededBeforeSuppress = staleDuringAttach || isSuperseded();
                 suppressScriptNativePromiseRejection(attachPromise);
-                if (isSuperseded()) {
+                if (supersededBeforeSuppress || isSuperseded()) {
                     stopStaleScreenCapture(true);
                     return;
                 }
@@ -8448,8 +8558,9 @@ async function startScreenCapture() {
             }
         }
     } catch (err) {
+        const supersededBeforeSuppress = isSuperseded();
         suppressScriptNativePromiseRejection(attachPromise);
-        if (isSuperseded()) {
+        if (supersededBeforeSuppress || isSuperseded()) {
             stopStaleScreenCapture(true);
             return;
         }
@@ -8778,10 +8889,9 @@ async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
             suppressScriptNativePromiseRejection(devicesPromise);
             return [];
         }
-        const allDevices = /** @type {MediaDeviceInfo[]} */ (
-            (await awaitOwnedValue(devicesPromise, isDevicesOwned)).value
-        );
-        if (isStillOwned && !isStillOwned()) return [];
+        const devicesResult = await awaitOwnedValue(devicesPromise, isDevicesOwned);
+        if (devicesResult.superseded || (isStillOwned && !isStillOwned())) return [];
+        const allDevices = /** @type {MediaDeviceInfo[]} */ (devicesResult.value);
         if (!isArrayValue(allDevices)) {
             return [];
         }
@@ -8823,8 +8933,13 @@ async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
         }
         return devices;
     } catch (error) {
-        suppressScriptNativePromiseRejection(devicesPromise);
-        if (isStillOwned && !isStillOwned()) return [];
+        let supersededBeforeSuppress;
+        try {
+            supersededBeforeSuppress = Boolean(isStillOwned && !isStillOwned());
+        } finally {
+            suppressScriptNativePromiseRejection(devicesPromise);
+        }
+        if (supersededBeforeSuppress || (isStillOwned && !isStillOwned())) return [];
         errorScriptQuietly("Error enumerating media devices:", error);
         return [];
     }
@@ -11230,6 +11345,7 @@ async function handleRecordClick() {
                 }
                 const takenChunks = chunks.splice(0);
                 let rawAudioPromise;
+                let takeAbandoned = false;
                 try {
                     const mimeType = recorderMimeType(activeRecorder, () => !abandoned());
                     if (abandoned()) return;
@@ -11242,24 +11358,31 @@ async function handleRecordClick() {
                     if (typeof readArrayBuffer !== "function") {
                         throw new TypeError("audioBlob.arrayBuffer is not a function");
                     }
-                    const isTakeNotAbandoned = () => !abandoned();
+                    const isTakeNotAbandoned = () => {
+                        if (takeAbandoned) return false;
+                        if (abandoned()) {
+                            takeAbandoned = true;
+                            return false;
+                        }
+                        return true;
+                    };
                     rawAudioPromise = readArrayBuffer.call(audioBlob);
                     if (!isTakeNotAbandoned()) {
                         suppressScriptNativePromiseRejection(rawAudioPromise);
                         return;
                     }
-                    const rawAudio = /** @type {ArrayBuffer} */ (
-                        (await awaitOwnedValue(rawAudioPromise, isTakeNotAbandoned, { fallbackNativePromise: true }))
-                            .value
-                    );
-                    if (abandoned()) return;
+                    const rawAudioResult = await awaitOwnedValue(rawAudioPromise, isTakeNotAbandoned, {
+                        fallbackNativePromise: true,
+                    });
+                    if (rawAudioResult.superseded || !isTakeNotAbandoned()) return;
+                    const rawAudio = /** @type {ArrayBuffer} */ (rawAudioResult.value);
                     // The encoder can add a few milliseconds past the limit.
                     const { base64, durationS } = await toVoiceSample(
                         rawAudio,
                         { clip: true },
                         isTakeNotAbandoned
                     );
-                    if (abandoned()) return;
+                    if (!base64 || !isTakeNotAbandoned()) return;
                     const micStopped = micEnded
                         ? `The microphone stopped after ${durationS.toFixed(1)} s: it was unplugged or ` +
                           "the browser's access to it was turned off. "
@@ -11356,8 +11479,9 @@ async function handleRecordClick() {
                         "It applies from the next connection."
                     );
                 } catch (error) {
+                    const abandonedBeforeSuppress = takeAbandoned || abandoned();
                     suppressScriptNativePromiseRejection(rawAudioPromise);
-                    if (abandoned()) return;
+                    if (abandonedBeforeSuppress || abandoned()) return;
                     const modalGenBeforeReset = modalStateChangeCount;
                     const modalOpenBeforeReset = modalOpenAttemptCount;
                     const dialogGenBeforeReset = showModalGeneration;
