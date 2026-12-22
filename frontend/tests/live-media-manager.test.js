@@ -105902,3 +105902,858 @@ test("awaitOwnedMediaValue() returns superseded: true, startMicrophone()/attachV
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("media-manager catch blocks observe accessor generation and micGeneration supersession before rejection suppression", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+
+    const makeCatchBounceRejected = (err, onBeforeReject, onSpecies, { throwThen = false } = {}) => {
+        let rej;
+        const p = new Promise((_, r) => {
+            rej = r;
+        });
+        let speciesReads = 0;
+        let armed = false;
+        const ctor = function CatchBounce(exec) {
+            return new Promise(exec);
+        };
+        Object.defineProperty(ctor, Symbol.species, {
+            get() {
+                speciesReads++;
+                if (armed && onSpecies) onSpecies();
+                return Promise;
+            },
+        });
+        Object.defineProperty(p, "constructor", { configurable: true, value: ctor });
+        if (throwThen) {
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                get() {
+                    if (onBeforeReject) onBeforeReject();
+                    armed = true;
+                    rej(err);
+                    throw err;
+                },
+            });
+        }
+        return {
+            p,
+            trigger: () => {
+                if (!throwThen) {
+                    if (onBeforeReject) onBeforeReject();
+                    armed = true;
+                    rej(err);
+                }
+            },
+            getSpeciesReads: () => speciesReads,
+        };
+    };
+
+    const baseGlobals = (extra = {}) => ({
+        Promise,
+        console: { log() {}, warn() {}, error() {} },
+        document: { getElementById: () => null },
+        window: {},
+        ...extra,
+    });
+
+    try {
+        // 1. Accessor generation/micGeneration bump + Symbol.species bounce-back across all 5 catch blocks
+        //    (both async rejection and throwing .then getter variants).
+        for (const throwThen of [false, true]) {
+            const label = throwThen ? "throwThen" : "asyncReject";
+
+            // 1a. LiveAudioInputManager.connectMicrophone() streamPromise catch.
+            {
+                let curGen = 0;
+                let closed = 0;
+                let bounce;
+                const { LiveAudioInputManager } = loadScript(
+                    "live-media-manager.js",
+                    ["LiveAudioInputManager"],
+                    baseGlobals({
+                        navigator: {
+                            mediaDevices: {
+                                getUserMedia() {
+                                    const saved = curGen;
+                                    bounce = makeCatchBounceRejected(
+                                        new Error("mic-fail"),
+                                        () => {
+                                            curGen = saved + 1;
+                                        },
+                                        () => {
+                                            curGen = saved;
+                                        },
+                                        { throwThen }
+                                    );
+                                    queueMicrotask(() => bounce.trigger());
+                                    return bounce.p;
+                                },
+                            },
+                        },
+                        AudioContext: class {
+                            constructor() {
+                                this.audioWorklet = { addModule: () => Promise.resolve() };
+                            }
+                            close() {
+                                closed++;
+                                return Promise.resolve();
+                            }
+                        },
+                    })
+                );
+                const mgr = new LiveAudioInputManager();
+                Object.defineProperty(mgr, "generation", {
+                    configurable: true,
+                    get: () => curGen,
+                    set: (v) => {
+                        curGen = v;
+                    },
+                });
+                await assert.doesNotReject(
+                    () => mgr.connectMicrophone(),
+                    `1a(${label}): superseded connectMicrophone streamPromise returned quietly`
+                );
+                assert.ok(bounce.getSpeciesReads() >= 1, `1a(${label}): Symbol.species bounce-back ran`);
+                assert.equal(closed, 1, `1a(${label}): pre-stream AudioContext closed once`);
+            }
+
+            // 1b. LiveAudioInputManager.connectMicrophone() addModulePromise catch:
+            //     must NOT run cleanupOnFailure() / disconnectMicrophone() and must return quietly.
+            {
+                let curGen = 0;
+                let closed = 0;
+                let stopped = 0;
+                let disconnectCalls = 0;
+                let bounce;
+                const { LiveAudioInputManager } = loadScript(
+                    "live-media-manager.js",
+                    ["LiveAudioInputManager"],
+                    baseGlobals({
+                        navigator: {
+                            mediaDevices: {
+                                getUserMedia: () =>
+                                    Promise.resolve({
+                                        getTracks: () => [
+                                            {
+                                                kind: "audio",
+                                                readyState: "live",
+                                                stop() {
+                                                    stopped++;
+                                                },
+                                                addEventListener() {},
+                                            },
+                                        ],
+                                        getAudioTracks: () => [
+                                            {
+                                                kind: "audio",
+                                                readyState: "live",
+                                                stop() {
+                                                    stopped++;
+                                                },
+                                                addEventListener() {},
+                                            },
+                                        ],
+                                    }),
+                            },
+                        },
+                        AudioContext: class {
+                            constructor() {
+                                this.state = "running";
+                                this.audioWorklet = {
+                                    addModule: () => {
+                                        const saved = curGen;
+                                        bounce = makeCatchBounceRejected(
+                                            new Error("worklet-fail"),
+                                            () => {
+                                                curGen = saved + 1;
+                                            },
+                                            () => {
+                                                curGen = saved;
+                                            },
+                                            { throwThen }
+                                        );
+                                        queueMicrotask(() => bounce.trigger());
+                                        return bounce.p;
+                                    },
+                                };
+                            }
+                            createMediaStreamSource() {
+                                return { connect() {}, disconnect() {} };
+                            }
+                            close() {
+                                closed++;
+                                return Promise.resolve();
+                            }
+                        },
+                    })
+                );
+                const mgr = new LiveAudioInputManager();
+                const origDisconnect = mgr.disconnectMicrophone.bind(mgr);
+                mgr.disconnectMicrophone = () => {
+                    disconnectCalls++;
+                    return origDisconnect();
+                };
+                Object.defineProperty(mgr, "generation", {
+                    configurable: true,
+                    get: () => curGen,
+                    set: (v) => {
+                        curGen = v;
+                    },
+                });
+                await assert.doesNotReject(
+                    () => mgr.connectMicrophone(),
+                    `1b(${label}): superseded connectMicrophone addModulePromise returned quietly`
+                );
+                assert.ok(bounce.getSpeciesReads() >= 1, `1b(${label}): Symbol.species bounce-back ran`);
+                assert.equal(
+                    disconnectCalls,
+                    1,
+                    `1b(${label}): only entry disconnectMicrophone ran; cleanupOnFailure was skipped`
+                );
+                assert.equal(closed, 1, `1b(${label}): local AudioContext released`);
+                assert.equal(stopped, 1, `1b(${label}): local stream stopped`);
+            }
+
+            // 1c. LiveVideoManager.startWebcam() catch.
+            {
+                let curGen = 0;
+                let bounce;
+                const { LiveVideoManager } = loadScript(
+                    "live-media-manager.js",
+                    ["LiveVideoManager"],
+                    baseGlobals({
+                        navigator: {
+                            mediaDevices: {
+                                getUserMedia() {
+                                    const saved = curGen;
+                                    bounce = makeCatchBounceRejected(
+                                        new Error("cam-fail"),
+                                        () => {
+                                            curGen = saved + 1;
+                                        },
+                                        () => {
+                                            curGen = saved;
+                                        },
+                                        { throwThen }
+                                    );
+                                    queueMicrotask(() => bounce.trigger());
+                                    return bounce.p;
+                                },
+                            },
+                        },
+                    })
+                );
+                const mgr = new LiveVideoManager(null, null);
+                Object.defineProperty(mgr, "generation", {
+                    configurable: true,
+                    get: () => curGen,
+                    set: (v) => {
+                        curGen = v;
+                    },
+                });
+                const ok = await mgr.startWebcam();
+                assert.equal(ok, false, `1c(${label}): superseded startWebcam returned false`);
+                assert.ok(bounce.getSpeciesReads() >= 1, `1c(${label}): Symbol.species bounce-back ran`);
+            }
+
+            // 1d. LiveScreenManager.startCapture() catch.
+            {
+                let curGen = 0;
+                let bounce;
+                const { LiveScreenManager } = loadScript(
+                    "live-media-manager.js",
+                    ["LiveScreenManager"],
+                    baseGlobals({
+                        navigator: {
+                            mediaDevices: {
+                                getDisplayMedia() {
+                                    const saved = curGen;
+                                    bounce = makeCatchBounceRejected(
+                                        new Error("screen-fail"),
+                                        () => {
+                                            curGen = saved + 1;
+                                        },
+                                        () => {
+                                            curGen = saved;
+                                        },
+                                        { throwThen }
+                                    );
+                                    queueMicrotask(() => bounce.trigger());
+                                    return bounce.p;
+                                },
+                            },
+                        },
+                    })
+                );
+                const mgr = new LiveScreenManager(null, null);
+                Object.defineProperty(mgr, "generation", {
+                    configurable: true,
+                    get: () => curGen,
+                    set: (v) => {
+                        curGen = v;
+                    },
+                });
+                const ok = await mgr.startCapture();
+                assert.equal(ok, false, `1d(${label}): superseded startCapture returned false`);
+                assert.ok(bounce.getSpeciesReads() >= 1, `1d(${label}): Symbol.species bounce-back ran`);
+            }
+
+            // 1e. G3RtcWebRtcManager.startMicrophone() catch.
+            {
+                let curGen = 0;
+                let bounce;
+                const { G3RtcWebRtcManager } = loadScript(
+                    "live-media-manager.js",
+                    ["G3RtcWebRtcManager"],
+                    baseGlobals({
+                        navigator: {
+                            mediaDevices: {
+                                getUserMedia() {
+                                    const saved = curGen;
+                                    bounce = makeCatchBounceRejected(
+                                        new Error("rtc-mic-fail"),
+                                        () => {
+                                            curGen = saved + 1;
+                                        },
+                                        () => {
+                                            curGen = saved;
+                                        },
+                                        { throwThen }
+                                    );
+                                    queueMicrotask(() => bounce.trigger());
+                                    return bounce.p;
+                                },
+                            },
+                        },
+                    })
+                );
+                const mgr = new G3RtcWebRtcManager(null);
+                Object.defineProperty(mgr, "micGeneration", {
+                    configurable: true,
+                    get: () => curGen,
+                    set: (v) => {
+                        curGen = v;
+                    },
+                });
+                await assert.doesNotReject(
+                    () => mgr.startMicrophone(),
+                    `1e(${label}): superseded G3RtcWebRtcManager.startMicrophone returned quietly`
+                );
+                assert.ok(bounce.getSpeciesReads() >= 1, `1e(${label}): Symbol.species bounce-back ran`);
+            }
+        }
+
+        // 2. Proxy get-trap mismatch on writable own-data generation/micGeneration + Symbol.species bounce-back
+        //    (own-data descriptor stays unchanged, only Proxy get trap observes the bump before bounce-back).
+        {
+            // 2a. LiveVideoManager.startWebcam() via Proxy.
+            let proxyOffset = 0;
+            let bounce;
+            const { LiveVideoManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoManager"],
+                baseGlobals({
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                bounce = makeCatchBounceRejected(
+                                    new Error("proxy-cam-fail"),
+                                    () => {
+                                        proxyOffset = 10;
+                                    },
+                                    () => {
+                                        proxyOffset = 0;
+                                    }
+                                );
+                                queueMicrotask(() => bounce.trigger());
+                                return bounce.p;
+                            },
+                        },
+                    },
+                })
+            );
+            const raw = new LiveVideoManager(null, null);
+            const proxy = new Proxy(raw, {
+                get(target, prop, receiver) {
+                    if (prop === "generation") return target.generation + proxyOffset;
+                    const val = Reflect.get(target, prop, receiver);
+                    return typeof val === "function" ? val.bind(receiver) : val;
+                },
+            });
+            const ok = await proxy.startWebcam();
+            assert.equal(ok, false, "2a: Proxy generation bump + bounce-back detected before suppression");
+            assert.ok(bounce.getSpeciesReads() >= 1, "2a: Symbol.species ran");
+
+            // 2b. G3RtcWebRtcManager.startMicrophone() via Proxy.
+            let micOffset = 0;
+            let micBounce;
+            const { G3RtcWebRtcManager } = loadScript(
+                "live-media-manager.js",
+                ["G3RtcWebRtcManager"],
+                baseGlobals({
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia() {
+                                micBounce = makeCatchBounceRejected(
+                                    new Error("proxy-rtc-fail"),
+                                    () => {
+                                        micOffset = 10;
+                                    },
+                                    () => {
+                                        micOffset = 0;
+                                    }
+                                );
+                                queueMicrotask(() => micBounce.trigger());
+                                return micBounce.p;
+                            },
+                        },
+                    },
+                })
+            );
+            const rawRtc = new G3RtcWebRtcManager(null);
+            const proxyRtc = new Proxy(rawRtc, {
+                get(target, prop, receiver) {
+                    if (prop === "micGeneration") return target.micGeneration + micOffset;
+                    const val = Reflect.get(target, prop, receiver);
+                    return typeof val === "function" ? val.bind(receiver) : val;
+                },
+            });
+            await assert.doesNotReject(
+                () => proxyRtc.startMicrophone(),
+                "2b: Proxy micGeneration bump + bounce-back detected before suppression"
+            );
+            assert.ok(micBounce.getSpeciesReads() >= 1, "2b: Symbol.species ran");
+        }
+
+        // 3. Sync throw before Promise creation: no double-read of generation/micGeneration in catch.
+        {
+            // 3a. connectMicrophone() streamPromise sync throw.
+            let curGen = 0;
+            let genReads = 0;
+            let readsBeforeThrow = 0;
+            const { LiveAudioInputManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioInputManager"],
+                baseGlobals({
+                    navigator: {
+                        get mediaDevices() {
+                            readsBeforeThrow = genReads;
+                            throw new Error("sync-nav-boom");
+                        },
+                    },
+                    AudioContext: class {
+                        close() {
+                            return Promise.resolve();
+                        }
+                    },
+                })
+            );
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                get: () => {
+                    genReads++;
+                    return curGen;
+                },
+                set: (v) => {
+                    curGen = v;
+                },
+            });
+            await assert.rejects(() => mgr.connectMicrophone(), /sync-nav-boom/, "3a: sync throw surfaces");
+            assert.equal(genReads - readsBeforeThrow, 1, "3a: catch read generation once on sync throw");
+
+            // 3b. connectMicrophone() addModulePromise sync throw.
+            curGen = 0;
+            genReads = 0;
+            readsBeforeThrow = 0;
+            const { LiveAudioInputManager: Input2 } = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioInputManager"],
+                baseGlobals({
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () =>
+                                Promise.resolve({
+                                    getTracks: () => [
+                                        { kind: "audio", readyState: "live", stop() {}, addEventListener() {} },
+                                    ],
+                                    getAudioTracks: () => [
+                                        { kind: "audio", readyState: "live", stop() {}, addEventListener() {} },
+                                    ],
+                                }),
+                        },
+                    },
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                        }
+                        get audioWorklet() {
+                            readsBeforeThrow = genReads;
+                            throw new Error("sync-worklet-boom");
+                        }
+                        close() {
+                            return Promise.resolve();
+                        }
+                    },
+                })
+            );
+            const mgr2 = new Input2();
+            Object.defineProperty(mgr2, "generation", {
+                configurable: true,
+                get: () => {
+                    genReads++;
+                    return curGen;
+                },
+                set: (v) => {
+                    curGen = v;
+                },
+            });
+            await assert.rejects(() => mgr2.connectMicrophone(), /sync-worklet-boom/, "3b: sync throw surfaces");
+            // Catch reads generation once, then cleanupOnFailure() -> disconnectMicrophone() bumps generation (1 read).
+            assert.equal(
+                genReads - readsBeforeThrow,
+                2,
+                "3b: catch read generation once before cleanupOnFailure disconnectMicrophone bump"
+            );
+
+            // 3c. LiveVideoManager.startWebcam() sync throw.
+            curGen = 0;
+            genReads = 0;
+            readsBeforeThrow = 0;
+            const { LiveVideoManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoManager"],
+                baseGlobals({
+                    navigator: {
+                        get mediaDevices() {
+                            readsBeforeThrow = genReads;
+                            throw new Error("sync-cam-boom");
+                        },
+                    },
+                })
+            );
+            const cam = new LiveVideoManager(null, null);
+            Object.defineProperty(cam, "generation", {
+                configurable: true,
+                get: () => {
+                    genReads++;
+                    return curGen;
+                },
+                set: (v) => {
+                    curGen = v;
+                },
+            });
+            await assert.rejects(() => cam.startWebcam(), /sync-cam-boom/, "3c: sync throw surfaces");
+            assert.equal(genReads - readsBeforeThrow, 1, "3c: catch read generation once on sync throw");
+
+            // 3d. LiveScreenManager.startCapture() sync throw.
+            curGen = 0;
+            genReads = 0;
+            readsBeforeThrow = 0;
+            const { LiveScreenManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveScreenManager"],
+                baseGlobals({
+                    navigator: {
+                        get mediaDevices() {
+                            readsBeforeThrow = genReads;
+                            throw new Error("sync-screen-boom");
+                        },
+                    },
+                })
+            );
+            const scr = new LiveScreenManager(null, null);
+            Object.defineProperty(scr, "generation", {
+                configurable: true,
+                get: () => {
+                    genReads++;
+                    return curGen;
+                },
+                set: (v) => {
+                    curGen = v;
+                },
+            });
+            await assert.rejects(() => scr.startCapture(), /sync-screen-boom/, "3d: sync throw surfaces");
+            assert.equal(genReads - readsBeforeThrow, 1, "3d: catch read generation once on sync throw");
+
+            // 3e. G3RtcWebRtcManager.startMicrophone() sync throw.
+            curGen = 0;
+            genReads = 0;
+            readsBeforeThrow = 0;
+            const { G3RtcWebRtcManager } = loadScript(
+                "live-media-manager.js",
+                ["G3RtcWebRtcManager"],
+                baseGlobals({
+                    navigator: {
+                        get mediaDevices() {
+                            readsBeforeThrow = genReads;
+                            throw new Error("sync-rtc-boom");
+                        },
+                    },
+                })
+            );
+            const rtc = new G3RtcWebRtcManager(null);
+            Object.defineProperty(rtc, "micGeneration", {
+                configurable: true,
+                get: () => {
+                    genReads++;
+                    return curGen;
+                },
+                set: (v) => {
+                    curGen = v;
+                },
+            });
+            await assert.rejects(() => rtc.startMicrophone(), /sync-rtc-boom/, "3e: sync throw surfaces");
+            assert.equal(genReads - readsBeforeThrow, 1, "3e: catch read micGeneration once on sync throw");
+        }
+
+        // 4. Post-suppression accessor bump (unchanged before suppress, bumped during Symbol.species)
+        //    is still detected across all 5 catch blocks.
+        {
+            const runPostBumpCase = async (name, setup) => {
+                let curGen = 0;
+                let bounce;
+                const { run, expectReturn } = setup(() => {
+                    const saved = curGen;
+                    bounce = makeCatchBounceRejected(
+                        new Error(`${name}-fail`),
+                        null,
+                        () => {
+                            curGen = saved + 1;
+                        }
+                    );
+                    queueMicrotask(() => bounce.trigger());
+                    return bounce.p;
+                }, () => curGen, (v) => {
+                    curGen = v;
+                });
+                const res = await run();
+                assert.equal(res, expectReturn, `4(${name}): post-suppression bump suppressed throw`);
+                assert.ok(bounce.getSpeciesReads() >= 1, `4(${name}): Symbol.species ran`);
+            };
+
+            await runPostBumpCase("connectMicrophone-stream", (mkPromise, getG, setG) => {
+                const { LiveAudioInputManager } = loadScript(
+                    "live-media-manager.js",
+                    ["LiveAudioInputManager"],
+                    baseGlobals({
+                        navigator: { mediaDevices: { getUserMedia: mkPromise } },
+                        AudioContext: class {
+                            close() {
+                                return Promise.resolve();
+                            }
+                        },
+                    })
+                );
+                const m = new LiveAudioInputManager();
+                Object.defineProperty(m, "generation", { configurable: true, get: getG, set: setG });
+                return { run: () => m.connectMicrophone(), expectReturn: undefined };
+            });
+
+            await runPostBumpCase("connectMicrophone-addModule", (mkPromise, getG, setG) => {
+                const { LiveAudioInputManager } = loadScript(
+                    "live-media-manager.js",
+                    ["LiveAudioInputManager"],
+                    baseGlobals({
+                        navigator: {
+                            mediaDevices: {
+                                getUserMedia: () =>
+                                    Promise.resolve({
+                                        getTracks: () => [
+                                            { kind: "audio", readyState: "live", stop() {}, addEventListener() {} },
+                                        ],
+                                        getAudioTracks: () => [
+                                            { kind: "audio", readyState: "live", stop() {}, addEventListener() {} },
+                                        ],
+                                    }),
+                            },
+                        },
+                        AudioContext: class {
+                            constructor() {
+                                this.state = "running";
+                                this.audioWorklet = { addModule: mkPromise };
+                            }
+                            close() {
+                                return Promise.resolve();
+                            }
+                        },
+                    })
+                );
+                const m = new LiveAudioInputManager();
+                Object.defineProperty(m, "generation", { configurable: true, get: getG, set: setG });
+                return { run: () => m.connectMicrophone(), expectReturn: undefined };
+            });
+
+            await runPostBumpCase("startWebcam", (mkPromise, getG, setG) => {
+                const { LiveVideoManager } = loadScript(
+                    "live-media-manager.js",
+                    ["LiveVideoManager"],
+                    baseGlobals({ navigator: { mediaDevices: { getUserMedia: mkPromise } } })
+                );
+                const m = new LiveVideoManager(null, null);
+                Object.defineProperty(m, "generation", { configurable: true, get: getG, set: setG });
+                return { run: () => m.startWebcam(), expectReturn: false };
+            });
+
+            await runPostBumpCase("startCapture", (mkPromise, getG, setG) => {
+                const { LiveScreenManager } = loadScript(
+                    "live-media-manager.js",
+                    ["LiveScreenManager"],
+                    baseGlobals({ navigator: { mediaDevices: { getDisplayMedia: mkPromise } } })
+                );
+                const m = new LiveScreenManager(null, null);
+                Object.defineProperty(m, "generation", { configurable: true, get: getG, set: setG });
+                return { run: () => m.startCapture(), expectReturn: false };
+            });
+
+            await runPostBumpCase("rtc-startMicrophone", (mkPromise, getG, setG) => {
+                const { G3RtcWebRtcManager } = loadScript(
+                    "live-media-manager.js",
+                    ["G3RtcWebRtcManager"],
+                    baseGlobals({ navigator: { mediaDevices: { getUserMedia: mkPromise } } })
+                );
+                const m = new G3RtcWebRtcManager(null);
+                Object.defineProperty(m, "micGeneration", { configurable: true, get: getG, set: setG });
+                return { run: () => m.startMicrophone(), expectReturn: undefined };
+            });
+        }
+
+        // 5. Positive controls: unchanged accessor (and NaN accessor in catch, plus throwing getter) still rethrow
+        //    and run failure cleanup.
+        {
+            // 5a. Unchanged accessor generation in connectMicrophone addModule catch runs cleanupOnFailure + rethrows.
+            let curGen = 0;
+            let disconnectCalls = 0;
+            const { LiveAudioInputManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioInputManager"],
+                baseGlobals({
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () =>
+                                Promise.resolve({
+                                    getTracks: () => [
+                                        { kind: "audio", readyState: "live", stop() {}, addEventListener() {} },
+                                    ],
+                                    getAudioTracks: () => [
+                                        { kind: "audio", readyState: "live", stop() {}, addEventListener() {} },
+                                    ],
+                                }),
+                        },
+                    },
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                            this.audioWorklet = {
+                                addModule: () => Promise.reject(new Error("owned-worklet-fail")),
+                            };
+                        }
+                        close() {
+                            return Promise.resolve();
+                        }
+                    },
+                })
+            );
+            const mgr = new LiveAudioInputManager();
+            const origDisconnect = mgr.disconnectMicrophone.bind(mgr);
+            mgr.disconnectMicrophone = () => {
+                disconnectCalls++;
+                return origDisconnect();
+            };
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                get: () => curGen,
+                set: (v) => {
+                    curGen = v;
+                },
+            });
+            await assert.rejects(() => mgr.connectMicrophone(), /owned-worklet-fail/, "5a: owned addModule rejects");
+            assert.equal(disconnectCalls, 2, "5a: entry + cleanupOnFailure disconnectMicrophone ran");
+
+            // 5b. Unchanged accessor in startCapture catch and NaN accessor in connectMicrophone catch still rethrow.
+            let scrGen = 0;
+            const { LiveScreenManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveScreenManager"],
+                baseGlobals({
+                    navigator: {
+                        mediaDevices: {
+                            getDisplayMedia: () => Promise.reject(new Error("owned-screen-fail")),
+                        },
+                    },
+                })
+            );
+            const scr = new LiveScreenManager(null, null);
+            Object.defineProperty(scr, "generation", {
+                configurable: true,
+                get: () => scrGen,
+                set: (v) => {
+                    scrGen = v;
+                },
+            });
+            await assert.rejects(() => scr.startCapture(), /owned-screen-fail/, "5b-screen: unchanged accessor rethrows");
+
+            const { LiveAudioInputManager: InputNan } = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioInputManager"],
+                baseGlobals({
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => Promise.reject(new Error("nan-mic-fail")),
+                        },
+                    },
+                    AudioContext: class {
+                        close() {
+                            return Promise.resolve();
+                        }
+                    },
+                })
+            );
+            const micNan = new InputNan();
+            Object.defineProperty(micNan, "generation", {
+                configurable: true,
+                get: () => NaN,
+                set() {},
+            });
+            await assert.rejects(
+                () => micNan.connectMicrophone(),
+                /nan-mic-fail/,
+                "5b-nan: NaN generation does not self-supersede in catch"
+            );
+
+            // 5c. Throwing accessor in G3RtcWebRtcManager.startMicrophone catch still rethrows original error.
+            let reads = 0;
+            const { G3RtcWebRtcManager } = loadScript(
+                "live-media-manager.js",
+                ["G3RtcWebRtcManager"],
+                baseGlobals({
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: () => Promise.reject(new Error("rtc-owned-fail")),
+                        },
+                    },
+                })
+            );
+            const rtc = new G3RtcWebRtcManager(null);
+            Object.defineProperty(rtc, "micGeneration", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads >= 3) throw new Error("gen-getter-boom");
+                    return 0;
+                },
+                set() {},
+            });
+            await assert.rejects(() => rtc.startMicrophone(), /rtc-owned-fail/, "5c: unreadable micGeneration rethrows original error");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

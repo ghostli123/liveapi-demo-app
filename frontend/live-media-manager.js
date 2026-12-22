@@ -715,7 +715,7 @@ function hasPossibleMediaThenProperty(target) {
  * can still be released cleanly.
  * @param {unknown} value
  * @param {() => boolean} isOwned
- * @param {{fallbackNativePromise?: boolean, settleSupersededNativePromise?: boolean, onSupersededValue?: ((resolved: unknown) => void) | null}} [options]
+ * @param {{fallbackNativePromise?: boolean, settleSupersededNativePromise?: boolean, onSupersededValue?: ((resolved: unknown) => void) | null, observeSuperseded?: (() => boolean) | null}} [options]
  * @returns {Promise<{value: unknown, superseded?: boolean}>}
  */
 function awaitOwnedMediaValue(value, isOwned, options) {
@@ -723,6 +723,16 @@ function awaitOwnedMediaValue(value, isOwned, options) {
         return Promise.resolve({ value });
     }
     const onSupersededValue = options && typeof options.onSupersededValue === "function" ? options.onSupersededValue : null;
+    const observeSuperseded =
+        options && typeof options.observeSuperseded === "function" ? options.observeSuperseded : null;
+    const isSupersededOnFailure = () => {
+        if (!observeSuperseded) return false;
+        try {
+            return Boolean(observeSuperseded());
+        } catch {
+            return false;
+        }
+    };
     /** @type {Set<unknown> | null} */
     const cleanedSupersededValues = onSupersededValue ? new Set() : null;
     /** @type {WeakSet<object>} */
@@ -859,7 +869,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 }
                 return Promise.reject(ownershipError);
             }
-            if (!stillOwned) {
+            if (!stillOwned || isSupersededOnFailure()) {
                 return settleSuperseded(current, true);
             }
             if (!cleanupAbandonedNative(current)) {
@@ -919,7 +929,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                     }
                     return Promise.reject(error);
                 }
-                if (!stillOwned) {
+                if (!stillOwned || isSupersededOnFailure()) {
                     return settleSuperseded(current, true);
                 }
             }
@@ -991,7 +1001,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 cleanupAbandonedNative(current);
                 return Promise.reject(error);
             }
-            if (!stillOwned) {
+            if (!stillOwned || isSupersededOnFailure()) {
                 return settleSuperseded(current, false);
             }
             cleanupAbandonedNative(current);
@@ -1139,7 +1149,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                         watchAbandonedNative(current);
                         return;
                     }
-                    if (!stillOwned) {
+                    if (!stillOwned || isSupersededOnFailure()) {
                         settled = true;
                         const superseded = settleSuperseded(current, false);
                         const chainedSuperseded = Promise.prototype.then.call(
@@ -1167,6 +1177,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                     } catch {
                         // Already settled; best-effort sticky latch before watchAbandonedNative.
                     }
+                    isSupersededOnFailure();
                 }
                 fail(error);
                 watchAbandonedNative(current);
@@ -5096,6 +5107,15 @@ class LiveAudioInputManager {
             return supersededByGeneration;
         };
         const isConnectSuperseded = () => isDisconnected() || isDataGenerationChanged();
+        const observeGenerationSuperseded = () => {
+            if (isConnectSuperseded()) return true;
+            const gen = readGeneration();
+            if (isConnectSuperseded() || (gen.ok && !isSameMediaGeneration(generation, gen.value))) {
+                supersededByGeneration = true;
+                return true;
+            }
+            return false;
+        };
         const isGenerationOwned = () => {
             if (isConnectSuperseded()) return false;
             let currentGeneration;
@@ -5473,6 +5493,7 @@ class LiveAudioInputManager {
                 () => !isDisconnected() && !isDataGenerationChanged(),
                 {
                     fallbackNativePromise: true,
+                    observeSuperseded: observeGenerationSuperseded,
                     onSupersededValue: (lateStream) => {
                         if (!lateStream) return;
                         if (isWeakKey(lateStream)) {
@@ -5494,6 +5515,11 @@ class LiveAudioInputManager {
             stream = /** @type {MediaStream} */ (streamResult.value);
         } catch (error) {
             isDataGenerationChanged();
+            const hasStreamPromise =
+                Boolean(streamPromise) && (typeof streamPromise === "object" || typeof streamPromise === "function");
+            if (hasStreamPromise) {
+                observeGenerationSuperseded();
+            }
             suppressNativePromiseRejection(streamPromise);
             const disconnectedSince = releasePreStreamResources(null);
             // A refusal for a connect that was superseded while the prompt was
@@ -5680,7 +5706,10 @@ class LiveAudioInputManager {
             const addModuleResult = await awaitOwnedMediaValue(
                 addModulePromise,
                 () => !isConnectSuperseded(),
-                { fallbackNativePromise: true }
+                {
+                    fallbackNativePromise: true,
+                    observeSuperseded: observeGenerationSuperseded,
+                }
             );
             if (addModuleResult.superseded) {
                 releaseIfStillOwned();
@@ -5688,6 +5717,12 @@ class LiveAudioInputManager {
             }
         } catch (error) {
             isDataGenerationChanged();
+            const hasAddModulePromise =
+                Boolean(addModulePromise) &&
+                (typeof addModulePromise === "object" || typeof addModulePromise === "function");
+            if (hasAddModulePromise) {
+                observeGenerationSuperseded();
+            }
             suppressNativePromiseRejection(addModulePromise);
             // Superseded: disconnectMicrophone() already released both, and
             // the fields may hold a newer connect's stream.
@@ -8374,6 +8409,20 @@ class LiveVideoManager extends LiveFrameSource {
             return supersededByGeneration;
         };
         const isOwned = () => !isSupersededByLifecycle() && !isDataGenerationChanged();
+        const observeGenerationSuperseded = () => {
+            if (!isOwned()) return true;
+            let changed = false;
+            try {
+                changed = !isSameMediaGeneration(generation, this.generation);
+            } catch {
+                // Treat unreadable generation as still current so the error surfaces.
+            }
+            if (changed || !isOwned()) {
+                supersededByGeneration = true;
+                return true;
+            }
+            return false;
+        };
         let stream;
         let streamPromise;
         try {
@@ -8405,6 +8454,7 @@ class LiveVideoManager extends LiveFrameSource {
             });
             const streamResult = await awaitOwnedMediaValue(streamPromise, isOwned, {
                 fallbackNativePromise: true,
+                observeSuperseded: observeGenerationSuperseded,
                 onSupersededValue: (lateStream) => {
                     stopStreamTracks(
                         /** @type {MediaStream | null | undefined} */ (lateStream),
@@ -8419,19 +8469,14 @@ class LiveVideoManager extends LiveFrameSource {
             stream = /** @type {MediaStream} */ (streamResult.value);
         } catch (error) {
             isDataGenerationChanged();
+            const hasStreamPromise =
+                Boolean(streamPromise) && (typeof streamPromise === "object" || typeof streamPromise === "function");
+            if (hasStreamPromise) {
+                observeGenerationSuperseded();
+            }
             suppressNativePromiseRejection(streamPromise);
             // Abandoned (e.g. by a device change); the caller would stop the newer camera.
-            if (!isOwned()) return false;
-            let superseded = false;
-            try {
-                superseded = generation !== this.generation;
-            } catch {
-                // Treat unreadable generation as still current so the error surfaces.
-            }
-            if (superseded || !isOwned()) {
-                supersededByGeneration = true;
-                return false;
-            }
+            if (observeGenerationSuperseded()) return false;
             throw error;
         }
         if (!isOwned()) {
@@ -8556,6 +8601,20 @@ class LiveScreenManager extends LiveFrameSource {
             return supersededByGeneration;
         };
         const isOwned = () => !isSupersededByLifecycle() && !isDataGenerationChanged();
+        const observeGenerationSuperseded = () => {
+            if (!isOwned()) return true;
+            let changed = false;
+            try {
+                changed = !isSameMediaGeneration(generation, this.generation);
+            } catch {
+                // Treat unreadable generation as still current so the error surfaces.
+            }
+            if (changed || !isOwned()) {
+                supersededByGeneration = true;
+                return true;
+            }
+            return false;
+        };
         let stream;
         let streamPromise;
         try {
@@ -8574,6 +8633,7 @@ class LiveScreenManager extends LiveFrameSource {
             streamPromise = getDisplayMedia.call(mediaDevices);
             const streamResult = await awaitOwnedMediaValue(streamPromise, isOwned, {
                 fallbackNativePromise: true,
+                observeSuperseded: observeGenerationSuperseded,
                 onSupersededValue: (lateStream) => {
                     stopStreamTracks(
                         /** @type {MediaStream | null | undefined} */ (lateStream),
@@ -8588,18 +8648,13 @@ class LiveScreenManager extends LiveFrameSource {
             stream = /** @type {MediaStream} */ (streamResult.value);
         } catch (error) {
             isDataGenerationChanged();
+            const hasStreamPromise =
+                Boolean(streamPromise) && (typeof streamPromise === "object" || typeof streamPromise === "function");
+            if (hasStreamPromise) {
+                observeGenerationSuperseded();
+            }
             suppressNativePromiseRejection(streamPromise);
-            if (!isOwned()) return false;
-            let superseded = false;
-            try {
-                superseded = generation !== this.generation;
-            } catch {
-                // Treat unreadable generation as still current so the error surfaces.
-            }
-            if (superseded || !isOwned()) {
-                supersededByGeneration = true;
-                return false;
-            }
+            if (observeGenerationSuperseded()) return false;
             throw error;
         }
         if (!isOwned()) {
@@ -13110,6 +13165,7 @@ class G3RtcWebRtcManager {
                 () => !isStopped() && !isDataMicGenerationChanged() && !isSupersededByNewerStart(),
                 {
                     fallbackNativePromise: true,
+                    observeSuperseded: isSupersededOrGenerationChanged,
                     onSupersededValue: (lateStream) => {
                         stopStreamTracks(
                             /** @type {MediaStream | null | undefined} */ (lateStream),
@@ -13124,22 +13180,16 @@ class G3RtcWebRtcManager {
             }
             stream = /** @type {MediaStream} */ (streamResult.value);
         } catch (error) {
-            let superseded = isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart();
+            const hasStreamPromise =
+                Boolean(streamPromise) && (typeof streamPromise === "object" || typeof streamPromise === "function");
+            let superseded = hasStreamPromise
+                ? isSupersededOrGenerationChanged()
+                : isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart();
             suppressNativePromiseRejection(streamPromise);
             // Superseded while the prompt was open (see below); reporting the
             // refusal would make the caller turn off the newer mic.
             if (!superseded) {
-                superseded = isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart();
-            }
-            if (!superseded) {
-                try {
-                    superseded = !isSameMediaGeneration(generation, this.micGeneration);
-                } catch {
-                    // Treat unreadable generation as still current so the error surfaces.
-                }
-                if (superseded) {
-                    supersededByMicGeneration = true;
-                }
+                superseded = isSupersededOrGenerationChanged();
             }
             if (superseded || isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart()) return;
             throw error;
