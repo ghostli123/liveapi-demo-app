@@ -102620,3 +102620,908 @@ test("awaitOwnedMediaValue(), invokeMediaCallbackIf(), and playVideoElement() ob
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager completeSession() and startStatsPolling() latch sticky pc swap supersession", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((r) => setImmediate(r));
+        }
+    };
+    const mutatePc = (mgr, mode, otherPc = null) => {
+        if (mode === "swap") {
+            mgr.pc = otherPc;
+        } else if (mode === "delete") {
+            delete mgr.pc;
+        } else {
+            Object.defineProperty(mgr, "pc", { configurable: true, enumerable: true, set() {} });
+        }
+    };
+    const restorePc = (mgr, pc) => {
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: pc,
+        });
+    };
+
+    try {
+        // 1. completeSession() setRemoteDescription() custom-thenable .then getter mutates this.pc
+        //    (swap/delete/setterOnly/accessor) and bounces back via microtask before post-await check:
+        //    skips remoteStream attach, video.play(), startStatsPolling(), and connectTimer arming.
+        for (const mode of ["swap", "delete", "setterOnly", "accessor"]) {
+            const warnings = [];
+            let thenReads = 0;
+            let thenCalls = 0;
+            let statsStarts = 0;
+            let timeoutArms = 0;
+            let playCalls = 0;
+            let srcObjectWrites = 0;
+            const videoEl = {
+                removeAttribute() {},
+                set srcObject(_v) {
+                    srcObjectWrites++;
+                },
+                play() {
+                    playCalls++;
+                    return Promise.resolve();
+                },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                setTimeout: () => {
+                    timeoutArms++;
+                    return 99;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let accessorPc = null;
+            const pc1 = {
+                connectionState: "connecting",
+                setRemoteDescription() {
+                    return {
+                        get then() {
+                            thenReads++;
+                            if (mode === "accessor") {
+                                accessorPc = null;
+                                queueMicrotask(() => {
+                                    accessorPc = pc1;
+                                });
+                            } else {
+                                mutatePc(rtc, mode, null);
+                                queueMicrotask(() => {
+                                    restorePc(rtc, pc1);
+                                });
+                            }
+                            return (res) => {
+                                thenCalls++;
+                                res();
+                            };
+                        },
+                    };
+                },
+            };
+            if (mode === "accessor") {
+                accessorPc = pc1;
+                Object.defineProperty(rtc, "pc", {
+                    configurable: true,
+                    get: () => accessorPc,
+                    set: (v) => {
+                        accessorPc = v;
+                    },
+                });
+            } else {
+                rtc.pc = pc1;
+            }
+            rtc.remoteStream = { id: "remote-1" };
+            rtc.startStatsPolling = () => {
+                statsStarts++;
+            };
+            await rtc.completeSession("v=0\r\n");
+            await settle();
+            assert.equal(thenReads, 1, `1/${mode}: .then getter ran`);
+            assert.equal(thenCalls, 0, `1/${mode}: superseded .then skipped`);
+            assert.equal(srcObjectWrites, 0, `1/${mode}: skipped video srcObject`);
+            assert.equal(playCalls, 0, `1/${mode}: skipped video.play()`);
+            assert.equal(statsStarts, 0, `1/${mode}: skipped startStatsPolling()`);
+            assert.equal(timeoutArms, 0, `1/${mode}: skipped connectTimer`);
+            assert.deepEqual(warnings, [], `1/${mode}: no stale warnings`);
+        }
+
+        // 2a. completeSession() playVideoElement() rejection callback observes one-shot pc mismatch
+        //     and bounces back: suppresses warning, onAutoplayBlocked, AND later connectTimer failure.
+        {
+            const warnings = [];
+            let autoplayBlockedCalls = 0;
+            let failCalls = 0;
+            let timerCb = null;
+            let rejectPlay;
+            const playPromise = new Promise((_res, rej) => {
+                rejectPlay = rej;
+            });
+            const videoEl = {
+                removeAttribute() {},
+                srcObject: null,
+                play: () => playPromise,
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                setTimeout: (fn) => {
+                    timerCb = fn;
+                    return 11;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+            };
+            let dropOnce = false;
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    if (dropOnce) {
+                        dropOnce = false;
+                        return null;
+                    }
+                    return pc1;
+                },
+            });
+            rtc.remoteStream = { id: "remote-2a" };
+            rtc.startStatsPolling = () => {};
+            rtc.onAutoplayBlocked = () => {
+                autoplayBlockedCalls++;
+            };
+            rtc.onConnectionFailed = () => {
+                failCalls++;
+            };
+            await rtc.completeSession("v=0\r\n");
+            assert.equal(typeof timerCb, "function", "2a: armed connectTimer");
+            assert.equal(rtc.connectTimer, 11, "2a: stored connectTimer");
+            dropOnce = true;
+            rejectPlay(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+            await settle();
+            assert.equal(autoplayBlockedCalls, 0, "2a: suppressed onAutoplayBlocked after one-shot pc mismatch");
+            assert.deepEqual(warnings, [], "2a: suppressed autoplay warning");
+            timerCb();
+            assert.equal(rtc.connectTimer, 11, "2a: isTimerSuperseded() exited before clearing connectTimer");
+            assert.equal(failCalls, 0, "2a: connectTimer stayed suppressed after pcSwapped latched");
+        }
+
+        // 2b. completeSession() clearOwnedConnectTimer() and stopOwnedStatsPolling() latch sticky pcSwapped
+        //     when getter swaps this.pc and bounces back before subsequent checks.
+        for (const kind of ["clearConnectTimer", "stopStatsPolling"]) {
+            let statsStarts = 0;
+            let timeoutArms = 0;
+            let protoCalls = 0;
+            let clearTimerCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setTimeout: () => {
+                    timeoutArms++;
+                    return 12;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const origProto = G3RtcWebRtcManager.prototype[kind];
+            G3RtcWebRtcManager.prototype[kind] = function (...args) {
+                protoCalls++;
+                return origProto.apply(this, args);
+            };
+            const origClearTimer = G3RtcWebRtcManager.prototype.clearConnectTimer;
+            if (kind === "stopStatsPolling") {
+                G3RtcWebRtcManager.prototype.clearConnectTimer = function (...args) {
+                    clearTimerCalls++;
+                    return origClearTimer.apply(this, args);
+                };
+            }
+            const rtc = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                connectionState: kind === "stopStatsPolling" ? "failed" : "connecting",
+                setRemoteDescription: async () => {},
+            };
+            let dropOnce = false;
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    if (dropOnce) {
+                        dropOnce = false;
+                        return null;
+                    }
+                    return pc1;
+                },
+            });
+            Object.defineProperty(rtc, kind, {
+                configurable: true,
+                get() {
+                    dropOnce = true;
+                    return origProto;
+                },
+            });
+            rtc.startStatsPolling = () => {
+                statsStarts++;
+            };
+            await rtc.completeSession("v=0\r\n");
+            assert.equal(protoCalls, 0, `2b/${kind}: skipped teardown after one-shot pc mismatch`);
+            assert.equal(clearTimerCalls, 0, `2b/${kind}: skipped trailing clearConnectTimer after bounce-back`);
+            assert.equal(statsStarts, 0, `2b/${kind}: did not start stats polling after bounce-back`);
+            assert.equal(timeoutArms, 0, `2b/${kind}: did not arm connectTimer after bounce-back`);
+        }
+
+        // 2c. completeSession() connectTimer arming: one-shot pc mismatch during setTimeout() or
+        //     connectTimer setter bounces back before line !pcStillMatches() -> sticky pcSwapped still
+        //     stops the owned stats polling interval.
+        for (const site of ["setTimeout", "connectTimerSetter"]) {
+            const clearedIntervals = [];
+            const clearedTimeouts = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setInterval: () => 55,
+                clearInterval: (id) => clearedIntervals.push(id),
+                setTimeout: () => {
+                    if (site === "setTimeout") dropOnce = true;
+                    return 66;
+                },
+                clearTimeout: (id) => clearedTimeouts.push(id),
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+                getStats: async () => new Map(),
+            };
+            let dropOnce = false;
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    if (dropOnce) {
+                        dropOnce = false;
+                        return null;
+                    }
+                    return pc1;
+                },
+            });
+            if (site === "connectTimerSetter") {
+                let timerSlot = null;
+                Object.defineProperty(rtc, "connectTimer", {
+                    configurable: true,
+                    get: () => timerSlot,
+                    set(v) {
+                        timerSlot = v;
+                        if (v === 66) dropOnce = true;
+                    },
+                });
+            }
+            await rtc.completeSession("v=0\r\n");
+            assert.deepEqual(clearedTimeouts, [66], `2c/${site}: cleared aborted connectTimer`);
+            assert.deepEqual(
+                clearedIntervals,
+                [55],
+                `2c/${site}: sticky pcSwapped still stopped owned statsInterval after bounce-back`
+            );
+        }
+
+        // 2d. completeSession() connectTimer firing:
+        //     (i) hasConnected swaps pc and connectionState bounces it back -> skips connectionState & _failConnection;
+        //     (ii) console.warn mutates pc (swap/delete/setterOnly) and _failConnection getter bounces it back -> skips _failConnection.
+        {
+            let timerCb = null;
+            let failCalls = 0;
+            let connStateReads = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setTimeout: (fn) => {
+                    timerCb = fn;
+                    return 21;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let armed = false;
+            const pc1 = {
+                get connectionState() {
+                    if (armed) {
+                        connStateReads++;
+                        rtc.pc = pc1;
+                    }
+                    return "connecting";
+                },
+                setRemoteDescription: async () => {},
+            };
+            rtc.pc = pc1;
+            rtc.startStatsPolling = () => {};
+            rtc.onConnectionFailed = () => {
+                failCalls++;
+            };
+            Object.defineProperty(rtc, "hasConnected", {
+                configurable: true,
+                get() {
+                    if (armed) rtc.pc = { other: true };
+                    return false;
+                },
+            });
+            await rtc.completeSession("v=0\r\n");
+            armed = true;
+            timerCb();
+            assert.equal(connStateReads, 0, "2d-i: stopped before pc.connectionState after hasConnected pc swap");
+            assert.equal(failCalls, 0, "2d-i: skipped _failConnection after bounce-back");
+        }
+        for (const mode of ["swap", "delete", "setterOnly"]) {
+            for (const trigger of ["warn", "failGetter"]) {
+                let timerCb = null;
+                let failCalls = 0;
+                let autoplayBlockedCalls = 0;
+                let getterRan = 0;
+                let rtc;
+                let pc1;
+                let bounceOnDesc = false;
+                let rejectPlay;
+                const playPromise = new Promise((_res, rej) => {
+                    rejectPlay = rej;
+                });
+                const videoEl = {
+                    removeAttribute() {},
+                    srcObject: null,
+                    play: () => playPromise,
+                };
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                    setTimeout: (fn) => {
+                        timerCb = fn;
+                        return 22;
+                    },
+                    clearTimeout() {},
+                    console: {
+                        log() {},
+                        warn(...args) {
+                            if (trigger === "warn" && args.join(" ").includes("Not connected after")) {
+                                mutatePc(rtc, mode, { other: true });
+                                bounceOnDesc = true;
+                            }
+                        },
+                        error() {},
+                    },
+                });
+                rtc = new G3RtcWebRtcManager(null);
+                pc1 = {
+                    connectionState: "connecting",
+                    setRemoteDescription: async () => {},
+                };
+                rtc.pc = pc1;
+                rtc.remoteStream = { id: `remote-2d-${trigger}-${mode}` };
+                rtc.startStatsPolling = () => {};
+                rtc.onConnectionFailed = () => {
+                    failCalls++;
+                };
+                rtc.onAutoplayBlocked = () => {
+                    autoplayBlockedCalls++;
+                };
+                if (trigger === "failGetter") {
+                    Object.defineProperty(rtc, "_failConnection", {
+                        configurable: true,
+                        get() {
+                            getterRan++;
+                            mutatePc(rtc, mode, { other: true });
+                            bounceOnDesc = true;
+                            throw new Error("fail getter boom");
+                        },
+                    });
+                }
+                const proxy = new Proxy(rtc, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "pc" && bounceOnDesc) {
+                            bounceOnDesc = false;
+                            restorePc(target, pc1);
+                            return desc;
+                        }
+                        return desc;
+                    },
+                });
+                await proxy.completeSession("v=0\r\n");
+                timerCb();
+                rejectPlay(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+                await settle();
+                if (trigger === "failGetter") {
+                    assert.equal(getterRan, 1, `2d-ii/${trigger}/${mode}: _failConnection getter ran`);
+                }
+                assert.equal(
+                    failCalls,
+                    0,
+                    `2d-ii/${trigger}/${mode}: sticky pcSwapped suppressed _failConnection after bounce-back`
+                );
+                assert.equal(
+                    autoplayBlockedCalls,
+                    0,
+                    `2d-ii/${trigger}/${mode}: sticky pcSwapped from isTimeoutStillOwned also suppressed late play rejection`
+                );
+            }
+        }
+
+        // 2e. completeSession() Proxy getOwnPropertyDescriptor throwing once on "pc" latches pcSwapped.
+        {
+            let statsStarts = 0;
+            let descThrows = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setTimeout: () => 1,
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const raw = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+            };
+            raw.pc = pc1;
+            raw.startStatsPolling = () => {
+                statsStarts++;
+            };
+            let armedThrow = false;
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (prop === "pc" && armedThrow) {
+                        armedThrow = false;
+                        descThrows++;
+                        throw new Error("desc boom");
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            pc1.setRemoteDescription = () => {
+                armedThrow = true;
+                return Promise.resolve();
+            };
+            await proxy.completeSession("v=0\r\n");
+            assert.equal(descThrows, 1, "2e: Proxy descriptor trap threw once");
+            assert.equal(statsStarts, 0, "2e: Proxy descriptor throw latched pcSwapped and aborted completeSession()");
+        }
+
+        // 3a. startStatsPolling() cross-tick bounce-back across swap/delete/setterOnly/accessor:
+        //     Tick 1 observes mismatch and latches pcSwapped; bouncing pc1 back does not re-activate Tick 2.
+        for (const mode of ["swap", "delete", "setterOnly", "accessor"]) {
+            let tick = null;
+            let getStatsCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 31;
+                },
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let accessorPc = null;
+            const pc1 = {
+                getStats() {
+                    getStatsCalls++;
+                    return Promise.resolve(new Map());
+                },
+            };
+            if (mode === "accessor") {
+                accessorPc = pc1;
+                Object.defineProperty(rtc, "pc", {
+                    configurable: true,
+                    get: () => accessorPc,
+                    set: (v) => {
+                        accessorPc = v;
+                    },
+                });
+            } else {
+                rtc.pc = pc1;
+            }
+            rtc.startStatsPolling();
+            assert.equal(typeof tick, "function", `3a/${mode}: interval armed`);
+
+            if (mode === "accessor") {
+                accessorPc = null;
+            } else {
+                mutatePc(rtc, mode, null);
+            }
+            await tick();
+            assert.equal(getStatsCalls, 0, `3a/${mode}: Tick 1 dropped work on pc mismatch`);
+
+            if (mode === "accessor") {
+                accessorPc = pc1;
+            } else {
+                restorePc(rtc, pc1);
+            }
+            await tick();
+            assert.equal(getStatsCalls, 0, `3a/${mode}: Tick 2 stayed suppressed after pc bounce-back`);
+        }
+
+        // 3b. startStatsPolling() mid-tick bounce-back in getStats() custom thenable .then getter:
+        //     Tick 1 skips .then and DOM writes; Tick 2 also stays permanently suppressed.
+        {
+            let tick = null;
+            let getStatsCalls = 0;
+            let thenReads = 0;
+            let thenCalls = 0;
+            let domWrites = 0;
+            const el = {
+                set textContent(_v) {
+                    domWrites++;
+                },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                document: { getElementById: () => el },
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 32;
+                },
+                clearInterval() {},
+                performance: { now: () => 2000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                getStats() {
+                    getStatsCalls++;
+                    return {
+                        get then() {
+                            thenReads++;
+                            rtc.pc = null;
+                            queueMicrotask(() => {
+                                rtc.pc = pc1;
+                            });
+                            return (res) => {
+                                thenCalls++;
+                                res(new Map([["in", { type: "inbound-rtp", bytesReceived: 4096, packetsLost: 0 }]]));
+                            };
+                        },
+                    };
+                },
+            };
+            rtc.pc = pc1;
+            rtc.startStatsPolling();
+            await tick();
+            await settle();
+            assert.equal(getStatsCalls, 1, "3b: Tick 1 called getStats");
+            assert.equal(thenReads, 1, "3b: .then getter ran");
+            assert.equal(thenCalls, 0, "3b: superseded .then skipped");
+            assert.equal(domWrites, 0, "3b: no stale DOM writes");
+
+            await tick();
+            await settle();
+            assert.equal(getStatsCalls, 1, "3b: Tick 2 did not re-activate after bounce-back");
+            assert.equal(domWrites, 0, "3b: still no DOM writes");
+        }
+
+        // 3c. startStatsPolling() mid-forEach pc swap + bounce-back (data and accessor):
+        //     skips remaining fields, next report, DOM updates, and subsequent ticks.
+        for (const mode of ["data", "accessor"]) {
+            let tick = null;
+            let getStatsCalls = 0;
+            let bytesReads = 0;
+            let secondReportReads = 0;
+            let domWrites = 0;
+            const el = {
+                set textContent(_v) {
+                    domWrites++;
+                },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                document: { getElementById: () => el },
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 33;
+                },
+                clearInterval() {},
+                performance: { now: () => 2000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let bounceOnNextCheck = false;
+            let dropAccessorOnce = false;
+            const pc1 = {
+                getStats() {
+                    getStatsCalls++;
+                    return Promise.resolve([
+                        {
+                            get type() {
+                                if (mode === "accessor") {
+                                    dropAccessorOnce = true;
+                                } else {
+                                    rtc.pc = null;
+                                    bounceOnNextCheck = true;
+                                }
+                                return "inbound-rtp";
+                            },
+                            get bytesReceived() {
+                                bytesReads++;
+                                return 2048;
+                            },
+                        },
+                        {
+                            get type() {
+                                secondReportReads++;
+                                return "outbound-rtp";
+                            },
+                            bytesSent: 1024,
+                        },
+                    ]);
+                },
+            };
+            if (mode === "accessor") {
+                Object.defineProperty(rtc, "pc", {
+                    configurable: true,
+                    get() {
+                        if (dropAccessorOnce) {
+                            dropAccessorOnce = false;
+                            return null;
+                        }
+                        return pc1;
+                    },
+                });
+                rtc.startStatsPolling();
+            } else {
+                rtc.pc = pc1;
+                const proxy = new Proxy(rtc, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "pc" && bounceOnNextCheck && desc && desc.value === null) {
+                            bounceOnNextCheck = false;
+                            target.pc = pc1;
+                            return desc;
+                        }
+                        return desc;
+                    },
+                });
+                proxy.startStatsPolling();
+            }
+            await tick();
+            assert.equal(bytesReads, 0, `3c/${mode}: skipped bytesReceived after report.type pc swap`);
+            assert.equal(secondReportReads, 0, `3c/${mode}: skipped second report after bounce-back`);
+            assert.equal(domWrites, 0, `3c/${mode}: skipped DOM writes after bounce-back`);
+            await tick();
+            assert.equal(getStatsCalls, 1, `3c/${mode}: subsequent tick stayed suppressed`);
+        }
+
+        // 3d. startStatsPolling() sync arming: synchronous tick inside setInterval() observes pc mismatch
+        //     and bounces pc1 back before setInterval() returns -> disarms and clears interval.
+        {
+            const clearedIntervals = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setInterval: (fn) => {
+                    rtc.pc = null;
+                    void fn();
+                    rtc.pc = pc1;
+                    return 34;
+                },
+                clearInterval: (id) => clearedIntervals.push(id),
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const pc1 = { getStats: async () => new Map() };
+            rtc.pc = pc1;
+            rtc.startStatsPolling();
+            assert.deepEqual(clearedIntervals, [34], "3d: cleared interval after sync tick latched pcSwapped");
+            assert.equal(rtc.statsInterval, null, "3d: statsInterval stayed null");
+        }
+
+        // 3e. startStatsPolling() started with initialPc === null: mid-tick bounce-back latches tickPcSwapped
+        //     for Tick 1 only while allowing Tick 2 to poll normally once pc1 is stable.
+        {
+            let tick = null;
+            let callNum = 0;
+            let domWrites = 0;
+            const elements = new Map();
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                document: {
+                    getElementById(id) {
+                        if (!elements.has(id)) {
+                            elements.set(id, {
+                                _v: "--",
+                                get textContent() {
+                                    return this._v;
+                                },
+                                set textContent(v) {
+                                    domWrites++;
+                                    this._v = v;
+                                },
+                            });
+                        }
+                        return elements.get(id);
+                    },
+                },
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 35;
+                },
+                clearInterval() {},
+                performance: { now: () => 2000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = null;
+            rtc.startStatsPolling();
+            const pc1 = {
+                getStats() {
+                    callNum++;
+                    if (callNum === 1) {
+                        return {
+                            get then() {
+                                rtc.pc = null;
+                                queueMicrotask(() => {
+                                    rtc.pc = pc1;
+                                });
+                                return (res) => res(new Map());
+                            },
+                        };
+                    }
+                    return Promise.resolve(
+                        new Map([["in", { type: "inbound-rtp", kind: "video", bytesReceived: 2048, packetsLost: 1, framesPerSecond: 15 }]])
+                    );
+                },
+            };
+            rtc.pc = pc1;
+            await tick();
+            await settle();
+            assert.equal(domWrites, 0, "3e: Tick 1 stayed suppressed via tickPcSwapped after bounce-back");
+            await tick();
+            await settle();
+            assert.equal(elements.get("webrtc-fps").textContent, "15.0", "3e: Tick 2 succeeded when initialPc was null");
+            assert.equal(elements.get("webrtc-packet-loss").textContent, "1", "3e: Tick 2 updated packet loss");
+        }
+
+        // 3f. startStatsPolling() Proxy getOwnPropertyDescriptor throw on "pc" latches pcSwapped across ticks.
+        {
+            let tick = null;
+            let getStatsCalls = 0;
+            let descThrows = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 36;
+                },
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const raw = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                getStats() {
+                    getStatsCalls++;
+                    return Promise.resolve(new Map());
+                },
+            };
+            raw.pc = pc1;
+            let throwNextDesc = false;
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (prop === "pc" && throwNextDesc) {
+                        throwNextDesc = false;
+                        descThrows++;
+                        throw new Error("stats desc boom");
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            proxy.startStatsPolling();
+            throwNextDesc = true;
+            await tick();
+            await tick();
+            assert.equal(descThrows, 1, "3f: Proxy descriptor trap threw once");
+            assert.equal(getStatsCalls, 0, "3f: Proxy descriptor throw latched pcSwapped across both ticks");
+        }
+
+        // 4. Positive controls: normal own-data and accessor this.pc completeSession() + startStatsPolling()
+        //    attach video, run multiple stats ticks, update DOM, and fire connectTimer timeout cleanly.
+        for (const mode of ["data", "accessor"]) {
+            let timerCb = null;
+            let tick = null;
+            let playCalls = 0;
+            let failCalls = 0;
+            let now = 1000;
+            const elements = new Map();
+            const videoEl = {
+                removeAttribute() {},
+                srcObject: null,
+                play() {
+                    playCalls++;
+                    return Promise.resolve();
+                },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                document: {
+                    getElementById(id) {
+                        if (id === "video_player") return videoEl;
+                        if (!elements.has(id)) elements.set(id, { textContent: "--" });
+                        return elements.get(id);
+                    },
+                },
+                setTimeout: (fn) => {
+                    timerCb = fn;
+                    return 41;
+                },
+                clearTimeout() {},
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 42;
+                },
+                clearInterval() {},
+                performance: { now: () => now },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let tickNum = 0;
+            const pc1 = {
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+                getStats: async () => {
+                    tickNum++;
+                    return new Map([
+                        [
+                            "in",
+                            {
+                                type: "inbound-rtp",
+                                kind: "video",
+                                bytesReceived: tickNum * 4096,
+                                packetsLost: tickNum,
+                                framesPerSecond: 20 + tickNum,
+                            },
+                        ],
+                        ["out", { type: "outbound-rtp", bytesSent: tickNum * 2048 }],
+                    ]);
+                },
+            };
+            if (mode === "accessor") {
+                Object.defineProperty(rtc, "pc", { configurable: true, get: () => pc1 });
+            } else {
+                rtc.pc = pc1;
+            }
+            const stream = { id: `remote-${mode}` };
+            rtc.remoteStream = stream;
+            rtc.onConnectionFailed = () => {
+                failCalls++;
+            };
+            await rtc.completeSession("v=0\r\n");
+            assert.equal(videoEl.srcObject, stream, `4/${mode}: attached remoteStream`);
+            assert.equal(playCalls, 1, `4/${mode}: played video`);
+            assert.equal(typeof tick, "function", `4/${mode}: armed stats interval`);
+            assert.equal(typeof timerCb, "function", `4/${mode}: armed connectTimer`);
+
+            now = 3000;
+            await tick();
+            assert.equal(elements.get("webrtc-fps").textContent, "21.0", `4/${mode}: Tick 1 updated fps`);
+            assert.equal(elements.get("webrtc-packet-loss").textContent, "1", `4/${mode}: Tick 1 updated packet loss`);
+
+            now = 5000;
+            await tick();
+            assert.equal(elements.get("webrtc-fps").textContent, "22.0", `4/${mode}: Tick 2 updated fps`);
+            assert.equal(elements.get("webrtc-packet-loss").textContent, "2", `4/${mode}: Tick 2 updated packet loss`);
+
+            timerCb();
+            assert.equal(failCalls, 1, `4/${mode}: connectTimer fired onConnectionFailed cleanly`);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

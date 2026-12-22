@@ -12417,8 +12417,26 @@ class G3RtcWebRtcManager {
         if (!pc) {
             throw new Error("RTCPeerConnection is not initialized");
         }
+        const pcHadOwnData = hasOwnDataProperty(this, "pc");
+        let pcSwapped = false;
+        const isDataPcChanged = () => {
+            if (pcSwapped) return true;
+            if (isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData, true)) {
+                pcSwapped = true;
+                return true;
+            }
+            return false;
+        };
+        const isPcMatching = () => {
+            if (pcSwapped || isDataPcChanged()) return false;
+            if (readTeardownField(() => this.pc) !== pc) {
+                pcSwapped = true;
+                return false;
+            }
+            return !isDataPcChanged();
+        };
         const isSessionStillOwned = () =>
-            isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
+            !pcSwapped && isSessionOwned() && isPcMatching() && isSessionOwned();
         if (!isSessionStillOwned()) return;
         const setRemoteDescription = /** @type {(desc: RTCSessionDescriptionInit) => Promise<void>} */ (
             pc.setRemoteDescription
@@ -12514,28 +12532,24 @@ class G3RtcWebRtcManager {
             const statsStartCount = g3RtcStatsStartCounts.get(this) || 0;
             const realStatsStopCount = readWebRtcRealTeardownCount(this, "stopStatsPolling");
             const isStatsStillOwned = () =>
+                !pcSwapped &&
                 isSessionOwned() &&
                 (g3RtcStatsStartCounts.get(this) || 0) === statsStartCount &&
                 readWebRtcRealTeardownCount(this, "stopStatsPolling") === realStatsStopCount;
             return runWebRtcTeardownMethod(this, "stopStatsPolling", {
-                shouldRun: () =>
-                    isStatsStillOwned() &&
-                    readTeardownField(() => this.pc) === pc &&
-                    isStatsStillOwned(),
+                shouldRun: () => isStatsStillOwned() && isPcMatching() && isStatsStillOwned(),
             });
         };
         const clearOwnedConnectTimer = () => {
             const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
             const realConnectTimerClearCount = readWebRtcRealTeardownCount(this, "clearConnectTimer");
             const isConnectTimerStillOwned = () =>
+                !pcSwapped &&
                 isSessionOwned() &&
                 (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
                 readWebRtcRealTeardownCount(this, "clearConnectTimer") === realConnectTimerClearCount;
             return runWebRtcTeardownMethod(this, "clearConnectTimer", {
-                shouldRun: () =>
-                    isConnectTimerStillOwned() &&
-                    readTeardownField(() => this.pc) === pc &&
-                    isConnectTimerStillOwned(),
+                shouldRun: () => isConnectTimerStillOwned() && isPcMatching() && isConnectTimerStillOwned(),
             });
         };
         let connectionState;
@@ -12658,15 +12672,10 @@ class G3RtcWebRtcManager {
                 /** @type {{ manager: G3RtcWebRtcManager, clearedTimers: Set<unknown> }} */
                 const armRecord = { manager: this, clearedTimers: new Set() };
                 activeG3RtcConnectTimerArms.push(armRecord);
-                const pcStillMatches = () => {
-                    try {
-                        return this.pc === pc;
-                    } catch {
-                        return false;
-                    }
-                };
+                const pcStillMatches = () => isPcMatching();
                 const isConnectTimerOwned = () =>
                     !connectTimerFired &&
+                    !pcSwapped &&
                     (g3RtcCloseCounts.get(this) || 0) === closeCount &&
                     (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
                     (g3RtcConnectTimerClearCounts.get(this) || 0) === clearCount &&
@@ -12721,6 +12730,7 @@ class G3RtcWebRtcManager {
                         armedTimer = setTimeout(() => {
                             const isTimerSuperseded = () =>
                                 connectTimerDisarmed ||
+                                pcSwapped ||
                                 (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
                                 (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
                                 (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
@@ -12757,13 +12767,28 @@ class G3RtcWebRtcManager {
                             }
                             let shouldFail;
                             try {
+                                const pcMatchesBeforeChecks = !hasCurrentPc || cachedCurrentPc === pc;
+                                if (!pcMatchesBeforeChecks) {
+                                    pcSwapped = true;
+                                }
                                 shouldFail =
-                                    (!hasCurrentPc || cachedCurrentPc === pc) &&
+                                    pcMatchesBeforeChecks &&
+                                    !isDataPcChanged() &&
                                     !this.hasConnected &&
                                     !isTimerSuperseded() &&
+                                    !isDataPcChanged() &&
                                     readPeerConnectionState(pc) !== "connected" &&
                                     !isTimerSuperseded() &&
-                                    (hasCurrentPc ? cachedCurrentPc : this.pc) === pc;
+                                    !isDataPcChanged();
+                                if (shouldFail) {
+                                    const currentPc = hasCurrentPc ? cachedCurrentPc : this.pc;
+                                    if (currentPc !== pc) {
+                                        pcSwapped = true;
+                                        shouldFail = false;
+                                    } else if (isDataPcChanged()) {
+                                        shouldFail = false;
+                                    }
+                                }
                             } catch (err) {
                                 if (!isTimerSuperseded()) {
                                     warnMediaQuietly("[WebRTC] connect timeout check error:", err);
@@ -12788,7 +12813,11 @@ class G3RtcWebRtcManager {
                                 try {
                                     const desc = Object.getOwnPropertyDescriptor(this, "pc");
                                     if (desc && "value" in desc) {
-                                        return desc.value === pc && !isTimerSuperseded();
+                                        if (desc.value !== pc) {
+                                            pcSwapped = true;
+                                            return false;
+                                        }
+                                        return !isTimerSuperseded();
                                     }
                                     if (
                                         desc &&
@@ -12798,10 +12827,19 @@ class G3RtcWebRtcManager {
                                     ) {
                                         return !isTimerSuperseded();
                                     }
+                                    if (desc && typeof desc.get !== "function") {
+                                        pcSwapped = true;
+                                        return false;
+                                    }
+                                    if (!desc && pcHadOwnData) {
+                                        pcSwapped = true;
+                                        return false;
+                                    }
                                 } catch {
+                                    pcSwapped = true;
                                     return false;
                                 }
-                                return readTeardownField(() => this.pc) === pc && !isTimerSuperseded();
+                                return isPcMatching() && !isTimerSuperseded();
                             };
                             runWebRtcTeardownMethod(this, "_failConnection", {
                                 warnLabel: "[WebRTC] connect timeout failure handler error:",
@@ -14119,16 +14157,32 @@ class G3RtcWebRtcManager {
             // Direct callers may install a throwing pc getter; rely on lifecycle counters.
         }
         if (!isPollOwned()) return;
+        const pcHadOwnData = hasInitialPc && !!initialPc && hasOwnDataProperty(this, "pc");
         g3RtcStatsOwnerPcs.delete(this);
+        let pcSwapped = false;
+        const isDataPcChanged = () => {
+            if (pcSwapped) return true;
+            if (!hasInitialPc || !initialPc) return false;
+            if (isOwnDataFieldChanged(this, "pc", initialPc, pcHadOwnData, true)) {
+                pcSwapped = true;
+                return true;
+            }
+            return false;
+        };
         const isPcChanged = () => {
+            if (pcSwapped || isDataPcChanged()) return true;
             if (!hasInitialPc || !initialPc) return false;
             try {
-                return this.pc !== initialPc || !isPollOwned();
+                if (this.pc !== initialPc) {
+                    pcSwapped = true;
+                    return true;
+                }
+                return !isPollOwned() || isDataPcChanged();
             } catch {
-                return !isPollOwned();
+                return !isPollOwned() || isDataPcChanged();
             }
         };
-        const isOwned = () => isPollOwned() && !isPcChanged();
+        const isOwned = () => !pcSwapped && isPollOwned() && !isPcChanged();
         if (!isOwned()) return;
 
         this.lastBytesReceived = 0;
@@ -14190,23 +14244,49 @@ class G3RtcWebRtcManager {
                 statsInterval = setInterval(async () => {
                     /** @type {RTCPeerConnection | null} */
                     let pc = null;
+                    let tickPcSwapped = false;
                     const isTickStillOwned = () => {
-                        if (disarmed || !isPollOwned()) return false;
+                        if (disarmed || pcSwapped || tickPcSwapped || !isPollOwned() || isDataPcChanged()) {
+                            return false;
+                        }
                         if (!pc) return true;
                         try {
-                            return this.pc === pc && !disarmed && isPollOwned();
+                            if (this.pc !== pc) {
+                                tickPcSwapped = true;
+                                if (hasInitialPc && initialPc && pc === initialPc) {
+                                    pcSwapped = true;
+                                }
+                                return false;
+                            }
+                            return !disarmed && !pcSwapped && !tickPcSwapped && isPollOwned() && !isDataPcChanged();
                         } catch {
-                            return !disarmed && isPollOwned();
+                            return !disarmed && !pcSwapped && !tickPcSwapped && isPollOwned() && !isDataPcChanged();
                         }
                     };
                     try {
-                        if (disarmed || !isPollOwned()) return;
+                        if (disarmed || pcSwapped || !isPollOwned() || isDataPcChanged()) return;
                         pc = this.pc;
-                        if (disarmed || !isPollOwned() || !pc) return;
+                        if (disarmed || pcSwapped || !isPollOwned() || isDataPcChanged()) return;
+                        if (hasInitialPc && initialPc && pc !== initialPc) {
+                            pcSwapped = true;
+                            return;
+                        }
+                        if (!pc) return;
                         // Chrome still delivers stats after close(); a newer session
                         // reset the counters, and a closed one shows nothing.
-                        const isTickCurrent = () =>
-                            !disarmed && isPollOwned() && this.pc === pc && !disarmed && isPollOwned();
+                        const isTickCurrent = () => {
+                            if (disarmed || pcSwapped || tickPcSwapped || !isPollOwned() || isDataPcChanged()) {
+                                return false;
+                            }
+                            if (this.pc !== pc) {
+                                tickPcSwapped = true;
+                                if (hasInitialPc && initialPc && pc === initialPc) {
+                                    pcSwapped = true;
+                                }
+                                return false;
+                            }
+                            return !disarmed && !pcSwapped && !tickPcSwapped && isPollOwned() && !isDataPcChanged();
+                        };
                         const getStats = pc.getStats;
                         if (!isTickCurrent()) return;
                         const stats = /** @type {RTCStatsReport | null | undefined} */ (
