@@ -59714,3 +59714,159 @@ test("attachApiNativePromiseHandlers(), awaitOwnedApiValue(), and runWithErrorHa
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("awaitOwnedApiValue() cleanup, runWithErrorHandler() catch/fallback, and sendInitialSetupMessages() log suppression observe sticky supersession across Symbol.species bounce-backs", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const makeCatchSpeciesPromise = (BasePromise, { mode = "throw-then", error = null, onSpecies }) => {
+        let armed = mode === "armed";
+        let speciesCalls = 0;
+        class CatchSpeciesPromise extends BasePromise {
+            static get [Symbol.species]() {
+                if (armed) {
+                    speciesCalls += 1;
+                    onSpecies(speciesCalls);
+                }
+                return CatchSpeciesPromise;
+            }
+        }
+        const p = new CatchSpeciesPromise(() => {});
+        if (mode === "throw-then") {
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                get() {
+                    armed = true;
+                    throw error;
+                },
+            });
+        }
+        return { p, getSpeciesCalls: () => speciesCalls };
+    };
+
+    try {
+        const ctx = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "awaitOwnedApiValue", "runWithErrorHandler", "globalThis"],
+            { console: { log() {}, warn() {}, error() {} } }
+        );
+
+        // 1. awaitOwnedApiValue(): throwing .then getter cleanup observes Symbol.species bounce-back across realms.
+        for (const [tag, BasePromise] of [
+            ["vm", ctx.globalThis.Promise],
+            ["host", Promise],
+        ]) {
+            let owned = true;
+            const sp = makeCatchSpeciesPromise(BasePromise, {
+                mode: "throw-then",
+                error: new Error(`api-then-boom-${tag}`),
+                onSpecies: (n) => {
+                    if (n === 1) owned = false;
+                    else if (n === 2) owned = true;
+                },
+            });
+            const res = await ctx.awaitOwnedApiValue(sp.p, () => owned, { fallbackNativePromise: true });
+            assert.ok(sp.getSpeciesCalls() >= 2, `1 (${tag}): species ran`);
+            assert.equal(res.superseded, true, `1 (${tag}): settled as superseded instead of rejecting`);
+            assert.equal(res.value, undefined);
+
+            // Positive control: live throwing .then without supersession still rejects.
+            const liveSp = makeCatchSpeciesPromise(BasePromise, {
+                mode: "throw-then",
+                error: new Error(`api-live-then-boom-${tag}`),
+                onSpecies: () => {},
+            });
+            await assert.rejects(
+                () => ctx.awaitOwnedApiValue(liveSp.p, () => true, { fallbackNativePromise: true }),
+                new RegExp(`api-live-then-boom-${tag}`),
+                `1 (${tag}): positive control rejected`
+            );
+        }
+
+        // 2. runWithErrorHandler(): catch suppression observes Symbol.species bounce-back across realms.
+        for (const [tag, BasePromise] of [
+            ["vm", ctx.globalThis.Promise],
+            ["host", Promise],
+        ]) {
+            let owned = true;
+            const seen = [];
+            const sp = makeCatchSpeciesPromise(BasePromise, {
+                mode: "throw-then",
+                error: new Error(`rweh-then-boom-${tag}`),
+                onSpecies: (n) => {
+                    if (n === 1) owned = false;
+                    else if (n === 2) owned = true;
+                },
+            });
+            const ok = ctx.runWithErrorHandler(
+                () => sp.p,
+                (err) => seen.push(err.message),
+                () => owned
+            );
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, `2 (${tag}): species ran`);
+            assert.equal(ok, true, `2 (${tag}): returned true when superseded`);
+            assert.deepEqual(seen, [], `2 (${tag}): suppressed stale onError`);
+
+            // Positive control: live throwing .then still invokes onError.
+            const liveSeen = [];
+            const liveSp = makeCatchSpeciesPromise(BasePromise, {
+                mode: "throw-then",
+                error: new Error(`rweh-live-boom-${tag}`),
+                onSpecies: () => {},
+            });
+            const liveOk = ctx.runWithErrorHandler(
+                () => liveSp.p,
+                (err) => liveSeen.push(err.message),
+                () => true
+            );
+            assert.equal(liveOk, false, `2 (${tag}): positive control returned false`);
+            assert.deepEqual(liveSeen, [`rweh-live-boom-${tag}`]);
+        }
+
+        // 3. sendInitialSetupMessages(): console.log() returning a Symbol.species Promise bouncing webSocket skips sendMessage().
+        {
+            const sent = [];
+            let sp;
+            let origWs;
+            let api;
+            const setupCtx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+                console: {
+                    log(msg) {
+                        if (msg === "setup message: ") {
+                            sp = makeCatchSpeciesPromise(setupCtx.globalThis.Promise, {
+                                mode: "armed",
+                                onSpecies: (n) => {
+                                    if (n === 1) api.webSocket = { readyState: 1, send() {} };
+                                    else if (n === 2) api.webSocket = origWs;
+                                },
+                            });
+                            return sp.p;
+                        }
+                        return undefined;
+                    },
+                    warn() {},
+                    error() {},
+                },
+            });
+            api = new setupCtx.GeminiLiveAPI("ws://x/ws");
+            origWs = { readyState: 1, send: (m) => sent.push(m) };
+            api.webSocket = origWs;
+            api.projectId = "test-proj";
+            api.model = "gemini-3.8-live";
+            api.sendInitialSetupMessages();
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, "3: console.log species bounce-back ran");
+            assert.deepEqual(sent, [], "3: skipped sendMessage after webSocket bounce-back during log suppression");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

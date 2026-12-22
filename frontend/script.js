@@ -1546,7 +1546,7 @@ window.addEventListener("load", () => {
                                         ) {
                                             return;
                                         }
-                                        suppressScriptNativePromiseRejection(defined);
+                                        suppressScriptNativePromiseRejection(defined, isInsecureNoticeOwned);
                                         if (!isInsecureNoticeOwned()) {
                                             resolve(undefined);
                                             return;
@@ -1560,12 +1560,12 @@ window.addEventListener("load", () => {
                                     }
                                     try {
                                         const chained = then.call(defined, () => resolve(undefined), reject);
-                                        suppressScriptNativePromiseRejection(defined);
+                                        suppressScriptNativePromiseRejection(defined, isInsecureNoticeOwned);
                                         if (chained !== defined) {
-                                            suppressScriptNativePromiseRejection(chained);
+                                            suppressScriptNativePromiseRejection(chained, isInsecureNoticeOwned);
                                         }
                                     } catch (error) {
-                                        suppressScriptNativePromiseRejection(defined);
+                                        suppressScriptNativePromiseRejection(defined, isInsecureNoticeOwned);
                                         reject(error);
                                     }
                                 })
@@ -1599,7 +1599,7 @@ window.addEventListener("load", () => {
                                 } else {
                                     // Non-Promise object or hostile constructor: suppress any rejected native
                                     // Promise and show notice synchronously below.
-                                    suppressScriptNativePromiseRejection(defined);
+                                    suppressScriptNativePromiseRejection(defined, isInsecureNoticeOwned);
                                 }
                                 if (waitingForDialog) {
                                     nativePromise
@@ -1616,7 +1616,7 @@ window.addEventListener("load", () => {
                 }
             }
         } catch (error) {
-            suppressScriptNativePromiseRejection(defined);
+            suppressScriptNativePromiseRejection(defined, isInsecureNoticeOwned);
             if (isInsecureNoticeOwned()) {
                 warnScriptQuietly("Could not wait for md-dialog:", error);
             }
@@ -2653,6 +2653,17 @@ async function toVoiceSample(audioData, options, isStillOwned) {
         }
         return owned;
     };
+    const observeCatchSuperseded = () => {
+        if (superseded || ownershipThrew || catchOwnershipThrew) return;
+        try {
+            if (!isOwned()) {
+                superseded = true;
+            }
+        } catch {
+            catchOwnershipThrew = true;
+            // Preserve the original error if isOwned() also throws.
+        }
+    };
     try {
         if (!checkOwned()) return { base64: "", durationS: 0 };
         const clip = Boolean(isNonArrayObject(options) && readProp(options, "clip"));
@@ -2685,17 +2696,10 @@ async function toVoiceSample(audioData, options, isStillOwned) {
             }
             decoded = /** @type {AudioBuffer} */ (decodeResult.value);
         } catch (error) {
-            if (decodePromise !== undefined && !superseded && !ownershipThrew) {
-                try {
-                    if (!isOwned()) {
-                        superseded = true;
-                    }
-                } catch {
-                    catchOwnershipThrew = true;
-                    // Preserve the original error if isOwned() also throws.
-                }
+            if (decodePromise !== undefined) {
+                observeCatchSuperseded();
             }
-            suppressScriptNativePromiseRejection(decodePromise);
+            suppressScriptNativePromiseRejection(decodePromise, observeCatchSuperseded);
             if (superseded) {
                 return { base64: "", durationS: 0 };
             }
@@ -2771,17 +2775,10 @@ async function toVoiceSample(audioData, options, isStillOwned) {
             }
             rendered = /** @type {AudioBuffer} */ (renderResult.value);
         } catch (error) {
-            if (renderPromise !== undefined && !superseded && !ownershipThrew) {
-                try {
-                    if (!isOwned()) {
-                        superseded = true;
-                    }
-                } catch {
-                    catchOwnershipThrew = true;
-                    // Preserve the original error if isOwned() also throws.
-                }
+            if (renderPromise !== undefined) {
+                observeCatchSuperseded();
             }
-            suppressScriptNativePromiseRejection(renderPromise);
+            suppressScriptNativePromiseRejection(renderPromise, observeCatchSuperseded);
             if (superseded) {
                 return { base64: "", durationS: 0 };
             }
@@ -3201,9 +3198,14 @@ async function useSampleAvatar() {
         await setAvatarImage(blob, "sample image", attempt, attemptCount);
     } catch (error) {
         let superseded = isCatchSuperseded();
-        suppressScriptNativePromiseRejection(fetchPromise);
-        if (!superseded) superseded = isCatchSuperseded();
-        suppressScriptNativePromiseRejection(blobPromise);
+        const observeSuperseded = () => {
+            if (!superseded && isCatchSuperseded()) {
+                superseded = true;
+            }
+        };
+        suppressScriptNativePromiseRejection(fetchPromise, observeSuperseded);
+        observeSuperseded();
+        suppressScriptNativePromiseRejection(blobPromise, observeSuperseded);
         if (superseded || isCatchSuperseded()) return;
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
@@ -3331,9 +3333,14 @@ async function handleAudioFileInputChange(event) {
                 : `Branded voice "${fileName}" is selected. It applies from the next connection.`
         );
     } catch (error) {
-        const supersededBeforeSuppress = voiceStale || isCatchSuperseded();
-        suppressScriptNativePromiseRejection(bufferPromise);
-        if (supersededBeforeSuppress || isCatchSuperseded()) return;
+        let superseded = voiceStale || isCatchSuperseded();
+        const observeSuperseded = () => {
+            if (!superseded && isCatchSuperseded()) {
+                superseded = true;
+            }
+        };
+        suppressScriptNativePromiseRejection(bufferPromise, observeSuperseded);
+        if (superseded || isCatchSuperseded()) return;
         const selectionGenBeforeReason = brandedVoiceSelectionGeneration;
         const addGenBeforeReason = addBrandedVoiceGeneration;
         const modalOpenBeforeReason = modalOpenAttemptCount;
@@ -3400,9 +3407,14 @@ async function handleFcFileInputChange(event) {
             if (textResult.superseded || isAttemptStale("fcAttempt", attempt, attemptCount)) return;
             text = /** @type {string} */ (textResult.value);
         } catch (error) {
-            const supersededBeforeSuppress = isAttemptSuperseded("fcAttempt", attempt, attemptCount);
-            suppressScriptNativePromiseRejection(textPromise);
-            if (supersededBeforeSuppress || isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
+            let superseded = isAttemptSuperseded("fcAttempt", attempt, attemptCount);
+            const observeSuperseded = () => {
+                if (!superseded && isAttemptSuperseded("fcAttempt", attempt, attemptCount)) {
+                    superseded = true;
+                }
+            };
+            suppressScriptNativePromiseRejection(textPromise, observeSuperseded);
+            if (superseded || isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
             const modalOpenBeforeReadError = modalOpenAttemptCount;
             const dialogGenBeforeReadError = showModalGeneration;
             const reason = errorReason(error);
@@ -3763,6 +3775,13 @@ function attachScriptNativePromiseHandlers(target, onFulfilled, onRejected, opti
                     // Best effort; ignore throwing error observer.
                 }
             }
+            if (onAfterAttach && (attempt === 1 || !shouldRetry)) {
+                try {
+                    onAfterAttach();
+                } catch {
+                    // Best effort; observe ownership changes from throwing constructors.
+                }
+            }
             // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
             continue;
         }
@@ -4009,9 +4028,10 @@ function awaitOwnedValue(value, isOwned, options) {
      * Suppresses rejections on a native Promise without reading `.then`, and
      * forwards any late resolution to `onSupersededValue` when provided.
      * @param {unknown} target
+     * @param {(() => unknown) | null} [onAfterThen=null]
      * @returns {boolean}
      */
-    const cleanupAbandonedNative = (target) => {
+    const cleanupAbandonedNative = (target, onAfterThen = null) => {
         if (
             onSupersededValue &&
             attachScriptNativePromiseHandlers(
@@ -4019,12 +4039,65 @@ function awaitOwnedValue(value, isOwned, options) {
                 (resolved) => {
                     cleanupNonNativeResolved(resolved);
                 },
-                () => {}
+                () => {},
+                onAfterThen ? { onAfterAttach: onAfterThen } : null
             )
         ) {
             return true;
         }
-        return suppressScriptNativePromiseRejection(target);
+        return suppressScriptNativePromiseRejection(target, onAfterThen);
+    };
+    const createCleanupOwnershipObserver = () => {
+        let failed = false;
+        /** @type {unknown} */
+        let error;
+        let superseded = false;
+        const observe = () => {
+            if (failed || superseded) return;
+            try {
+                if (!checkOwned()) {
+                    superseded = true;
+                }
+            } catch (ownershipError) {
+                ownershipErrors.add(ownershipError);
+                failed = true;
+                error = ownershipError;
+            }
+        };
+        return {
+            observe,
+            hasFailed: () => failed,
+            getError: () => error,
+            isSuperseded: () => superseded || supersededObserved,
+        };
+    };
+    const observeSupersededQuietly = () => {
+        if (supersededObserved) return;
+        try {
+            checkOwned();
+        } catch {
+            // Defer throwing ownership errors to settlement.
+        }
+    };
+    /**
+     * @param {unknown} current
+     * @param {boolean} alreadyCleanedNative
+     * @param {boolean} cleanupNonNative
+     * @returns {Promise<{value: unknown, superseded?: boolean}>}
+     */
+    const settleSupersededAfterCleanup = (current, alreadyCleanedNative, cleanupNonNative) => {
+        if (options && options.settleSupersededNativePromise) {
+            const attachedNative = awaitNativePromise(current, null, true);
+            if (attachedNative) {
+                return attachedNative.promise;
+            }
+        }
+        if (!alreadyCleanedNative && cleanupNonNative) {
+            cleanupNonNativeResolved(current);
+        }
+        const supersededResult = { value: undefined, superseded: true };
+        supersededWrappers.add(supersededResult);
+        return Promise.resolve(supersededResult);
     };
     /**
      * @param {unknown} current
@@ -4085,8 +4158,16 @@ function awaitOwnedValue(value, isOwned, options) {
             if (!stillOwned) {
                 return settleSuperseded(current, true);
             }
-            if (!cleanupAbandonedNative(current)) {
+            const cleanupState = createCleanupOwnershipObserver();
+            const cleanedNative = cleanupAbandonedNative(current, cleanupState.observe);
+            if (!cleanedNative) {
                 cleanupNonNativeResolved(current);
+            }
+            if (cleanupState.hasFailed()) {
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current, cleanedNative, false);
             }
             return Promise.reject(error);
         }
@@ -4164,11 +4245,19 @@ function awaitOwnedValue(value, isOwned, options) {
                     return settleSuperseded(current, true);
                 }
             }
-            const isNativePromise = cleanupAbandonedNative(current);
+            const cleanupState = createCleanupOwnershipObserver();
+            const isNativePromise = cleanupAbandonedNative(current, cleanupState.observe);
             if (isNativePromise) {
                 const supersededResult = { value: undefined, superseded: true };
                 supersededWrappers.add(supersededResult);
                 return Promise.resolve(supersededResult);
+            }
+            if (cleanupState.hasFailed()) {
+                cleanupNonNativeResolved(current);
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current, false, true);
             }
             return Promise.resolve({ value: current });
         }
@@ -4272,7 +4361,14 @@ function awaitOwnedValue(value, isOwned, options) {
             if (!stillOwned) {
                 return settleSuperseded(current, false);
             }
-            cleanupAbandonedNative(current);
+            const cleanupState = createCleanupOwnershipObserver();
+            const cleanedNative = cleanupAbandonedNative(current, cleanupState.observe);
+            if (cleanupState.hasFailed()) {
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current, cleanedNative, false);
+            }
             return Promise.reject(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
         }
         return new Promise((resolve, reject) => {
@@ -4372,12 +4468,13 @@ function awaitOwnedValue(value, isOwned, options) {
                                 cleanupNonNativeResolved(nativeResolved);
                             }
                         },
-                        () => {}
+                        () => {},
+                        { onAfterAttach: observeSupersededQuietly }
                     )
                 ) {
                     return true;
                 }
-                return suppressScriptNativePromiseRejection(target);
+                return suppressScriptNativePromiseRejection(target, observeSupersededQuietly);
             };
             /** @param {unknown} resolved */
             const finish = (resolved) => {
@@ -4667,7 +4764,7 @@ function awaitOwnedValue(value, isOwned, options) {
                 watchAbandonedNative(current);
             }
             if (chained !== current) {
-                suppressScriptNativePromiseRejection(chained);
+                suppressScriptNativePromiseRejection(chained, observeSupersededQuietly);
             }
         });
     };
@@ -6116,8 +6213,16 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     } catch (error) {
         timerDisarmed = true;
         const activeSignal = signal ?? readProp(controller, "signal");
-        const { cancelled: cancelledBeforeSuppress, reason: reasonBeforeSuppress } = readCancelState(activeSignal);
-        suppressScriptNativePromiseRejection(postPromise);
+        let { cancelled: cancelledBeforeSuppress, reason: reasonBeforeSuppress } = readCancelState(activeSignal);
+        const observeCancelled = () => {
+            const state = readCancelState(activeSignal);
+            if (state.cancelled) {
+                cancelledBeforeSuppress = true;
+            } else if (reasonBeforeSuppress === undefined && state.reason !== undefined) {
+                reasonBeforeSuppress = state.reason;
+            }
+        };
+        suppressScriptNativePromiseRejection(postPromise, observeCancelled);
         if (cancelledBeforeSuppress) {
             return null;
         }
@@ -8586,13 +8691,22 @@ async function startCameraCapture() {
                     sendFramesIfWebSocket(camera, null);
                 }
             } catch (attachErr) {
-                const supersededBeforeSuppress = staleDuringAttach || isSuperseded();
-                suppressScriptNativePromiseRejection(attachPromise);
-                if (supersededBeforeSuppress || isSuperseded()) {
+                let superseded = staleDuringAttach || isSuperseded();
+                let resumeChanged = resumeAttempt !== resumeAtRtc;
+                const observeAttachSuperseded = () => {
+                    if (resumeAttempt !== resumeAtRtc) {
+                        resumeChanged = true;
+                    }
+                    if (!superseded && isSuperseded()) {
+                        superseded = true;
+                    }
+                };
+                suppressScriptNativePromiseRejection(attachPromise, observeAttachSuperseded);
+                if (superseded || isSuperseded()) {
                     stopStaleCameraCapture(true);
                     return;
                 }
-                if (resumeAttempt === resumeAtRtc) {
+                if (!resumeChanged && resumeAttempt === resumeAtRtc) {
                     throw attachErr;
                 }
             }
@@ -8604,9 +8718,14 @@ async function startCameraCapture() {
         refreshDeviceListsSafely();
     } catch (err) {
         let superseded = isSuperseded();
-        suppressScriptNativePromiseRejection(startPromise);
-        if (!superseded) superseded = isSuperseded();
-        suppressScriptNativePromiseRejection(attachPromise);
+        const observeSuperseded = () => {
+            if (!superseded && isSuperseded()) {
+                superseded = true;
+            }
+        };
+        suppressScriptNativePromiseRejection(startPromise, observeSuperseded);
+        observeSuperseded();
+        suppressScriptNativePromiseRejection(attachPromise, observeSuperseded);
         if (superseded || isSuperseded()) {
             if (cameraStarted) stopStaleCameraCapture(true);
             return;
@@ -8782,9 +8901,14 @@ async function startScreenCapture() {
             return;
         }
     } catch (err) {
-        const staleBeforeSuppress = isPrePickerStale();
-        suppressScriptNativePromiseRejection(startPromise);
-        if (staleBeforeSuppress || isPrePickerStale()) return;
+        let stale = isPrePickerStale();
+        const observeStale = () => {
+            if (!stale && isPrePickerStale()) {
+                stale = true;
+            }
+        };
+        suppressScriptNativePromiseRejection(startPromise, observeStale);
+        if (stale || isPrePickerStale()) return;
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
         const name = errorName(err);
@@ -8920,21 +9044,35 @@ async function startScreenCapture() {
                     sendFramesIfWebSocket(screen, null);
                 }
             } catch (attachErr) {
-                const supersededBeforeSuppress = staleDuringAttach || isSuperseded();
-                suppressScriptNativePromiseRejection(attachPromise);
-                if (supersededBeforeSuppress || isSuperseded()) {
+                let superseded = staleDuringAttach || isSuperseded();
+                let resumeChanged = resumeAttempt !== resumeAtRtc;
+                const observeAttachSuperseded = () => {
+                    if (resumeAttempt !== resumeAtRtc) {
+                        resumeChanged = true;
+                    }
+                    if (!superseded && isSuperseded()) {
+                        superseded = true;
+                    }
+                };
+                suppressScriptNativePromiseRejection(attachPromise, observeAttachSuperseded);
+                if (superseded || isSuperseded()) {
                     stopStaleScreenCapture(true);
                     return;
                 }
-                if (resumeAttempt === resumeAtRtc) {
+                if (!resumeChanged && resumeAttempt === resumeAtRtc) {
                     throw attachErr;
                 }
             }
         }
     } catch (err) {
-        const supersededBeforeSuppress = isSuperseded();
-        suppressScriptNativePromiseRejection(attachPromise);
-        if (supersededBeforeSuppress || isSuperseded()) {
+        let superseded = isSuperseded();
+        const observeSuperseded = () => {
+            if (!superseded && isSuperseded()) {
+                superseded = true;
+            }
+        };
+        suppressScriptNativePromiseRejection(attachPromise, observeSuperseded);
+        if (superseded || isSuperseded()) {
             stopStaleScreenCapture(true);
             return;
         }
@@ -9307,11 +9445,25 @@ async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
         }
         return devices;
     } catch (error) {
-        let supersededBeforeSuppress;
+        let supersededBeforeSuppress = false;
+        let ownershipThrew = false;
+        const observeSuperseded = () => {
+            if (supersededBeforeSuppress || ownershipThrew || !isStillOwned) return;
+            try {
+                if (!isStillOwned()) {
+                    supersededBeforeSuppress = true;
+                }
+            } catch {
+                ownershipThrew = true;
+            }
+        };
         try {
             supersededBeforeSuppress = Boolean(isStillOwned && !isStillOwned());
+        } catch (ownershipError) {
+            ownershipThrew = true;
+            throw ownershipError;
         } finally {
-            suppressScriptNativePromiseRejection(devicesPromise);
+            suppressScriptNativePromiseRejection(devicesPromise, observeSuperseded);
         }
         if (supersededBeforeSuppress || (isStillOwned && !isStillOwned())) return [];
         errorScriptQuietly("Error enumerating media devices:", error);
@@ -11853,8 +12005,13 @@ async function handleRecordClick() {
                         "It applies from the next connection."
                     );
                 } catch (error) {
-                    const abandonedBeforeSuppress = takeAbandoned || abandoned();
-                    suppressScriptNativePromiseRejection(rawAudioPromise);
+                    let abandonedBeforeSuppress = takeAbandoned || abandoned();
+                    const observeAbandoned = () => {
+                        if (!abandonedBeforeSuppress && abandoned()) {
+                            abandonedBeforeSuppress = true;
+                        }
+                    };
+                    suppressScriptNativePromiseRejection(rawAudioPromise, observeAbandoned);
                     if (abandonedBeforeSuppress || abandoned()) return;
                     const modalGenBeforeReset = modalStateChangeCount;
                     const modalOpenBeforeReset = modalOpenAttemptCount;

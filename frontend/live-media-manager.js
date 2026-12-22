@@ -340,6 +340,13 @@ function attachMediaNativePromiseHandlers(target, onFulfilled, onRejected, optio
                     // Best effort; ignore throwing error observer.
                 }
             }
+            if (onAfterAttach && (attempt === 1 || !shouldRetry)) {
+                try {
+                    onAfterAttach();
+                } catch {
+                    // Best effort; observe ownership changes from throwing constructors.
+                }
+            }
             // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
             continue;
         }
@@ -885,9 +892,10 @@ function awaitOwnedMediaValue(value, isOwned, options) {
      * Suppresses rejections on a native Promise without reading `.then`, and
      * forwards any late resolution to `onSupersededValue` when provided.
      * @param {unknown} target
+     * @param {(() => unknown) | null} [onAfterThen=null]
      * @returns {boolean}
      */
-    const cleanupAbandonedNative = (target) => {
+    const cleanupAbandonedNative = (target, onAfterThen = null) => {
         if (
             onSupersededValue &&
             attachMediaNativePromiseHandlers(
@@ -895,12 +903,65 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 (resolved) => {
                     cleanupNonNativeResolved(resolved);
                 },
-                () => {}
+                () => {},
+                onAfterThen ? { onAfterAttach: onAfterThen } : null
             )
         ) {
             return true;
         }
-        return suppressNativePromiseRejection(target);
+        return suppressNativePromiseRejection(target, onAfterThen);
+    };
+    const createCleanupOwnershipObserver = () => {
+        let failed = false;
+        /** @type {unknown} */
+        let error;
+        let superseded = false;
+        const observe = () => {
+            if (failed || superseded) return;
+            try {
+                if (!checkOwned() || isSupersededOnFailure()) {
+                    superseded = true;
+                }
+            } catch (ownershipError) {
+                ownershipErrors.add(ownershipError);
+                failed = true;
+                error = ownershipError;
+            }
+        };
+        return {
+            observe,
+            hasFailed: () => failed,
+            getError: () => error,
+            isSuperseded: () => superseded || supersededObserved,
+        };
+    };
+    const observeSupersededQuietly = () => {
+        if (supersededObserved) return;
+        try {
+            checkOwned();
+        } catch {
+            // Defer throwing ownership errors to settlement.
+        }
+    };
+    /**
+     * @param {unknown} current
+     * @param {boolean} alreadyCleanedNative
+     * @param {boolean} cleanupNonNative
+     * @returns {Promise<{value: unknown, superseded?: boolean}>}
+     */
+    const settleSupersededAfterCleanup = (current, alreadyCleanedNative, cleanupNonNative) => {
+        if (options && options.settleSupersededNativePromise) {
+            const attachedNative = awaitNativePromise(current, null, true);
+            if (attachedNative) {
+                return attachedNative.promise;
+            }
+        }
+        if (!alreadyCleanedNative && cleanupNonNative) {
+            cleanupNonNativeResolved(current);
+        }
+        const supersededResult = { value: undefined, superseded: true };
+        supersededWrappers.add(supersededResult);
+        return Promise.resolve(supersededResult);
     };
     /**
      * @param {unknown} current
@@ -961,8 +1022,16 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             if (!stillOwned || isSupersededOnFailure()) {
                 return settleSuperseded(current, true);
             }
-            if (!cleanupAbandonedNative(current)) {
+            const cleanupState = createCleanupOwnershipObserver();
+            const cleanedNative = cleanupAbandonedNative(current, cleanupState.observe);
+            if (!cleanedNative) {
                 cleanupNonNativeResolved(current);
+            }
+            if (cleanupState.hasFailed()) {
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current, cleanedNative, false);
             }
             return Promise.reject(error);
         }
@@ -1040,11 +1109,19 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                     return settleSuperseded(current, true);
                 }
             }
-            const isNativePromise = cleanupAbandonedNative(current);
+            const cleanupState = createCleanupOwnershipObserver();
+            const isNativePromise = cleanupAbandonedNative(current, cleanupState.observe);
             if (isNativePromise) {
                 const supersededResult = { value: undefined, superseded: true };
                 supersededWrappers.add(supersededResult);
                 return Promise.resolve(supersededResult);
+            }
+            if (cleanupState.hasFailed()) {
+                cleanupNonNativeResolved(current);
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current, false, true);
             }
             return Promise.resolve({ value: current });
         }
@@ -1148,7 +1225,14 @@ function awaitOwnedMediaValue(value, isOwned, options) {
             if (!stillOwned || isSupersededOnFailure()) {
                 return settleSuperseded(current, false);
             }
-            cleanupAbandonedNative(current);
+            const cleanupState = createCleanupOwnershipObserver();
+            const cleanedNative = cleanupAbandonedNative(current, cleanupState.observe);
+            if (cleanupState.hasFailed()) {
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current, cleanedNative, false);
+            }
             return Promise.reject(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
         }
         return new Promise((resolve, reject) => {
@@ -1248,12 +1332,13 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                                 cleanupNonNativeResolved(nativeResolved);
                             }
                         },
-                        () => {}
+                        () => {},
+                        { onAfterAttach: observeSupersededQuietly }
                     )
                 ) {
                     return true;
                 }
-                return suppressNativePromiseRejection(target);
+                return suppressNativePromiseRejection(target, observeSupersededQuietly);
             };
             /** @param {unknown} resolved */
             const finish = (resolved) => {
@@ -1544,7 +1629,7 @@ function awaitOwnedMediaValue(value, isOwned, options) {
                 watchAbandonedNative(current);
             }
             if (chained !== current) {
-                suppressNativePromiseRejection(chained);
+                suppressNativePromiseRejection(chained, observeSupersededQuietly);
             }
         });
     };
@@ -2612,16 +2697,23 @@ class LiveAudioOutputManager {
             isSupersededCheck = null
         ) => {
             if (!targetReady || (typeof targetReady !== "object" && typeof targetReady !== "function")) return;
+            let superseded = false;
             const checkSuperseded = () => {
+                if (superseded) return true;
                 if (!isSupersededCheck) return false;
                 try {
-                    return Boolean(isSupersededCheck());
+                    if (isSupersededCheck()) {
+                        superseded = true;
+                        return true;
+                    }
+                    return false;
                 } catch {
+                    superseded = true;
                     return true;
                 }
             };
             const supersededBeforeNative = checkSuperseded();
-            if (suppressNativePromiseRejection(targetReady)) return;
+            if (suppressNativePromiseRejection(targetReady, checkSuperseded)) return;
             try {
                 if (supersededBeforeNative || checkSuperseded()) return;
                 const fn = alreadyReadThen
@@ -2638,7 +2730,7 @@ class LiveAudioOutputManager {
                     );
                     checkSuperseded();
                     if (chainedReady !== targetReady) {
-                        suppressNativePromiseRejection(chainedReady);
+                        suppressNativePromiseRejection(chainedReady, checkSuperseded);
                     }
                 }
             } catch {
@@ -2816,7 +2908,7 @@ class LiveAudioOutputManager {
                     }
                     if (isTypeError && !isFailureSuperseded()) {
                         readySuppressed = true;
-                        if (!suppressNativePromiseRejection(ready)) {
+                        if (!suppressNativePromiseRejection(ready, isFailureSuperseded)) {
                             throw new TypeError("Audio player ready value is not thenable", { cause: attachError });
                         }
                     }
@@ -2878,7 +2970,7 @@ class LiveAudioOutputManager {
                     if (attached) {
                         isFailureSuperseded();
                         if (catchResult !== chained && catchResult !== ready) {
-                            suppressNativePromiseRejection(catchResult);
+                            suppressNativePromiseRejection(catchResult, isFailureSuperseded);
                         }
                     } else {
                         if (isFailureSuperseded()) {
@@ -2893,11 +2985,11 @@ class LiveAudioOutputManager {
                     const catchResult = catchFn.call(chained, logChunkError);
                     isFailureSuperseded();
                     if (chained !== ready) {
-                        suppressNativePromiseRejection(chained);
+                        suppressNativePromiseRejection(chained, isFailureSuperseded);
                     }
                     isFailureSuperseded();
                     if (catchResult !== chained && catchResult !== ready) {
-                        suppressNativePromiseRejection(catchResult);
+                        suppressNativePromiseRejection(catchResult, isFailureSuperseded);
                     }
                 } else {
                     /** @type {unknown} */
@@ -2912,23 +3004,33 @@ class LiveAudioOutputManager {
                     isFailureSuperseded();
                     if (attached) {
                         if (catchResult !== chained && catchResult !== ready) {
-                            suppressNativePromiseRejection(catchResult);
+                            suppressNativePromiseRejection(catchResult, isFailureSuperseded);
                         }
                     } else if (chained !== ready) {
                         // Non-Promise value or hostile constructor: fall back to no-op suppression.
-                        suppressNativePromiseRejection(chained);
+                        suppressNativePromiseRejection(chained, isFailureSuperseded);
                     }
                 }
             }
         } catch (error) {
-            const isCatchSuperseded = () =>
-                isFailureSuperseded() ||
-                (!initCalled &&
-                    ((audioOutputInitCounts.get(this) || 0) !== initBeforeEntry || isEntryGenerationSuperseded())) ||
-                (initCalled &&
-                    (audioOutputSelfCloseCounts.get(this) || 0) === selfCloseBefore &&
-                    (audioOutputSelfBackOffCounts.get(this) || 0) === selfBackOffBefore &&
-                    isEntryGenerationSuperseded());
+            let catchSuperseded = false;
+            const isCatchSuperseded = () => {
+                if (catchSuperseded) return true;
+                if (
+                    isFailureSuperseded() ||
+                    (!initCalled &&
+                        ((audioOutputInitCounts.get(this) || 0) !== initBeforeEntry ||
+                            isEntryGenerationSuperseded())) ||
+                    (initCalled &&
+                        (audioOutputSelfCloseCounts.get(this) || 0) === selfCloseBefore &&
+                        (audioOutputSelfBackOffCounts.get(this) || 0) === selfBackOffBefore &&
+                        isEntryGenerationSuperseded())
+                ) {
+                    catchSuperseded = true;
+                    return true;
+                }
+                return false;
+            };
             const supersededBeforeSuppress = isCatchSuperseded();
             if (!thenInvoked) {
                 if (supersededBeforeSuppress) {
@@ -2938,11 +3040,11 @@ class LiveAudioOutputManager {
                 }
             } else {
                 if (!readySuppressed && (!thenReturned || (typeof thenFn === "function" && !isNativeReadyThen))) {
-                    suppressNativePromiseRejection(ready);
+                    suppressNativePromiseRejection(ready, isCatchSuperseded);
                 }
                 isCatchSuperseded();
                 if (chained !== ready) {
-                    suppressNativePromiseRejection(chained);
+                    suppressNativePromiseRejection(chained, isCatchSuperseded);
                 }
             }
             if (!supersededBeforeSuppress && !isCatchSuperseded()) {
@@ -3073,7 +3175,7 @@ class LiveAudioOutputManager {
             if (typeof then === "function" && !isNativeThen) {
                 result = then.call(ready, onWorkletReady, onWorkletRejected);
                 isReadySuperseded();
-                suppressNativePromiseRejection(ready);
+                suppressNativePromiseRejection(ready, isReadySuperseded);
                 if (result !== ready) {
                     suppressPromiseRejection(result, () => !isReadySuperseded());
                 }
@@ -3090,15 +3192,15 @@ class LiveAudioOutputManager {
                     suppressPromiseRejection(result, () => !isReadySuperseded());
                 }
             } else {
-                suppressNativePromiseRejection(ready);
+                suppressNativePromiseRejection(ready, isReadySuperseded);
             }
         } catch {
             // Best effort; ignore throwing thenables or non-Promise receivers during clear.
             isReadySuperseded();
-            suppressNativePromiseRejection(ready);
+            suppressNativePromiseRejection(ready, isReadySuperseded);
             if (result !== ready) {
                 isReadySuperseded();
-                suppressNativePromiseRejection(result);
+                suppressNativePromiseRejection(result, isReadySuperseded);
             }
         }
     }
@@ -3559,7 +3661,7 @@ class LiveAudioOutputManager {
                             })
                         ) {
                             const supersededBeforeSuppress = isSuperseded();
-                            suppressNativePromiseRejection(result);
+                            suppressNativePromiseRejection(result, isSuperseded);
                             if (supersededBeforeSuppress || isSuperseded()) return;
                             warnOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
                         }
@@ -3584,11 +3686,11 @@ class LiveAudioOutputManager {
                     ) {
                         // Non-Promise value or hostile constructor: fall back to no-op suppression.
                         isSuperseded();
-                        suppressNativePromiseRejection(result);
+                        suppressNativePromiseRejection(result, isSuperseded);
                     }
                 } catch (error) {
                     const supersededBeforeSuppress = isSuperseded();
-                    suppressNativePromiseRejection(result);
+                    suppressNativePromiseRejection(result, isSuperseded);
                     if (supersededBeforeSuppress || isSuperseded()) return;
                     warnOnce(error);
                 }
@@ -4067,7 +4169,7 @@ class LiveAudioOutputManager {
             }
         } catch (error) {
             const wasSupersededBeforeSuppress = isSyncInitSuperseded();
-            suppressNativePromiseRejection(moduleResult);
+            suppressNativePromiseRejection(moduleResult, isSyncInitSuperseded);
             const wasSupersededBeforeLog = wasSupersededBeforeSuppress || isSyncInitSuperseded();
             if (!wasSupersededBeforeLog) {
                 errorMediaQuietly("Could not load the audio player:", error);
@@ -5883,7 +5985,7 @@ class LiveAudioInputManager {
             if (hasStreamPromise) {
                 observeGenerationSuperseded();
             }
-            suppressNativePromiseRejection(streamPromise);
+            suppressNativePromiseRejection(streamPromise, observeGenerationSuperseded);
             const disconnectedSince = releasePreStreamResources(null);
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
@@ -6086,7 +6188,7 @@ class LiveAudioInputManager {
             if (hasAddModulePromise) {
                 observeGenerationSuperseded();
             }
-            suppressNativePromiseRejection(addModulePromise);
+            suppressNativePromiseRejection(addModulePromise, observeGenerationSuperseded);
             // Superseded: disconnectMicrophone() already released both, and
             // the fields may hold a newer connect's stream.
             if (isConnectSuperseded()) {
@@ -8681,7 +8783,7 @@ class LiveFrameSource {
                         })
                     ) {
                         const supersededBeforeSuppress = isSuperseded();
-                        suppressNativePromiseRejection(frameData);
+                        suppressNativePromiseRejection(frameData, isSuperseded);
                         if (supersededBeforeSuppress || isSuperseded()) return;
                         errorMediaQuietly(
                             "Error capturing video frame:",
@@ -8708,11 +8810,12 @@ class LiveFrameSource {
                 ) {
                     // Non-Promise value or hostile constructor: fall back to no-op suppression.
                     isSuperseded();
-                    suppressNativePromiseRejection(frameData);
+                    suppressNativePromiseRejection(frameData, isSuperseded);
                 }
             } catch (error) {
-                suppressNativePromiseRejection(frameData);
-                if (isSuperseded()) return;
+                const supersededBeforeSuppress = isSuperseded();
+                suppressNativePromiseRejection(frameData, isSuperseded);
+                if (supersededBeforeSuppress || isSuperseded()) return;
                 errorMediaQuietly("Error capturing video frame:", error);
             }
         }
@@ -8858,7 +8961,7 @@ class LiveVideoManager extends LiveFrameSource {
             if (hasStreamPromise) {
                 observeGenerationSuperseded();
             }
-            suppressNativePromiseRejection(streamPromise);
+            suppressNativePromiseRejection(streamPromise, observeGenerationSuperseded);
             // Abandoned (e.g. by a device change); the caller would stop the newer camera.
             if (observeGenerationSuperseded()) return false;
             throw error;
@@ -9037,7 +9140,7 @@ class LiveScreenManager extends LiveFrameSource {
             if (hasStreamPromise) {
                 observeGenerationSuperseded();
             }
-            suppressNativePromiseRejection(streamPromise);
+            suppressNativePromiseRejection(streamPromise, observeGenerationSuperseded);
             if (observeGenerationSuperseded()) return false;
             throw error;
         }
@@ -9366,7 +9469,7 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
                     })
                 ) {
                     const stillCurrent = isCurrent();
-                    suppressNativePromiseRejection(result);
+                    suppressNativePromiseRejection(result, isCurrent);
                     if (!stillCurrent || !isCurrent()) return;
                     logOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
                 }
@@ -9385,11 +9488,11 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
             ) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
                 isCurrent();
-                suppressNativePromiseRejection(result);
+                suppressNativePromiseRejection(result, isCurrent);
             }
         } catch (error) {
             const stillCurrent = isCurrent();
-            suppressNativePromiseRejection(result);
+            suppressNativePromiseRejection(result, isCurrent);
             if (!stillCurrent || !isCurrent()) return;
             logOnce(error);
         }
@@ -9474,7 +9577,7 @@ function playVideoElement(video, onError, isStillOwned = null) {
                     })
                 ) {
                     const stillOwned = shouldRun();
-                    suppressNativePromiseRejection(result);
+                    suppressNativePromiseRejection(result, shouldRun);
                     if (!stillOwned || !shouldRun()) return;
                     handleOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
                 }
@@ -9493,11 +9596,11 @@ function playVideoElement(video, onError, isStillOwned = null) {
             ) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
                 shouldRun();
-                suppressNativePromiseRejection(result);
+                suppressNativePromiseRejection(result, shouldRun);
             }
         } catch (error) {
             const stillOwned = shouldRun();
-            suppressNativePromiseRejection(result);
+            suppressNativePromiseRejection(result, shouldRun);
             if (!stillOwned || !shouldRun()) return;
             handleOnce(error);
         }
@@ -13581,7 +13684,7 @@ class G3RtcWebRtcManager {
             let superseded = hasStreamPromise
                 ? isSupersededOrGenerationChanged()
                 : isStopped() || isDataMicGenerationChanged() || isSupersededByNewerStart();
-            suppressNativePromiseRejection(streamPromise);
+            suppressNativePromiseRejection(streamPromise, isSupersededOrGenerationChanged);
             // Superseded while the prompt was open (see below); reporting the
             // refusal would make the caller turn off the newer mic.
             if (!superseded) {

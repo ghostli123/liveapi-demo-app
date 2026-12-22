@@ -1146,6 +1146,13 @@ function attachApiNativePromiseHandlers(target, onFulfilled, onRejected, options
                     // Best effort; ignore throwing error observer.
                 }
             }
+            if (onAfterAttach && (attempt === 1 || !shouldRetry)) {
+                try {
+                    onAfterAttach();
+                } catch {
+                    // Best effort; observe ownership changes from throwing constructors.
+                }
+            }
             // Retry once in case a one-shot throwing .constructor getter succeeds on read #2.
             continue;
         }
@@ -1296,6 +1303,53 @@ function awaitOwnedApiValue(value, isOwned, options) {
         }
         return null;
     };
+    const createCleanupOwnershipObserver = () => {
+        let failed = false;
+        /** @type {unknown} */
+        let error;
+        let superseded = false;
+        const observe = () => {
+            if (failed || superseded) return;
+            try {
+                if (!checkOwned()) {
+                    superseded = true;
+                }
+            } catch (ownershipError) {
+                ownershipErrors.add(ownershipError);
+                failed = true;
+                error = ownershipError;
+            }
+        };
+        return {
+            observe,
+            hasFailed: () => failed,
+            getError: () => error,
+            isSuperseded: () => superseded || supersededObserved,
+        };
+    };
+    const observeSupersededQuietly = () => {
+        if (supersededObserved) return;
+        try {
+            checkOwned();
+        } catch {
+            // Defer throwing ownership errors to settlement.
+        }
+    };
+    /**
+     * @param {unknown} current
+     * @returns {Promise<{value: unknown, superseded?: boolean}>}
+     */
+    const settleSupersededAfterCleanup = (current) => {
+        if (options && options.settleSupersededNativePromise) {
+            const attachedNative = awaitNativePromise(current, null, true);
+            if (attachedNative) {
+                return attachedNative.promise;
+            }
+        }
+        const supersededResult = { value: undefined, superseded: true };
+        supersededWrappers.add(supersededResult);
+        return Promise.resolve(supersededResult);
+    };
     /**
      * @param {unknown} current
      * @returns {Promise<{value: unknown, superseded?: boolean}>}
@@ -1347,7 +1401,14 @@ function awaitOwnedApiValue(value, isOwned, options) {
             if (!stillOwned) {
                 return settleSuperseded(current);
             }
-            suppressApiNativePromiseRejection(current);
+            const cleanupState = createCleanupOwnershipObserver();
+            suppressApiNativePromiseRejection(current, cleanupState.observe);
+            if (cleanupState.hasFailed()) {
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current);
+            }
             return Promise.reject(error);
         }
         try {
@@ -1418,11 +1479,18 @@ function awaitOwnedApiValue(value, isOwned, options) {
                     return settleSuperseded(current);
                 }
             }
-            const isNativePromise = suppressApiNativePromiseRejection(current);
+            const cleanupState = createCleanupOwnershipObserver();
+            const isNativePromise = suppressApiNativePromiseRejection(current, cleanupState.observe);
             if (isNativePromise) {
                 const supersededResult = { value: undefined, superseded: true };
                 supersededWrappers.add(supersededResult);
                 return Promise.resolve(supersededResult);
+            }
+            if (cleanupState.hasFailed()) {
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current);
             }
             return Promise.resolve({ value: current });
         }
@@ -1523,7 +1591,14 @@ function awaitOwnedApiValue(value, isOwned, options) {
             if (!stillOwned) {
                 return settleSuperseded(current);
             }
-            suppressApiNativePromiseRejection(current);
+            const cleanupState = createCleanupOwnershipObserver();
+            suppressApiNativePromiseRejection(current, cleanupState.observe);
+            if (cleanupState.hasFailed()) {
+                return Promise.reject(cleanupState.getError());
+            }
+            if (cleanupState.isSuperseded()) {
+                return settleSupersededAfterCleanup(current);
+            }
             return Promise.reject(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
         }
         return new Promise((resolve, reject) => {
@@ -1804,10 +1879,10 @@ function awaitOwnedApiValue(value, isOwned, options) {
                 }
             }
             if (!flushDeferredSyncOutcome()) {
-                suppressApiNativePromiseRejection(current);
+                suppressApiNativePromiseRejection(current, observeSupersededQuietly);
             }
             if (chained !== current) {
-                suppressApiNativePromiseRejection(chained);
+                suppressApiNativePromiseRejection(chained, observeSupersededQuietly);
             }
         });
     };
@@ -1896,7 +1971,7 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
                     })
                 ) {
                     const stillOwned = isOwned();
-                    suppressApiNativePromiseRejection(result);
+                    suppressApiNativePromiseRejection(result, isOwned);
                     if (!stillOwned || !isOwned()) return !handled;
                     handleOnce(hasAttachError ? attachError : new TypeError("Failed to attach Promise handlers"));
                     return false;
@@ -1916,11 +1991,11 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
             ) {
                 // Non-Promise value or hostile constructor: fall back to no-op suppression.
                 isOwned();
-                suppressApiNativePromiseRejection(result);
+                suppressApiNativePromiseRejection(result, isOwned);
             }
         } catch (error) {
             const stillOwned = isOwned();
-            suppressApiNativePromiseRejection(result);
+            suppressApiNativePromiseRejection(result, isOwned);
             if (!stillOwned || !isOwned()) return !handled;
             handleOnce(error);
             return false;
@@ -8887,7 +8962,8 @@ class GeminiLiveAPI {
                 if (!isOwned()) return;
                 if (typeof logFn === "function") {
                     suppressApiNativePromiseRejection(
-                        logFn.call(consoleObj, "setup message: ", serialized)
+                        logFn.call(consoleObj, "setup message: ", serialized),
+                        isOwned
                     );
                 }
             }

@@ -107473,3 +107473,338 @@ test("attachMediaNativePromiseHandlers(), awaitOwnedMediaValue(), toSafePromise(
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("catch-path and cleanup suppressNativePromiseRejection() calls observe sticky supersession across Symbol.species bounce-backs", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const makeCatchSpeciesPromise = (BasePromise, { mode = "deferred", error = null, onSpecies }) => {
+        let armed = false;
+        let speciesCalls = 0;
+        let rejectP;
+        class CatchSpeciesPromise extends BasePromise {
+            static get [Symbol.species]() {
+                if (armed) {
+                    speciesCalls += 1;
+                    onSpecies(speciesCalls);
+                }
+                return CatchSpeciesPromise;
+            }
+        }
+        const p = new CatchSpeciesPromise((_, reject) => {
+            rejectP = reject;
+        });
+        if (mode === "throw-then") {
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                get() {
+                    armed = true;
+                    throw error;
+                },
+            });
+        }
+        return {
+            p,
+            arm: () => {
+                armed = true;
+            },
+            reject: (e) => rejectP(e),
+            getSpeciesCalls: () => speciesCalls,
+        };
+    };
+
+    try {
+        // 1. LiveVideoManager.startWebcam() & LiveScreenManager.startCapture(): deferred-reject catch & throwing-.then cleanup.
+        for (const kind of ["webcam-deferred", "webcam-throw-then", "screen-deferred", "screen-throw-then"]) {
+            let mgr;
+            let sp;
+            const isWebcam = kind.startsWith("webcam");
+            const isThrowThen = kind.endsWith("throw-then");
+            const ctx = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoManager", "LiveScreenManager", "globalThis"],
+                {
+                    console: { log() {}, warn() {}, error() {} },
+                    navigator: {
+                        mediaDevices: {
+                            [isWebcam ? "getUserMedia" : "getDisplayMedia"]() {
+                                const origGen = mgr.generation;
+                                sp = makeCatchSpeciesPromise(ctx.globalThis.Promise, {
+                                    mode: isThrowThen ? "throw-then" : "deferred",
+                                    error: new Error(`${kind}-boom`),
+                                    onSpecies: (n) => {
+                                        if (n === 1) mgr.generation = origGen + 9;
+                                        else if (n === 2) mgr.generation = origGen;
+                                    },
+                                });
+                                if (!isThrowThen) {
+                                    queueMicrotask(() => {
+                                        sp.arm();
+                                        sp.reject(new Error(`${kind}-async`));
+                                    });
+                                }
+                                return sp.p;
+                            },
+                        },
+                    },
+                }
+            );
+            const preview = { srcObject: null, play: () => Promise.resolve() };
+            mgr = isWebcam ? new ctx.LiveVideoManager(preview, null) : new ctx.LiveScreenManager(preview, null);
+            const res = isWebcam ? await mgr.startWebcam() : await mgr.startCapture();
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, `1 (${kind}): species ran`);
+            assert.equal(res, false, `1 (${kind}): returned false quietly instead of rethrowing`);
+        }
+
+        // 2. LiveAudioInputManager.connectMicrophone(): streamPromise & addModulePromise catch bounce-backs + positive control.
+        for (const stage of ["stream-deferred", "stream-throw-then", "module-deferred", "module-throw-then"]) {
+            let mgr;
+            let sp;
+            let closed = 0;
+            const isThrowThen = stage.endsWith("throw-then");
+            const isStream = stage.startsWith("stream");
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioInputManager", "globalThis"], {
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = {
+                            addModule: () => {
+                                const origGen = mgr.generation;
+                                sp = makeCatchSpeciesPromise(ctx.globalThis.Promise, {
+                                    mode: isThrowThen ? "throw-then" : "deferred",
+                                    error: new Error("addModule-boom"),
+                                    onSpecies: (n) => {
+                                        if (n === 1) mgr.generation = origGen + 7;
+                                        else if (n === 2) mgr.generation = origGen;
+                                    },
+                                });
+                                if (!isThrowThen) {
+                                    queueMicrotask(() => {
+                                        sp.arm();
+                                        sp.reject(new Error("addModule-async"));
+                                    });
+                                }
+                                return sp.p;
+                            },
+                        };
+                    }
+                    close() {
+                        closed += 1;
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            if (!isStream) {
+                                const track = { readyState: "live", stop() {}, addEventListener() {} };
+                                return Promise.resolve({
+                                    getTracks: () => [track],
+                                    getAudioTracks: () => [track],
+                                });
+                            }
+                            const origGen = mgr.generation;
+                            sp = makeCatchSpeciesPromise(ctx.globalThis.Promise, {
+                                mode: isThrowThen ? "throw-then" : "deferred",
+                                error: new Error("gum-boom"),
+                                onSpecies: (n) => {
+                                    if (n === 1) mgr.generation = origGen + 7;
+                                    else if (n === 2) mgr.generation = origGen;
+                                },
+                            });
+                            if (!isThrowThen) {
+                                queueMicrotask(() => {
+                                    sp.arm();
+                                    sp.reject(new Error("gum-async"));
+                                });
+                            }
+                            return sp.p;
+                        },
+                    },
+                },
+            });
+            mgr = new ctx.LiveAudioInputManager();
+            await assert.doesNotReject(() => mgr.connectMicrophone(), `2 (${stage}): resolved quietly`);
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, `2 (${stage}): species ran`);
+            assert.ok(closed >= 1, `2 (${stage}): closed audio context`);
+        }
+
+        // 3. G3RtcWebRtcManager.startMicrophone(): streamPromise catch bounce-back on micGeneration.
+        for (const mode of ["deferred", "throw-then"]) {
+            let rtc;
+            let sp;
+            const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "globalThis"], {
+                console: { log() {}, warn() {}, error() {} },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia() {
+                            const origGen = rtc.micGeneration;
+                            sp = makeCatchSpeciesPromise(ctx.globalThis.Promise, {
+                                mode,
+                                error: new Error("rtc-mic-boom"),
+                                onSpecies: (n) => {
+                                    if (n === 1) rtc.micGeneration = origGen + 5;
+                                    else if (n === 2) rtc.micGeneration = origGen;
+                                },
+                            });
+                            if (mode === "deferred") {
+                                queueMicrotask(() => {
+                                    sp.arm();
+                                    sp.reject(new Error("rtc-mic-async"));
+                                });
+                            }
+                            return sp.p;
+                        },
+                    },
+                },
+            });
+            rtc = new ctx.G3RtcWebRtcManager(null);
+            await assert.doesNotReject(() => rtc.startMicrophone(), `3 (${mode}): resolved quietly`);
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, `3 (${mode}): species ran`);
+        }
+
+        // 4. LiveAudioOutputManager._resumeAudioContext(), playAudioChunk(), _initializeAudioContext(),
+        //    invokeMediaCallbackIf(), and playVideoElement(): catch suppressions with bounce-backs + positive controls.
+        {
+            const warns = [];
+            const errors = [];
+            const ctx = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioOutputManager", "invokeMediaCallbackIf", "playVideoElement", "globalThis"],
+                {
+                    atob,
+                    console: {
+                        log() {},
+                        warn: (...a) => warns.push(a),
+                        error: (...a) => errors.push(a),
+                    },
+                }
+            );
+
+            // 4a. _resumeAudioContext() catch with throwing .then + species bounce-back.
+            const out1 = new ctx.LiveAudioOutputManager();
+            const origGen1 = out1.generation;
+            let sp1;
+            const audioCtx1 = {
+                state: "suspended",
+                resume() {
+                    sp1 = makeCatchSpeciesPromise(ctx.globalThis.Promise, {
+                        mode: "throw-then",
+                        error: new Error("resume-then-boom"),
+                        onSpecies: (n) => {
+                            if (n === 1) out1.generation = origGen1 + 3;
+                            else if (n === 2) out1.generation = origGen1;
+                        },
+                    });
+                    return sp1.p;
+                },
+            };
+            out1.audioContext = audioCtx1;
+            out1._resumeAudioContext(audioCtx1);
+            await settle();
+            assert.ok(sp1.getSpeciesCalls() >= 2, "4a: species ran");
+            assert.deepEqual(warns, [], "4a: suppressed stale resume warning");
+
+            // 4b. playAudioChunk() catch with throwing ready.then + species bounce-back.
+            const out2 = new ctx.LiveAudioOutputManager();
+            const origGen2 = out2.generation;
+            let sp2;
+            let reported = 0;
+            out2.reportFailure = () => {
+                reported += 1;
+            };
+            out2._initializeAudioContext = () => {
+                sp2 = makeCatchSpeciesPromise(ctx.globalThis.Promise, {
+                    mode: "throw-then",
+                    error: new Error("ready-then-boom"),
+                    onSpecies: (n) => {
+                        if (n === 1) out2.generation = origGen2 + 4;
+                        else if (n === 2) out2.generation = origGen2;
+                    },
+                });
+                return { ready: sp2.p, audioContext: { state: "running" } };
+            };
+            out2.playAudioChunk("AAAA");
+            await settle();
+            assert.ok(sp2.getSpeciesCalls() >= 2, "4b: species ran");
+            assert.deepEqual(errors, [], "4b: suppressed stale audio error log");
+            assert.equal(reported, 0, "4b: did not invoke reportFailure");
+
+            // 4c. invokeMediaCallbackIf() & playVideoElement() catch with throwing .then + species bounce-back.
+            let owned = true;
+            let sp3;
+            const receiver = {
+                onNewFrame() {
+                    sp3 = makeCatchSpeciesPromise(ctx.globalThis.Promise, {
+                        mode: "throw-then",
+                        error: new Error("cb-then-boom"),
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    return sp3.p;
+                },
+            };
+            ctx.invokeMediaCallbackIf(receiver, "onNewFrame", () => owned);
+            await settle();
+            assert.ok(sp3.getSpeciesCalls() >= 2, "4c (invokeMediaCallbackIf): species ran");
+            assert.deepEqual(errors, [], "4c (invokeMediaCallbackIf): suppressed stale callback error");
+
+            let playOwned = true;
+            let playErrors = 0;
+            let sp4;
+            ctx.playVideoElement(
+                {
+                    play() {
+                        sp4 = makeCatchSpeciesPromise(ctx.globalThis.Promise, {
+                            mode: "throw-then",
+                            error: new Error("play-then-boom"),
+                            onSpecies: (n) => {
+                                if (n === 1) playOwned = false;
+                                else if (n === 2) playOwned = true;
+                            },
+                        });
+                        return sp4.p;
+                    },
+                },
+                () => {
+                    playErrors += 1;
+                },
+                () => playOwned
+            );
+            await settle();
+            assert.ok(sp4.getSpeciesCalls() >= 2, "4c (playVideoElement): species ran");
+            assert.equal(playErrors, 0, "4c (playVideoElement): suppressed stale play error");
+
+            // 4d. Positive control: live playVideoElement() throwing .then still reports error.
+            let livePlayErrors = 0;
+            const plainErr = {
+                get then() {
+                    throw new Error("live-play-then-boom");
+                },
+            };
+            ctx.playVideoElement(
+                { play: () => plainErr },
+                () => {
+                    livePlayErrors += 1;
+                },
+                () => true
+            );
+            assert.equal(livePlayErrors, 1, "4d: positive control reported play error");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

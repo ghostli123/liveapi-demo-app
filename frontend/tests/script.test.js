@@ -81164,3 +81164,622 @@ test("setAvatarImage() and blobToBase64() latch sticky supersession across FileR
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("catch-path and cleanup suppressScriptNativePromiseRejection() calls observe sticky supersession across Symbol.species bounce-backs", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    const makeCatchSpeciesPromise = (BasePromise, { mode = "resolve", value = undefined, error = null, onSpecies }) => {
+        let armed = false;
+        let speciesCalls = 0;
+        let resolveP;
+        let rejectP;
+        class CatchSpeciesPromise extends BasePromise {
+            static get [Symbol.species]() {
+                if (armed) {
+                    speciesCalls += 1;
+                    onSpecies(speciesCalls);
+                }
+                return CatchSpeciesPromise;
+            }
+        }
+        const p = new CatchSpeciesPromise((resolve, reject) => {
+            resolveP = resolve;
+            rejectP = reject;
+            if (mode === "resolve") resolve(value);
+            else if (mode === "reject-sync") reject(error);
+        });
+        if (mode === "throw-then") {
+            Object.defineProperty(p, "then", {
+                configurable: true,
+                get() {
+                    armed = true;
+                    throw error;
+                },
+            });
+        }
+        return {
+            p,
+            arm: () => {
+                armed = true;
+            },
+            resolve: (v) => resolveP(v),
+            reject: (e) => rejectP(e),
+            getSpeciesCalls: () => speciesCalls,
+        };
+    };
+
+    try {
+        // 1. useSampleAvatar(): fetchPromise and blobPromise catch suppressions + positive control.
+        for (const realm of ["vm", "host"]) {
+            const modals = [];
+            const app = loadApp({});
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const BasePromise = realm === "vm" ? app.context.globalThis.Promise : Promise;
+            let origAttempt = 0;
+            let sp;
+            app.context.globalThis.fetch = () => {
+                origAttempt = app.context.AppState.avatarAttempt;
+                sp = makeCatchSpeciesPromise(BasePromise, {
+                    mode: "resolve",
+                    value: {
+                        get ok() {
+                            sp.arm();
+                            return false;
+                        },
+                        status: 500,
+                    },
+                    onSpecies: (n) => {
+                        if (n === 1) app.context.AppState.avatarAttempt = origAttempt + 99;
+                        else if (n === 2) app.context.AppState.avatarAttempt = origAttempt;
+                    },
+                });
+                return sp.p;
+            };
+            await app.context.useSampleAvatar();
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, `useSampleAvatar(${realm}/fetch): species ran`);
+            assert.deepEqual(modals, [], `useSampleAvatar(${realm}/fetch): suppressed stale modal`);
+        }
+        {
+            // blobPromise catch path after blob() resolves and FileReader throws, plus positive control.
+            const modals = [];
+            const app = loadApp({
+                FileReader: class {
+                    readAsDataURL() {
+                        throw new Error("reader-boom");
+                    }
+                },
+            });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            let origAttempt = 0;
+            let sp;
+            app.context.globalThis.fetch = () => {
+                origAttempt = app.context.AppState.avatarAttempt;
+                return Promise.resolve({
+                    ok: true,
+                    blob: () => {
+                        sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                            mode: "resolve",
+                            value: {
+                                size: 8,
+                                get type() {
+                                    sp.arm();
+                                    return "image/png";
+                                },
+                            },
+                            onSpecies: (n) => {
+                                if (n === 1) app.context.AppState.avatarAttempt = origAttempt + 55;
+                                else if (n === 2) app.context.AppState.avatarAttempt = origAttempt;
+                            },
+                        });
+                        return sp.p;
+                    },
+                });
+            };
+            await app.context.useSampleAvatar();
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, "useSampleAvatar(blob): species ran");
+            assert.deepEqual(modals, [], "useSampleAvatar(blob): suppressed stale modal");
+
+            const liveModals = [];
+            const liveApp = loadApp({});
+            liveApp.context.AppUI.showModal = (msg) => liveModals.push(msg);
+            liveApp.context.globalThis.fetch = () => Promise.resolve({ ok: false, status: 503 });
+            await liveApp.context.useSampleAvatar();
+            assert.deepEqual(liveModals, ["Could not load the sample avatar image: HTTP 503"]);
+        }
+
+        // 2. toVoiceSample(): decodePromise & renderPromise catch + throwing-.then cleanup + positive control.
+        for (const stage of ["decode-catch", "decode-throw-then", "render-catch", "render-throw-then"]) {
+            const app = loadApp({});
+            let owned = true;
+            let sp;
+            let ctorCalls = 0;
+            app.context.globalThis.OfflineAudioContext = class {
+                constructor() {
+                    ctorCalls += 1;
+                }
+                decodeAudioData() {
+                    if (stage === "decode-throw-then") {
+                        sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                            mode: "throw-then",
+                            error: new Error("decode-then-boom"),
+                            onSpecies: (n) => {
+                                if (n === 1) owned = false;
+                                else if (n === 2) owned = true;
+                            },
+                        });
+                        return sp.p;
+                    }
+                    if (stage === "decode-catch") {
+                        sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                            mode: "deferred",
+                            onSpecies: (n) => {
+                                if (n === 1) owned = false;
+                                else if (n === 2) owned = true;
+                            },
+                        });
+                        queueMicrotask(() => {
+                            sp.arm();
+                            sp.reject(new Error("decode-async-reject"));
+                        });
+                        return sp.p;
+                    }
+                    return Promise.resolve({ duration: 1, numberOfChannels: 1, length: 24000, sampleRate: 24000 });
+                }
+                createBufferSource() {
+                    return { connect() {}, start() {} };
+                }
+                startRendering() {
+                    if (stage === "render-throw-then") {
+                        sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                            mode: "throw-then",
+                            error: new Error("render-then-boom"),
+                            onSpecies: (n) => {
+                                if (n === 1) owned = false;
+                                else if (n === 2) owned = true;
+                            },
+                        });
+                        return sp.p;
+                    }
+                    sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                        mode: "deferred",
+                        onSpecies: (n) => {
+                            if (n === 1) owned = false;
+                            else if (n === 2) owned = true;
+                        },
+                    });
+                    queueMicrotask(() => {
+                        sp.arm();
+                        sp.reject(new Error("render-async-reject"));
+                    });
+                    return sp.p;
+                }
+            };
+            const res = await app.context.toVoiceSample(new ArrayBuffer(8), undefined, () => owned);
+            await settle();
+            assert.ok(ctorCalls >= 1, `toVoiceSample(${stage}): OfflineAudioContext ran`);
+            assert.ok(sp.getSpeciesCalls() >= 2, `toVoiceSample(${stage}): species bounce-back ran`);
+            assert.equal(res.base64, "", `toVoiceSample(${stage}): settled quietly without rethrowing`);
+            assert.equal(res.durationS, 0);
+        }
+        {
+            const app = loadApp({});
+            app.context.globalThis.OfflineAudioContext = class {
+                decodeAudioData() {
+                    return Promise.reject(new Error("decode-live-fail"));
+                }
+            };
+            await assert.rejects(
+                () => app.context.toVoiceSample(new ArrayBuffer(8), undefined, () => true),
+                /decode-live-fail/,
+                "toVoiceSample positive control still rejects"
+            );
+        }
+
+        // 3. handleAudioFileInputChange(): bufferPromise catch suppression + positive control.
+        {
+            const modals = [];
+            const errors = [];
+            const app = loadApp({ console: { log() {}, warn() {}, error: (...a) => errors.push(a) } });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            let origAttempt = 0;
+            let sp;
+            app.context.globalThis.OfflineAudioContext = class {
+                decodeAudioData() {
+                    sp.arm();
+                    throw new Error("decode-boom");
+                }
+            };
+            const file = {
+                name: "clip.wav",
+                size: 64,
+                arrayBuffer() {
+                    origAttempt = app.context.AppState.voiceAttempt;
+                    sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                        mode: "resolve",
+                        value: new ArrayBuffer(8),
+                        onSpecies: (n) => {
+                            if (n === 1) app.context.AppState.voiceAttempt = origAttempt + 77;
+                            else if (n === 2) app.context.AppState.voiceAttempt = origAttempt;
+                        },
+                    });
+                    return sp.p;
+                },
+            };
+            await app.context.handleAudioFileInputChange({ target: { files: [file], value: "clip.wav" } });
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, "handleAudioFileInputChange: species ran");
+            assert.deepEqual(modals, [], "handleAudioFileInputChange: suppressed stale modal");
+            assert.deepEqual(errors, [], "handleAudioFileInputChange: suppressed stale console.error");
+        }
+
+        // 4. handleFcFileInputChange(): textPromise deferred-reject catch & throwing-.then cleanup + positive control.
+        for (const mode of ["deferred", "throw-then"]) {
+            const modals = [];
+            const app = loadApp({});
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            let origAttempt = 0;
+            let sp;
+            const file = {
+                name: "tools.json",
+                size: 64,
+                text() {
+                    origAttempt = app.context.AppState.fcAttempt;
+                    sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                        mode,
+                        error: new Error("fc-boom"),
+                        onSpecies: (n) => {
+                            if (n === 1) app.context.AppState.fcAttempt = origAttempt + 66;
+                            else if (n === 2) app.context.AppState.fcAttempt = origAttempt;
+                        },
+                    });
+                    if (mode === "deferred") {
+                        queueMicrotask(() => {
+                            sp.arm();
+                            sp.reject(new Error("fc-async-fail"));
+                        });
+                    }
+                    return sp.p;
+                },
+            };
+            await app.context.handleFcFileInputChange({ target: { files: [file], value: "tools.json" } });
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, `handleFcFileInputChange(${mode}): species ran`);
+            assert.deepEqual(modals, [], `handleFcFileInputChange(${mode}): suppressed stale modal`);
+        }
+
+        // 5. simulateFunctionResponse(): postPromise catch suppression with call.cancelled bounce-back + positive control.
+        {
+            const errors = [];
+            const app = loadApp({
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+                setTimeout,
+                clearTimeout,
+            });
+            const ws = { readyState: 1 };
+            let sp;
+            const call = { controller: { signal: { aborted: false, reason: undefined }, abort() {} }, cancelled: false };
+            app.context.AppState.geminiLiveApi = {
+                webSocket: ws,
+                sessionId: "sid-fc",
+                sendPostRequest() {
+                    sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                        mode: "deferred",
+                        onSpecies: (n) => {
+                            if (n === 1) call.cancelled = true;
+                            else if (n === 2) call.cancelled = false;
+                        },
+                    });
+                    queueMicrotask(() => {
+                        sp.arm();
+                        sp.reject(new Error("sim-net-fail"));
+                    });
+                    return sp.p;
+                },
+            };
+            const res = await app.context.simulateFunctionResponse({ name: "getWeather", args: {} }, "sid-fc", ws, call);
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, "simulateFunctionResponse: species ran");
+            assert.equal(res, null, "simulateFunctionResponse: returned null on cancelled bounce-back");
+            assert.deepEqual(errors, [], "simulateFunctionResponse: suppressed stale console.error");
+        }
+
+        // 6. startCameraCapture(): startPromise deferred-reject catch, throwing-.then cleanup, & attachPromise inner catch.
+        for (const mode of ["start-deferred", "start-throw-then", "attach-deferred"]) {
+            const modals = [];
+            const errors = [];
+            const app = loadApp({ console: { log() {}, warn() {}, error: (...a) => errors.push(a) } });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            let origAttempt = 0;
+            let stopCalls = 0;
+            let sp;
+            app.context.AppState.liveVideoManager = {
+                stream: { id: "cam-stream" },
+                startWebcam() {
+                    origAttempt = app.context.AppState.videoAttempt;
+                    if (mode === "attach-deferred") return Promise.resolve(true);
+                    sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                        mode: mode === "start-throw-then" ? "throw-then" : "deferred",
+                        error: new Error("cam-boom"),
+                        onSpecies: (n) => {
+                            if (n === 1) app.context.AppState.videoAttempt = origAttempt + 44;
+                            else if (n === 2) app.context.AppState.videoAttempt = origAttempt;
+                        },
+                    });
+                    if (mode === "start-deferred") {
+                        queueMicrotask(() => {
+                            sp.arm();
+                            sp.reject(new Error("cam-async-fail"));
+                        });
+                    }
+                    return sp.p;
+                },
+                stopWebcam() {
+                    stopCalls += 1;
+                },
+            };
+            if (mode === "attach-deferred") {
+                app.context.AppState.geminiLiveApi = {
+                    transportMode: "webrtc",
+                    webRtcManager: {
+                        attachVideoStream() {
+                            sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                                mode: "deferred",
+                                onSpecies: (n) => {
+                                    if (n === 1) app.context.AppState.videoAttempt = origAttempt + 44;
+                                    else if (n === 2) app.context.AppState.videoAttempt = origAttempt;
+                                },
+                            });
+                            queueMicrotask(() => {
+                                sp.arm();
+                                sp.reject(new Error("attach-cam-fail"));
+                            });
+                            return sp.p;
+                        },
+                    },
+                };
+            }
+            await app.context.startCameraCapture();
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, `startCameraCapture(${mode}): species ran`);
+            assert.deepEqual(modals, [], `startCameraCapture(${mode}): suppressed stale modal`);
+            assert.deepEqual(errors, [], `startCameraCapture(${mode}): suppressed stale console.error`);
+            // Pre-start stopWebcam() runs once; attach-deferred also stops the started stale camera once.
+            assert.equal(
+                stopCalls,
+                mode === "attach-deferred" ? 2 : 1,
+                `startCameraCapture(${mode}): exact stopWebcam count`
+            );
+        }
+
+        // 7. startScreenCapture(): pre-picker startPromise catch & attachPromise inner catch.
+        for (const mode of ["pre-picker-deferred", "attach-deferred"]) {
+            const modals = [];
+            const errors = [];
+            const app = loadApp({ console: { log() {}, warn() {}, error: (...a) => errors.push(a) } });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            let origAttempt = 0;
+            let stopCaptureCalls = 0;
+            let sp;
+            app.context.AppState.liveScreenManager = {
+                stream: { id: "scr-stream" },
+                startCapture() {
+                    origAttempt = app.context.AppState.videoAttempt;
+                    if (mode === "attach-deferred") return Promise.resolve(true);
+                    sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                        mode: "deferred",
+                        onSpecies: (n) => {
+                            if (n === 1) app.context.AppState.videoAttempt = origAttempt + 33;
+                            else if (n === 2) app.context.AppState.videoAttempt = origAttempt;
+                        },
+                    });
+                    queueMicrotask(() => {
+                        sp.arm();
+                        sp.reject(new Error("screen-async-fail"));
+                    });
+                    return sp.p;
+                },
+                stopCapture() {
+                    stopCaptureCalls += 1;
+                },
+            };
+            if (mode === "attach-deferred") {
+                app.context.AppState.geminiLiveApi = {
+                    transportMode: "webrtc",
+                    webRtcManager: {
+                        attachVideoStream() {
+                            const postPickerAttempt = app.context.AppState.videoAttempt;
+                            sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                                mode: "deferred",
+                                onSpecies: (n) => {
+                                    if (n === 1) app.context.AppState.videoAttempt = postPickerAttempt + 33;
+                                    else if (n === 2) app.context.AppState.videoAttempt = postPickerAttempt;
+                                },
+                            });
+                            queueMicrotask(() => {
+                                sp.arm();
+                                sp.reject(new Error("attach-screen-fail"));
+                            });
+                            return sp.p;
+                        },
+                    },
+                };
+            }
+            await app.context.startScreenCapture();
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, `startScreenCapture(${mode}): species ran`);
+            assert.deepEqual(modals, [], `startScreenCapture(${mode}): suppressed stale modal`);
+            assert.deepEqual(errors, [], `startScreenCapture(${mode}): suppressed stale console.error`);
+            assert.equal(
+                stopCaptureCalls,
+                mode === "attach-deferred" ? 1 : 0,
+                `startScreenCapture(${mode}): expected stopCapture count`
+            );
+        }
+
+        // 8. getAvailableDevices(): devicesPromise catch suppression + positive control.
+        {
+            const errors = [];
+            let owned = true;
+            let sp;
+            const app = loadApp({
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices() {
+                            sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                                mode: "deferred",
+                                onSpecies: (n) => {
+                                    if (n === 1) owned = false;
+                                    else if (n === 2) owned = true;
+                                },
+                            });
+                            queueMicrotask(() => {
+                                sp.arm();
+                                sp.reject(new Error("enum-fail"));
+                            });
+                            return sp.p;
+                        },
+                    },
+                },
+            });
+            const list = await app.context.getAvailableDevices("audioinput", "Mic", () => owned);
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, "getAvailableDevices: species ran");
+            assert.deepEqual(JSON.parse(JSON.stringify(list)), []);
+            assert.deepEqual(errors, [], "getAvailableDevices: suppressed stale console.error");
+
+            const liveErrors = [];
+            const liveApp = loadApp({
+                console: { log() {}, warn() {}, error: (...a) => liveErrors.push(a) },
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () => Promise.reject(new Error("enum-live-fail")),
+                    },
+                },
+            });
+            await liveApp.context.getAvailableDevices("audioinput", "Mic", () => true);
+            assert.equal(liveErrors.length, 1, "getAvailableDevices positive control logs error");
+        }
+
+        // 9. handleRecordClick() onstop catch: rawAudioPromise catch suppression.
+        {
+            const modals = [];
+            const errors = [];
+            let capturedRecorder;
+            let sp;
+            const app = loadApp({
+                console: { log() {}, warn() {}, error: (...a) => errors.push(a) },
+                setTimeout,
+                clearTimeout,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () =>
+                            Promise.resolve({
+                                getTracks: () => [{ readyState: "live", stop() {}, addEventListener() {} }],
+                            }),
+                    },
+                },
+                MediaRecorder: class {
+                    constructor() {
+                        this.state = "inactive";
+                        this.mimeType = "audio/webm";
+                        capturedRecorder = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                        this.onstop?.();
+                    }
+                    static isTypeSupported() {
+                        return true;
+                    }
+                },
+                Blob: class {
+                    constructor(chunks) {
+                        this.size = chunks.length ? 64 : 0;
+                    }
+                    arrayBuffer() {
+                        const origAttempt = app.context.AppState.recordingAttempt;
+                        sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                            mode: "resolve",
+                            value: new ArrayBuffer(8),
+                            onSpecies: (n) => {
+                                if (n === 1) app.context.AppState.recordingAttempt = origAttempt + 88;
+                                else if (n === 2) app.context.AppState.recordingAttempt = origAttempt;
+                            },
+                        });
+                        return sp.p;
+                    }
+                },
+                OfflineAudioContext: class {
+                    decodeAudioData() {
+                        sp.arm();
+                        throw new Error("rec-decode-boom");
+                    }
+                },
+            });
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            app.element("newVoiceName").value = "Test Voice";
+            await app.context.handleRecordClick();
+            capturedRecorder.ondataavailable?.({ data: { size: 64 } });
+            capturedRecorder.stop();
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 2, "handleRecordClick(onstop): species ran");
+            assert.deepEqual(modals, [], "handleRecordClick(onstop): suppressed stale modal");
+            assert.deepEqual(errors, [], "handleRecordClick(onstop): suppressed stale console.error");
+        }
+
+        // 10. window load insecure-context notice: catch passes isInsecureNoticeOwned observer.
+        {
+            const warns = [];
+            const listeners = {};
+            let sp;
+            const app = loadApp({
+                console: { log() {}, warn: (...a) => warns.push(a), error() {} },
+                window: {
+                    location: { protocol: "http:", host: "192.168.1.5:8080" },
+                    isSecureContext: false,
+                    addEventListener: (type, fn) => {
+                        listeners[type] = fn;
+                    },
+                },
+                navigator: {},
+                requestAnimationFrame: () => {},
+                customElements: {
+                    whenDefined(name) {
+                        if (name !== "md-dialog") return Promise.resolve();
+                        sp = makeCatchSpeciesPromise(app.context.globalThis.Promise, {
+                            mode: "throw-then",
+                            error: new Error("whenDefined-boom"),
+                            onSpecies: (n) => {
+                                if (n === 1) app.context.openModal();
+                            },
+                        });
+                        return sp.p;
+                    },
+                },
+            });
+            listeners.load();
+            await settle();
+            assert.ok(sp.getSpeciesCalls() >= 1, "window load: species ran");
+            assert.deepEqual(
+                warns.filter((w) => String(w[0]).includes("md-dialog")),
+                [],
+                "window load: suppressed stale warning after modal opened"
+            );
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
