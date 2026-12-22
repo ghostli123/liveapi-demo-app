@@ -505,7 +505,15 @@ function createOwnDataChangeChecker(target, fieldName) {
     }
     const hadOwnData = Boolean(initialDesc && "value" in initialDesc);
     const initialValue = hadOwnData && initialDesc ? initialDesc.value : undefined;
-    return () => hadOwnData && isOwnDataFieldChanged(target, fieldName, initialValue, true);
+    let changed = false;
+    return () => {
+        if (changed) return true;
+        if (hadOwnData && isOwnDataFieldChanged(target, fieldName, initialValue, true)) {
+            changed = true;
+            return true;
+        }
+        return false;
+    };
 }
 
 /**
@@ -7207,7 +7215,7 @@ class MicLevelMeter {
             startStopCount > stopCountBeforeClaim + 1 ||
             !stream ||
             !isStartCurrent() ||
-            this.generation !== generation ||
+            !isSameMediaGeneration(generation, this.generation) ||
             !isStartCurrent()
         ) {
             return;
@@ -7223,7 +7231,7 @@ class MicLevelMeter {
             }
             const context = new AudioContextCtor();
             createdContext = context;
-            if (!isStartCurrent() || this.generation !== generation || !isStartCurrent()) {
+            if (!isStartCurrent() || !isSameMediaGeneration(generation, this.generation) || !isStartCurrent()) {
                 supersededByGeneration = true;
                 createdContext = null;
                 if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
@@ -8917,7 +8925,7 @@ class LiveVideoManager extends LiveFrameSource {
             if (!isOwned()) {
                 return false;
             }
-            if (generation !== this.generation) {
+            if (!isSameMediaGeneration(generation, this.generation)) {
                 supersededByGeneration = true;
                 return false;
             }
@@ -8979,7 +8987,7 @@ class LiveVideoManager extends LiveFrameSource {
             if (!isOwned()) return false;
             throw error;
         }
-        if (!isOwned() || generation !== currentGeneration) {
+        if (!isOwned() || !isSameMediaGeneration(generation, currentGeneration)) {
             supersededByGeneration = true;
             // stopWebcam() was called while waiting for the camera.
             stopStreamTracks(stream, "video", () => false);
@@ -9157,7 +9165,7 @@ class LiveScreenManager extends LiveFrameSource {
             if (!isOwned()) return false;
             throw error;
         }
-        if (!isOwned() || generation !== currentGeneration) {
+        if (!isOwned() || !isSameMediaGeneration(generation, currentGeneration)) {
             supersededByGeneration = true;
             // The session ended (or the camera took over) during the picker.
             stopStreamTracks(stream, "screen", () => false);
@@ -9195,7 +9203,7 @@ class LiveScreenManager extends LiveFrameSource {
             let superseded = !isOwned();
             if (!superseded) {
                 try {
-                    superseded = generation !== this.generation;
+                    superseded = !isSameMediaGeneration(generation, this.generation);
                 } catch {
                     // Treat unreadable generation as still current so fallback cleanup and error run.
                 }
@@ -9224,7 +9232,7 @@ class LiveScreenManager extends LiveFrameSource {
             if (superseded || !isOwned()) return false;
             if (ranFallbackDetach) {
                 try {
-                    if (generation !== this.generation || !isOwned()) {
+                    if (!isSameMediaGeneration(generation, this.generation) || !isOwned()) {
                         supersededByGeneration = true;
                         return false;
                     }
@@ -9247,7 +9255,7 @@ class LiveScreenManager extends LiveFrameSource {
             if (!isOwned()) return false;
             throw error;
         }
-        if (!isOwned() || generation !== generationAfterDetach) {
+        if (!isOwned() || !isSameMediaGeneration(generation, generationAfterDetach)) {
             supersededByGeneration = true;
             stopStreamTracks(stream, "screen", () => false);
             return false;
@@ -12426,6 +12434,53 @@ class G3RtcWebRtcManager {
             ensureOpen();
             this.videoSender = sendVideoSender;
             ensureOpen();
+            /** @type {PropertyDescriptor | null} */
+            let sendVideoSenderDesc = null;
+            try {
+                sendVideoSenderDesc = Object.getOwnPropertyDescriptor(this, "videoSender") || null;
+            } catch {
+                sendVideoSenderDesc = null;
+            }
+            const sendVideoSenderHadOwnData = Boolean(sendVideoSenderDesc && "value" in sendVideoSenderDesc);
+            const sendVideoSenderHadOwnProp = Boolean(sendVideoSenderDesc);
+            let sendVideoSenderChanged = false;
+            const isDataSendVideoSenderChanged = () => {
+                if (sendVideoSenderChanged) return true;
+                if (!sendVideoSender) return false;
+                if (
+                    isOwnDataFieldChanged(
+                        this,
+                        "videoSender",
+                        sendVideoSender,
+                        sendVideoSenderHadOwnData,
+                        true
+                    )
+                ) {
+                    sendVideoSenderChanged = true;
+                    return true;
+                }
+                if (sendVideoSenderHadOwnProp) {
+                    try {
+                        if (!Object.getOwnPropertyDescriptor(this, "videoSender")) {
+                            sendVideoSenderChanged = true;
+                            return true;
+                        }
+                    } catch {
+                        sendVideoSenderChanged = true;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const isSendVideoSenderChanged = () => {
+                if (sendVideoSenderChanged || isDataSendVideoSenderChanged()) return true;
+                if (!sendVideoSender) return false;
+                if (readTeardownField(() => this.videoSender) !== sendVideoSender) {
+                    sendVideoSenderChanged = true;
+                    return true;
+                }
+                return isDataSendVideoSenderChanged();
+            };
             transceiverToGroupId.set(sendVideoTransceiver, sendStreamGroupId);
 
             const micStopCount = g3RtcMicStopCounts.get(this) || 0;
@@ -12511,33 +12566,51 @@ class G3RtcWebRtcManager {
                 isVideoGenerationChanged();
             const videoTrack = this.videoTrack;
             isVideoChanged();
+            isDataSendVideoSenderChanged();
             ensureOpen();
             const videoTrackLive = !isVideoChanged() && readTrackReadyState(videoTrack) === "live";
             isVideoChanged();
+            isDataSendVideoSenderChanged();
             ensureOpen();
             if (videoTrackLive && !isVideoChanged()) {
                 const replaceTrack = this._replaceTrack;
                 isVideoChanged();
+                isDataSendVideoSenderChanged();
                 ensureOpen();
                 if (!isVideoChanged()) {
                     let videoReplaceSuperseded = false;
                     try {
                         const replaceResult = await awaitOwnedMediaValue(
-                            replaceTrack.call(this, sendVideoSender, videoTrack, isVideoChanged),
-                            () => isSessionOpen() && !isVideoChanged(),
+                            replaceTrack.call(this, sendVideoSender, videoTrack, () => {
+                                isDataSendVideoSenderChanged();
+                                return isVideoChanged();
+                            }),
+                            () => {
+                                isDataSendVideoSenderChanged();
+                                return isSessionOpen() && !isVideoChanged();
+                            },
                             { fallbackNativePromise: true }
                         );
                         videoReplaceSuperseded = Boolean(replaceResult.superseded);
                     } catch (error) {
                         isVideoChanged();
+                        isDataSendVideoSenderChanged();
                         ensureOpen();
                         if (!isVideoChanged()) {
                             throw error;
                         }
                     }
                     isVideoChanged();
+                    isDataSendVideoSenderChanged();
                     ensureOpen();
-                    if (!videoReplaceSuperseded && !isVideoChanged()) {
+                    if (
+                        !videoReplaceSuperseded &&
+                        !isVideoChanged() &&
+                        !isSendVideoSenderChanged() &&
+                        isSessionOpen() &&
+                        !isVideoChanged() &&
+                        isPcOwned()
+                    ) {
                         await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
                             this,
                             sendVideoSender,
@@ -12546,7 +12619,7 @@ class G3RtcWebRtcManager {
                                 !isSessionOpen() ||
                                 isVideoChanged() ||
                                 !isPcOwned() ||
-                                readTeardownField(() => this.videoSender) !== sendVideoSender ||
+                                isSendVideoSenderChanged() ||
                                 !isSessionOpen() ||
                                 isVideoChanged()
                         );
@@ -14069,12 +14142,21 @@ class G3RtcWebRtcManager {
             isDropped ||
             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
             (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
+        let aborted = false;
         const isAborted = () => {
-            if (isClosed()) return true;
+            if (aborted) return true;
+            if (isClosed()) {
+                aborted = true;
+                return true;
+            }
             if (typeof shouldAbort === "function") {
                 try {
-                    return Boolean(shouldAbort());
+                    if (shouldAbort()) {
+                        aborted = true;
+                        return true;
+                    }
                 } catch {
+                    aborted = true;
                     return true;
                 }
             }
@@ -14172,12 +14254,21 @@ class G3RtcWebRtcManager {
             isDropped ||
             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
             (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
+        let aborted = false;
         const isAborted = () => {
-            if (isClosed()) return true;
+            if (aborted) return true;
+            if (isClosed()) {
+                aborted = true;
+                return true;
+            }
             if (typeof shouldAbort === "function") {
                 try {
-                    return Boolean(shouldAbort());
+                    if (shouldAbort()) {
+                        aborted = true;
+                        return true;
+                    }
                 } catch {
+                    aborted = true;
                     return true;
                 }
             }
@@ -14467,7 +14558,7 @@ class G3RtcWebRtcManager {
         const isSupersededOrGenerationChanged = () => {
             if (isDetached() || isDataVideoGenerationChanged() || isSupersededByNewerAttach()) return true;
             try {
-                if (generation !== this.videoGeneration) {
+                if (!isSameMediaGeneration(generation, this.videoGeneration)) {
                     supersededByVideoGeneration = true;
                     return true;
                 }
@@ -14527,7 +14618,7 @@ class G3RtcWebRtcManager {
             isDetached() ||
             isDataVideoGenerationChanged() ||
             isSupersededByNewerAttach() ||
-            generation !== currentGeneration
+            !isSameMediaGeneration(generation, currentGeneration)
         ) {
             supersededByVideoGeneration = true;
             releaseIfStillOwned();
@@ -14556,10 +14647,77 @@ class G3RtcWebRtcManager {
         /** @type {RTCRtpSender | null} */
         let videoSender;
         /** @type {PropertyDescriptor | null} */
-        let videoSenderDescBefore = null;
+        let videoSenderDescBefore;
+        /** @type {PropertyDescriptor | null} */
+        let videoSenderDescAfter = null;
+        let videoSenderHadOwnData = false;
+        let videoSenderHadOwnProp = false;
+        let videoSenderChanged = false;
         let closeCountBeforeSender = 0;
         let initiateCountBeforeSender = 0;
         let replaceSuperseded = false;
+        const isDataVideoSenderChanged = () => {
+            if (videoSenderChanged) return true;
+            if (!videoSender) return false;
+            if (
+                isOwnDataFieldChanged(
+                    this,
+                    "videoSender",
+                    videoSender,
+                    videoSenderHadOwnData,
+                    true
+                )
+            ) {
+                videoSenderChanged = true;
+                return true;
+            }
+            if (videoSenderHadOwnProp) {
+                try {
+                    if (!Object.getOwnPropertyDescriptor(this, "videoSender")) {
+                        videoSenderChanged = true;
+                        return true;
+                    }
+                } catch {
+                    videoSenderChanged = true;
+                    return true;
+                }
+            }
+            return false;
+        };
+        const isVideoSenderUnchanged = () => {
+            if (videoSenderChanged || isDataVideoSenderChanged()) return false;
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "videoSender");
+                if (desc) {
+                    if ("value" in desc) {
+                        if (desc.value !== videoSender) {
+                            videoSenderChanged = true;
+                            return false;
+                        }
+                        return true;
+                    }
+                    if (typeof desc.get !== "function") {
+                        videoSenderChanged = true;
+                        return false;
+                    }
+                    if (
+                        videoSenderDescAfter &&
+                        typeof videoSenderDescAfter.get === "function" &&
+                        desc.get === videoSenderDescAfter.get
+                    ) {
+                        return true;
+                    }
+                }
+            } catch {
+                videoSenderChanged = true;
+                return false;
+            }
+            if (readTeardownField(() => this.videoSender) !== videoSender) {
+                videoSenderChanged = true;
+                return false;
+            }
+            return !isDataVideoSenderChanged();
+        };
         try {
             closeCountBeforeSender = g3RtcCloseCounts.get(this) || 0;
             initiateCountBeforeSender = g3RtcInitiateCounts.get(this) || 0;
@@ -14569,6 +14727,18 @@ class G3RtcWebRtcManager {
                 videoSenderDescBefore = null;
             }
             videoSender = this.videoSender;
+            if (videoSender) {
+                try {
+                    videoSenderDescAfter = Object.getOwnPropertyDescriptor(this, "videoSender") || null;
+                } catch {
+                    videoSenderDescAfter = null;
+                }
+                videoSenderHadOwnData = Boolean(
+                    (videoSenderDescBefore && "value" in videoSenderDescBefore) ||
+                        (videoSenderDescAfter && "value" in videoSenderDescAfter)
+                );
+                videoSenderHadOwnProp = Boolean(videoSenderDescAfter);
+            }
             if (isDetached() || isDataVideoGenerationChanged() || isSupersededByNewerAttach()) {
                 releaseIfStillOwned();
                 return;
@@ -14581,11 +14751,12 @@ class G3RtcWebRtcManager {
             }
             if (videoSender) {
                 const preReplaceGeneration = this.videoGeneration;
+                isDataVideoSenderChanged();
                 if (
                     isDetached() ||
                     isDataVideoGenerationChanged() ||
                     isSupersededByNewerAttach() ||
-                    generation !== preReplaceGeneration
+                    !isSameMediaGeneration(generation, preReplaceGeneration)
                 ) {
                     supersededByVideoGeneration = true;
                     releaseIfStillOwned();
@@ -14598,6 +14769,7 @@ class G3RtcWebRtcManager {
                     return;
                 }
                 const replaceTrack = this._replaceTrack;
+                isDataVideoSenderChanged();
                 if (isDetached() || isDataVideoGenerationChanged() || isSupersededByNewerAttach()) {
                     releaseIfStillOwned();
                     return;
@@ -14608,19 +14780,21 @@ class G3RtcWebRtcManager {
                 ) {
                     return;
                 }
-                const isReplaceOwned = () =>
-                    !isDetached() &&
-                    !isDataVideoGenerationChanged() &&
-                    !isSupersededByNewerAttach() &&
-                    (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeSender &&
-                    (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeSender;
+                const isReplaceOwned = () => {
+                    isDataVideoSenderChanged();
+                    return (
+                        !isDetached() &&
+                        !isDataVideoGenerationChanged() &&
+                        !isSupersededByNewerAttach() &&
+                        (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeSender &&
+                        (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeSender
+                    );
+                };
                 const replaceResult = await awaitOwnedMediaValue(
-                    replaceTrack.call(
-                        this,
-                        videoSender,
-                        track,
-                        () => isDetached() || isDataVideoGenerationChanged() || isSupersededByNewerAttach()
-                    ),
+                    replaceTrack.call(this, videoSender, track, () => {
+                        isDataVideoSenderChanged();
+                        return isDetached() || isDataVideoGenerationChanged() || isSupersededByNewerAttach();
+                    }),
                     isReplaceOwned,
                     { fallbackNativePromise: true }
                 );
@@ -14677,6 +14851,7 @@ class G3RtcWebRtcManager {
                 if (
                     !releaseIfStillOwned() ||
                     !isVideoSenderStillOwned() ||
+                    isDataVideoSenderChanged() ||
                     readTeardownField(() => this.videoSender) !== videoSender ||
                     !isVideoSenderStillOwned()
                 ) {
@@ -14702,41 +14877,25 @@ class G3RtcWebRtcManager {
                 }
                 throw error;
             }
+            isDataVideoSenderChanged();
             if (
                 isDetached() ||
                 isDataVideoGenerationChanged() ||
                 isSupersededByNewerAttach() ||
-                generation !== postReplaceGeneration
+                !isSameMediaGeneration(generation, postReplaceGeneration)
             ) {
                 supersededByVideoGeneration = true;
                 clearOwnedVideoSender();
                 return;
             }
-            const isVideoSenderUnchanged = () => {
-                try {
-                    const desc = Object.getOwnPropertyDescriptor(this, "videoSender");
-                    if (desc && "value" in desc) {
-                        return desc.value === videoSender;
-                    }
-                    if (
-                        desc &&
-                        videoSenderDescBefore &&
-                        typeof desc.get === "function" &&
-                        desc.get === videoSenderDescBefore.get
-                    ) {
-                        return true;
-                    }
-                } catch {
-                    return false;
-                }
-                return readTeardownField(() => this.videoSender) === videoSender;
-            };
             if (
                 !isDetached() &&
                 !isDataVideoGenerationChanged() &&
                 isVideoSenderStillOwned() &&
                 isVideoSenderUnchanged() &&
-                !isDataVideoGenerationChanged()
+                !isDetached() &&
+                !isDataVideoGenerationChanged() &&
+                isVideoSenderStillOwned()
             ) {
                 await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
                     this,

@@ -107808,3 +107808,623 @@ test("catch-path and cleanup suppressNativePromiseRejection() calls observe stic
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager and LiveFrameSource latch sticky videoSender, isAborted, and own-data generation checks (990-F4)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => {
+        unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+    try {
+        // 1. attachVideoStream(): own-data deletion, setter-only redefinition, own-getter deletion,
+        //    swap+bounce-back, Proxy getOwnPropertyDescriptor throw, and clearOwnedVideoSender().
+        {
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            // 1a. Own-data deletion during replaceTrack() and getParameters() must not fall through to prototype.
+            for (const phase of ["replaceTrack", "getParameters"]) {
+                let replaceCalls = 0;
+                let getParamsCalls = 0;
+                let setParamsCalls = 0;
+                const rtc = new G3RtcWebRtcManager(null);
+                const sender = {
+                    replaceTrack() {
+                        replaceCalls++;
+                        if (phase === "replaceTrack") {
+                            delete rtc.videoSender;
+                        }
+                        return Promise.resolve();
+                    },
+                    getParameters() {
+                        getParamsCalls++;
+                        if (phase === "getParameters") {
+                            delete rtc.videoSender;
+                        }
+                        return { encodings: [{}] };
+                    },
+                    setParameters() {
+                        setParamsCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                Object.setPrototypeOf(
+                    rtc,
+                    Object.assign(Object.create(G3RtcWebRtcManager.prototype), { videoSender: sender })
+                );
+                Object.defineProperty(rtc, "videoSender", {
+                    configurable: true,
+                    writable: true,
+                    enumerable: true,
+                    value: sender,
+                });
+                const track = fakeTrack();
+                await rtc.attachVideoStream({ getVideoTracks: () => [track] });
+                assert.equal(replaceCalls, 1, `1a (${phase}): replaceTrack ran`);
+                assert.equal(
+                    getParamsCalls,
+                    phase === "replaceTrack" ? 0 : 1,
+                    `1a (${phase}): getParameters count after own-data delete`
+                );
+                assert.equal(setParamsCalls, 0, `1a (${phase}): setParameters skipped after own-data delete`);
+            }
+
+            // 1b. Deleting an own getter videoSender after initial read must not fall through to prototype.
+            {
+                let getParamsCalls = 0;
+                let setParamsCalls = 0;
+                const rtc = new G3RtcWebRtcManager(null);
+                const sender = {
+                    replaceTrack() {
+                        delete rtc.videoSender;
+                        return Promise.resolve();
+                    },
+                    getParameters() {
+                        getParamsCalls++;
+                        return { encodings: [{}] };
+                    },
+                    setParameters() {
+                        setParamsCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                Object.setPrototypeOf(
+                    rtc,
+                    Object.assign(Object.create(G3RtcWebRtcManager.prototype), { videoSender: sender })
+                );
+                Object.defineProperty(rtc, "videoSender", {
+                    configurable: true,
+                    get() {
+                        return sender;
+                    },
+                });
+                await rtc.attachVideoStream({ getVideoTracks: () => [fakeTrack()] });
+                assert.equal(getParamsCalls, 0, "1b: getParameters skipped after own getter deletion");
+                assert.equal(setParamsCalls, 0, "1b: setParameters skipped after own getter deletion");
+            }
+
+            // 1c. Setter-only redefinition during getParameters() skips setParameters().
+            {
+                let setParamsCalls = 0;
+                const rtc = new G3RtcWebRtcManager(null);
+                const sender = {
+                    replaceTrack: () => Promise.resolve(),
+                    getParameters() {
+                        Object.defineProperty(rtc, "videoSender", { configurable: true, set() {} });
+                        return { encodings: [{}] };
+                    },
+                    setParameters() {
+                        setParamsCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                rtc.videoSender = sender;
+                await rtc.attachVideoStream({ getVideoTracks: () => [fakeTrack()] });
+                assert.equal(setParamsCalls, 0, "1c: setParameters skipped after setter-only redefinition");
+            }
+
+            // 1d. Sticky videoSender swap + bounce-back during replaceTrack() (via Symbol.species)
+            //     and via custom _replaceTrack override skips getParameters() and setParameters().
+            for (const viaOverride of [false, true]) {
+                let speciesCalls = 0;
+                let getParamsCalls = 0;
+                let setParamsCalls = 0;
+                const rtc = new G3RtcWebRtcManager(null);
+                const otherSender = { replaceTrack: () => Promise.resolve() };
+                const makeBouncePromise = () => {
+                    const p = Promise.resolve();
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            rtc.videoSender = otherSender;
+                            return Promise.prototype.then;
+                        },
+                    });
+                    Object.defineProperty(p, "constructor", {
+                        configurable: true,
+                        value: {
+                            get [Symbol.species]() {
+                                speciesCalls++;
+                                rtc.videoSender = sender;
+                                return Promise;
+                            },
+                        },
+                    });
+                    return p;
+                };
+                const sender = {
+                    replaceTrack: () => makeBouncePromise(),
+                    getParameters() {
+                        getParamsCalls++;
+                        return { encodings: [{}] };
+                    },
+                    setParameters() {
+                        setParamsCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                if (viaOverride) {
+                    rtc._replaceTrack = () => makeBouncePromise();
+                }
+                rtc.videoSender = sender;
+                await rtc.attachVideoStream({ getVideoTracks: () => [fakeTrack()] });
+                assert.ok(speciesCalls >= 1, `1d (override=${viaOverride}): species hook bounced videoSender back`);
+                assert.equal(getParamsCalls, 0, `1d (override=${viaOverride}): sticky swap skipped getParameters`);
+                assert.equal(setParamsCalls, 0, `1d (override=${viaOverride}): sticky swap skipped setParameters`);
+            }
+
+            // 1e. Throwing Proxy getOwnPropertyDescriptor on videoSender latches sticky change.
+            {
+                let descThrows = 0;
+                let shouldThrowDesc = false;
+                let setParamsCalls = 0;
+                const rawRtc = new G3RtcWebRtcManager(null);
+                const sender = {
+                    replaceTrack: () => Promise.resolve(),
+                    getParameters() {
+                        shouldThrowDesc = true;
+                        return { encodings: [{}] };
+                    },
+                    setParameters() {
+                        setParamsCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                rawRtc.videoSender = sender;
+                const rtc = new Proxy(rawRtc, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        if (prop === "videoSender" && shouldThrowDesc) {
+                            descThrows++;
+                            shouldThrowDesc = false;
+                            throw new Error("desc boom");
+                        }
+                        return Reflect.getOwnPropertyDescriptor(target, prop);
+                    },
+                });
+                await rtc.attachVideoStream({ getVideoTracks: () => [fakeTrack()] });
+                assert.equal(descThrows, 1, "1e: Proxy getOwnPropertyDescriptor threw once");
+                assert.equal(setParamsCalls, 0, "1e: sticky descriptor throw skipped setParameters");
+            }
+
+            // 1f. clearOwnedVideoSender() skips _clearSenderTrack() when own-data videoSender was deleted
+            //     while prototype still holds the sender.
+            {
+                let replaceCalls = 0;
+                let clearCalls = 0;
+                const rtc = new G3RtcWebRtcManager(null);
+                const sender = {
+                    replaceTrack(t) {
+                        if (t !== null) {
+                            replaceCalls++;
+                            delete rtc.videoSender;
+                            rtc.videoGeneration += 1;
+                        } else {
+                            clearCalls++;
+                        }
+                        return Promise.resolve();
+                    },
+                };
+                Object.setPrototypeOf(
+                    rtc,
+                    Object.assign(Object.create(G3RtcWebRtcManager.prototype), { videoSender: sender })
+                );
+                Object.defineProperty(rtc, "videoSender", {
+                    configurable: true,
+                    writable: true,
+                    enumerable: true,
+                    value: sender,
+                });
+                await rtc.attachVideoStream({ getVideoTracks: () => [fakeTrack()] });
+                assert.equal(replaceCalls, 1, "1f: replaceTrack ran");
+                assert.equal(clearCalls, 0, "1f: clearOwnedVideoSender skipped _clearSenderTrack on deleted sender");
+            }
+
+            // 1g. Positive control: unchanged own-getter videoSender still applies maxFramerate with 1 getter read.
+            {
+                let getterReads = 0;
+                let setParamsCalls = 0;
+                const rtc = new G3RtcWebRtcManager(null);
+                const sender = {
+                    replaceTrack: () => Promise.resolve(),
+                    getParameters: () => ({ encodings: [{}] }),
+                    setParameters() {
+                        setParamsCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                Object.defineProperty(rtc, "videoSender", {
+                    configurable: true,
+                    get() {
+                        getterReads++;
+                        return sender;
+                    },
+                });
+                await rtc.attachVideoStream({ getVideoTracks: () => [fakeTrack()] });
+                assert.equal(getterReads, 1, "1g: unchanged own getter read once");
+                assert.equal(setParamsCalls, 1, "1g: positive control applied maxFramerate");
+            }
+        }
+
+        // 2. initiateSession(): sticky/own-data videoSender deletion, swap+bounce-back, and accessor bounce-back.
+        {
+            const runInitiateCase = async (mode) => {
+                let getParamsCalls = 0;
+                let setParamsCalls = 0;
+                let hookRan = 0;
+                let mgr;
+                let currentSender = null;
+                let accessorSwappedOnce = false;
+                class FakeMediaStream {
+                    constructor() {
+                        this.id = "recv-group";
+                    }
+                    addTrack() {}
+                }
+                class FakePc {
+                    constructor() {
+                        this.iceGatheringState = "complete";
+                        this.localDescription = { sdp: "v=0\r\nm=audio 9\r\na=mid:0\r\nm=video 9\r\na=mid:1\r\n" };
+                    }
+                    createDataChannel() {
+                        return { close() {} };
+                    }
+                    addTransceiver(kind, init) {
+                        const isSendVideo = kind === "video" && init.direction === "sendonly";
+                        const sender = isSendVideo
+                            ? {
+                                  replaceTrack() {
+                                      if (mode === "delete-in-replace") {
+                                          hookRan++;
+                                          Object.setPrototypeOf(
+                                              mgr,
+                                              Object.assign(Object.create(ctx.G3RtcWebRtcManager.prototype), {
+                                                  videoSender: sender,
+                                              })
+                                          );
+                                          delete mgr.videoSender;
+                                      } else if (mode === "bounce-in-replace") {
+                                          const p = Promise.resolve();
+                                          Object.defineProperty(p, "then", {
+                                              configurable: true,
+                                              get() {
+                                                  hookRan++;
+                                                  mgr.videoSender = { replaceTrack: () => Promise.resolve() };
+                                                  return Promise.prototype.then;
+                                              },
+                                          });
+                                          Object.defineProperty(p, "constructor", {
+                                              configurable: true,
+                                              value: {
+                                                  get [Symbol.species]() {
+                                                      mgr.videoSender = sender;
+                                                      return Promise;
+                                                  },
+                                              },
+                                          });
+                                          return p;
+                                      }
+                                      return Promise.resolve();
+                                  },
+                                  getParameters() {
+                                      getParamsCalls++;
+                                      if (mode === "delete-in-getParams") {
+                                          hookRan++;
+                                          Object.setPrototypeOf(
+                                              mgr,
+                                              Object.assign(Object.create(ctx.G3RtcWebRtcManager.prototype), {
+                                                  videoSender: sender,
+                                              })
+                                          );
+                                          delete mgr.videoSender;
+                                      } else if (mode === "accessor-bounce") {
+                                          hookRan++;
+                                          accessorSwappedOnce = true;
+                                      }
+                                      return { encodings: [{}] };
+                                  },
+                                  setParameters() {
+                                      setParamsCalls++;
+                                      return Promise.resolve();
+                                  },
+                              }
+                            : { replaceTrack: () => Promise.resolve() };
+                        return {
+                            mid: kind === "audio" ? "0" : "1",
+                            sender,
+                            receiver: { track: { kind } },
+                        };
+                    }
+                    setLocalDescription() {
+                        return Promise.resolve();
+                    }
+                    close() {}
+                }
+                const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    RTCPeerConnection: FakePc,
+                    MediaStream: FakeMediaStream,
+                    randomId: () => "send-group",
+                    document: { getElementById: () => null },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                mgr = new ctx.G3RtcWebRtcManager(null);
+                if (mode === "bounce-in-override") {
+                    mgr._replaceTrack = (s) => {
+                        const p = Promise.resolve();
+                        Object.defineProperty(p, "then", {
+                            configurable: true,
+                            get() {
+                                hookRan++;
+                                mgr.videoSender = { replaceTrack: () => Promise.resolve() };
+                                return Promise.prototype.then;
+                            },
+                        });
+                        Object.defineProperty(p, "constructor", {
+                            configurable: true,
+                            value: {
+                                get [Symbol.species]() {
+                                    mgr.videoSender = s;
+                                    return Promise;
+                                },
+                            },
+                        });
+                        return p;
+                    };
+                } else if (mode === "accessor-bounce") {
+                    const otherSender = { replaceTrack: () => Promise.resolve() };
+                    Object.defineProperty(mgr, "videoSender", {
+                        configurable: true,
+                        get() {
+                            if (accessorSwappedOnce) {
+                                accessorSwappedOnce = false;
+                                return otherSender;
+                            }
+                            return currentSender;
+                        },
+                        set(v) {
+                            currentSender = v;
+                        },
+                    });
+                }
+                mgr.videoTrack = fakeTrack();
+                await mgr.initiateSession();
+                return { getParamsCalls, setParamsCalls, hookRan };
+            };
+
+            const rDeleteReplace = await runInitiateCase("delete-in-replace");
+            assert.equal(rDeleteReplace.hookRan, 1, "2a: delete-in-replace hook ran");
+            assert.equal(rDeleteReplace.getParamsCalls, 0, "2a: skipped getParameters after delete in replaceTrack");
+            assert.equal(rDeleteReplace.setParamsCalls, 0, "2a: skipped setParameters after delete in replaceTrack");
+
+            const rBounceReplace = await runInitiateCase("bounce-in-replace");
+            assert.equal(rBounceReplace.hookRan, 1, "2b: bounce-in-replace hook ran");
+            assert.equal(rBounceReplace.getParamsCalls, 0, "2b: sticky swap in replaceTrack skipped getParameters");
+            assert.equal(rBounceReplace.setParamsCalls, 0, "2b: sticky swap in replaceTrack skipped setParameters");
+
+            const rBounceOverride = await runInitiateCase("bounce-in-override");
+            assert.equal(rBounceOverride.hookRan, 1, "2b2: bounce-in-override hook ran");
+            assert.equal(rBounceOverride.getParamsCalls, 0, "2b2: sticky swap in _replaceTrack override skipped getParameters");
+            assert.equal(rBounceOverride.setParamsCalls, 0, "2b2: sticky swap in _replaceTrack override skipped setParameters");
+
+            const rDeleteGetParams = await runInitiateCase("delete-in-getParams");
+            assert.equal(rDeleteGetParams.hookRan, 1, "2c: delete-in-getParams hook ran");
+            assert.equal(rDeleteGetParams.setParamsCalls, 0, "2c: skipped setParameters after delete in getParameters");
+
+            const rAccessorBounce = await runInitiateCase("accessor-bounce");
+            assert.equal(rAccessorBounce.hookRan, 1, "2d: accessor-bounce hook ran");
+            assert.equal(rAccessorBounce.setParamsCalls, 0, "2d: sticky accessor bounce skipped setParameters");
+
+            const rControl = await runInitiateCase("control");
+            assert.equal(rControl.setParamsCalls, 1, "2e: positive control applied maxFramerate");
+        }
+
+        // 3. _replaceTrack() and _applyVideoSenderMaxFramerate(): sticky isAborted() across
+        //    onSendersDropped.add() catch, finally cleanup, and throwing shouldAbort().
+        {
+            const warnings = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warnings.push(args.join(" "));
+                    },
+                    error() {},
+                },
+            });
+
+            // 3a (990-F4): _replaceTrack() latches aborted=true when shouldAbort flips true then bounces back
+            // across onSendersDropped.add() throw and finally delete() throw.
+            {
+                const rtc = new G3RtcWebRtcManager(null);
+                let flag = false;
+                let addCalls = 0;
+                let deleteCalls = 0;
+                let replaceCalls = 0;
+                rtc.onSendersDropped = {
+                    add() {
+                        addCalls++;
+                        flag = true;
+                        throw new Error("add boom after abort");
+                    },
+                    delete() {
+                        deleteCalls++;
+                        throw new Error("delete boom after abort");
+                    },
+                };
+                const sender = {
+                    replaceTrack() {
+                        replaceCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                await rtc._replaceTrack(sender, fakeTrack(), () => {
+                    if (flag) {
+                        flag = false;
+                        return true;
+                    }
+                    return false;
+                });
+                assert.equal(addCalls, 1, "3a: onSendersDropped.add ran");
+                assert.equal(deleteCalls, 1, "3a: onSendersDropped.delete ran in finally");
+                assert.equal(replaceCalls, 0, "3a: sticky isAborted skipped sender.replaceTrack()");
+                assert.deepEqual(warnings, [], "3a: sticky isAborted suppressed both add and delete warnings");
+            }
+
+            // 3b: _replaceTrack() latches aborted=true when shouldAbort throws once inside catch then returns false.
+            {
+                const rtc = new G3RtcWebRtcManager(null);
+                let shouldThrow = false;
+                let replaceCalls = 0;
+                rtc.onSendersDropped = {
+                    add() {
+                        shouldThrow = true;
+                        throw new Error("add boom");
+                    },
+                    delete() {},
+                };
+                const sender = {
+                    replaceTrack() {
+                        replaceCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                await rtc._replaceTrack(sender, fakeTrack(), () => {
+                    if (shouldThrow) {
+                        shouldThrow = false;
+                        throw new Error("predicate boom");
+                    }
+                    return false;
+                });
+                assert.equal(replaceCalls, 0, "3b: throwing shouldAbort latched abort and skipped replaceTrack");
+                assert.deepEqual(warnings, [], "3b: throwing shouldAbort suppressed warning");
+            }
+
+            // 3c: _applyVideoSenderMaxFramerate() latches aborted=true when shouldAbort flips true or throws
+            // once in onSendersDropped.add or params.encodings and then bounces back to false.
+            for (const mode of ["bounce-in-add", "throw-in-encodings"]) {
+                const rtc = new G3RtcWebRtcManager(null);
+                let triggered = false;
+                let setParamsCalls = 0;
+                rtc.onSendersDropped = {
+                    add() {
+                        if (mode === "bounce-in-add") {
+                            triggered = true;
+                            throw new Error("add boom");
+                        }
+                    },
+                    delete() {},
+                };
+                const sender = {
+                    getParameters: () => ({
+                        get encodings() {
+                            if (mode === "throw-in-encodings") {
+                                triggered = true;
+                            }
+                            return [{}];
+                        },
+                    }),
+                    setParameters() {
+                        setParamsCalls++;
+                        return Promise.resolve();
+                    },
+                };
+                await rtc._applyVideoSenderMaxFramerate(sender, 1, () => {
+                    if (triggered) {
+                        triggered = false;
+                        if (mode === "throw-in-encodings") {
+                            throw new Error("predicate boom");
+                        }
+                        return true;
+                    }
+                    return false;
+                });
+                assert.equal(setParamsCalls, 0, `3c (${mode}): sticky isAborted skipped setParameters`);
+            }
+
+            // 3d. Positive control: non-aborting _replaceTrack() with throwing add still warns and calls replaceTrack().
+            {
+                const rtc = new G3RtcWebRtcManager(null);
+                let replaceCalls = 0;
+                rtc.onSendersDropped = {
+                    add() {
+                        throw new Error("non-aborted add boom");
+                    },
+                    delete() {},
+                };
+                await rtc._replaceTrack(
+                    {
+                        replaceTrack() {
+                            replaceCalls++;
+                            return Promise.resolve();
+                        },
+                    },
+                    fakeTrack(),
+                    () => false
+                );
+                assert.equal(replaceCalls, 1, "3d: positive control called replaceTrack");
+                assert.equal(warnings.length, 1, "3d: positive control logged add warning");
+            }
+        }
+
+        // 4. createOwnDataChangeChecker() sticky supersession and NaN SameValueZero stability.
+        {
+            const { createOwnDataChangeChecker } = loadScript("live-media-manager.js", ["createOwnDataChangeChecker"], {
+                Promise,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const obj1 = { generation: 1 };
+            const check1 = createOwnDataChangeChecker(obj1, "generation");
+            assert.equal(check1(), false, "4a: unchanged own-data returns false");
+            obj1.generation = 2;
+            assert.equal(check1(), true, "4a: mutated own-data returns true");
+            obj1.generation = 1;
+            assert.equal(check1(), true, "4a: bounced-back own-data stays stickily true");
+
+            const obj2 = { generation: 1 };
+            const check2 = createOwnDataChangeChecker(obj2, "generation");
+            delete obj2.generation;
+            assert.equal(check2(), true, "4b: deleted own-data returns true");
+            obj2.generation = 1;
+            assert.equal(check2(), true, "4b: re-added own-data stays stickily true");
+
+            const obj3 = { generation: NaN };
+            const check3 = createOwnDataChangeChecker(obj3, "generation");
+            assert.equal(check3(), false, "4c: NaN own-data does not self-supersede");
+            obj3.generation = 0;
+            assert.equal(check3(), true, "4c: mutating away from NaN triggers supersession");
+            obj3.generation = NaN;
+            assert.equal(check3(), true, "4c: bouncing back to NaN stays stickily true");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
