@@ -11695,7 +11695,7 @@ class G3RtcWebRtcManager {
         let pcSwapped = false;
         const isDataPcChanged = () => {
             if (pcSwapped) return true;
-            if (isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData)) {
+            if (isOwnDataFieldChanged(this, "pc", pc, pcHadOwnData, true)) {
                 pcSwapped = true;
                 return true;
             }
@@ -11752,7 +11752,13 @@ class G3RtcWebRtcManager {
             this.pc = pc;
             ensureOpen();
             pcAssigned = true;
-            pcHadOwnData = hasOwnDataProperty(this, "pc");
+            try {
+                const pcDesc = Object.getOwnPropertyDescriptor(this, "pc");
+                pcHadOwnData = Boolean(pcDesc && "value" in pcDesc);
+            } catch {
+                pcSwapped = true;
+                throw new Error("The WebRTC session was closed.");
+            }
             // close() above showed "closed"; this connection is still being set up.
             G3RtcWebRtcManager.showState("negotiating", isSessionOpen);
             ensureOpen();
@@ -12782,7 +12788,7 @@ class G3RtcWebRtcManager {
                         armedTimer = setTimeout(() => {
                             const isTimerSuperseded = () =>
                                 connectTimerDisarmed ||
-                                pcSwapped ||
+                                isDataPcChanged() ||
                                 (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
                                 (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
                                 (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
@@ -12855,7 +12861,8 @@ class G3RtcWebRtcManager {
                             try {
                                 pcDescBeforeWarn = Object.getOwnPropertyDescriptor(this, "pc") || null;
                             } catch {
-                                pcDescBeforeWarn = null;
+                                pcSwapped = true;
+                                return;
                             }
                             warnMediaQuietly("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
                             const isTimeoutStillOwned = () => {

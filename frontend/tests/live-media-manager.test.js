@@ -104338,3 +104338,712 @@ test("LiveAudioOutputManager observes own-data generation/audioContext supersess
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager completeSession() connectTimer isTimerSuperseded() checks isDataPcChanged() and initiateSession() latches Proxy descriptor throws (990-F2, 990-F5)", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const mutatePc = (target, mode, replacement) => {
+        if (mode === "swap") {
+            target.pc = replacement;
+        } else if (mode === "delete") {
+            delete target.pc;
+        } else if (mode === "setterOnly") {
+            Object.defineProperty(target, "pc", { configurable: true, set() {} });
+        }
+    };
+    const restorePc = (target, original) => {
+        Object.defineProperty(target, "pc", {
+            configurable: true,
+            writable: true,
+            enumerable: true,
+            value: original,
+        });
+    };
+    try {
+        // 1a. Pre-fire own-data this.pc swap/delete/setterOnly/Proxy-throw before connectTimer runs:
+        //     keeps this.connectTimer intact, skips hasConnected & _failConnection, and latches pcSwapped.
+        for (const mode of ["swap", "delete", "setterOnly", "proxyThrow"]) {
+            let timerFn = null;
+            let hasConnectedReads = 0;
+            let failCalls = 0;
+            let autoplayBlockedCalls = 0;
+            const warnings = [];
+            let rejectPlay;
+            const playPromise = new Promise((_res, rej) => {
+                rejectPlay = rej;
+            });
+            const videoEl = {
+                removeAttribute() {},
+                srcObject: null,
+                play: () => playPromise,
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                setTimeout: (fn) => {
+                    timerFn = fn;
+                    return 77;
+                },
+                clearTimeout() {},
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warnings.push(args.join(" "));
+                    },
+                    error() {},
+                },
+            });
+            const raw = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+            };
+            raw.pc = pc1;
+            raw.remoteStream = { id: `remote-1a-${mode}` };
+            raw.startStatsPolling = () => {};
+            raw.onConnectionFailed = () => {
+                failCalls++;
+            };
+            raw.onAutoplayBlocked = () => {
+                autoplayBlockedCalls++;
+            };
+            let armed = false;
+            let throwOnDesc = false;
+            let descThrows = 0;
+            Object.defineProperty(raw, "hasConnected", {
+                configurable: true,
+                get() {
+                    if (armed) hasConnectedReads++;
+                    return false;
+                },
+            });
+            const targetObj =
+                mode === "proxyThrow"
+                    ? new Proxy(raw, {
+                          getOwnPropertyDescriptor(target, prop) {
+                              if (prop === "pc" && throwOnDesc) {
+                                  throwOnDesc = false;
+                                  descThrows++;
+                                  throw new Error("pre-fire proxy desc boom");
+                              }
+                              return Reflect.getOwnPropertyDescriptor(target, prop);
+                          },
+                      })
+                    : raw;
+            await targetObj.completeSession("v=0\r\n");
+            assert.equal(typeof timerFn, "function", `1a/${mode}: connectTimer scheduled`);
+            assert.equal(raw.connectTimer, 77, `1a/${mode}: connectTimer stored`);
+            armed = true;
+            if (mode === "proxyThrow") {
+                throwOnDesc = true;
+            } else {
+                mutatePc(raw, mode, { connectionState: "connecting" });
+            }
+            timerFn();
+            if (mode !== "proxyThrow") {
+                restorePc(raw, pc1);
+            }
+            rejectPlay(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+            await settle();
+            if (mode === "proxyThrow") {
+                assert.equal(descThrows, 1, "1a/proxyThrow: Proxy descriptor trap threw once");
+            }
+            assert.equal(raw.connectTimer, 77, `1a/${mode}: stale connectTimer did not clear this.connectTimer`);
+            assert.equal(hasConnectedReads, 0, `1a/${mode}: skipped hasConnected read`);
+            assert.equal(failCalls, 0, `1a/${mode}: skipped _failConnection`);
+            assert.deepEqual(warnings, [], `1a/${mode}: logged no stale warnings`);
+            assert.equal(autoplayBlockedCalls, 0, `1a/${mode}: sticky pcSwapped suppressed late play rejection`);
+        }
+
+        // 1b. connectTimer getter mutating own-data this.pc + Proxy bounce-back:
+        //     clearOwnedMediaField's !isTimerSuperseded() latches pcSwapped and preserves connectTimer.
+        for (const mode of ["swap", "delete", "setterOnly"]) {
+            let timerFn = null;
+            let getterCalls = 0;
+            let setterWrites = 0;
+            let hasConnectedReads = 0;
+            let failCalls = 0;
+            let autoplayBlockedCalls = 0;
+            let storedTimer = null;
+            let armed = false;
+            let bounceOnDesc = false;
+            let rejectPlay;
+            const playPromise = new Promise((_res, rej) => {
+                rejectPlay = rej;
+            });
+            const videoEl = {
+                removeAttribute() {},
+                srcObject: null,
+                play: () => playPromise,
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                setTimeout: (fn) => {
+                    timerFn = fn;
+                    return 88;
+                },
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const raw = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+            };
+            raw.pc = pc1;
+            raw.remoteStream = { id: `remote-1b-${mode}` };
+            raw.startStatsPolling = () => {};
+            raw.onConnectionFailed = () => {
+                failCalls++;
+            };
+            raw.onAutoplayBlocked = () => {
+                autoplayBlockedCalls++;
+            };
+            Object.defineProperty(raw, "connectTimer", {
+                configurable: true,
+                get() {
+                    if (armed) {
+                        getterCalls++;
+                        mutatePc(raw, mode, { connectionState: "connecting" });
+                        bounceOnDesc = true;
+                    }
+                    return storedTimer;
+                },
+                set(v) {
+                    if (armed) setterWrites++;
+                    storedTimer = v;
+                },
+            });
+            Object.defineProperty(raw, "hasConnected", {
+                configurable: true,
+                get() {
+                    if (armed) hasConnectedReads++;
+                    return false;
+                },
+            });
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                    if (prop === "pc" && bounceOnDesc) {
+                        bounceOnDesc = false;
+                        restorePc(target, pc1);
+                        return desc;
+                    }
+                    return desc;
+                },
+            });
+            await proxy.completeSession("v=0\r\n");
+            assert.equal(storedTimer, 88, `1b/${mode}: connectTimer stored`);
+            armed = true;
+            timerFn();
+            rejectPlay(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+            await settle();
+            assert.equal(getterCalls, 1, `1b/${mode}: connectTimer getter ran once`);
+            assert.equal(setterWrites, 0, `1b/${mode}: skipped clearing connectTimer after pc swap`);
+            assert.equal(storedTimer, 88, `1b/${mode}: preserved connectTimer value`);
+            assert.equal(hasConnectedReads, 0, `1b/${mode}: skipped hasConnected after pc swap`);
+            assert.equal(failCalls, 0, `1b/${mode}: skipped _failConnection`);
+            assert.equal(autoplayBlockedCalls, 0, `1b/${mode}: sticky pcSwapped suppressed late play rejection`);
+        }
+
+        // 1c. Throwing hasConnected / connectionState getter that mutates own-data this.pc (with bounce-back)
+        //     or triggers transient Proxy descriptor throw: catch suppresses stale timeout check warning.
+        for (const trigger of ["hasConnected", "connectionState"]) {
+            for (const mode of ["swap", "delete", "setterOnly", "proxyThrow"]) {
+                let timerFn = null;
+                let getterCalls = 0;
+                let failCalls = 0;
+                let autoplayBlockedCalls = 0;
+                let armed = false;
+                let bounceOnDesc = false;
+                let throwOnDesc = false;
+                let descThrows = 0;
+                const warnings = [];
+                let rejectPlay;
+                const playPromise = new Promise((_res, rej) => {
+                    rejectPlay = rej;
+                });
+                const videoEl = {
+                    removeAttribute() {},
+                    srcObject: null,
+                    play: () => playPromise,
+                };
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    Promise,
+                    document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                    setTimeout: (fn) => {
+                        timerFn = fn;
+                        return 99;
+                    },
+                    clearTimeout() {},
+                    console: {
+                        log() {},
+                        warn(...args) {
+                            warnings.push(args.join(" "));
+                        },
+                        error() {},
+                    },
+                });
+                const raw = new G3RtcWebRtcManager(null);
+                const triggerMutationAndThrow = () => {
+                    getterCalls++;
+                    if (mode === "proxyThrow") {
+                        throwOnDesc = true;
+                    } else {
+                        mutatePc(raw, mode, { connectionState: "connected" });
+                        bounceOnDesc = true;
+                    }
+                    throw new Error(`${trigger} boom after ${mode}`);
+                };
+                const pc1 = {
+                    get connectionState() {
+                        if (armed && trigger === "connectionState") {
+                            triggerMutationAndThrow();
+                        }
+                        return "connecting";
+                    },
+                    setRemoteDescription: async () => {},
+                };
+                raw.pc = pc1;
+                raw.remoteStream = { id: `remote-1c-${trigger}-${mode}` };
+                raw.startStatsPolling = () => {};
+                raw.onConnectionFailed = () => {
+                    failCalls++;
+                };
+                raw.onAutoplayBlocked = () => {
+                    autoplayBlockedCalls++;
+                };
+                if (trigger === "hasConnected") {
+                    Object.defineProperty(raw, "hasConnected", {
+                        configurable: true,
+                        get() {
+                            if (armed) triggerMutationAndThrow();
+                            return false;
+                        },
+                    });
+                }
+                const proxy = new Proxy(raw, {
+                    getOwnPropertyDescriptor(target, prop) {
+                        if (prop === "pc" && throwOnDesc) {
+                            throwOnDesc = false;
+                            descThrows++;
+                            throw new Error("catch proxy desc boom");
+                        }
+                        const desc = Reflect.getOwnPropertyDescriptor(target, prop);
+                        if (prop === "pc" && bounceOnDesc) {
+                            bounceOnDesc = false;
+                            restorePc(target, pc1);
+                            return desc;
+                        }
+                        return desc;
+                    },
+                });
+                await proxy.completeSession("v=0\r\n");
+                armed = true;
+                timerFn();
+                rejectPlay(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+                await settle();
+                assert.equal(getterCalls, 1, `1c/${trigger}/${mode}: throwing getter ran once`);
+                if (mode === "proxyThrow") {
+                    assert.equal(descThrows, 1, `1c/${trigger}/${mode}: Proxy descriptor trap threw in catch`);
+                }
+                assert.deepEqual(warnings, [], `1c/${trigger}/${mode}: catch suppressed stale timeout check warning`);
+                assert.equal(failCalls, 0, `1c/${trigger}/${mode}: skipped _failConnection`);
+                assert.equal(
+                    autoplayBlockedCalls,
+                    0,
+                    `1c/${trigger}/${mode}: sticky pcSwapped suppressed late play rejection`
+                );
+            }
+        }
+
+        // 1d. Proxy getOwnPropertyDescriptor throwing right at pcDescBeforeWarn (immediately after shouldFail):
+        //     latches pcSwapped, skips "Not connected after" warning and _failConnection, and suppresses late play rejection.
+        {
+            let timerFn = null;
+            let failCalls = 0;
+            let autoplayBlockedCalls = 0;
+            const warnings = [];
+            let rejectPlay;
+            const playPromise = new Promise((_res, rej) => {
+                rejectPlay = rej;
+            });
+            const videoEl = {
+                removeAttribute() {},
+                srcObject: null,
+                play: () => playPromise,
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                setTimeout: (fn) => {
+                    timerFn = fn;
+                    return 101;
+                },
+                clearTimeout() {},
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warnings.push(args.join(" "));
+                    },
+                    error() {},
+                },
+            });
+            const raw = new G3RtcWebRtcManager(null);
+            let armed = false;
+            let descCallsAfterConnState = 0;
+            let descThrows = 0;
+            const pc1 = {
+                get connectionState() {
+                    if (armed) descCallsAfterConnState = 1;
+                    return "connecting";
+                },
+                setRemoteDescription: async () => {},
+            };
+            raw.pc = pc1;
+            raw.remoteStream = { id: "remote-1d" };
+            raw.startStatsPolling = () => {};
+            raw.onConnectionFailed = () => {
+                failCalls++;
+            };
+            raw.onAutoplayBlocked = () => {
+                autoplayBlockedCalls++;
+            };
+            // After connectionState runs inside try:
+            //   1: !isTimerSuperseded() (isDataPcChanged)
+            //   2: !isDataPcChanged()
+            //   3: else if (isDataPcChanged())
+            //   4: if (!shouldFail || isTimerSuperseded()) (isDataPcChanged)
+            //   5: pcDescBeforeWarn = Object.getOwnPropertyDescriptor(this, "pc")
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (prop === "pc" && descCallsAfterConnState > 0) {
+                        const n = descCallsAfterConnState++;
+                        if (n === 5) {
+                            descThrows++;
+                            throw new Error("pcDescBeforeWarn boom");
+                        }
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            await proxy.completeSession("v=0\r\n");
+            armed = true;
+            timerFn();
+            rejectPlay(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+            await settle();
+            assert.equal(descThrows, 1, "1d: Proxy descriptor trap threw at pcDescBeforeWarn");
+            assert.deepEqual(warnings, [], "1d: skipped 'Not connected after' warning");
+            assert.equal(failCalls, 0, "1d: skipped _failConnection");
+            assert.equal(autoplayBlockedCalls, 0, "1d: sticky pcSwapped suppressed late play rejection");
+        }
+
+        // 1e. Positive controls + accessor single-read safety:
+        //     owned timeout still warns and calls _failConnection without extra accessor reads;
+        //     owned throwing hasConnected without pc swap still clears connectTimer and warns once.
+        {
+            let timerFn = null;
+            let pcGetterReads = 0;
+            let failCalls = 0;
+            const warnings = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setTimeout: (fn) => {
+                    timerFn = fn;
+                    return 111;
+                },
+                clearTimeout() {},
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warnings.push(args.join(" "));
+                    },
+                    error() {},
+                },
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+            };
+            let timerPhase = false;
+            Object.defineProperty(mgr, "pc", {
+                configurable: true,
+                get() {
+                    if (timerPhase) pcGetterReads++;
+                    return pc1;
+                },
+            });
+            mgr.startStatsPolling = () => {};
+            mgr.onConnectionFailed = () => {
+                failCalls++;
+            };
+            await mgr.completeSession("v=0\r\n");
+            timerPhase = true;
+            timerFn();
+            assert.equal(mgr.connectTimer, null, "1e/accessor: owned timeout cleared connectTimer");
+            assert.equal(pcGetterReads, 1, "1e/accessor: isTimerSuperseded() did not invoke pc accessor getter");
+            assert.equal(warnings.length, 1, "1e/accessor: owned timeout logged warning once");
+            assert.match(warnings[0], /Not connected after/);
+            assert.equal(failCalls, 1, "1e/accessor: owned timeout invoked onConnectionFailed");
+        }
+        {
+            let timerFn = null;
+            const warnings = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                setTimeout: (fn) => {
+                    timerFn = fn;
+                    return 112;
+                },
+                clearTimeout() {},
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warnings.push(args.join(" "));
+                    },
+                    error() {},
+                },
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            const pc1 = {
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+            };
+            mgr.pc = pc1;
+            mgr.startStatsPolling = () => {};
+            let armed = false;
+            Object.defineProperty(mgr, "hasConnected", {
+                configurable: true,
+                get() {
+                    if (armed) throw new Error("owned hasConnected boom");
+                    return false;
+                },
+            });
+            await mgr.completeSession("v=0\r\n");
+            armed = true;
+            timerFn();
+            assert.equal(mgr.connectTimer, null, "1e/owned-throw: cleared connectTimer");
+            assert.equal(warnings.length, 1, "1e/owned-throw: logged connect timeout check error");
+            assert.match(warnings[0], /connect timeout check error/);
+        }
+
+        // 2a-2e. initiateSession() Proxy getOwnPropertyDescriptor throw on "pc" latches pcSwapped across
+        //        setLocalDescription, showState("negotiating"), pcHadOwnData snapshot, and onconnectionstatechange.
+        const makeInitiateHarness = ({ onSetupPc } = {}) => {
+            const stateEl = { textContent: "idle" };
+            const createdPcs = [];
+            let dcCalls = 0;
+            let sldCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                Promise,
+                randomId: () => "group-1",
+                document: {
+                    getElementById: (id) => (id === "webrtc-state" ? stateEl : null),
+                },
+                MediaStream: class {
+                    constructor() {
+                        this.id = "remote-init";
+                    }
+                    addTrack() {}
+                },
+                RTCPeerConnection: class {
+                    constructor() {
+                        this.iceGatheringState = "complete";
+                        this.localDescription = { sdp: "v=0\r\n" };
+                        this.closedCount = 0;
+                        this.connectionState = "connecting";
+                        createdPcs.push(this);
+                        if (onSetupPc) onSetupPc(this);
+                    }
+                    createDataChannel() {
+                        dcCalls++;
+                        return { close() {} };
+                    }
+                    addTransceiver() {
+                        return {
+                            mid: "0",
+                            sender: { replaceTrack: () => Promise.resolve() },
+                            receiver: { track: { kind: "audio", stop() {} } },
+                        };
+                    }
+                    setLocalDescription() {
+                        sldCalls++;
+                        return Promise.resolve();
+                    }
+                    close() {
+                        this.closedCount++;
+                    }
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            return {
+                G3RtcWebRtcManager,
+                stateEl,
+                createdPcs,
+                getDcCalls: () => dcCalls,
+                getSldCalls: () => sldCalls,
+            };
+        };
+
+        // 2a. Transient Proxy descriptor throw during setLocalDescription awaitOwnedMediaValue(..., isSessionOpen).
+        {
+            let shouldThrowDesc = false;
+            let descThrows = 0;
+            const h = makeInitiateHarness({
+                onSetupPc(pc) {
+                    const orig = pc.setLocalDescription.bind(pc);
+                    pc.setLocalDescription = () => {
+                        shouldThrowDesc = true;
+                        return orig();
+                    };
+                },
+            });
+            const raw = new h.G3RtcWebRtcManager(null);
+            let closeOverrides = 0;
+            raw.close = () => {
+                closeOverrides++;
+            };
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (prop === "pc" && shouldThrowDesc) {
+                        shouldThrowDesc = false;
+                        descThrows++;
+                        throw new Error("setLocalDescription proxy desc boom");
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            await assert.rejects(() => proxy.initiateSession({ wantsVideo: false }), /The WebRTC session was closed/);
+            assert.equal(descThrows, 1, "2a: Proxy descriptor trap threw once during setLocalDescription");
+            assert.equal(h.createdPcs.length, 1, "2a: created one RTCPeerConnection");
+            assert.equal(h.createdPcs[0].closedCount, 1, "2a: closed superseded RTCPeerConnection");
+            assert.equal(closeOverrides, 1, "2a: only entry close() ran, not catch close() on superseded session");
+        }
+
+        // 2b. Transient Proxy descriptor throw during showState("negotiating", isSessionOpen).
+        {
+            let descCalls = 0;
+            let descThrows = 0;
+            const h = makeInitiateHarness();
+            const raw = new h.G3RtcWebRtcManager(null);
+            // Descriptor calls after `this.pc = pc`:
+            //   1 & 2: ensureOpen() before pcAssigned = true
+            //   3: pcDesc = Object.getOwnPropertyDescriptor(this, "pc")
+            //   4: showState("negotiating", isSessionOpen) -> isSessionOpen() -> isDataPcChanged()
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (prop === "pc" && target.pc) {
+                        descCalls++;
+                        if (descCalls === 4) {
+                            descThrows++;
+                            throw new Error("showState proxy desc boom");
+                        }
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            await assert.rejects(() => proxy.initiateSession({ wantsVideo: false }), /The WebRTC session was closed/);
+            assert.equal(descThrows, 1, "2b: Proxy descriptor trap threw once during showState");
+            assert.equal(h.stateEl.textContent, "closed", "2b: showState suppressed 'negotiating' write");
+            assert.equal(h.getDcCalls(), 0, "2b: aborted before createDataChannel");
+            assert.equal(h.getSldCalls(), 0, "2b: aborted before setLocalDescription");
+            assert.equal(h.createdPcs[0].closedCount, 1, "2b: closed superseded RTCPeerConnection");
+        }
+
+        // 2c. Transient Proxy descriptor throw right at pcHadOwnData snapshot (call #3).
+        {
+            let descCalls = 0;
+            let descThrows = 0;
+            const h = makeInitiateHarness();
+            const raw = new h.G3RtcWebRtcManager(null);
+            let closeOverrides = 0;
+            raw.close = () => {
+                closeOverrides++;
+            };
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (prop === "pc" && target.pc) {
+                        descCalls++;
+                        if (descCalls === 3) {
+                            descThrows++;
+                            throw new Error("pcHadOwnData proxy desc boom");
+                        }
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            await assert.rejects(() => proxy.initiateSession({ wantsVideo: false }), /The WebRTC session was closed/);
+            assert.equal(descThrows, 1, "2c: Proxy descriptor trap threw once at pcHadOwnData");
+            assert.equal(h.stateEl.textContent, "idle", "2c: aborted before showState('negotiating')");
+            assert.equal(h.getSldCalls(), 0, "2c: aborted before setLocalDescription");
+            assert.equal(h.createdPcs[0].closedCount, 1, "2c: closed superseded RTCPeerConnection");
+            assert.equal(closeOverrides, 1, "2c: only entry close() ran, not catch close() on superseded session");
+        }
+
+        // 2d. Transient Proxy descriptor throw inside pc.onconnectionstatechange latches pcSwapped permanently.
+        {
+            let shouldThrowDesc = false;
+            let descThrows = 0;
+            let failCalls = 0;
+            const h = makeInitiateHarness();
+            const raw = new h.G3RtcWebRtcManager(null);
+            raw.onConnectionFailed = () => {
+                failCalls++;
+            };
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    if (prop === "pc" && shouldThrowDesc) {
+                        shouldThrowDesc = false;
+                        descThrows++;
+                        throw new Error("onconnectionstatechange proxy desc boom");
+                    }
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            const sdp = await proxy.initiateSession({ wantsVideo: false });
+            assert.equal(sdp, "v=0\r\n", "2d: initial setup succeeded");
+            assert.equal(h.stateEl.textContent, "negotiating", "2d: negotiating shown");
+            const pc = h.createdPcs[0];
+            shouldThrowDesc = true;
+            pc.connectionState = "connected";
+            pc.onconnectionstatechange();
+            assert.equal(descThrows, 1, "2d: Proxy descriptor trap threw once inside onconnectionstatechange");
+            assert.equal(raw.hasConnected, false, "2d: first event ignored on descriptor throw");
+            // Subsequent events after Proxy stops throwing remain suppressed by sticky pcSwapped.
+            pc.onconnectionstatechange();
+            assert.equal(raw.hasConnected, false, "2d: sticky pcSwapped ignored subsequent 'connected'");
+            pc.connectionState = "failed";
+            pc.onconnectionstatechange();
+            assert.equal(failCalls, 0, "2d: sticky pcSwapped ignored subsequent 'failed'");
+            assert.equal(h.stateEl.textContent, "negotiating", "2d: state text remained untouched");
+        }
+
+        // 2e. Positive control: non-throwing Proxy resolves SDP and handles onconnectionstatechange normally.
+        {
+            const h = makeInitiateHarness();
+            const raw = new h.G3RtcWebRtcManager(null);
+            const proxy = new Proxy(raw, {
+                getOwnPropertyDescriptor(target, prop) {
+                    return Reflect.getOwnPropertyDescriptor(target, prop);
+                },
+            });
+            const sdp = await proxy.initiateSession({ wantsVideo: false });
+            assert.equal(sdp, "v=0\r\n", "2e: non-throwing Proxy resolved SDP");
+            assert.equal(h.stateEl.textContent, "negotiating", "2e: negotiating shown");
+            h.createdPcs[0].connectionState = "connected";
+            h.createdPcs[0].onconnectionstatechange();
+            assert.equal(raw.hasConnected, true, "2e: normal onconnectionstatechange set hasConnected");
+            assert.equal(h.stateEl.textContent, "connected", "2e: normal onconnectionstatechange updated state");
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
