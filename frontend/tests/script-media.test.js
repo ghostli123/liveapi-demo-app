@@ -6,6 +6,7 @@ const {
     FakeGeminiLiveAPI,
     FakeFrameSource,
     fakeElement,
+    fakeStream,
     loadApp,
     flush,
     loadSession,
@@ -412,7 +413,7 @@ test("camera and screen errors without a message name the error", async () => {
 test("a mic level meter that fails to start leaves the microphone on without it", async () => {
     const errors = [];
     let micStops = 0;
-    const stream = { id: "mic" };
+    const stream = fakeStream(null, "mic");
     const { context, element } = loadApp({
         navigator: {},
         requestAnimationFrame: () => 0,
@@ -452,7 +453,7 @@ test("switching to a microphone whose level meter fails hides the old one's mete
         requestAnimationFrame: () => 0,
         LiveAudioInputManager: class {
             async updateAudioInterval() {
-                this.stream = { id: this.deviceId };
+                this.stream = fakeStream(null, this.deviceId);
             }
             recordChunk() {}
         },
@@ -532,12 +533,12 @@ for (const transport of ["websocket", "webrtc"]) {
         context.micOffBtnClick(); // ...and on again before answering it.
         await settle();
         assert.equal(prompts.length, 2);
-        prompts[0].resolve({ id: "first" }); // The superseded prompt is granted.
+        prompts[0].resolve(fakeStream(null, "first")); // The superseded prompt is granted.
         await settle();
         assert.equal(element("micLevel").hidden, true);
         assert.deepEqual(meterStreams, []);
 
-        prompts[1].resolve({ id: "second" });
+        prompts[1].resolve(fakeStream(null, "second"));
         await settle();
         assert.equal(element("micLevel").hidden, false);
         assert.deepEqual(
@@ -560,7 +561,7 @@ test("a resume that falls back to WebSocket media restarts the mic and camera fr
         requestAnimationFrame: () => 0,
         GeminiLiveAPI,
         LiveAudioInputManager: class {
-            stream = { id: "websocket mic" };
+            stream = fakeStream(null, "websocket mic");
             async updateAudioInterval() {
                 mic.starts++;
             }
@@ -707,7 +708,7 @@ test("a camera that fails to start stops the WebRTC video the screen share or ol
             async startWebcam() {
                 if (cameraError) throw cameraError;
                 tracks.camera.readyState = "live";
-                this.stream = { getVideoTracks: () => [tracks.camera] };
+                this.stream = fakeStream(tracks.camera);
             }
         },
         LiveScreenManager: class extends FakeFrameSource {
@@ -758,7 +759,7 @@ test("a camera or screen started over WebRTC sends frames if media falls back to
             }
             async startWebcam({ sendFrames }) {
                 await prompt();
-                this.stream = { getVideoTracks: () => [{ kind: "video" }] };
+                this.stream = fakeStream({ kind: "video" });
                 if (sendFrames) this.startSendingFrames();
             }
         },
@@ -768,7 +769,7 @@ test("a camera or screen started over WebRTC sends frames if media falls back to
             }
             async startCapture({ sendFrames }) {
                 await prompt();
-                this.stream = { getVideoTracks: () => [{ kind: "video" }] };
+                this.stream = fakeStream({ kind: "video" });
                 if (sendFrames) this.startSendingFrames();
                 return true;
             }
@@ -841,13 +842,13 @@ test("startScreenCapture handles attachVideoStream failures by stopping the shar
             }
             async startCapture() {
                 tracks.screen.readyState = "live";
-                this.stream = { getVideoTracks: () => [tracks.screen] };
+                this.stream = fakeStream(tracks.screen);
                 return true;
             }
         },
     });
     context.AppState.geminiLiveApi.transportMode = "webrtc";
-    context.AppState.liveVideoManager.stream = { getVideoTracks: () => [tracks.camera] };
+    context.AppState.liveVideoManager.stream = fakeStream(tracks.camera);
     element("cameraBtn").hidden = false;
     webRtc.videoTrack = tracks.camera;
     webRtc.attachVideoStream = async () => {
@@ -882,7 +883,7 @@ test("superseded startCameraCapture and startScreenCapture attachVideoStream fai
             }
             async startWebcam() {
                 const track = camStarts++ === 0 ? camTrack : camTrack2;
-                this.stream = { getVideoTracks: () => [track] };
+                this.stream = fakeStream(track);
             }
         },
         LiveScreenManager: class extends FakeFrameSource {
@@ -890,7 +891,7 @@ test("superseded startCameraCapture and startScreenCapture attachVideoStream fai
                 this.stream = null;
             }
             async startCapture() {
-                this.stream = { getVideoTracks: () => [scrTrack] };
+                this.stream = fakeStream(scrTrack);
                 return true;
             }
         },
@@ -987,7 +988,7 @@ test("superseded startCameraCapture during getUserMedia does not re-attach the n
                 prompts.push({ gen, deferred, track: camTracks[prompts.length] });
                 await deferred.promise;
                 if (gen !== this.generation) return;
-                this.stream = { getVideoTracks: () => [camTracks[prompts.findIndex((p) => p.gen === gen)]] };
+                this.stream = fakeStream(camTracks[prompts.findIndex((p) => p.gen === gen)]);
             }
         },
         LiveScreenManager: class extends FakeFrameSource {
@@ -1050,7 +1051,7 @@ test("superseded WebRTC startAudioInput replaceTrack failure does not stop the n
     });
     context.AppState.geminiLiveApi.transportMode = "webrtc";
     webRtc.startMicrophone = () => {
-        const stream = { id: `mic-${starts.length + 1}` };
+        const stream = fakeStream(null, `mic-${starts.length + 1}`);
         webRtc.micStream = stream;
         const deferred = Promise.withResolvers();
         starts.push({ stream, deferred });
@@ -1118,7 +1119,7 @@ test("superseded startAudioInput during getUserMedia does not restart MicLevelMe
                 prompts.push({ gen, deferred });
                 await deferred.promise;
                 if (gen !== this.generation) return;
-                this.stream = { id: `ws-mic-${gen}` };
+                this.stream = fakeStream(null, `ws-mic-${gen}`);
                 this.processor = { id: gen };
             }
         },
@@ -1242,6 +1243,42 @@ test("an earlier device-list refresh that finishes last doesn't replace a newer 
     await first;
     assert.deepEqual(plainJson(mics()), ["Built-in mic", "Headset"]);
     assert.deepEqual(plainJson(cameras()), ["Webcam"]);
+});
+
+test("the device menus show the camera and microphone in use, not the first in the list", async () => {
+    const device = (kind, deviceId) => ({ kind, deviceId, label: deviceId });
+    const { context, element, document } = loadApp({
+        navigator: {
+            mediaDevices: {
+                enumerateDevices: async () => [
+                    device("videoinput", "cam-1"),
+                    device("videoinput", "cam-2"),
+                    device("audioinput", "mic-1"),
+                    device("audioinput", "mic-2"),
+                    device("audioinput", "mic-3"),
+                ],
+            },
+        },
+        requestAnimationFrame: () => 0,
+    });
+    document.createElement = () => fakeElement("");
+    const shown = async () => {
+        await context.refreshDeviceLists();
+        return [element("cameraSource").value, element("audioSource").value];
+    };
+    const { AppState } = context;
+    assert.deepEqual(await shown(), ["cam-1", "mic-1"]);
+    // Picked in the browser's prompt, which the first start leaves open.
+    const capture = (deviceId) => ({ getTracks: () => [{ getSettings: () => ({ deviceId }) }] });
+    AppState.liveVideoManager.stream = capture("cam-2");
+    AppState.liveAudioInputManager.stream = capture("mic-2");
+    assert.deepEqual(await shown(), ["cam-2", "mic-2"]);
+    AppState.liveVideoManager.stream = null; // Turned off: the next start uses the same one.
+    AppState.liveAudioInputManager.stream = null;
+    assert.deepEqual(await shown(), ["cam-2", "mic-2"]);
+    AppState.geminiLiveApi.transportMode = "webrtc";
+    AppState.geminiLiveApi.webRtcManager = { micStream: capture("mic-3") };
+    assert.deepEqual(await shown(), ["cam-2", "mic-3"]);
 });
 
 test("multi-part avatar recordings become links, released by the next Connect", () => {

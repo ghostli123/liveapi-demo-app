@@ -1894,15 +1894,22 @@ async function getAvailableDevices(deviceType, fallbackName) {
     }
 }
 
-function setMaterialSelect(allOptions, selectElement) {
+/**
+ * @param {{id: string, name: string}[]} allOptions
+ * @param {FormControl | null} selectElement
+ * @param {MediaStream | null | undefined} stream - The running capture, if any.
+ */
+function setMaterialSelect(allOptions, selectElement, stream) {
     if (!selectElement) return;
-    // Keep the current choice if it still exists; otherwise show the first.
-    const previousValue = selectElement.value;
-    const selectedId = allOptions.some((o) => o.id === previousValue)
-        ? previousValue
-        : allOptions.length > 0
-            ? allOptions[0].id
-            : "";
+    // Show the device in use: the first start asks for none by ID, and the
+    // user may pick any of them in the browser's prompt. Otherwise keep the
+    // current choice if it still exists, or show the first.
+    const idInUse = stream?.getTracks()[0]?.getSettings().deviceId;
+    const selected =
+        allOptions.find((o) => o.id === idInUse) ||
+        allOptions.find((o) => o.id === selectElement.value) ||
+        allOptions[0];
+    const selectedId = selected ? selected.id : "";
     selectElement.replaceChildren(); // Clean old options securely
     allOptions.forEach((optionData) => {
         const option = /** @type {FormControl} */ (document.createElement("md-select-option"));
@@ -1932,8 +1939,9 @@ async function refreshDeviceLists() {
         getAvailableDevices("audioinput", "Microphone"),
     ]);
     if (attempt !== AppState.deviceListAttempt) return;
-    setMaterialSelect(cameras, AppUI.getElement("cameraSource"));
-    setMaterialSelect(mics, AppUI.getElement("audioSource"));
+    const mic = webRtcManagerIfActive()?.micStream || AppState.liveAudioInputManager.stream;
+    setMaterialSelect(cameras, AppUI.getControl("cameraSource"), AppState.liveVideoManager.stream);
+    setMaterialSelect(mics, AppUI.getControl("audioSource"), mic);
 }
 
 // --- App Lifecycle Handlers (Connect / Disconnect) ---

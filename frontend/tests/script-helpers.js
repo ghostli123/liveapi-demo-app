@@ -62,6 +62,11 @@ class FakeFrameSource {
     }
 }
 
+/** A MediaStream stand-in holding `track`; its device ID is unknown. */
+function fakeStream(track, id = "") {
+    return { id, getVideoTracks: () => [track], getTracks: () => [{ getSettings: () => ({}) }] };
+}
+
 function fakeElement(id) {
     return {
         id,
@@ -357,6 +362,7 @@ module.exports = {
     FakeFrameSource,
     fakeElement,
     fakeStorage,
+    fakeStream,
     loadApp,
     flush,
     loadSession,
