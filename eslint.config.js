@@ -4,7 +4,7 @@ const js = require("@eslint/js");
 const globals = require("globals");
 
 module.exports = [
-    { ignores: [".venv/", "backend/", "feature/"] },
+    { ignores: [".venv/", "backend/", "feature/", "frontend/vendor/"] },
     js.configs.recommended,
     {
         // The frontend files are classic browser scripts that share one global
@@ -14,10 +14,6 @@ module.exports = [
             sourceType: "script",
             globals: { ...globals.browser },
         },
-    },
-    {
-        files: ["frontend/material.js"],
-        languageOptions: { sourceType: "module" },
     },
     {
         files: ["frontend/input-processor.js", "frontend/pcm-processor.js"],

@@ -1070,17 +1070,17 @@ async def health_check(request):
     return web.Response(text="ok")
 
 
-# The page runs only its own scripts and Material Web from the CDN (esm.run
-# redirects to cdn.jsdelivr.net), so an injected <script> or on* attribute
-# can't run and read the user's session. Inline style attributes stay allowed:
-# index.html and Material Web's templates use them. blob: and data: cover the
-# avatar video (MediaSource) and its JPEG frames. Other sites may not frame the
-# page: a framed page could trick the user into clicking Connect or allowing
-# the microphone.
+# The page runs only its own scripts (Material Web is bundled in
+# frontend/vendor), so an injected <script> or on* attribute can't run and read
+# the user's session. Inline style attributes stay allowed: index.html and
+# Material Web's templates use them. blob: and data: cover the avatar video
+# (MediaSource) and its JPEG frames. Other sites may not frame the page: a
+# framed page could trick the user into clicking Connect or allowing the
+# microphone.
 CONTENT_SECURITY_POLICY = "; ".join(
     [
         "default-src 'self'",
-        "script-src 'self' https://esm.run https://cdn.jsdelivr.net",
+        "script-src 'self'",
         "style-src 'self' https://fonts.googleapis.com",
         "style-src-attr 'unsafe-inline'",
         "font-src https://fonts.gstatic.com",

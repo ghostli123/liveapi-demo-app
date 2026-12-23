@@ -69,7 +69,7 @@ Requires Python 3.11 or later.
 
 The API and WebSocket only accept browser requests from the app's own pages, under an allowed host name, so other websites (including through DNS rebinding) can't use the server's credentials. Clients that send no `Origin` header, such as `scripts/smoke_test.py`, are allowed.
 
-The page is served with a Content-Security-Policy (`CONTENT_SECURITY_POLICY` in `backend/main.py`) that runs scripts only from the app and the Material Web CDN, connects only to the app's own server, and stops other sites from framing it. Keep `frontend/index.html` free of inline `<script>` blocks and `on*` attributes: attach handlers in `initDOMEventListeners()` in `frontend/script.js`. A new script or font host has to be added to the policy; `test_index_html_has_nothing_the_csp_blocks` and the browser e2e catch what it blocks.
+The page is served with a Content-Security-Policy (`CONTENT_SECURITY_POLICY` in `backend/main.py`) that runs only the app's own scripts, connects only to the app's own server, and stops other sites from framing it. Keep `frontend/index.html` free of inline `<script>` blocks and `on*` attributes: attach handlers in `initDOMEventListeners()` in `frontend/script.js`. A new script or font host has to be added to the policy; `test_index_html_has_nothing_the_csp_blocks` and the browser e2e catch what it blocks.
 
 ### Credentials
 
@@ -129,11 +129,13 @@ npm install && npm run lint               # ESLint on the frontend and scripts
 npm run typecheck                         # TypeScript check of the frontend (tsconfig*.json)
 ```
 
-The frontend files (except the `frontend/material.js` module) are classic scripts sharing one global scope (see `frontend/index.html`), so a class one file uses from another is declared in `/* global */` and `/* exported */` comments at the top of each file; ESLint reports undeclared names.
+The frontend files (except the Material Web bundle) are classic scripts sharing one global scope (see `frontend/index.html`), so a class one file uses from another is declared in `/* global */` and `/* exported */` comments at the top of each file; ESLint reports undeclared names.
 
 The tests for `script.js` are split by feature: `script-session`, `script-turns`, `script-media`, `script-functions`, `script-voice` and `script-settings`, each ending in `.test.js`. Their shared fakes are in `script-helpers.js`. To test one feature, run its file, such as `node --test frontend/tests/script-media.test.js`.
 
-`npm run typecheck` runs `tsc` over the frontend scripts with no build or emit. Only files that start with `// @ts-check` report errors; every frontend script does, except `frontend/material.js`, which only imports Material Web from its CDN. A new script needs that line and an entry in the config's `include`. Material Web elements (`md-outlined-select`, `md-checkbox`, ...) have no types here, so `script.js` reads their `value` and `checked` through `AppUI.getControl()`, typed as its `FormControl`. The check is strict about `null` but lets untyped parameters stay `any`. The worklets run in `AudioWorkletGlobalScope`, which has no DOM, so they are checked separately by `tsconfig.worklet.json` against `types/audioworklet.d.ts`; add a new worklet there, not to `tsconfig.json`.
+`frontend/vendor/material-web.js` holds the Material Web components the page uses, bundled from the versions in `package-lock.json` so that the page needs no script CDN. To use another component, add it to the list in `scripts/build_material_web.js`, run `npm install && npm run build:material`, and commit the result. Do the same after updating `@material/web` or `esbuild`; CI fails if the bundle is out of date.
+
+`npm run typecheck` runs `tsc` over the frontend scripts with no build or emit. Only files that start with `// @ts-check` report errors; every frontend script does, except the Material Web bundle. A new script needs that line and an entry in the config's `include`. Material Web elements (`md-outlined-select`, `md-checkbox`, ...) have no types here, so `script.js` reads their `value` and `checked` through `AppUI.getControl()`, typed as its `FormControl`. The check is strict about `null` but lets untyped parameters stay `any`. The worklets run in `AudioWorkletGlobalScope`, which has no DOM, so they are checked separately by `tsconfig.worklet.json` against `types/audioworklet.d.ts`; add a new worklet there, not to `tsconfig.json`.
 
 `scripts/smoke_test.py` runs a real session through a running server, the way the browser does, and reports setup latency, media received, and the transcript:
 
@@ -172,7 +174,7 @@ GitHub Actions runs lint, the unit tests, the browser e2e checks (in Chrome and 
 | `backend/session_management.py` | Per-session state. |
 | `frontend/index.html` | Page layout and settings. |
 | `frontend/script.js` | UI logic: connect, media controls, chat. |
-| `frontend/material.js` | Loads the Material Web components from the CDN. |
+| `frontend/vendor/` | Material Web components and their licenses, built by `scripts/build_material_web.js`. |
 | `frontend/gemini-live-api.js` | Live API client: setup message, message parsing, reconnects. |
 | `frontend/live-media-manager.js` | Microphone, camera, screen, audio and video playback, WebRTC. |
 | `frontend/pcm-processor.js`, `frontend/input-processor.js` | Audio worklets for playback and capture. |

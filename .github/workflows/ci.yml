@@ -44,6 +44,13 @@ jobs:
         run: for f in frontend/*.js; do node --check "$f"; done
       - name: Unit tests
         run: node --test frontend/tests/*.test.js
+      - name: Material Web bundle is up to date
+        run: |
+          npm run build:material
+          if ! git diff --exit-code --stat -- frontend/vendor; then
+            echo "::error::frontend/vendor is stale: run npm run build:material and commit the result"
+            exit 1
+          fi
 
   e2e:
     # The app in headless Chrome and Firefox against scripts/mock_live_api.py,
