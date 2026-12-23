@@ -1,0 +1,475 @@
+// script.js: Response latency, "hearing you" and "Start speaking".
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { loadSession, reconnect, sessionWithBufferedAudio } = require("./script-helpers");
+
+/** A session whose clock the test sets, and a way to deliver server events at a time. */
+function loadLatencySession() {
+    const clock = { now: 0 };
+    const session = loadSession({ performance: { now: () => clock.now } });
+    session.api.isSetupComplete = true;
+    const at = (ms, type, data = "", extra = {}) => {
+        clock.now = ms;
+        session.context.handleReceiveResponse({ type, data, ...extra });
+    };
+    return { ...session, clock, at, latency: () => session.element("response-latency").textContent };
+}
+
+test("response latency counts from the server's end of speech; transcripts around it don't move it", () => {
+    const { at, latency } = loadLatencySession();
+    // As the real endpoint sends them: the transcript just before ACTIVITY_END.
+    at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(1000, "INPUT_TRANSCRIPTION", "How much wood");
+    at(1010, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(1300, "INPUT_TRANSCRIPTION", " would a woodchuck chuck?"); // A trailing transcript.
+    at(1560, "TEXT", "A lot.");
+    assert.equal(latency(), "550 ms after end of speech");
+});
+
+test("speech that starts again before the model answers moves the end of the turn", () => {
+    const { context, element, at, clock, latency } = loadLatencySession();
+    at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(1000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(1500, "VOICE_ACTIVITY", "ACTIVITY_START"); // A pause, not the end.
+    at(1600, "INPUT_TRANSCRIPTION", "and then");
+    at(3000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(3400, "TEXT", "So?");
+    assert.equal(latency(), "400 ms after end of speech");
+
+    // A typed message the model never answered doesn't count for the speech after it.
+    at(4000, "END_OF_TURN");
+    clock.now = 4500;
+    element("text-message").value = "hello?";
+    context.newUserMessage();
+    at(5000, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(6000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(6250, "TEXT", "ok");
+    assert.equal(latency(), "250 ms after end of speech");
+});
+
+test("with Start speaking, latency counts from Done speaking, not the server's echoed end of speech", async () => {
+    const { context, element, at, clock, latency } = loadLatencySession();
+    element("micBtn").hidden = false; // The mic is already on.
+    await context.turnBtnClick();
+    at(100, "VOICE_ACTIVITY", "ACTIVITY_START");
+    clock.now = 2000;
+    await context.turnBtnClick(); // Done speaking.
+    at(2150, "INPUT_TRANSCRIPTION", "hello");
+    at(2200, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(2600, "TEXT", "Hi.");
+    assert.equal(latency(), "600 ms after Done speaking");
+});
+
+test("without voice activity frames, latency counts from the last input transcript", () => {
+    const { at, latency } = loadLatencySession();
+    at(1000, "INPUT_TRANSCRIPTION", "hello");
+    at(1200, "INPUT_TRANSCRIPTION", " there");
+    at(1500, "TEXT", "Hi.");
+    assert.equal(latency(), "300 ms after last transcript");
+});
+
+test("speech over the model that it answers without an interruption gets its own latency", () => {
+    const { context, at, latency } = loadLatencySession();
+    context.AppState.liveAudioOutputManager.playAudioChunk = () => {};
+    at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(1000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(1200, "AUDIO", "");
+    assert.equal(latency(), "200 ms after end of speech");
+    // With interruption off, the user talks over the answer, which goes on.
+    at(2000, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(2500, "INPUT_TRANSCRIPTION", "wait");
+    at(3000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(3100, "INPUT_TRANSCRIPTION", ", stop"); // A trailing transcript.
+    at(3200, "AUDIO", ""); // Still the first answer.
+    assert.equal(latency(), "200 ms after end of speech");
+    at(4000, "END_OF_TURN");
+    at(4700, "AUDIO", "");
+    assert.equal(latency(), "1,700 ms after end of speech");
+    // Its own trailing transcripts don't start a turn.
+    at(4800, "INPUT_TRANSCRIPTION", " please");
+    at(5000, "END_OF_TURN");
+    at(5500, "TEXT", "Anything else?");
+    assert.equal(latency(), "1,700 ms after end of speech");
+});
+
+test("speech over the model whose end arrives before the interruption gets its own latency", () => {
+    const { context, at, latency } = loadLatencySession();
+    context.AppState.liveAudioOutputManager.clear = () => {};
+    at(0, "TEXT", "Once upon a time");
+    at(500, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(1500, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(1550, "INTERRUPT");
+    at(1900, "TEXT", "Yes?");
+    assert.equal(latency(), "400 ms after end of speech");
+
+    // The usual order: the interruption while the user is still speaking.
+    at(3000, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(3100, "INTERRUPT");
+    at(4000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(4250, "TEXT", "Sure.");
+    assert.equal(latency(), "250 ms after end of speech");
+});
+
+test("an answer ended without speech over it leaves no turn end for the next answer", () => {
+    const { at, latency } = loadLatencySession();
+    at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(1000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(1300, "TEXT", "Hi.");
+    at(1400, "END_OF_TURN");
+    at(5000, "TEXT", "Still there?"); // Unprompted; nothing to time it from.
+    assert.equal(latency(), "300 ms after end of speech");
+});
+
+test("Start speaking over the model counts from Done speaking for the next answer", async () => {
+    const { context, element, at, clock, latency } = loadLatencySession();
+    element("micBtn").hidden = false; // The mic is already on.
+    at(0, "TEXT", "Once upon a time");
+    clock.now = 500;
+    await context.turnBtnClick();
+    clock.now = 1500;
+    await context.turnBtnClick(); // Done speaking, before the server's echo.
+    at(1600, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(1700, "TEXT", " there was"); // With interruption off, the answer goes on.
+    at(2000, "END_OF_TURN");
+    at(2300, "TEXT", "Yes?");
+    assert.equal(latency(), "800 ms after Done speaking");
+});
+
+/** Types and sends `text` at `ms` on a loadLatencySession() session. */
+function typeAt({ context, element, clock }, ms, text) {
+    clock.now = ms;
+    element("text-message").value = text;
+    context.newUserMessage();
+}
+
+test("text typed over the model's answer is timed when the model answers it after the interruption", () => {
+    const session = loadLatencySession();
+    const { context, at, latency } = session;
+    context.AppState.liveAudioOutputManager.playAudioChunk = () => {};
+    context.AppState.liveAudioOutputManager.clear = () => {};
+    at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(500, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(800, "AUDIO", "");
+    assert.equal(latency(), "300 ms after end of speech");
+    typeAt(session, 1000, "wait, what about X?");
+    at(1050, "AUDIO", ""); // Still the old answer.
+    assert.equal(latency(), "300 ms after end of speech");
+    at(1100, "INTERRUPT");
+    at(1600, "AUDIO", "");
+    assert.equal(latency(), "600 ms after text");
+});
+
+test("text typed over the model's answer is timed when the model answers it after the old answer ends", () => {
+    const session = loadLatencySession();
+    const { context, at, latency } = session;
+    context.AppState.liveAudioOutputManager.playAudioChunk = () => {};
+    at(0, "TEXT", "Once upon a time");
+    typeAt(session, 1000, "and X?");
+    at(1500, "TEXT", " there was"); // With interruption off, the answer goes on.
+    at(2000, "END_OF_TURN");
+    at(2600, "AUDIO", ""); // The answer to the text.
+    assert.equal(latency(), "1,600 ms after text");
+});
+
+test("'hearing you' shows while the server hears speech, also over the model", () => {
+    const { context, element, at } = loadLatencySession();
+    const hearing = () => !element("hearing").hidden;
+    context.AppState.liveAudioOutputManager.clear = () => {};
+    element("hearing").hidden = true;
+    element("connected").hidden = false;
+    at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
+    assert.equal(hearing(), true);
+    at(1000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    assert.equal(hearing(), false);
+
+    at(1500, "TEXT", "Well,");
+    assert.equal(element("speaking").hidden, false);
+    at(2000, "VOICE_ACTIVITY", "ACTIVITY_START"); // The user talks over the model.
+    assert.equal(hearing(), true);
+    at(2100, "INTERRUPT"); // Still speaking: only ACTIVITY_END says it stopped.
+    assert.equal(hearing(), true);
+    at(3000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    assert.equal(hearing(), false);
+});
+
+test("'hearing you' clears when no ACTIVITY_END will come: Mic off, a GoAway resume, Disconnect", () => {
+    const app = sessionWithBufferedAudio();
+    const { context, element, api } = app;
+    const hearing = () => !element("hearing").hidden;
+    const start = () => context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" });
+
+    start();
+    assert.equal(hearing(), true);
+    context.micBtnClick();
+    assert.equal(hearing(), false);
+    start(); // Sent before the mic stopped: nothing will end it over WebRTC.
+    assert.equal(hearing(), false);
+    context.showMicState(true);
+
+    start();
+    assert.equal(hearing(), true);
+    api.goAwayAction = () => "resume";
+    api.resume = async () => {};
+    context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+    context.handleReceiveResponse({ type: "GO_AWAY", data: "10s" });
+    assert.equal(hearing(), false);
+
+    start();
+    assert.equal(hearing(), true);
+    reconnect(app);
+    assert.equal(hearing(), false);
+});
+
+test("late ACTIVITY_START after Mic off or Done speaking doesn't clear turnEndedAt or re-show hearing you", async () => {
+    const { context, element, api, at, clock, latency } = loadLatencySession();
+    const hearing = () => !element("hearing").hidden;
+    element("hearing").hidden = true;
+    element("connected").hidden = false;
+    element("micBtn").hidden = false;
+    api.disableDetection = true;
+
+    // Manual turn ended by Mic off before the server's echoed ACTIVITY_START arrives.
+    clock.now = 1000;
+    await context.turnBtnClick();
+    clock.now = 1050;
+    context.micBtnClick();
+    at(1250, "VOICE_ACTIVITY", "ACTIVITY_START");
+    assert.equal(hearing(), false);
+    at(1450, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(1650, "TEXT", "Hi.");
+    assert.equal(latency(), "600 ms after Done speaking");
+
+    // Manual turn ended by Done speaking (mic stays on) before the echoed ACTIVITY_START arrives.
+    at(1700, "END_OF_TURN");
+    context.showMicState(true);
+    clock.now = 2000;
+    await context.turnBtnClick();
+    clock.now = 2100;
+    await context.turnBtnClick();
+    at(2250, "VOICE_ACTIVITY", "ACTIVITY_START");
+    assert.equal(hearing(), false);
+    at(2350, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(2600, "TEXT", "Sure.");
+    assert.equal(latency(), "500 ms after Done speaking");
+
+    // Automatic detection: late ACTIVITY_START after Mic off doesn't wipe a recorded transcript end.
+    at(2700, "END_OF_TURN");
+    api.disableDetection = false;
+    at(3000, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(3100, "INPUT_TRANSCRIPTION", "hello");
+    clock.now = 3150;
+    context.micBtnClick();
+    at(3200, "VOICE_ACTIVITY", "ACTIVITY_START");
+    assert.equal(hearing(), false);
+    at(3500, "TEXT", "Hey.");
+    assert.equal(latency(), "400 ms after last transcript");
+});
+
+test("Start speaking while the session resumes doesn't start a turn", async () => {
+    const { context, element, api, mic, dialogText } = loadSession();
+    element("micBtn").hidden = false; // The mic is already on.
+    await context.turnBtnClick();
+    assert.deepEqual(api.sent, []);
+    assert.equal(context.AppState.userTurnActive, false);
+    assert.equal(element("turnBtn").textContent, undefined);
+    assert.equal(dialogText(), "The session is still connecting. Try speaking again once it's connected.");
+    assert.equal(mic.starts.length, 0);
+
+    api.isSetupComplete = true;
+    await context.turnBtnClick();
+    assert.deepEqual(api.sent, [["activity", true]]);
+    assert.equal(element("turnBtn").textContent, "Done speaking");
+});
+
+test("a resume during the microphone prompt doesn't start a turn", async () => {
+    const { context, element, api, mic, dialogText } = loadSession();
+    api.isSetupComplete = true;
+    element("micBtn").hidden = true; // The mic is off, so the click starts it.
+    const click = context.turnBtnClick();
+    assert.equal(mic.starts.length, 1);
+    api.isSetupComplete = false; // A GoAway: resume() replaces the connection.
+    mic.starts[0]();
+    await click;
+    assert.deepEqual(api.sent, []);
+    assert.equal(context.AppState.userTurnActive, false);
+    assert.equal(context.AppState.turnStarting, false);
+    assert.equal(dialogText(), "The session is still connecting. Try speaking again once it's connected.");
+});
+
+test("Start speaking works in the next session while the last one's microphone prompt is still open", async () => {
+    const app = loadSession();
+    const { context, element, api, mic, dialogText } = app;
+    api.isSetupComplete = true;
+    element("micBtn").hidden = true; // The mic is off, so the click starts it.
+    const stale = context.turnBtnClick();
+    assert.equal(mic.starts.length, 1);
+    reconnect(app);
+    assert.equal(element("micBtn").hidden, true);
+
+    const click = context.turnBtnClick();
+    assert.equal(mic.starts.length, 2, "the click in the new session starts the microphone");
+    mic.starts[1]();
+    await click;
+    assert.deepEqual(api.sent, [["activity", true]]);
+    assert.equal(context.AppState.userTurnActive, true);
+    assert.equal(element("turnBtn").textContent, "Done speaking");
+
+    // The old prompt settling changes nothing in the new session.
+    mic.starts[0]();
+    await stale;
+    assert.deepEqual(api.sent, [["activity", true]]);
+    assert.equal(context.AppState.userTurnActive, true);
+    assert.equal(context.AppState.turnStarting, false);
+    assert.equal(dialogText(), undefined);
+});
+
+test("a microphone prompt from the last session doesn't start a turn in the next one", async () => {
+    const app = loadSession();
+    const { context, element, api, mic, dialogText } = app;
+    api.isSetupComplete = true;
+    element("micBtn").hidden = true;
+    const stale = context.turnBtnClick();
+    reconnect(app);
+    element("micBtn").hidden = false; // The user turned the mic on in the new session.
+    element("micOffBtn").hidden = true;
+
+    mic.starts[0]();
+    await stale;
+    assert.deepEqual(api.sent, []);
+    assert.equal(context.AppState.userTurnActive, false);
+    assert.equal(context.AppState.turnStarting, false);
+    assert.equal(dialogText(), undefined);
+
+    await context.turnBtnClick(); // A click of its own still starts a turn.
+    assert.deepEqual(api.sent, [["activity", true]]);
+});
+
+test("turning the mic off cancels a pending Start speaking prompt and ignores it if Mic On follows", async () => {
+    const { context, element, api, mic, dialogText } = loadSession();
+    api.isSetupComplete = true;
+    element("micBtn").hidden = true;
+    element("micOffBtn").hidden = false;
+
+    const first = context.turnBtnClick();
+    assert.equal(mic.starts.length, 1);
+    assert.equal(context.AppState.turnStarting, true);
+
+    // Cancelling with Mic Off clears turnStarting immediately so a new Start speaking click works.
+    context.micBtnClick();
+    assert.equal(context.AppState.turnStarting, false);
+
+    const second = context.turnBtnClick();
+    assert.equal(mic.starts.length, 2, "a new Start speaking click starts a fresh mic prompt");
+    assert.equal(context.AppState.turnStarting, true);
+
+    // The first prompt settling while the second is pending doesn't send activity_start or clear turnStarting.
+    mic.starts[0]();
+    await first;
+    assert.deepEqual(api.sent, []);
+    assert.equal(context.AppState.userTurnActive, false);
+    assert.equal(context.AppState.turnStarting, true);
+
+    // Cancel the second prompt and turn the mic on normally; the stale second prompt must not start a turn.
+    context.micBtnClick();
+    assert.equal(context.AppState.turnStarting, false);
+    context.micOffBtnClick();
+    assert.equal(mic.starts.length, 3);
+
+    mic.starts[1]();
+    await second;
+    assert.deepEqual(api.sent, []);
+    assert.equal(context.AppState.userTurnActive, false);
+    assert.equal(context.AppState.turnStarting, false);
+    assert.equal(dialogText(), undefined);
+
+    mic.starts[2]();
+    await Promise.resolve();
+    assert.deepEqual(api.sent, []);
+    assert.equal(context.AppState.userTurnActive, false);
+});
+
+test("a GoAway resume cancels a pending Start speaking prompt so it doesn't start a turn on the new connection", async () => {
+    const { context, element, api, mic, dialogText } = loadSession();
+    api.isSetupComplete = true;
+    api.resume = async () => {
+        api.isSetupComplete = false;
+    };
+    context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+    element("micBtn").hidden = true;
+    element("micOffBtn").hidden = false;
+
+    const stale = context.turnBtnClick();
+    assert.equal(mic.starts.length, 1);
+    assert.equal(context.AppState.turnStarting, true);
+
+    await context.handleSessionResumptionReconnect();
+    assert.equal(context.AppState.turnStarting, false);
+
+    // New connection finishes setup before the pre-resume mic prompt is answered.
+    api.isSetupComplete = true;
+    mic.starts[0]();
+    await stale;
+    assert.deepEqual(api.sent, []);
+    assert.equal(context.AppState.userTurnActive, false);
+    assert.equal(context.AppState.turnStarting, false);
+    assert.equal(dialogText(), undefined);
+
+    // A fresh Start speaking click on the resumed connection works normally.
+    await context.turnBtnClick();
+    assert.deepEqual(api.sent, [["activity", true]]);
+    assert.equal(context.AppState.userTurnActive, true);
+});
+
+test("switching the microphone cancels a pending Start speaking prompt", async () => {
+    const { context, element, api, mic, dialogText } = loadSession();
+    api.isSetupComplete = true;
+    element("micBtn").hidden = true;
+    element("micOffBtn").hidden = false;
+
+    const stale = context.turnBtnClick();
+    assert.equal(mic.starts.length, 1);
+    assert.equal(context.AppState.turnStarting, true);
+
+    element("audioSource").value = "mic-2";
+    context.newMicSelected();
+    assert.equal(mic.starts.length, 2);
+    assert.equal(context.AppState.turnStarting, false);
+
+    // Stale prompt #0 resolves before prompt #1: must not start a turn.
+    mic.starts[0]();
+    await stale;
+    assert.deepEqual(api.sent, []);
+    assert.equal(context.AppState.userTurnActive, false);
+    assert.equal(context.AppState.turnStarting, false);
+    assert.equal(dialogText(), undefined);
+
+    // Prompt #1 resolves; a fresh Start speaking click now starts the turn.
+    mic.starts[1]();
+    await Promise.resolve();
+    await context.turnBtnClick();
+    assert.deepEqual(api.sent, [["activity", true]]);
+    assert.equal(context.AppState.userTurnActive, true);
+});
+
+test("Start speaking with the mic on sends the audio captured before the click ahead of activity_start", async () => {
+    const { context, api } = sessionWithBufferedAudio();
+    api.disableDetection = true; // "Start speaking" is only shown then.
+    await context.turnBtnClick();
+    assert.deepEqual(api.sent, [["audio", "buffered"], ["activity", true]]);
+    assert.equal(context.AppState.userTurnActive, true);
+});
+
+test("Start speaking over WebRTC or during a resume flushes nothing ahead of the turn", async () => {
+    // WebRTC: the mic's audio is on the peer connection, with nothing buffered here.
+    let app = sessionWithBufferedAudio();
+    app.api.transportMode = "webrtc";
+    await app.context.turnBtnClick();
+    assert.deepEqual(app.api.sent, [["activity", true]]);
+
+    // During a resume the click is refused, and the buffered audio is sent later as usual.
+    app = sessionWithBufferedAudio();
+    app.api.isSetupComplete = false;
+    await app.context.turnBtnClick();
+    assert.deepEqual(app.api.sent, []);
+    assert.equal(app.context.AppState.liveAudioInputManager.buffered, true);
+});

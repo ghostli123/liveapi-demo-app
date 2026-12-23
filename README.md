@@ -130,6 +130,8 @@ npm run typecheck                         # TypeScript check of the frontend (ts
 
 The frontend files (except the `frontend/material.js` module) are classic scripts sharing one global scope (see `frontend/index.html`), so a class one file uses from another is declared in `/* global */` and `/* exported */` comments at the top of each file; ESLint reports undeclared names.
 
+The tests for `script.js` are split by feature: `script-session`, `script-turns`, `script-media`, `script-functions`, `script-voice` and `script-settings`, each ending in `.test.js`. Their shared fakes are in `script-helpers.js`. To test one feature, run its file, such as `node --test frontend/tests/script-media.test.js`.
+
 `npm run typecheck` runs `tsc` over the frontend scripts with no build or emit. Only files that start with `// @ts-check` report errors; every frontend script does, except `frontend/material.js`, which only imports Material Web from its CDN. A new script needs that line and an entry in the config's `include`. Material Web elements (`md-outlined-select`, `md-checkbox`, ...) have no types here, so `script.js` reads their `value` and `checked` through `AppUI.getControl()`, typed as its `FormControl`. The check is strict about `null` but lets untyped parameters stay `any`. The worklets run in `AudioWorkletGlobalScope`, which has no DOM, so they are checked separately by `tsconfig.worklet.json` against `types/audioworklet.d.ts`; add a new worklet there, not to `tsconfig.json`.
 
 `scripts/smoke_test.py` runs a real session through a running server, the way the browser does, and reports setup latency, media received, and the transcript:

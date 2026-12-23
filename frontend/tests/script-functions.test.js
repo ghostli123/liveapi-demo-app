@@ -1,0 +1,695 @@
+// script.js: Function calls, their simulator and function declaration files.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { loadScript } = require("./load-script");
+const {
+    FakeGeminiLiveAPI,
+    loadApp,
+    loadFunctionCalls,
+    plainJson,
+    recordDialogs,
+} = require("./script-helpers");
+
+/** Lets the awaits between one simulator answer and the next request run. */
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a function call the server cancels is aborted and not answered", async () => {
+    const { context, api, posts } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([
+        { id: "c1", name: "slow", args: {} },
+        { id: "c2", name: "next", args: {} },
+    ]);
+    assert.equal(posts.length, 1);
+    context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c1"] });
+    assert.equal(posts[0].signal.aborted, true);
+    await settle();
+    posts[1].resolve({ response: "ok" });
+    await done;
+    assert.deepEqual(
+        plainJson(api.sent.map((m) => m.toolResponse.functionResponses.map((r) => r.id))),
+        [["c2"]]
+    );
+});
+
+test("calls cancelled before or after their simulation get no response", async () => {
+    const { context, api, posts, chat } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([
+        { id: "c1", name: "first" },
+        { id: "c2", name: "second" },
+        { id: "c3", name: "third" },
+    ]);
+    posts[0].resolve({ response: "one" });
+    await settle();
+    // c1 has its answer; c2 is being simulated; c3 hasn't started.
+    context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c1", "c3"] });
+    posts[1].resolve({ response: "two" });
+    await done;
+    assert.deepEqual(
+        posts.map((p) => p.name),
+        ["first", "second"]
+    );
+    assert.deepEqual(
+        plainJson(api.sent.map((m) => m.toolResponse.functionResponses.map((r) => r.id))),
+        [["c2"]]
+    );
+    assert.ok(chat.includes("Function calls cancelled: c1, c3"));
+
+    // Once every call is cancelled, nothing is sent.
+    const all = context.handleFunctionCallRequest([{ id: "c4", name: "fourth" }]);
+    context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c4"] });
+    await all;
+    assert.equal(api.sent.length, 1);
+});
+
+test("a simulator that doesn't answer times out, and the model still gets a response", async () => {
+    const { context, api, posts, timers, chat } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([{ id: "c1", name: "hung" }]);
+    assert.equal(posts.length, 1);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 30000);
+    timers[0].callback();
+    await done;
+    assert.deepEqual(plainJson(api.sent), [
+        {
+            toolResponse: {
+                functionResponses: [
+                    { id: "c1", name: "hung", response: { error: "the simulator didn't answer within 30 s" } },
+                ],
+            },
+        },
+    ]);
+    assert.ok(chat.includes("Function hung failed: the simulator didn't answer within 30 s"));
+});
+
+test("an answered call clears its timeout", async () => {
+    const { context, api, posts, timers } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([{ id: "c1", name: "quick" }]);
+    posts[0].resolve({ response: "ok" });
+    await done;
+    assert.equal(timers[0].cleared, true);
+    assert.deepEqual(plainJson(api.sent[0].toolResponse.functionResponses[0].response), {
+        result: { response: "ok" },
+    });
+});
+
+test("endSession() aborts in-flight function-simulator calls, clears timers, and posts no failure", async () => {
+    const { context, api, posts, timers, chat, errors } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([
+        { id: "c1", name: "slow", args: {} },
+        { id: "c2", name: "next", args: {} },
+    ]);
+    assert.equal(posts.length, 1);
+
+    context.endSession();
+    await done;
+
+    assert.equal(posts.length, 1, "subsequent call in batch must not start after endSession");
+    assert.equal(posts[0].signal.aborted, true);
+    assert.equal(posts[0].signal.reason, "disconnected");
+    assert.equal(timers[0].cleared, true);
+    assert.deepEqual(api.sent, []);
+    assert.deepEqual(
+        chat.filter((line) => /failed:|connection was replaced/i.test(line)),
+        []
+    );
+    assert.deepEqual(errors, []);
+});
+
+test("a late 404 after endSession() posts no function-failed error, even for calls without an ID", async () => {
+    const { context, api, posts, chat, errors } = loadFunctionCalls({ abortRejects: false });
+    const doneWithId = context.handleFunctionCallRequest([{ id: "c1", name: "withId", args: {} }]);
+    const doneNoId = context.handleFunctionCallRequest([{ name: "noId", args: {} }]);
+    assert.equal(posts.length, 2);
+
+    context.endSession();
+    assert.equal(posts[0].signal.aborted, true);
+    assert.equal(posts[1].signal.aborted, true);
+
+    posts[0].reject(new Error("HTTP 404: Unknown session"));
+    posts[1].reject(new Error("HTTP 404: Unknown session"));
+    await Promise.all([doneWithId, doneNoId]);
+
+    assert.deepEqual(api.sent, []);
+    assert.deepEqual(
+        chat.filter((line) => /failed:|connection was replaced/i.test(line)),
+        []
+    );
+    assert.deepEqual(errors, []);
+});
+
+test("reconnecting right after endSession() does not post a connection-replaced notice for old calls", async () => {
+    const { context, element, api, posts, chat, errors } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([{ id: "c1", name: "slow", args: {} }]);
+
+    context.endSession();
+    // Simulate an immediate Connect before handleFunctionCallRequest resumes.
+    element("disconnected").hidden = true;
+    api.webSocket = {};
+    api.sessionId = "s-2";
+    await done;
+
+    assert.equal(posts[0].signal.aborted, true);
+    assert.deepEqual(api.sent, []);
+    assert.deepEqual(
+        chat.filter((line) => /failed:|connection was replaced/i.test(line)),
+        []
+    );
+    assert.deepEqual(errors, []);
+});
+
+test("a GoAway resume aborts in-flight simulator calls immediately and posts the connection-replaced notice", async () => {
+    const { context, api, posts, timers, chat, errors } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([
+        { id: "c1", name: "slow", args: {} },
+        { id: "c2", name: "next", args: {} },
+    ]);
+    assert.equal(posts.length, 1);
+
+    await context.handleSessionResumptionReconnect();
+    await done;
+
+    assert.equal(posts.length, 1, "subsequent call in batch must not start after resume");
+    assert.equal(posts[0].signal.aborted, true);
+    assert.equal(posts[0].signal.reason, "replaced");
+    assert.equal(timers[0].cleared, true);
+    assert.deepEqual(api.sent, []);
+    assert.deepEqual(
+        chat.filter((line) => /failed:/i.test(line)),
+        []
+    );
+    assert.ok(
+        chat.some((line) => /The connection was replaced while function calls were running/.test(line)),
+        `expected connection-replaced notice, got: ${JSON.stringify(chat)}`
+    );
+    assert.deepEqual(errors, []);
+});
+
+test("endSession() after a simulator timeout still suppresses the stale chat error and replaced notice", async () => {
+    const { context, element, api, posts, timers, chat } = loadFunctionCalls({ abortRejects: false });
+    const done = context.handleFunctionCallRequest([{ id: "c1", name: "hung", args: {} }]);
+
+    // Timer fires first (locking signal.reason to "timeout"), then Disconnect + Connect happen
+    // before the request rejection settles.
+    timers[0].callback();
+    assert.equal(posts[0].signal.reason, "timeout");
+    context.endSession();
+    element("disconnected").hidden = true;
+    api.webSocket = {};
+    api.sessionId = "s-2";
+    posts[0].reject(new Error("aborted"));
+    await done;
+
+    assert.deepEqual(api.sent, []);
+    assert.deepEqual(
+        chat.filter((line) => /failed:|connection was replaced/i.test(line)),
+        []
+    );
+});
+
+test("cancelling a timed-out call mid-batch omits it from toolResponse", async () => {
+    const { context, api, posts, timers } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([
+        { id: "c1", name: "hung", args: {} },
+        { id: "c2", name: "next", args: {} },
+    ]);
+    assert.equal(posts.length, 1);
+
+    // c1 times out (locking signal.reason to "timeout") and c2 begins.
+    timers[0].callback();
+    await settle();
+    assert.equal(posts.length, 2);
+    assert.equal(posts[0].signal.reason, "timeout");
+
+    // Server cancels c1 while c2 is still running.
+    context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c1"] });
+    posts[1].resolve({ response: "ok" });
+    await done;
+
+    assert.deepEqual(
+        plainJson(api.sent.map((m) => m.toolResponse.functionResponses.map((r) => r.id))),
+        [["c2"]]
+    );
+});
+
+test("cancelling every call after an earlier call timed out sends no toolResponse and suppresses replaced notice", async () => {
+    const { context, api, posts, timers, chat } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([
+        { id: "c1", name: "hung", args: {} },
+        { id: "c2", name: "next", args: {} },
+    ]);
+    timers[0].callback();
+    await settle();
+    assert.equal(posts.length, 2);
+
+    context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c1", "c2"] });
+    await done;
+    assert.deepEqual(api.sent, []);
+
+    // Also when a GoAway resume replaces the socket after all calls were cancelled.
+    const replaced = loadFunctionCalls({ abortRejects: false });
+    const done2 = replaced.context.handleFunctionCallRequest([
+        { id: "c1", name: "hung", args: {} },
+        { id: "c2", name: "next", args: {} },
+    ]);
+    replaced.timers[0].callback();
+    replaced.posts[0].reject(new Error("aborted"));
+    await settle();
+    assert.equal(replaced.posts.length, 2);
+
+    replaced.context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c1", "c2"] });
+    await replaced.context.handleSessionResumptionReconnect();
+    replaced.posts[1].reject(new Error("aborted"));
+    await done2;
+
+    assert.deepEqual(replaced.api.sent, []);
+    assert.deepEqual(
+        replaced.chat.filter((line) => /connection was replaced/i.test(line)),
+        []
+    );
+    assert.ok(chat.includes("Function calls cancelled: c1, c2"));
+});
+
+test("cancelling a call after its timeout fired but before rejection settles suppresses failure and response", async () => {
+    const { context, api, posts, timers, chat } = loadFunctionCalls({ abortRejects: false });
+    const done = context.handleFunctionCallRequest([{ id: "c1", name: "hung", args: {} }]);
+
+    timers[0].callback();
+    assert.equal(posts[0].signal.reason, "timeout");
+    context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c1"] });
+    posts[0].reject(new Error("aborted"));
+    await done;
+
+    assert.deepEqual(api.sent, []);
+    assert.deepEqual(
+        chat.filter((line) => /failed:/i.test(line)),
+        []
+    );
+});
+
+test("fcScheduling is snapshotted at Connect and ignores mid-session select changes", async () => {
+    const posts = [];
+    const app = loadApp({
+        AbortController,
+        clearInterval() {},
+        setTimeout: () => 0,
+        clearTimeout() {},
+        getAvatarVideoElement: () => null,
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                return new Proxy(this, { get: (target, name) => (name in target ? target[name] : () => {}) });
+            }
+        },
+    });
+    const { context, element } = app;
+    const { AppState } = context;
+    const api = AppState.geminiLiveApi;
+    AppState.liveAudioOutputManager.resume = () => {};
+    AppState.liveVideoOutputManager.clearRecordedChunks = () => {};
+    AppState.liveVideoOutputManager.getRecordings = () => [];
+    element("text-chat").appendChild = () => {};
+    element("location").value = "us-central1";
+    api.sendPostRequest = (url, data, { signal }) =>
+        new Promise((resolve) => {
+            posts.push({ name: data.functionName, signal, resolve });
+        });
+    api.sendMessage = (message) => api.sent.push(message);
+
+    // Connect with NON_BLOCKING + INTERRUPT, then change the selects mid-session.
+    element("toolBehavior").value = "NON_BLOCKING";
+    element("fcScheduling").value = "INTERRUPT";
+    context.connectBtnClick();
+
+    api.webSocket = {};
+    api.sessionId = "s-1";
+    element("fcScheduling").value = "SILENT";
+    element("toolBehavior").value = "BLOCKING";
+
+    const first = context.handleFunctionCallRequest([{ id: "c1", name: "lookup", args: {} }]);
+    posts[0].resolve({ response: "ok" });
+    await first;
+    assert.deepEqual(plainJson(api.sent[0].toolResponse.functionResponses[0].response), {
+        result: { response: "ok" },
+        scheduling: "INTERRUPT",
+    });
+    assert.equal(api.toolBehavior, "NON_BLOCKING");
+    assert.equal(api.fcScheduling, "INTERRUPT");
+
+    // Reconnecting with SILENT + NON_BLOCKING picks up the new snapshot.
+    element("toolBehavior").value = "NON_BLOCKING";
+    element("fcScheduling").value = "SILENT";
+    context.connectBtnClick();
+    api.webSocket = {};
+    api.sessionId = "s-2";
+    element("fcScheduling").value = "WHEN_IDLE";
+
+    const second = context.handleFunctionCallRequest([{ id: "c2", name: "lookup", args: {} }]);
+    posts[1].resolve({ response: "ok2" });
+    await second;
+    assert.deepEqual(plainJson(api.sent[1].toolResponse.functionResponses[0].response), {
+        result: { response: "ok2" },
+        scheduling: "SILENT",
+    });
+
+    // Reconnecting with BLOCKING omits scheduling even if the select changes mid-session.
+    element("toolBehavior").value = "BLOCKING";
+    element("fcScheduling").value = "INTERRUPT";
+    context.connectBtnClick();
+    api.webSocket = {};
+    api.sessionId = "s-3";
+    element("toolBehavior").value = "NON_BLOCKING";
+
+    const third = context.handleFunctionCallRequest([{ id: "c3", name: "lookup", args: {} }]);
+    posts[2].resolve({ response: "ok3" });
+    await third;
+    assert.deepEqual(plainJson(api.sent[2].toolResponse.functionResponses[0].response), {
+        result: { response: "ok3" },
+    });
+});
+
+test("a function declarations file that can't be read is reported, and the same file can be picked again", async () => {
+    // Reads through `file.text()`, like the browser's reader reads the file.
+    class TextFileReader {
+        readAsText(file) {
+            file.text().then(
+                (text) => {
+                    this.result = text;
+                    this.onload?.();
+                },
+                (error) => {
+                    this.error = error;
+                    this.onerror?.();
+                }
+            );
+        }
+    }
+    const { context, element } = loadApp({
+        FileReader: TextFileReader,
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations = (json) => (Array.isArray(json) ? json : [json]);
+        },
+    });
+    const notReadable = Object.assign(new Error("The requested file could not be read."), { name: "NotReadableError" });
+    let contents = Promise.reject(notReadable);
+    contents.catch(() => {});
+    const input = { value: "tools.json", files: [{ name: "tools.json", text: () => contents }] };
+    await context.handleFcFileInputChange({ target: input });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+        element("dialogMessage").textContent,
+        'Could not use "tools.json": the file can\'t be read (The requested file could not be read.)'
+    );
+    assert.equal(input.value, "");
+    assert.equal(context.AppState.functionCallDefinition, null);
+
+    contents = Promise.resolve('[{"name": "get_weather"}]');
+    input.value = "tools.json";
+    await context.handleFcFileInputChange({ target: input });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(element("dialogMessage").textContent, /^Loaded 1 function declaration\(s\) from "tools.json"/);
+    assert.equal(element("fcFileName").textContent, "File: tools.json (get_weather)");
+    assert.equal(input.value, "");
+});
+
+test("a function declarations file superseded by another file or Remove while it is read is dropped", async () => {
+    const { context, element } = loadApp({
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations = (json) => json;
+        },
+    });
+    const dialogs = recordDialogs(context);
+    const pick = (name, text) => context.handleFcFileInputChange({ target: { value: name, files: [{ name, text }] } });
+
+    const slow = Promise.withResolvers();
+    const first = pick("slow.json", () => slow.promise);
+    await pick("tools.json", async () => '[{"name": "fast_fn"}]');
+    slow.resolve('[{"name": "slow_fn"}]');
+    await first;
+    assert.equal(element("fcFileName").textContent, "File: tools.json (fast_fn)");
+    assert.deepEqual(plainJson(context.AppState.functionCallDefinition), [{ name: "fast_fn" }]);
+
+    // Remove during a read wins, and the read's later failure says nothing.
+    const later = Promise.withResolvers();
+    const second = pick("later.json", () => later.promise);
+    context.removeFunctionDeclarations();
+    later.reject(new Error("The operation was aborted."));
+    await second;
+    assert.equal(context.AppState.functionCallDefinition, null);
+    assert.equal(element("fcFileName").textContent, "");
+    assert.equal(dialogs.length, 1);
+    assert.match(dialogs[0], /^Loaded 1 function declaration\(s\) from "tools.json"/);
+});
+
+test("a function declarations file over the size limit is refused before it is read and keeps prior declarations", async () => {
+    const { context, element } = loadApp({
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations = (json) => (Array.isArray(json) ? json : [json]);
+        },
+    });
+    const dialogs = recordDialogs(context);
+
+    // Load a file right at the 512 KB limit first.
+    const atLimitInput = {
+        value: "at_limit.json",
+        files: [{ name: "at_limit.json", size: 512 * 1024, text: async () => '[{"name": "ok_fn"}]' }],
+    };
+    await context.handleFcFileInputChange({ target: atLimitInput });
+    assert.deepEqual(plainJson(context.AppState.functionCallDefinition), [{ name: "ok_fn" }]);
+    assert.equal(element("fcFileName").textContent, "File: at_limit.json (ok_fn)");
+    assert.equal(element("fcRemove").hidden, false);
+
+    // A file 1 byte over the limit is refused without calling file.text(), keeping the prior upload.
+    let read = false;
+    const hugeInput = {
+        value: "huge.json",
+        files: [
+            {
+                name: "huge.json",
+                size: 512 * 1024 + 1,
+                text: async () => {
+                    read = true;
+                    return '[{"name": "never_read"}]';
+                },
+            },
+        ],
+    };
+    await context.handleFcFileInputChange({ target: hugeInput });
+    assert.equal(read, false);
+    assert.equal(hugeInput.value, "");
+    assert.equal(
+        dialogs.at(-1),
+        'Could not use "huge.json": it is 513 KB; files are limited to 512 KB.'
+    );
+    assert.deepEqual(plainJson(context.AppState.functionCallDefinition), [{ name: "ok_fn" }]);
+    assert.equal(element("fcFileName").textContent, "File: at_limit.json (ok_fn)");
+
+    // Picking an oversized file also supersedes an earlier slow read in flight.
+    const slow = Promise.withResolvers();
+    const slowPick = context.handleFcFileInputChange({
+        target: { value: "slow.json", files: [{ name: "slow.json", size: 64, text: () => slow.promise }] },
+    });
+    await context.handleFcFileInputChange({
+        target: { value: "oversized.json", files: [{ name: "oversized.json", size: 600 * 1024, text: async () => "[]" }] },
+    });
+    slow.resolve('[{"name": "stale_fn"}]');
+    await slowPick;
+    assert.deepEqual(plainJson(context.AppState.functionCallDefinition), [{ name: "ok_fn" }]);
+    assert.equal(element("fcFileName").textContent, "File: at_limit.json (ok_fn)");
+    assert.equal(dialogs.length, 3);
+    assert.equal(
+        dialogs[2],
+        'Could not use "oversized.json": it is 600 KB; files are limited to 512 KB.'
+    );
+});
+
+test("tool files load by name; empty or whitespace-only names are refused and keep prior declarations", async () => {
+    const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+    const { context, element } = loadApp({
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations = GeminiLiveAPI.toFunctionDeclarations;
+        },
+    });
+    const pick = async (name, body) => {
+        const input = { value: name, files: [{ name, size: body.length, text: async () => body }] };
+        await context.handleFcFileInputChange({ target: input });
+        return element("dialogMessage").textContent;
+    };
+
+    const gemini = await pick("gemini.json", '{"tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}]}');
+    assert.match(gemini, /^Loaded 2 function declaration\(s\) from "gemini.json"/);
+    assert.equal(element("fcFileName").textContent, "File: gemini.json (a, b)");
+
+    // Seed a valid declaration so we verify rejections leave it intact.
+    await pick("valid.json", '[{"name": " get_weather "}]');
+    assert.equal(element("fcFileName").textContent, "File: valid.json (get_weather)");
+
+    for (const [filename, body] of [
+        ["empty_name.json", '[{"name": ""}]'],
+        ["spaces_name.json", '[{"name": "   "}]'],
+        ["tabs_name.json", '[{"name": "\\t\\n"}]'],
+        ["mixed.json", '[{"name": "good_fn"}, {"name": "   "}]'],
+        ["no_functions.json", '{"functionDeclarations": []}'],
+        ["openai_blank.json", '{"tools": [{"type": "function", "function": {"name": "  "}}]}'],
+    ]) {
+        const dialog = await pick(filename, body);
+        assert.equal(
+            dialog,
+            `Could not use "${filename}": expected a list of function declarations, each with a non-empty name`
+        );
+        assert.deepEqual(plainJson(context.AppState.functionCallDefinition), [{ name: " get_weather " }]);
+        assert.equal(element("fcFileName").textContent, "File: valid.json (get_weather)");
+    }
+});
+
+test("cancelFunctionCalls filters non-string IDs and ignores empty or non-array payloads", async () => {
+    const { context, api, posts, chat } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([{ id: "c1", name: "slow", args: {} }]);
+    assert.equal(posts.length, 1);
+    const initialChatCount = chat.length;
+
+    for (const bad of [null, undefined, "c1", {}, [], [{ toString: null }, null, 123, ""]]) {
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: bad }));
+    }
+    assert.equal(posts[0].signal.aborted, false);
+    assert.equal(chat.length, initialChatCount);
+
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({
+            type: "FUNCTION_CALL_CANCELLATION",
+            data: [{ toString: null }, null, 123, "", "c1"],
+        })
+    );
+    assert.equal(posts[0].signal.aborted, true);
+    assert.equal(chat[chat.length - 1], "Function calls cancelled: c1");
+    await done;
+    assert.equal(api.sent.length, 0);
+});
+
+test("handleFunctionCallRequest ignores malformed entries and runs valid ones without rejecting", async () => {
+    const { context, api, posts, chat } = loadFunctionCalls();
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        for (const bad of [
+            null,
+            undefined,
+            "fn",
+            {},
+            [],
+            [
+                null,
+                [],
+                { id: "c0" },
+                { id: "c1", name: "" },
+                { id: "c2", name: "   " },
+                { id: "c3", name: 123 },
+                { id: "c4", name: { toString: null }, args: {} },
+            ],
+        ]) {
+            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "FUNCTION_CALL", data: bad }));
+        }
+        await settle();
+        assert.equal(posts.length, 0);
+        assert.equal(chat.length, 0);
+
+        const circular = {};
+        circular.self = circular;
+        const done = context.handleFunctionCallRequest([
+            { id: "bad", name: { toString: null }, args: {} },
+            { id: "c1", name: "ok", args: { a: 1 } },
+            { id: { toString: null }, name: "badId", args: circular },
+        ]);
+        assert.equal(posts.length, 1);
+        assert.equal(posts[0].name, "ok");
+        posts[0].resolve({ response: "first" });
+        await settle();
+        assert.equal(posts.length, 2);
+        assert.equal(posts[1].name, "badId");
+        posts[1].resolve({ response: "second" });
+        await done;
+
+        assert.deepEqual(plainJson(api.sent), [
+            {
+                toolResponse: {
+                    functionResponses: [
+                        { id: "c1", name: "ok", response: { result: { response: "first" } } },
+                        { name: "badId", response: { result: { response: "second" } } },
+                    ],
+                },
+            },
+        ]);
+        assert.ok(chat.includes('Function call: ok({"a":1})'));
+        assert.ok(chat.includes("Function call: badId({})"));
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
+
+test("handleReceiveResponse catches unexpected rejections from handleFunctionCallRequest and cleans up", async () => {
+    const { context, api, posts, errors, element, controllers } = loadFunctionCalls();
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        api.sendMessage = () => {
+            throw new Error("socket send failed");
+        };
+        context.handleReceiveResponse({
+            type: "FUNCTION_CALL",
+            data: [{ id: "c1", name: "ok", args: {} }],
+        });
+        assert.equal(posts.length, 1);
+        posts[0].resolve({ response: "done" });
+        await settle();
+        await settle();
+
+        assert.ok(
+            errors.some((line) => line.includes("Failed to handle function call request:") && line.includes("socket send failed")),
+            `expected logged error, got ${JSON.stringify(errors)}`
+        );
+
+        // If chat rendering throws mid-batch, already-registered calls are still cleaned up.
+        let calls = 0;
+        element("text-chat").appendChild = () => {
+            if (++calls === 2) throw new Error("dom boom");
+        };
+        context.handleReceiveResponse({
+            type: "FUNCTION_CALL",
+            data: [
+                { id: "c2", name: "first", args: {} },
+                { id: "c3", name: "second", args: {} },
+            ],
+        });
+        await settle();
+        assert.equal(posts.length, 1, "failed setup must not start simulator requests");
+        assert.equal(controllers.length, 2);
+        assert.ok(
+            errors.some((line) => line.includes("Failed to handle function call request:") && line.includes("dom boom")),
+            `expected logged dom boom error, got ${JSON.stringify(errors)}`
+        );
+        // Neither cancellation nor endSession should touch c2's controller if it was cleaned up.
+        context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c2"] });
+        context.endSession();
+        assert.equal(controllers[1].signal.aborted, false);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
+
+test("simulateFunctionResponse handles non-Error rejections without throwing", async () => {
+    const { context, api, posts, chat } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([{ id: "c1", name: "failNonError", args: {} }]);
+    posts[0].reject("plain failure");
+    await done;
+    assert.deepEqual(plainJson(api.sent), [
+        {
+            toolResponse: {
+                functionResponses: [{ id: "c1", name: "failNonError", response: { error: "plain failure" } }],
+            },
+        },
+    ]);
+    assert.ok(chat.includes("Function failNonError failed: plain failure"));
+});
