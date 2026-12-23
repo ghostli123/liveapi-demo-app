@@ -989,7 +989,6 @@ test("zero-duration or non-finite voice audio is rejected cleanly without a 0-fr
         assert.equal(rec.document.activeElement, rec.element("dialog"), `record duration=${duration}`);
         assert.equal(rec.element("recordButton").disabled, false, `record duration=${duration}`);
         assert.equal(rec.element("recordStatus").textContent, "", `record duration=${duration}`);
-        assert.equal(rec.element("processingSpinner").hidden, true, `record duration=${duration}`);
         assert.equal(rec.context.AppState.isRecording, false, `record duration=${duration}`);
         assert.deepEqual(constructedLengths, [1], `record duration=${duration}`);
     }
@@ -1036,7 +1035,6 @@ test("a recording decode error preserves the voice name, keeps focus on the erro
         assert.equal(element("brandedVoiceModal").style.display, "flex", stopMode);
         assert.equal(element("recordButton").disabled, false, stopMode);
         assert.equal(element("recordStatus").textContent, "", stopMode);
-        assert.equal(element("processingSpinner").hidden, true, stopMode);
         assert.equal(context.AppState.isRecording, false, stopMode);
 
         // Ready for another take without retyping the name.
@@ -1188,7 +1186,6 @@ test("upload and recording error dialogs handle null and empty-message rejection
             await flush();
             assert.deepEqual(dialogs.splice(0), [expected]);
             assert.equal(element("recordButton").disabled, false);
-            assert.equal(element("processingSpinner").hidden, true);
             assert.equal(element("newVoiceName").value, "Kai");
         }
     } finally {

@@ -2312,7 +2312,6 @@ function resetRecordButton() {
     AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice");
     AppUI.setText("recordTime", "");
     AppUI.setText("recordStatus", "");
-    AppUI.setHidden("processingSpinner", true);
 }
 
 function closeModal() {
@@ -2500,7 +2499,6 @@ function showRecordingProcessing() {
     AppUI.setDisabled("recordButton", true);
     AppUI.setText("recordTime", "");
     AppUI.setText("recordStatus", "Processing recorded sample...");
-    AppUI.setHidden("processingSpinner", false);
     AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...");
 
     setRecording(false);
