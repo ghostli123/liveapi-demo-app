@@ -10,7 +10,6 @@ declare function cancelAnimationFrame(handle: number | null): void;
 interface Window {
     // Safari before 14.1.
     webkitAudioContext?: typeof AudioContext;
-    webkitOfflineAudioContext?: typeof OfflineAudioContext;
     // Safari 17.1+; the only Media Source Extensions on iPhone.
     ManagedMediaSource?: typeof MediaSource;
 }
