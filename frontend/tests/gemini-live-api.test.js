@@ -405,6 +405,43 @@ test("realtime input is dropped until the server confirms setup", () => {
     assert.equal(api.webSocket.sent[0].realtime_input.media_chunks[0].data, "AAA=");
 });
 
+// An API whose server acknowledges frames or not, with a frame-sending helper
+// that returns how many frames have been sent so far.
+async function frameSession(control) {
+    const api = connectingApi();
+    api.sendPostRequest = async () => control;
+    api.sendInitialSetupMessages = async () => {};
+    await api.connect();
+    await api.webSocket.onopen();
+    api.webSocket.onmessage({ data: '{"setupComplete": {}}' });
+    const sendFrame = () => {
+        api.sendImageMessage("AAA=");
+        return api.webSocket.sent.filter((m) => m.realtime_input?.video).length;
+    };
+    return { api, sendFrame };
+}
+
+test("a frame waits until the server has the one before; speech doesn't", async () => {
+    const { api, sendFrame } = await frameSession({ acknowledges_frames: true });
+    assert.equal(sendFrame(), 1);
+    // The backend recognizes a frame by how its JSON starts.
+    assert.ok(JSON.stringify(api.webSocket.sent[0]).startsWith('{"realtime_input":{"video":'));
+    assert.equal(sendFrame(), 1);
+    api.sendAudioMessage("BBB=");
+    assert.equal(api.webSocket.sent.at(-1).realtime_input.media_chunks[0].data, "BBB=");
+    api.webSocket.onmessage({ data: '{"frame_received": {}}' });
+    assert.equal(sendFrame(), 2);
+    // A resume starts over: the lost connection's frame is never acknowledged.
+    api.webSocket.onmessage({ data: '{"setupComplete": {}}' });
+    assert.equal(sendFrame(), 3);
+});
+
+test("frames don't wait for a server that doesn't acknowledge them", async () => {
+    const { sendFrame } = await frameSession({});
+    assert.equal(sendFrame(), 1);
+    assert.equal(sendFrame(), 2);
+});
+
 test("text and push-to-talk aren't sent until the server confirms setup", () => {
     const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
     api.webSocket = new FakeWebSocket();

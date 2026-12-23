@@ -51,6 +51,11 @@ _INVALID_TOKEN_REASON = "invalid authentication credentials"
 CREDENTIALS_ERROR_REASON = (
     "Server could not get Google Cloud credentials; see the server log"
 )
+# How the page's camera and screen frames start (sendImageMessage() in
+# gemini-live-api.js), so they can be told apart without parsing them.
+_VIDEO_FRAME_PREFIX = '{"realtime_input":{"video":'
+# Sent to the browser for each frame that got through.
+FRAME_RECEIVED_MESSAGE = '{"frame_received": {}}'
 # What send() raises once its connection has closed: websockets raises
 # ConnectionClosed, aiohttp ClientConnectionResetError (a ConnectionResetError).
 _TARGET_CLOSED_ERRORS = (websockets.ConnectionClosed, ConnectionError)
@@ -250,6 +255,8 @@ class WebsocketHandler:
         # handshake, which can take up to UPSTREAM_CLOSE_TIMEOUT_S.
         self.on_client_closed = on_client_closed
         self.client_closed = False
+        # Set when a video frame was forwarded; see _acknowledge_frames().
+        self.frame_received = asyncio.Event()
         # How the upstream connection ended, for relaying to the browser.
         self.close_code: int | None = None
         self.close_reason: str = ""
@@ -318,10 +325,32 @@ class WebsocketHandler:
                 e,
             )
             return False
+        if (
+            service_name == "c->s"
+            and isinstance(message, str)
+            and message.startswith(_VIDEO_FRAME_PREFIX)
+        ):
+            self.frame_received.set()
         counts = self.traffic[service_name]
         counts[0] += 1
         counts[1] += len(message)
         return True
+
+    async def _acknowledge_frames(self) -> None:
+        """Tells the browser when a video frame got through, until it's gone.
+
+        The page holds back frames until then: on a slow uplink they would
+        queue in front of the user's speech, further behind with each one. A
+        task of its own, since a send can wait for a slow downlink, which must
+        not hold up speech.
+        """
+        while True:
+            await self.frame_received.wait()
+            self.frame_received.clear()
+            try:
+                await self.client_websocket.send(FRAME_RECEIVED_MESSAGE)
+            except _TARGET_CLOSED_ERRORS:
+                return
 
     def _connect_upstream(self, token: str | None):
         options = {
@@ -533,6 +562,7 @@ class WebsocketHandler:
         server_to_client = asyncio.create_task(
             self.proxy_task(server_websocket, self.client_websocket, "s->c")
         )
+        acknowledge_frames = asyncio.create_task(self._acknowledge_frames())
         logging.info("Proxy established for session %s", self.session_id)
         upstream_close_code = 1000
         error: BaseException | None = None
@@ -551,14 +581,17 @@ class WebsocketHandler:
             upstream_close_code = 1001
             raise
         finally:
-            for task in (client_to_server, server_to_client):
+            for task in (client_to_server, server_to_client, acknowledge_frames):
                 task.cancel()
             aborted = False
             try:
                 # Retrieves an unexpected error from either direction, which would
                 # otherwise vanish and end the session as a clean 1000.
                 for result in await asyncio.gather(
-                    client_to_server, server_to_client, return_exceptions=True
+                    client_to_server,
+                    server_to_client,
+                    acknowledge_frames,
+                    return_exceptions=True,
                 ):
                     if isinstance(result, Exception) and error is None:
                         error = result
@@ -582,7 +615,7 @@ class WebsocketHandler:
             finally:
                 # If cancellation interrupted gather(), still retrieve any
                 # finished relay task's exception so it is logged and not lost.
-                for task in (client_to_server, server_to_client):
+                for task in (client_to_server, server_to_client, acknowledge_frames):
                     if task.done() and not task.cancelled():
                         exc = task.exception()
                         if isinstance(exc, Exception) and error is None:

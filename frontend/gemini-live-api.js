@@ -358,6 +358,10 @@ class GeminiLiveAPI {
         this.setupTimer = null;
         // How often the server sends a heartbeat; 0 means it doesn't.
         this.heartbeatMs = 0;
+        // Whether the server says when a video frame got through, and whether
+        // one is still on its way; see sendImageMessage().
+        this.acknowledgesFrames = false;
+        this.frameInFlight = false;
         // From the server's --idle_timeout_s; 0 means sessions never time out.
         this.idleTimeoutMs = 0;
         this.lastActivityAt = 0; // performance.now() of the last noteActivity()
@@ -613,6 +617,7 @@ class GeminiLiveAPI {
             }
             this.idleTimeoutMs = Math.max(0, Number(control?.idle_timeout_s) || 0) * 1000;
             this.heartbeatMs = Math.min(Math.max(0, Number(control?.heartbeat_s) || 0) * 1000, MAX_TIMEOUT_MS);
+            this.acknowledgesFrames = control?.acknowledges_frames === true;
 
             console.log("prepare(): Setting up function declarations...");
             await this.setupFuncDeclarationToService(sessionId, signal);
@@ -875,7 +880,8 @@ class GeminiLiveAPI {
      * @param {() => boolean} [isCurrent] - Stops retrying once false.
      * @param {AbortSignal} [signal] - Aborts an in-flight request or backoff.
      * @param {boolean} [resuming] - Keeps trying for longer, and words the error for a resume.
-     * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s, heartbeat_s.
+     * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s, heartbeat_s,
+     *     acknowledges_frames.
      */
     async initBackendService(
         sessionId = this.sessionId,
@@ -1055,7 +1061,9 @@ class GeminiLiveAPI {
 
         let events;
         try {
-            events = GeminiLiveResponseMessage.parseAll(JSON.parse(messageEvent.data));
+            const raw = JSON.parse(messageEvent.data);
+            if (raw?.frame_received) this.frameInFlight = false;
+            events = GeminiLiveResponseMessage.parseAll(raw);
         } catch (error) {
             console.error("Failed to parse incoming WebSocket message as JSON:", error);
             return;
@@ -1068,6 +1076,7 @@ class GeminiLiveAPI {
             if (!isCurrent()) return;
             if (message.type === "SETUP COMPLETE") {
                 this.isSetupComplete = true;
+                this.frameInFlight = false;
                 this.clearSetupTimer();
                 if (this.transportMode === "webrtc" && !message.answerSdp) {
                     // Like onConnectionStarted below: a throw here would skip
@@ -1700,19 +1709,20 @@ class GeminiLiveAPI {
      * @param {string} data - Base64 encoded media payload.
      * @param {string} mimeType - Media MIME type.
      * @param {boolean} [isVideo=false] - Whether the input should be formatted as a video frame or media chunk.
+     * @returns {boolean} Whether it was sent.
      */
     sendRealtimeInputMessage(data, mimeType, isVideo = false) {
         if (!this.isSetupComplete) {
             // The server rejects input before setup completes, e.g. while
             // reconnecting for session resumption. Drop it.
-            return;
+            return false;
         }
         const message = {
             realtime_input: isVideo
                 ? { video: { mime_type: mimeType, data: data } }
                 : { media_chunks: [{ mime_type: mimeType, data: data }] },
         };
-        this.sendMessage(message);
+        return this.sendMessage(message);
     }
 
     /**
@@ -1724,12 +1734,16 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Sends an image frame or picture message.
+     * Sends a camera or screen frame, unless the last one is still on its way:
+     * on an uplink too slow for them, frames would queue in front of the
+     * user's speech and delay it more and more. (bufferedAmount doesn't show
+     * this; the operating system's send buffer takes several seconds' worth.)
      * @param {string} base64Image - Base64 encoded image data.
      * @param {string} [mimeType="image/jpeg"] - Image MIME type.
      */
     sendImageMessage(base64Image, mimeType = "image/jpeg") {
-        this.sendRealtimeInputMessage(base64Image, mimeType, true);
+        if (this.acknowledgesFrames && this.frameInFlight) return;
+        this.frameInFlight = this.sendRealtimeInputMessage(base64Image, mimeType, true);
     }
 
     /**

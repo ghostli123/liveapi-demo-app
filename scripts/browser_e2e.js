@@ -631,6 +631,26 @@ const scenarios = {
         checkNoErrors(page);
     },
 
+    async "the camera keeps sending frames"(browser, run) {
+        const page = await run.newPage(browser);
+        // The page sends a frame only once the server has the one before.
+        let received = 0;
+        page.on("websocket", (webSocket) =>
+            webSocket.on("framereceived", ({ payload }) => {
+                if (String(payload).includes('"frame_received"')) received++;
+            })
+        );
+        await connect(page, { transport: "websocket", modality: "AUDIO" });
+        await waitConnected(page);
+        await page.click("#cameraOffBtn md-filled-icon-button");
+        const deadline = Date.now() + 20000;
+        while (received < 4 && Date.now() < deadline) await page.waitForTimeout(200);
+        check(received >= 4, `the server acknowledged ${received} camera frames in 20 s`);
+        await page.click("#cameraBtn md-filled-icon-button");
+        await endSession(page);
+        checkNoErrors(page);
+    },
+
     async "an idle session ends with a reason"(browser, run) {
         const page = await run.newPage(browser);
         // Shortens the server's --idle_timeout_s (default 15 minutes) to 5 s.

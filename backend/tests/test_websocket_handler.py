@@ -1032,6 +1032,49 @@ class ForwardFrameTypeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([type(m) for m in client.sent], [str, bytes, str])
 
 
+class FrameAcknowledgementTest(unittest.IsolatedAsyncioTestCase):
+    FRAME = '{"realtime_input":{"video":{"mime_type":"image/jpeg","data":"AAA="}}}'
+    AUDIO = '{"realtime_input":{"media_chunks":[{"data":"AAA="}]}}'
+
+    async def test_slow_downlink_does_not_hold_up_speech(self):
+        sending, unblock = asyncio.Event(), asyncio.Event()
+        acks = []
+
+        class Browser:
+            async def send(self, message):
+                acks.append(message)
+                sending.set()
+                await unblock.wait()
+
+        class Upstream:
+            sent = []
+
+            async def send(self, message):
+                self.sent.append(message)
+
+        handler = websocket_handler.WebsocketHandler("ws://unused", "s", Browser())
+        upstream = Upstream()
+        task = asyncio.create_task(handler._acknowledge_frames())
+        try:
+            async with asyncio.timeout(5):
+                await handler._forward(self.AUDIO, upstream, "c->s")
+                await handler._forward(self.FRAME, upstream, "c->s")
+                await sending.wait()
+                await handler._forward(self.FRAME, upstream, "c->s")
+                await handler._forward(self.AUDIO, upstream, "c->s")
+                self.assertEqual(
+                    upstream.sent, [self.AUDIO, self.FRAME, self.FRAME, self.AUDIO]
+                )
+                self.assertEqual(acks, [websocket_handler.FRAME_RECEIVED_MESSAGE])
+                # The frame that arrived meanwhile is acknowledged too, or the
+                # page would never send another.
+                unblock.set()
+                while len(acks) < 2:
+                    await asyncio.sleep(0)
+        finally:
+            task.cancel()
+
+
 class ProxyErrorTest(unittest.IsolatedAsyncioTestCase):
     async def test_unexpected_relay_error_ends_session_with_1011(self):
         # The finished task's error was never retrieved, so the session ended

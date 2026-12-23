@@ -3401,6 +3401,29 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 await ws.close()
         self.assertEqual(upstream.received, ["still there?"])
 
+    async def test_video_frames_are_acknowledged(self):
+        frame = '{"realtime_input":{"video":{"mime_type":"image/jpeg","data":"AAA="}}}'
+        audio = '{"realtime_input":{"media_chunks":[{"data":"AAA="}]}}'
+        async with FakeUpstream() as upstream:
+            with flagsaver.flagsaver(
+                common_bag_ws_port=upstream.port, ws_heartbeat_s=0
+            ):
+                _, body = await self.connect_session("s-frames")
+                self.assertIs(body["acknowledges_frames"], True)
+                ws = await self.client.ws_connect("/ws?session_id=s-frames")
+                await ws.send_str(audio)
+                await ws.send_str(frame)
+                replies = [
+                    json.loads((await asyncio.wait_for(ws.receive(), 5)).data)
+                    for _ in range(3)
+                ]
+                await ws.close()
+        self.assertCountEqual(
+            replies, [{"echo": audio}, {"echo": frame}, {"frame_received": {}}]
+        )
+        # Only the browser hears about it.
+        self.assertEqual(upstream.received, [audio, frame])
+
     async def test_browser_that_stops_answering_pings_is_dropped(self):
         async with FakeUpstream() as upstream:
             with flagsaver.flagsaver(
