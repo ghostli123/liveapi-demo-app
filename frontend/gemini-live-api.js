@@ -350,7 +350,7 @@ class GeminiLiveAPI {
         this.googleSearchEnabled = false; // Enable/disable Google Search tool
         this.isSetupComplete = false; // Whether the server confirmed the setup message
         this.latestResumptionHandle = ""; // Last handle the server sent this session
-        this.lostSessionId = ""; // Session whose connection dropped, until the backend is told
+        this.lostSessionId = ""; // Session whose connection dropped or was replaced, until the backend is told
         this.connectAttempt = 0; // Bumped to cancel a connect in progress
         this.prepareController = /** @type {AbortController | null} */ (null);
         this.cancelResumeClose = /** @type {(() => void) | null} */ (null);
@@ -819,6 +819,10 @@ class GeminiLiveAPI {
             // Like _teardownSession(): a handshake that never finished may not
             // have reached the backend, so release its pending record now.
             this.abandonSession(oldSessionId);
+        } else if (oldWebSocket) {
+            // The connect below can reach the backend before this socket's
+            // close does, and would get 503 at --max_sessions.
+            this.lostSessionId = oldSessionId;
         }
         let finishClose = () => {};
         let closeSettled = !oldWebSocket;
@@ -912,7 +916,7 @@ class GeminiLiveAPI {
             session_id: sessionId,
             endpoint: this.endPoint,
             location: this.location,
-            // The backend may not have noticed that this connection is gone.
+            // The backend may not have noticed yet that this connection is gone.
             ...(this.lostSessionId ? { replaces: this.lostSessionId } : {}),
         };
         try {

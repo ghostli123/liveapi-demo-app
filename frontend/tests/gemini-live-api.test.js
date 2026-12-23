@@ -828,6 +828,24 @@ test("the connect after a dropped connection names the lost session until one su
     ]);
 });
 
+test("a resume tells the backend which open connection it replaces", async () => {
+    const api = connectedApi();
+    const bodies = [];
+    api.sendPostRequest = async (url, body) => {
+        bodies.push(body);
+        return {};
+    };
+    api.setupWebSocketToService = () => {};
+    const { webSocket } = api;
+    webSocket.close = () => webSocket.onclose({ code: 1000, reason: "" });
+    await api.resume("h1");
+    await api.connect(); // The backend knows by now.
+    assert.deepEqual(plain(bodies.map((b) => [b.command, b.replaces ?? null])), [
+        ["connect", "s-1"],
+        ["connect", null],
+    ]);
+});
+
 test("a dropped connection without a handle, or before setup, is reported as an error", () => {
     const noHandle = connectedApi();
     noHandle.setResumption(true, "");

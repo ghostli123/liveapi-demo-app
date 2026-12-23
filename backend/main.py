@@ -849,19 +849,20 @@ async def handle_control_request(request: web.Request):
 
 
 async def _end_replaced_session(session_id: object) -> None:
-    """Ends the session a browser says it lost its connection to.
+    """Ends the session a browser says it lost or is replacing (a resume).
 
     After a network change no close frame or reset arrives here, so the old
     session would hold its --max_sessions slot and upstream connection until a
-    ping goes unanswered. The slot frees at once; closing upstream can take
-    UPSTREAM_CLOSE_TIMEOUT_S, so that isn't waited for.
+    ping goes unanswered. After a GoAway the browser closes it, but this
+    request can arrive before that close. The slot frees at once; closing
+    upstream can take UPSTREAM_CLOSE_TIMEOUT_S, so that isn't waited for.
     """
     if not _is_valid_session_id(session_id):
         return
     record = await SESSION_MANAGER.take_connected(session_id)
     if record is None:
         return
-    logging.info("Ending session %s: its browser lost the connection", session_id)
+    logging.info("Ending session %s: its browser is replacing it", session_id)
     task = asyncio.create_task(record.del_session())
     _ENDING_SESSIONS.add(task)
     task.add_done_callback(_ENDING_SESSIONS.discard)
