@@ -184,8 +184,9 @@ function initApplicationManagers() {
         AppState.liveVideoManager.startSendingFrames();
         AppState.liveScreenManager.startSendingFrames();
     };
-    AppState.geminiLiveApi.onReconnectNeeded = () => {
-        newSystemMessage("The server restarted. Resuming the session...");
+    AppState.geminiLiveApi.onReconnectNeeded = (closeCode) => {
+        const cause = closeCode === 1006 ? "Lost the connection to the server." : "The server restarted.";
+        newSystemMessage(`${cause} Resuming the session...`);
         handleSessionResumptionReconnect();
     };
 

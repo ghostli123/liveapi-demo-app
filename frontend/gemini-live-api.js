@@ -141,7 +141,7 @@ const SETUP_TIMEOUT_MS = 30000;
 const CONTROL_TIMEOUT_MS = 15000;
 // The longest delay setTimeout supports (a signed 32-bit millisecond count).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
-// Most automatic resumes (after close code 1001) allowed per minute.
+// Most automatic resumes (GoAway, or close code 1001 or 1006) allowed per minute.
 const AUTO_RESUME_LIMIT = 3;
 // Server events that mean a conversation is going on, for the idle timeout.
 // Audio, avatar video and usage reports also arrive while nobody is there.
@@ -344,7 +344,9 @@ class GeminiLiveAPI {
         // Called when a session times out for lack of activity; the handler
         // ends the session, as for onErrorMessage.
         this.onIdleTimeout = (message) => this.onErrorMessage(message);
-        // Called when the server restarts and the session can be resumed.
+        // Called with the close code when the connection is lost (1001: the
+        // server restarts, 1006: it dropped) and the session can be resumed.
+        /** @type {(closeCode: number) => void} */
         this.onReconnectNeeded = () => {};
         // Called after falling back from WebRTC to WebSocket media.
         this.onTransportFallback = () => {};
@@ -744,7 +746,7 @@ class GeminiLiveAPI {
 
     /**
      * Decides what to do about a GoAway. Resuming counts against the same
-     * limit as resumes after a server restart, so a server that sends GoAway
+     * limit as resumes after a lost connection, so a server that sends GoAway
      * right after every setup can't cause a reconnect loop.
      * @returns {"resume"|"unavailable"|"limited"} "resume" if the caller
      *     should resume now, "unavailable" if the session has no handle or
@@ -1167,10 +1169,12 @@ class GeminiLiveAPI {
                 this.abandonSession(sessionId);
             }
             // 1001 means the server is going away (e.g. the backend restarts
-            // for a deploy); resume the session on a new connection if this
-            // one worked and we aren't already resuming in a loop.
+            // for a deploy), 1006 that the connection to the backend dropped
+            // (a crash, a network change; a lost upstream arrives as 1011).
+            // Resume the session on a new connection if this one worked and
+            // we aren't already resuming in a loop.
             const resumable =
-                event.code === 1001 && wasSetUp && this.canResume() && this.takeAutoResume();
+                [1001, 1006].includes(event.code) && wasSetUp && this.canResume() && this.takeAutoResume();
             if (!resumable) {
                 this.clearIdleTimer();
             }
@@ -1182,7 +1186,7 @@ class GeminiLiveAPI {
             }
             if (resumable) {
                 try {
-                    this.onReconnectNeeded();
+                    this.onReconnectNeeded(event.code);
                 } catch (error) {
                     console.error("Error resuming the session:", error);
                     this.clearIdleTimer();

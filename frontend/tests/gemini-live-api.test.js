@@ -710,6 +710,32 @@ test("a server restart (1001) resumes when the session has a handle", () => {
     assert.equal(api.latestResumptionHandle, "h1");
 });
 
+test("a dropped connection (1006) resumes when the session has a handle", () => {
+    const api = connectedApi();
+    const codes = [];
+    api.onReconnectNeeded = (code) => codes.push(code);
+    api.setResumption(true, "");
+    api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+    api.onReceiveMessage({ data: JSON.stringify({ sessionResumptionUpdate: { newHandle: "h1" } }) });
+    api.webSocket.onclose({ code: 1006, reason: "" });
+    assert.deepEqual(plain(codes), [1006]);
+    assert.deepEqual(plain(api.errors), []);
+});
+
+test("a dropped connection without a handle, or before setup, is reported as an error", () => {
+    const noHandle = connectedApi();
+    noHandle.setResumption(true, "");
+    noHandle.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+    const notSetUp = connectedApi();
+    notSetUp.setResumption(true, "");
+    notSetUp.latestResumptionHandle = "h";
+    for (const api of [noHandle, notSetUp]) {
+        api.webSocket.onclose({ code: 1006, reason: "" });
+        assert.equal(api.reconnects, 0);
+        assert.deepEqual(plain(api.errors), ["Lost the connection to the server."]);
+    }
+});
+
 test("a server restart without a handle is reported as an error", () => {
     const api = connectedApi();
     api.setResumption(true, "");

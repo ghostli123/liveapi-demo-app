@@ -566,6 +566,38 @@ const scenarios = {
         checkNoErrors(page);
     },
 
+    async "a dropped connection resumes the session"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        await connect(page, { transport: "websocket", modality: "AUDIO" });
+        await waitConnected(page);
+        await say(page, "Hello.", 1000);
+        await page.waitForFunction(() => AppState.geminiLiveApi.latestResumptionHandle, null, { timeout: 15000 });
+        // A page can't drop its own TCP connection, so report the close a
+        // browser gives for one: code 1006, no reason.
+        const oldId = await page.evaluate(() => {
+            const { webSocket, sessionId } = AppState.geminiLiveApi;
+            const { onclose } = webSocket;
+            webSocket.close();
+            onclose.call(webSocket, new CloseEvent("close", { code: 1006 }));
+            return sessionId;
+        });
+        await page.waitForFunction(
+            (old) => AppState.geminiLiveApi.sessionId !== old && AppState.geminiLiveApi.isSetupComplete,
+            oldId,
+            { timeout: 15000 }
+        );
+        const lines = await chat(page);
+        check(
+            lines.some((l) => l.text === "Lost the connection to the server. Resuming the session..."),
+            "the chat doesn't say why the session resumes"
+        );
+        const answer = await reply(page, "Hello again.", 2000);
+        check(answer.length > 0, "no reply after the resume");
+        await endSession(page);
+        checkNoErrors(page);
+    },
+
     async "an idle session ends with a reason"(browser, run) {
         const page = await run.newPage(browser);
         // Shortens the server's --idle_timeout_s (default 15 minutes) to 5 s.
