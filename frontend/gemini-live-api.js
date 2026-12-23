@@ -146,11 +146,21 @@ const CONTROL_TIMEOUT_MS = 15000;
 const CONNECT_ATTEMPTS = 4;
 const RESUME_ATTEMPTS = 12;
 const MAX_RETRY_DELAY_MS = 3000;
+// How often a "connect" may time out. When a link dies silently, the browser's
+// idle HTTP connections (up to 6 per host) die with it, and each one it reuses
+// costs a timeout. So a resume makes 8 short tries, also about 30 s; a Connect
+// gives a slow server CONTROL_TIMEOUT_MS, twice.
+const CONNECT_TIMEOUTS = 2;
+const RESUME_TIMEOUTS = 8;
+const RESUME_TIMEOUT_MS = 4000;
 
 // The longest delay setTimeout supports (a signed 32-bit millisecond count).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 // Most automatic resumes (GoAway, or close code 1001 or 1006) allowed per minute.
 const AUTO_RESUME_LIMIT = 3;
+// The backend sends something at least once per heartbeat interval. After this
+// many intervals with nothing, the connection is dead, though no close arrived.
+const MAX_QUIET_HEARTBEATS = 3;
 // Server events that mean a conversation is going on, for the idle timeout.
 // Audio, avatar video and usage reports also arrive while nobody is there.
 const ACTIVITY_EVENTS = new Set([
@@ -346,6 +356,8 @@ class GeminiLiveAPI {
         this.cancelResumeClose = /** @type {(() => void) | null} */ (null);
         this.autoResumeTimes = []; // When automatic resumes happened
         this.setupTimer = null;
+        // How often the server sends a heartbeat; 0 means it doesn't.
+        this.heartbeatMs = 0;
         // From the server's --idle_timeout_s; 0 means sessions never time out.
         this.idleTimeoutMs = 0;
         this.lastActivityAt = 0; // performance.now() of the last noteActivity()
@@ -600,6 +612,7 @@ class GeminiLiveAPI {
                 this.setProjectId(control.project_id);
             }
             this.idleTimeoutMs = Math.max(0, Number(control?.idle_timeout_s) || 0) * 1000;
+            this.heartbeatMs = Math.min(Math.max(0, Number(control?.heartbeat_s) || 0) * 1000, MAX_TIMEOUT_MS);
 
             console.log("prepare(): Setting up function declarations...");
             await this.setupFuncDeclarationToService(sessionId, signal);
@@ -862,7 +875,7 @@ class GeminiLiveAPI {
      * @param {() => boolean} [isCurrent] - Stops retrying once false.
      * @param {AbortSignal} [signal] - Aborts an in-flight request or backoff.
      * @param {boolean} [resuming] - Keeps trying for longer, and words the error for a resume.
-     * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s.
+     * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s, heartbeat_s.
      */
     async initBackendService(
         sessionId = this.sessionId,
@@ -899,6 +912,8 @@ class GeminiLiveAPI {
         try {
             return await this.postWithRetry(this.controlUrl, postRequestBody, {
                 attempts: resuming ? RESUME_ATTEMPTS : CONNECT_ATTEMPTS,
+                maxTimeouts: resuming ? RESUME_TIMEOUTS : CONNECT_TIMEOUTS,
+                timeoutMs: resuming ? RESUME_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
                 isCurrent,
                 signal,
             });
@@ -1139,7 +1154,7 @@ class GeminiLiveAPI {
 
     /**
      * Describes why the server closed the connection, for showing to the user.
-     * @param {CloseEvent} event
+     * @param {{code: number, reason: string}} event
      * @returns {string}
      */
     static describeClose(event) {
@@ -1178,7 +1193,8 @@ class GeminiLiveAPI {
             }
         }, SETUP_TIMEOUT_MS);
 
-        webSocket.onclose = (event) => {
+        /** @param {{code: number, reason: string}} event */
+        const handleClose = (event) => {
             console.log("websocket closed: ", event.code, event.reason);
             if (this.webSocket !== webSocket) {
                 return; // Superseded by disconnect() or resume().
@@ -1226,6 +1242,23 @@ class GeminiLiveAPI {
             }
             this.onErrorMessage(GeminiLiveAPI.describeClose(event));
         };
+        webSocket.onclose = handleClose;
+
+        // A link that goes away silently (VPN or Wi-Fi loss) gives no close
+        // event. Counting ticks rather than elapsed time keeps a page that was
+        // suspended from giving up before it reads the messages that waited.
+        let quietTicks = 0;
+        if (this.heartbeatMs) {
+            const watch = setInterval(() => {
+                if (this.webSocket !== webSocket) {
+                    clearInterval(watch);
+                } else if (opened && ++quietTicks >= MAX_QUIET_HEARTBEATS) {
+                    clearInterval(watch);
+                    handleClose({ code: 1006, reason: "no heartbeat from the server" });
+                    webSocket.close();
+                }
+            }, this.heartbeatMs);
+        }
 
         // An error is always followed by a close event, which reports it.
         webSocket.onerror = (event) => {
@@ -1248,6 +1281,7 @@ class GeminiLiveAPI {
 
         webSocket.onmessage = (event) => {
             if (this.webSocket !== webSocket) return; // Superseded by disconnect() or resume().
+            quietTicks = 0;
             this.onReceiveMessage(event);
         };
 
@@ -1788,12 +1822,13 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Like sendPostRequest() with CONTROL_TIMEOUT_MS, but retries network
-     * failures (not HTTP errors), e.g. while the backend restarts. The
-     * request must be safe to repeat.
+     * Like sendPostRequest(), but retries network failures (not HTTP errors),
+     * e.g. while the backend restarts, and timeouts until there have been
+     * `maxTimeouts`. The request must be safe to repeat.
      * @param {string} url
      * @param {Object} data
-     * @param {{attempts?: number, isCurrent?: () => boolean, signal?: AbortSignal}} [options] -
+     * @param {{attempts?: number, maxTimeouts?: number, timeoutMs?: number, isCurrent?: () => boolean,
+     *     signal?: AbortSignal}} [options] -
      *     `isCurrent` returning false or `signal` aborting (e.g. after
      *     disconnect()) stops the request and retries; the error then has
      *     `cancelled` set, and `abortedInFlight` if an active request was
@@ -1802,7 +1837,17 @@ class GeminiLiveAPI {
      *     counts the attempts that timed out (the server may still act on
      *     those).
      */
-    async postWithRetry(url, data, { attempts = CONNECT_ATTEMPTS, isCurrent = () => true, signal } = {}) {
+    async postWithRetry(
+        url,
+        data,
+        {
+            attempts = CONNECT_ATTEMPTS,
+            maxTimeouts = CONNECT_TIMEOUTS,
+            timeoutMs = CONTROL_TIMEOUT_MS,
+            isCurrent = () => true,
+            signal,
+        } = {}
+    ) {
         let timeouts = 0;
         const withTimeouts = (error) => {
             if (error && typeof error === "object") {
@@ -1823,16 +1868,16 @@ class GeminiLiveAPI {
                 if (!isCurrent() || signal?.aborted) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true });
                 }
-                return await this.sendPostRequest(url, data, { signal, timeoutMs: CONTROL_TIMEOUT_MS });
+                return await this.sendPostRequest(url, data, { signal, timeoutMs });
             } catch (error) {
                 if (error?.cancelled) {
                     throw withTimeouts(error);
                 }
                 // fetch() rejects with a TypeError when the server is
                 // unreachable; a proxy in front of it answers 502-504. A
-                // timeout is retried once, since a new connection can get past
-                // a dead one, but a server that is up and stuck would only
-                // make the user wait longer.
+                // timeout is retried too, since a new connection can get past
+                // a dead one, but only maxTimeouts times: a server that is up
+                // and stuck would only make the user wait longer.
                 if (error?.timeout) timeouts++;
                 if (signal?.aborted) {
                     // An in-flight POST was aborted before we saw a network or
@@ -1847,7 +1892,7 @@ class GeminiLiveAPI {
                 const transient =
                     error instanceof TypeError ||
                     [502, 503, 504].includes(error?.status) ||
-                    (error?.timeout && timeouts < 2);
+                    (error?.timeout && timeouts < maxTimeouts);
                 if (!transient || attempt >= attempts) {
                     throw withTimeouts(error);
                 }
@@ -1855,6 +1900,7 @@ class GeminiLiveAPI {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 console.warn(`POST ${url} failed (${formatErrorReason(error)}); retrying...`);
+                if (error?.timeout) continue; // It has waited long enough already.
                 await /** @type {Promise<void>} */ (
                     new Promise((resolve) => {
                         if (signal?.aborted) {

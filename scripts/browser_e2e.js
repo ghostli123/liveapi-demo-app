@@ -598,6 +598,39 @@ const scenarios = {
         checkNoErrors(page);
     },
 
+    async "a connection that goes silent resumes the session"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        // Promises the page a heartbeat every 2 s on the first connection, more
+        // often than the server sends one, so the quiet after a reply looks
+        // like a dead link.
+        let connects = 0;
+        await page.route("**/api/control", async (route) => {
+            const response = await route.fetch();
+            const json = await response.json();
+            if ("heartbeat_s" in json && connects++ === 0) json.heartbeat_s = 2;
+            await route.fulfill({ response, json });
+        });
+        await connect(page, { transport: "websocket", modality: "AUDIO" });
+        await waitConnected(page);
+        const sessionId = await page.evaluate(() => AppState.geminiLiveApi.sessionId);
+        await say(page, "Hello.", 0);
+        await page.waitForFunction(
+            (oldId) => AppState.geminiLiveApi.sessionId !== oldId && AppState.geminiLiveApi.isSetupComplete,
+            sessionId,
+            { timeout: 30000 }
+        );
+        const lines = await chat(page);
+        check(
+            lines.some((l) => l.text === "Lost the connection to the server. Resuming the session..."),
+            "the chat doesn't say why the session resumes"
+        );
+        const answer = await reply(page, "Hello again.", 2000);
+        check(answer.length > 0, "no reply after the resume");
+        await endSession(page);
+        checkNoErrors(page);
+    },
+
     async "an idle session ends with a reason"(browser, run) {
         const page = await run.newPage(browser);
         // Shortens the server's --idle_timeout_s (default 15 minutes) to 5 s.

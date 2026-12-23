@@ -722,6 +722,52 @@ test("a dropped connection (1006) resumes when the session has a handle", () => 
     assert.deepEqual(plain(api.errors), []);
 });
 
+// A session set up with a server that sends a heartbeat every `heartbeatS`, and
+// the function its page runs at that interval (undefined if none).
+async function heartbeatSession(heartbeatS) {
+    const api = connectingApi();
+    api.sendPostRequest = async () => ({ heartbeat_s: heartbeatS });
+    api.setResumption(true, "");
+    api.sendInitialSetupMessages = async () => {};
+    const before = intervals.length;
+    await api.connect();
+    // With no heartbeat, the only interval is the bandwidth meter's.
+    const tick = intervals.length - before > 1 ? intervals[before] : undefined;
+    await api.webSocket.onopen();
+    api.webSocket.onmessage({ data: '{"setupComplete": {}, "sessionResumptionUpdate": {"newHandle": "h1"}}' });
+    return { api, tick };
+}
+
+test("a connection with no heartbeats is treated as dropped, though no close arrived", async () => {
+    const { api, tick } = await heartbeatSession(10);
+    assert.equal(api.heartbeatMs, 10000);
+    const { webSocket, sessionId } = api;
+    let closed = 0;
+    webSocket.close = () => closed++;
+    // Quiet, but the server is there.
+    for (let i = 0; i < 10; i++) {
+        tick();
+        tick();
+        webSocket.onmessage({ data: '{"heartbeat": {}}' });
+    }
+    assert.equal(api.reconnects, 0);
+    for (let i = 0; i < 3; i++) tick();
+    assert.equal(api.reconnects, 1);
+    assert.equal(closed, 1);
+    assert.equal(api.lostSessionId, sessionId);
+    // The real close, much later, and further ticks change nothing.
+    webSocket.onclose({ code: 1006, reason: "" });
+    for (let i = 0; i < 3; i++) tick();
+    assert.equal(api.reconnects, 1);
+    assert.deepEqual(plain(api.errors), []);
+});
+
+test("a server that sends no heartbeats isn't expected to", async () => {
+    const { api, tick } = await heartbeatSession(0);
+    assert.equal(api.heartbeatMs, 0);
+    assert.equal(tick, undefined);
+});
+
 test("the connect after a dropped connection names the lost session until one succeeds", async () => {
     const api = connectedApi();
     api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
@@ -1000,10 +1046,9 @@ test("a connect the server never answers times out, is retried once, and is repo
     api.setupWebSocketToService = () => opened++;
     const connecting = api.connect();
     const fired = [];
-    for (let i = 0; i < 3; i++) fired.push(await fireNextTimer(timers));
+    for (let i = 0; i < 2; i++) fired.push(await fireNextTimer(timers));
     await connecting;
-    // 15 s attempt, 1 s backoff, 15 s attempt.
-    assert.deepEqual(fired, [15000, 1000, 15000]);
+    assert.deepEqual(fired, [15000, 15000]);
     assert.equal(opened, 0);
     assert.deepEqual(errors, ["Could not start the session: the server didn't answer within 15 s"]);
     // The server may have created the record after all; release it.
@@ -1023,7 +1068,6 @@ test("a connect that times out once succeeds on the retry", async () => {
     api.setupWebSocketToService = () => opened++;
     const connecting = api.connect();
     await fireNextTimer(timers); // The first attempt's timeout.
-    await fireNextTimer(timers); // The backoff.
     await connecting;
     assert.equal(opened, 1);
     assert.deepEqual(errors, []);
@@ -1035,12 +1079,16 @@ test("a connect that times out once succeeds on the retry", async () => {
 test("disconnect() during a connect retry's backoff stops the retries and clears the timer", async () => {
     for (const [first, expected] of [
         // A timed-out attempt may still create the record, so it's released.
-        ["hang", ["connect", "disconnect"]],
+        ["hang", ["connect", "connect", "disconnect"]],
         ["network", ["connect"]],
     ]) {
         let connects = 0;
         const { api, posts, timers } = apiWithFetch((body) =>
-            body.command === "disconnect" ? { type: "application/json", text: "{}" } : ++connects === 1 ? first : "hang"
+            body.command === "disconnect"
+                ? { type: "application/json", text: "{}" }
+                : ++connects === 1
+                  ? first
+                  : "network"
         );
         const errors = [];
         api.onErrorMessage = (message) => errors.push(message);
@@ -1190,6 +1238,35 @@ test("a resume keeps trying to reach the server for 30 s, a Connect for 6 s", as
     assert.deepEqual(await run(resume, 8), { waited: 21000, opened: 1, errors: [] });
 });
 
+test("a resume gets past every idle connection that died with the link", async () => {
+    // The browser reuses its idle connections (up to 6 per host) first.
+    let connects = 0;
+    const { api, posts, timers } = apiWithFetch(() =>
+        ++connects > 6 ? { type: "application/json", text: "{}" } : "hang"
+    );
+    let opened = 0;
+    api.setupWebSocketToService = () => opened++;
+    const resuming = api.resume("h1");
+    const fired = [];
+    for (let i = 0; i < 6; i++) fired.push(await fireNextTimer(timers));
+    await resuming;
+    assert.deepEqual(fired, Array(6).fill(4000));
+    assert.equal(opened, 1);
+    assert.equal(new Set(posts.map((b) => b.session_id)).size, 1);
+});
+
+test("a resume the server never answers ends after about 30 s", async () => {
+    const { api, timers } = apiWithFetch((body) => (body.command === "connect" ? "hang" : { text: "{}" }));
+    const errors = [];
+    api.onErrorMessage = (message) => errors.push(message);
+    const resuming = assert.rejects(api.resume("h1"));
+    let waited = 0;
+    for (let i = 0; i < 8; i++) waited += await fireNextTimer(timers);
+    await resuming;
+    assert.equal(waited, 32000);
+    assert.deepEqual(errors, ["Could not resume the session: the server didn't answer within 4 s"]);
+});
+
 test("a connect that timed out once and then failed otherwise is still released", async () => {
     // The server may create the record for the timed-out attempt late.
     let connects = 0;
@@ -1200,10 +1277,10 @@ test("a connect that timed out once and then failed otherwise is still released"
     api.onErrorMessage = (message) => errors.push(message);
     const connecting = api.connect();
     const fired = [];
-    for (let i = 0; i < 4; i++) fired.push(await fireNextTimer(timers));
+    for (let i = 0; i < 3; i++) fired.push(await fireNextTimer(timers));
     await connecting;
-    // 15 s attempt, then backoffs around three network errors.
-    assert.deepEqual(fired, [15000, 1000, 2000, 3000]);
+    // 15 s attempt, then backoffs between three network errors.
+    assert.deepEqual(fired, [15000, 2000, 3000]);
     assert.deepEqual(errors, ["Could not start the session: Failed to fetch"]);
     assert.deepEqual(plain(posts.map((b) => b.command)), ["connect", "connect", "connect", "connect", "disconnect"]);
 });
@@ -2691,7 +2768,6 @@ test("postWithRetry() guards null, non-Error, and frozen rejections and formats 
                 ? Promise.reject(Object.assign(new Error("timed out"), { timeout: true }))
                 : Promise.reject(null);
         const p = api.initBackendService("s-null-after-timeout");
-        await fireNextTimer(retryTimers);
         await assert.rejects(
             () => p,
             (err) => err.message === "Could not start the session: unknown error" && err.cause?.timeouts === 1

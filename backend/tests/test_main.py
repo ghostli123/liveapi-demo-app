@@ -2825,6 +2825,14 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status, 200, body)
                 self.assertEqual(body["idle_timeout_s"], idle_timeout_s)
 
+    async def test_control_reports_heartbeat_interval(self):
+        # The page counts on hearing from the server this often.
+        for ws_heartbeat_s, expected in ((0, 0), (20, 10)):
+            with flagsaver.flagsaver(ws_heartbeat_s=ws_heartbeat_s):
+                status, body = await self.connect_session(f"s-beat-{ws_heartbeat_s}")
+                self.assertEqual(status, 200, body)
+                self.assertEqual(body["heartbeat_s"], expected)
+
     async def disconnect_session(self, session_id):
         resp = await self.client.post(
             "/api/control", json={"command": "disconnect", "session_id": session_id}
@@ -3455,15 +3463,19 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 await self.connect_session("s16")
                 ws = await self.client.ws_connect("/ws?session_id=s16")
                 # aiohttp's client answers pings only while receive() is
-                # pending; browsers always do.
-                receive = asyncio.create_task(ws.receive())
-                # Both peers answer pings, so five silent intervals are fine.
-                await asyncio.sleep(2)
-                self.assertFalse(receive.done())
+                # pending; browsers always do. Both peers answer pings, so
+                # five intervals with nothing but heartbeats are fine.
+                for _ in range(10):
+                    msg = await asyncio.wait_for(ws.receive(), 5)
+                    self.assertEqual(json.loads(msg.data), {"heartbeat": {}})
                 await ws.send_str("still there?")
-                msg = await asyncio.wait_for(receive, 5)
+                while (msg := await asyncio.wait_for(ws.receive(), 5)).data == (
+                    '{"heartbeat": {}}'
+                ):
+                    pass
                 self.assertEqual(json.loads(msg.data), {"echo": "still there?"})
                 await ws.close()
+        self.assertEqual(upstream.received, ["still there?"])
 
     async def test_browser_that_stops_answering_pings_is_dropped(self):
         async with FakeUpstream() as upstream:
@@ -3489,7 +3501,9 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             ):
                 await self.connect_session("s18")
                 ws = await self.client.ws_connect("/ws?session_id=s18")
-                msg = await asyncio.wait_for(ws.receive(), 5)
+                async with asyncio.timeout(5):
+                    while (msg := await ws.receive()).type == aiohttp.WSMsgType.TEXT:
+                        self.assertEqual(json.loads(msg.data), {"heartbeat": {}})
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
         self.assertEqual(msg.data, 1011)
         await self.wait_for_session_end("s18")

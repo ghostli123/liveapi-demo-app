@@ -151,7 +151,9 @@ WS_HEARTBEAT_S = flags.DEFINE_float(
     "upstream. Keeps quiet sessions (mic muted, text only) from being dropped "
     "by proxies and load balancers that close idle connections, and detects "
     "dead peers: the session ends if the browser doesn't answer a ping within "
-    "half this time, or upstream within this time. 0 disables pings.",
+    "half this time, or upstream within this time. The browser also gets a "
+    "small message every half interval, so the page can tell a dead connection "
+    "from a quiet one. 0 disables both.",
     lower_bound=0,
 )
 MAX_SESSIONS = flags.DEFINE_integer(
@@ -519,6 +521,25 @@ async def _discard_pending_on_shutdown(
         await asyncio.gather(record.expiry_task, return_exceptions=True)
 
 
+def _browser_heartbeat_s() -> float:
+    """Seconds between the messages sent to show the browser we're there; 0 for none."""
+    return WS_HEARTBEAT_S.value / 2
+
+
+async def _send_heartbeats(ws: web.WebSocketResponse, interval_s: float) -> None:
+    """Sends the browser a small message every interval_s until it's gone.
+
+    Page scripts can't see WebSocket pings, so without these a connection that
+    died without a close (a VPN or Wi-Fi loss) looks like a quiet session.
+    """
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            await ws.send_str('{"heartbeat": {}}')
+        except ConnectionError:
+            return
+
+
 async def aiohttp_websocket_handler(request: web.Request) -> web.StreamResponse:
     """Bridges a browser WebSocket to the upstream Live API session."""
     if _is_shutting_down(request.app):
@@ -593,6 +614,11 @@ async def aiohttp_websocket_handler(request: web.Request) -> web.StreamResponse:
                 )
         return ws
 
+    heartbeats = (
+        asyncio.create_task(_send_heartbeats(ws, _browser_heartbeat_s()))
+        if heartbeat_s
+        else None
+    )
     try:
         await wb_handler.start_websocket()
         close_code, close_reason = wb_handler.client_close_frame()
@@ -602,6 +628,8 @@ async def aiohttp_websocket_handler(request: web.Request) -> web.StreamResponse:
         # Logged above; its text can name internal hosts or files.
         close_reason = f"Proxy error: {type(e).__name__}"
     finally:
+        if heartbeats:
+            heartbeats.cancel()
         logging.info("WebSocket connection cleanup for session %s", session_id)
         # Always clean up the session to prevent memory leaks, however the
         # connection ended.
@@ -958,6 +986,7 @@ def _session_initialized_response() -> web.Response:
             "status": "Session initialized.",
             "project_id": project_id(),
             "idle_timeout_s": IDLE_TIMEOUT_S.value,
+            "heartbeat_s": _browser_heartbeat_s(),
         }
     )
 
