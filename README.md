@@ -115,6 +115,7 @@ gcloud run deploy SERVICE_NAME \
 - `--session-affinity`: keeps a browser's control request and WebSocket on the same instance, which holds the session state.
 - The service account needs the Vertex AI User role (`roles/aiplatform.user`) in `PROJECT_ID`.
 - Anyone who can reach the service can start sessions billed to your project. Add `--no-allow-unauthenticated` or put it behind IAP unless the demo is meant to be public.
+- To set [server options](#server-options), add `--args` with a comma-separated list, such as `--args=--max_sessions=10,--allowed_hosts=demo.example.com` for a session limit per instance and a custom domain. With `docker run`, put them after the image name.
 
 ## Development
 

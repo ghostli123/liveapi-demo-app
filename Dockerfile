@@ -27,4 +27,6 @@ EXPOSE 8080
 # cleanly instead of being killed when the grace period ends. Outside Cloud Run
 # the server binds 127.0.0.1, which `docker run -p` can't reach; publish the
 # port as `-p 127.0.0.1:8080:8080` to keep it off the network.
-CMD exec python main.py --project_id="$PROJECT_ID" --host=0.0.0.0
+# "$@" is any arguments after the image name, or from `gcloud run deploy
+# --args`: more server flags. The last item is the shell's $0, not an argument.
+ENTRYPOINT ["/bin/sh", "-c", "exec python main.py --project_id=\"$PROJECT_ID\" --host=0.0.0.0 \"$@\"", "main.py"]
