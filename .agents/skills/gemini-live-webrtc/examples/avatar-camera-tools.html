@@ -39,6 +39,7 @@ let ws = null;
 let pc = null;
 let cameraSender = null;
 let localMedia = null;        // Mic and camera. Kept across reconnects.
+let screenTrack = null;       // Sent instead of the camera while sharing. Also kept.
 let resumptionHandle = null;  // Latest handle from sessionResumptionUpdate.
 
 function log(...args) {
@@ -58,9 +59,10 @@ function waitForIceGathering(peer, timeoutMs = 2000) {
 // Opens one session: a new peer connection, a new offer, and a new WebSocket.
 async function connect() {
   // Send mic and camera; receive the avatar's voice and video.
-  const peer = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+  const peer = pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
   peer.addTransceiver(localMedia.getAudioTracks()[0], { direction: "sendonly" });
-  cameraSender = peer.addTransceiver(localMedia.getVideoTracks()[0], { direction: "sendonly" }).sender;
+  const videoTrack = screenTrack ?? localMedia.getVideoTracks()[0];
+  cameraSender = peer.addTransceiver(videoTrack, { direction: "sendonly" }).sender;
   const recvAudio = peer.addTransceiver("audio", { direction: "recvonly" });
   const recvVideo = peer.addTransceiver("video", { direction: "recvonly" });
   peer.onconnectionstatechange = () => {
@@ -69,10 +71,9 @@ async function connect() {
   };
   await peer.setLocalDescription();
   await waitForIceGathering(peer);
+  if (peer !== pc) return;  // Stopped while gathering.
 
-  const socket = new WebSocket(WS_URL);
-  ws = socket;
-  pc = peer;
+  const socket = ws = new WebSocket(WS_URL);
 
   socket.onopen = () => {
     socket.send(JSON.stringify({
@@ -103,8 +104,8 @@ async function connect() {
       // The avatar's audio and video tracks don't share a stream, so combine them.
       const video = document.getElementById("avatar");
       video.srcObject = new MediaStream([recvAudio.receiver.track, recvVideo.receiver.track]);
-      await video.play();
       for (const id of ["send", "reconnect", "screen"]) document.getElementById(id).disabled = false;
+      await video.play();
     }
 
     // Tool calls and tool responses use the WebSocket, exactly as before.
@@ -135,7 +136,7 @@ async function connect() {
   };
 }
 
-// Closes the current WebSocket and peer connection. Keeps the mic and camera.
+// Closes the current WebSocket and peer connection. Keeps the mic, camera, and screen.
 function teardown() {
   const oldWs = ws;
   ws = null;
@@ -153,18 +154,28 @@ async function reconnect() {
 
 // Replaces the camera with the screen. No renegotiation is needed.
 async function shareScreen() {
-  const screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
-  await cameraSender.replaceTrack(screen.getVideoTracks()[0]);
+  const media = localMedia;
+  const track = (await navigator.mediaDevices.getDisplayMedia({ video: true })).getVideoTracks()[0];
+  if (media !== localMedia) return track.stop();  // Stopped while the picker was open.
+  screenTrack?.stop();
+  screenTrack = track;
+  // The browser's own "Stop sharing" button ends the track: go back to the camera.
+  track.onended = () => {
+    screenTrack = null;
+    log("[screen] ended");
+    return cameraSender.replaceTrack(media.getVideoTracks()[0]);
+  };
+  await cameraSender.replaceTrack(track);
   log("[screen] sharing");
 }
 
 async function start() {
   document.getElementById("start").disabled = true;
-  document.getElementById("stop").disabled = false;
   localMedia = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     video: { width: 640, height: 480, frameRate: 15 },
   });
+  document.getElementById("stop").disabled = false;
   await connect();
 }
 
@@ -172,6 +183,8 @@ function stop() {
   teardown();
   localMedia?.getTracks().forEach((track) => track.stop());
   localMedia = null;
+  screenTrack?.stop();
+  screenTrack = null;
   resumptionHandle = null;
   document.getElementById("stop").disabled = true;
   document.getElementById("start").disabled = false;

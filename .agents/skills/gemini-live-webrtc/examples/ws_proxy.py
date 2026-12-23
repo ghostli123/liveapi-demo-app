@@ -89,7 +89,9 @@ async def _handle(client) -> None:
             task.cancel()
         # Pass the server's close code and reason (for example 1007 with an
         # error message) back to the browser.
-        if server.close_code not in (None, 1005, 1006):
+        if server.close_code == 1006:  # Dropped without a close frame.
+            await client.close(1011, "The connection to the Live API was lost")
+        elif server.close_code not in (None, 1005):
             await client.close(
                 server.close_code, _close_reason(server.close_reason or "")
             )

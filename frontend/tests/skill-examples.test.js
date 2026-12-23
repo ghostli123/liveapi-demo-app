@@ -8,35 +8,68 @@ const vm = require("node:vm");
 
 const EXAMPLES = path.join(__dirname, "../../.agents/skills/gemini-live-webrtc/examples");
 
-/** Loads a page's inline script; `pcs` and `sockets` collect what it creates. */
-function loadPage(file) {
+function fakeTrack(name) {
+    return {
+        name,
+        live: true,
+        stop() {
+            this.live = false;
+        },
+    };
+}
+
+/**
+ * Loads a page's inline script; `pcs`, `sockets` and `tracks` collect what it creates.
+ * `prompt`, if given, is awaited before the screen picker returns a track.
+ */
+function loadPage(file, { prompt } = {}) {
     const script = fs.readFileSync(path.join(EXAMPLES, file), "utf8").match(/<script>(.*)<\/script>/s)[1];
     const elements = {};
     const pcs = [];
     const sockets = [];
-    const track = { stop() {} };
+    const tracks = [];
+    const newTrack = (name) => {
+        tracks.push(fakeTrack(name));
+        return tracks.at(-1);
+    };
     vm.runInNewContext(script, {
         document: {
             getElementById: (id) => (elements[id] ??= { textContent: "", async play() {} }),
         },
         navigator: {
             mediaDevices: {
-                getUserMedia: async () => ({
-                    getTracks: () => [track],
-                    getAudioTracks: () => [track],
-                    getVideoTracks: () => [track],
-                }),
+                getUserMedia: async () => {
+                    const [mic, camera] = [newTrack("mic"), newTrack("camera")];
+                    return {
+                        getTracks: () => [mic, camera],
+                        getAudioTracks: () => [mic],
+                        getVideoTracks: () => [camera],
+                    };
+                },
+                getDisplayMedia: async () => {
+                    await prompt;
+                    const screen = newTrack("screen");
+                    return { getVideoTracks: () => [screen] };
+                },
             },
         },
         MediaStream: class {},
         RTCPeerConnection: class {
             iceGatheringState = "complete";
             localDescription = { sdp: "offer" };
+            senders = [];
             constructor() {
                 pcs.push(this);
             }
-            addTransceiver() {
-                return { sender: {}, receiver: { track } };
+            addTransceiver(track) {
+                const sender = {
+                    track,
+                    async replaceTrack(newTrack) {
+                        this.track = newTrack;
+                    },
+                };
+                this.senders.push(sender);
+                return { sender, receiver: { track: {} } };
             }
             async setLocalDescription() {}
             async setRemoteDescription(description) {
@@ -52,7 +85,7 @@ function loadPage(file) {
             close() {}
         },
     });
-    return { elements, pcs, sockets };
+    return { elements, pcs, sockets, tracks };
 }
 
 for (const file of ["voice-quickstart.html", "avatar-camera-tools.html"]) {
@@ -67,3 +100,64 @@ for (const file of ["voice-quickstart.html", "avatar-camera-tools.html"]) {
         assert.equal(pcs[0].remoteDescription.sdp, answerSdp.replace("candidate: 1", "candidate:0 1"));
     });
 }
+
+/** The live tracks, and what the newest peer connection sends as video. */
+const media = ({ tracks, pcs }) => ({
+    live: tracks.filter((track) => track.live).map((track) => track.name),
+    video: pcs.at(-1).senders[1].track.name,
+});
+
+test("avatar-camera-tools.html offers Stop only once there is something to stop", async () => {
+    const { elements } = loadPage("avatar-camera-tools.html");
+    const started = elements.start.onclick();
+    assert.notEqual(elements.stop.disabled, false);
+    await started;
+    assert.equal(elements.stop.disabled, false);
+});
+
+test("avatar-camera-tools.html opens no session after Stop during a reconnect", async () => {
+    const page = loadPage("avatar-camera-tools.html");
+    await page.elements.start.onclick();
+    const reconnected = page.elements.reconnect.onclick();
+    page.elements.stop.onclick();
+    await reconnected;
+    assert.equal(page.sockets.length, 1);
+    assert.deepEqual(media(page).live, []);
+});
+
+test("avatar-camera-tools.html keeps the shared screen across a reconnect and ends it on Stop", async () => {
+    const page = loadPage("avatar-camera-tools.html");
+    await page.elements.start.onclick();
+    await page.elements.screen.onclick();
+    assert.equal(media(page).video, "screen");
+    await page.elements.reconnect.onclick();
+    assert.equal(page.pcs.length, 2);
+    assert.deepEqual(media(page), { live: ["mic", "camera", "screen"], video: "screen" });
+    page.elements.stop.onclick();
+    assert.deepEqual(media(page).live, []);
+});
+
+test("avatar-camera-tools.html goes back to the camera when the browser ends the screen share", async () => {
+    const page = loadPage("avatar-camera-tools.html");
+    await page.elements.start.onclick();
+    await page.elements.screen.onclick();
+    const screen = page.tracks.at(-1);
+    screen.live = false;
+    await screen.onended();
+    assert.equal(media(page).video, "camera");
+    await page.elements.reconnect.onclick();
+    assert.equal(media(page).video, "camera");
+});
+
+test("avatar-camera-tools.html drops a screen picked after Stop", async () => {
+    let pick;
+    const prompt = new Promise((resolve) => (pick = resolve));
+    const page = loadPage("avatar-camera-tools.html", { prompt });
+    await page.elements.start.onclick();
+    const shared = page.elements.screen.onclick();
+    page.elements.stop.onclick();
+    pick();
+    await shared;
+    assert.equal(page.tracks.at(-1).name, "screen");
+    assert.deepEqual(media(page).live, []);
+});

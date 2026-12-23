@@ -101,6 +101,11 @@ const screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
 await cameraSender.replaceTrack(screen.getVideoTracks()[0]);
 ```
 
+When the session ends, stop the screen's track too. After a reconnect, add the
+screen's track instead of the camera's if the user is still sharing, and when the
+track fires `ended` (the browser's own "Stop sharing" button), go back to the camera
+with `replaceTrack()`.
+
 To start with screen sharing and no camera, pass the screen track to
 `addTransceiver()` instead.
 

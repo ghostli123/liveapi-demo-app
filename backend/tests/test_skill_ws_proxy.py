@@ -13,16 +13,59 @@ WS_PROXY = os.path.join(
 )
 
 
+def load_proxy():
+    with (
+        mock.patch.dict(os.environ, {"HOST": "127.0.0.1", "PORT": "0"}),
+        mock.patch("google.auth.default", return_value=(mock.Mock(), "project")),
+    ):
+        return runpy.run_path(WS_PROXY)
+
+
+class CloseCodeTest(unittest.IsolatedAsyncioTestCase):
+    async def close_seen_by_browser(self, end_session):
+        """The browser's close code and reason after end_session(upstream)."""
+
+        async def live_api(upstream):
+            await upstream.recv()
+            await end_session(upstream)
+
+        handle = load_proxy()["_handle"]
+        async with (
+            websockets.serve(live_api, "127.0.0.1", 0) as server,
+            websockets.serve(handle, "127.0.0.1", 0) as proxy,
+        ):
+            url = "ws://127.0.0.1:{}".format
+            handle.__globals__["LIVE_API_URL"] = url(server.sockets[0].getsockname()[1])
+            async with websockets.connect(
+                url(proxy.sockets[0].getsockname()[1]), proxy=None
+            ) as browser:
+                await browser.send("setup")
+                await browser.wait_closed()
+                return browser.close_code, browser.close_reason
+
+    async def test_passes_on_the_close_code_and_reason(self):
+        self.assertEqual(
+            await self.close_seen_by_browser(lambda ws: ws.close(1007, "bad field")),
+            (1007, "bad field"),
+        )
+
+    async def test_reports_a_dropped_connection_as_an_error(self):
+        async def drop(upstream):
+            upstream.transport.abort()
+
+        self.assertEqual(
+            await self.close_seen_by_browser(drop),
+            (1011, "The connection to the Live API was lost"),
+        )
+
+
 class OriginTest(unittest.IsolatedAsyncioTestCase):
     async def accepted(self, origins, env=None):
         """The given origins that the proxy, started with env, lets connect."""
-        with (
-            mock.patch.dict(os.environ, {"HOST": "127.0.0.1", "PORT": "0"}),
-            mock.patch("google.auth.default", return_value=(mock.Mock(), "project")),
-        ):
+        with mock.patch.dict(os.environ):
             os.environ.pop("ORIGINS", None)
             os.environ.update(env or {})
-            proxy = runpy.run_path(WS_PROXY)
+            proxy = load_proxy()
 
         async def handle(client):
             await client.wait_closed()
