@@ -222,23 +222,23 @@ function fakeOfflineAudioContext(durationS) {
     };
 }
 
-test("a voice sample too long for the setup message is refused; one within the limit is selected", async () => {
-    for (const [durationS, selected] of [
-        [301, false],
-        [12, true],
+test("a voice file is cut to the 20 s the Live API asks for, and the dialog says so", async () => {
+    for (const [durationS, sampleS, note] of [
+        [300, 20, "Only its first 20 s are used as the sample. "],
+        [20, 20, ""],
+        [12, 12, ""],
     ]) {
         const { context, element } = loadApp({ OfflineAudioContext: fakeOfflineAudioContext(durationS), FileReader: FakeFileReader });
         const input = { value: "long.wav", files: [{ name: "long.wav", arrayBuffer: async () => new ArrayBuffer(8) }] };
         await context.handleAudioFileInputChange({ target: input });
         assert.equal(input.value, "");
-        const text = element("dialogMessage").textContent;
-        if (selected) {
-            assert.match(text, /Branded voice "long.wav" is selected/);
-            assert.ok(context.AppState.customVoiceBase64.length > 0);
-        } else {
-            assert.equal(text, 'Could not use "long.wav" as a voice sample: it is 5.1 min long; samples are limited to 5 min.');
-            assert.equal(context.AppState.customVoiceBase64, "");
-        }
+        assert.equal(
+            element("dialogMessage").textContent,
+            `Branded voice "long.wav" is selected. ${note}It applies from the next connection.`
+        );
+        assert.equal(element("fileName").textContent, `File: long.wav (${sampleS}.0 s)`);
+        const wav = Buffer.from(context.AppState.customVoiceBase64, "base64");
+        assert.equal(wav.length, 44 + sampleS * 24000 * 2);
     }
 });
 
@@ -520,10 +520,10 @@ test("a recording stops itself at the sample limit and is kept, cut to the limit
     const devices = fakeRecordingDevices();
     const { timers } = devices;
     const renders = [];
-    const OfflineAudioContext = class extends fakeOfflineAudioContext(300.02) {
+    const OfflineAudioContext = class extends fakeOfflineAudioContext(20.02) {
         async startRendering() {
             renders.push(this.length);
-            const samples = new Float32Array(1); // Rendering all 7.2 M samples only slows the test.
+            const samples = new Float32Array(1); // The length asked for is what matters here.
             return { numberOfChannels: 1, length: 1, sampleRate: this.sampleRate, getChannelData: () => samples };
         }
     };
@@ -533,19 +533,19 @@ test("a recording stops itself at the sample limit and is kept, cut to the limit
     const click = context.handleRecordClick();
     devices.prompts[0].grant();
     await click;
-    assert.match(element("recordStatus").textContent, /it stops at 5 min/);
-    assert.deepEqual(plainJson(timers.map((t) => t.ms)), [300000]);
+    assert.match(element("recordStatus").textContent, /it stops at 20 seconds/);
+    assert.deepEqual(plainJson(timers.map((t) => t.ms)), [20000]);
 
     timers[0].callback();
     assert.equal(devices.recorders[0].state, "inactive");
     assert.equal(context.AppState.isRecording, false);
     await flush();
     assert.equal(devices.prompts[0].track.stopped, true);
-    assert.deepEqual(renders, [300 * 24000]);
+    assert.deepEqual(renders, [20 * 24000]);
     assert.ok(context.AppState.customVoiceBase64.length > 0);
     assert.equal(
         element("dialogMessage").textContent,
-        'Recording stopped at the 5 min limit. New branded voice "Kai" has been created and selected. ' +
+        'Recording stopped at the 20 s limit. New branded voice "Kai" has been created and selected. ' +
             "It applies from the next connection."
     );
 });

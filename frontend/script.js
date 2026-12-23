@@ -687,13 +687,13 @@ function handleModelChange() {
 const VOICE_SAMPLE_RATE = 24000;
 const MIN_VOICE_SAMPLE_S = 10;
 // The voice sample and avatar image travel base64-encoded in the setup message,
-// which the backend caps at 64 MB (MAX_CLIENT_MESSAGE_BYTES in main.py). These
-// limits keep both together well under it: 5 min of 24 kHz 16-bit WAV is
-// 19 MB as base64, an image at most 7 MB once scaled down (see below).
-const MAX_VOICE_SAMPLE_S = 300;
+// which the backend caps at 64 MB (MAX_CLIENT_MESSAGE_BYTES in main.py) and every
+// Connect and resume uploads within SETUP_TIMEOUT_MS. The Live API asks for a
+// sample of 10 to 20 s; 20 s is 1.3 MB as base64, 10 s of upload at 1 Mbit/s.
+const MAX_VOICE_SAMPLE_S = 20;
 // Checked before a voice file is read, so a huge file is refused without
-// decoding it all into memory first. 5 min of uncompressed 96 kHz 24-bit
-// stereo WAV is 173 MB.
+// decoding it all into memory first. Longer recordings are fine, since only
+// their start is used: 5 min of 96 kHz 24-bit stereo WAV is 173 MB.
 const MAX_VOICE_FILE_BYTES = 200 * 1024 * 1024;
 const MAX_AVATAR_IMAGE_BYTES = 20 * 1024 * 1024;
 // Larger avatar images are scaled down before they are sent. The Live API asks
@@ -738,13 +738,12 @@ function blobToBase64(blob) {
 }
 
 /**
- * Converts any audio the browser can decode to a 24 kHz mono WAV sample.
- * Audio longer than MAX_VOICE_SAMPLE_S is refused, or with `clip` cut to it.
+ * Converts any audio the browser can decode to a 24 kHz mono WAV sample, cut to
+ * its first MAX_VOICE_SAMPLE_S. `originalS` is how long the audio was.
  * @param {ArrayBuffer} audioData
- * @param {{clip?: boolean}} [options]
- * @returns {Promise<{base64: string, durationS: number}>}
+ * @returns {Promise<{base64: string, durationS: number, originalS: number}>}
  */
-async function toVoiceSample(audioData, { clip = false } = {}) {
+async function toVoiceSample(audioData) {
     // Offline contexts can decode too, and need no closing; Chrome limits how
     // many realtime AudioContexts a page may hold.
     const decoded = await new OfflineAudioContext(1, 1, VOICE_SAMPLE_RATE).decodeAudioData(
@@ -752,12 +751,6 @@ async function toVoiceSample(audioData, { clip = false } = {}) {
     );
     if (!Number.isFinite(decoded.duration) || decoded.duration <= 0) {
         throw new Error("it contains no audio.");
-    }
-    if (decoded.duration > MAX_VOICE_SAMPLE_S && !clip) {
-        throw new Error(
-            `it is ${formatMinutes(decoded.duration)} long; samples are limited to ` +
-            `${formatMinutes(MAX_VOICE_SAMPLE_S)}.`
-        );
     }
     const durationS = Math.min(decoded.duration, MAX_VOICE_SAMPLE_S);
     const offline = new OfflineAudioContext(
@@ -770,15 +763,10 @@ async function toVoiceSample(audioData, { clip = false } = {}) {
     source.connect(offline.destination);
     source.start();
     const rendered = await offline.startRendering();
-    return { base64: await blobToBase64(bufferToWave(rendered)), durationS };
+    return { base64: await blobToBase64(bufferToWave(rendered)), durationS, originalS: decoded.duration };
 }
 
-/** Rounds up, so a duration over a limit never reads as equal to it. */
-function formatMinutes(seconds) {
-    return `${Math.ceil(seconds / 6) / 10} min`;
-}
-
-/** Rounds up, as above. */
+/** Rounds up, so a size over a limit never reads as equal to it. */
 function formatMegabytes(bytes) {
     return `${Math.ceil(bytes / 104857.6) / 10} MB`;
 }
@@ -900,7 +888,7 @@ async function handleAudioFileInputChange(event) {
                 `it is ${formatMegabytes(file.size)}; files are limited to ${formatMegabytes(MAX_VOICE_FILE_BYTES)}.`
             );
         }
-        const { base64, durationS } = await toVoiceSample(await file.arrayBuffer());
+        const { base64, durationS, originalS } = await toVoiceSample(await file.arrayBuffer());
         if (attempt !== AppState.voiceAttempt) return;
         addBrandedVoice(file.name, base64);
         AppUI.setText("fileName", `File: ${file.name} (${durationS.toFixed(1)} s)`);
@@ -908,7 +896,9 @@ async function handleAudioFileInputChange(event) {
             durationS < MIN_VOICE_SAMPLE_S
                 ? `"${file.name}" is ${durationS.toFixed(1)} s long. It is selected, but a ` +
                   `sample of at least ${MIN_VOICE_SAMPLE_S} s gives a more faithful voice.`
-                : `Branded voice "${file.name}" is selected. It applies from the next connection.`
+                : `Branded voice "${file.name}" is selected. ` +
+                  (originalS > durationS ? `Only its first ${MAX_VOICE_SAMPLE_S} s are used as the sample. ` : "") +
+                  "It applies from the next connection."
         );
     } catch (error) {
         console.error("Could not read voice sample:", error);
@@ -2398,7 +2388,7 @@ async function handleRecordClick() {
                 chunks.length = 0;
                 try {
                     // The encoder can add a few milliseconds past the limit.
-                    const { base64, durationS } = await toVoiceSample(await audioBlob.arrayBuffer(), { clip: true });
+                    const { base64, durationS } = await toVoiceSample(await audioBlob.arrayBuffer());
                     if (abandoned()) return;
                     const micStopped = micEnded
                         ? `The microphone stopped after ${durationS.toFixed(1)} s: it was unplugged or ` +
@@ -2418,7 +2408,7 @@ async function handleRecordClick() {
                     // Close first, so the message dialog returns focus to the page.
                     closeModal();
                     AppUI.showModal(
-                        (reachedLimit ? `Recording stopped at the ${formatMinutes(MAX_VOICE_SAMPLE_S)} limit. ` : "") +
+                        (reachedLimit ? `Recording stopped at the ${MAX_VOICE_SAMPLE_S} s limit. ` : "") +
                         micStopped +
                         `New branded voice "${voiceName}" has been created and selected. ` +
                         "It applies from the next connection."
@@ -2438,7 +2428,7 @@ async function handleRecordClick() {
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");
             AppUI.setText(
                 "recordStatus",
-                `Recording... (Please speak for at least 10 seconds; it stops at ${formatMinutes(MAX_VOICE_SAMPLE_S)})`
+                `Recording... (Please speak for at least 10 seconds; it stops at ${MAX_VOICE_SAMPLE_S} seconds)`
             );
         } catch (error) {
             console.error("Could not start the reference voice recording:", error);
