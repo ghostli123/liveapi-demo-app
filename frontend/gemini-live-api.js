@@ -146,15 +146,16 @@ const CONTROL_TIMEOUT_MS = 15000;
 const CONNECT_ATTEMPTS = 4;
 const RESUME_ATTEMPTS = 12;
 const MAX_RETRY_DELAY_MS = 3000;
-// How often a "connect" may time out. A Connect gives a slow server
-// CONTROL_TIMEOUT_MS, twice. When a link dies silently, the browser's idle HTTP
-// connections (up to 6 per host) die with it, and each one it reuses costs a
-// try. So a resume starts a short try every second without waiting for the
-// earlier ones: 4 at a time, and the last of the 27 ends after 30 s.
-const CONNECT_TIMEOUTS = 2;
-const RESUME_TIMEOUTS = 27;
-const RESUME_TIMEOUT_MS = 4000;
-const RESUME_OVERLAP_MS = 1000;
+// How long each try of a "connect" waits for an answer. When a link dies
+// silently, the browser's idle HTTP connections (up to 6 per host) die with it,
+// and each one it reuses costs a try. So a try starts every TRY_INTERVAL_MS
+// without waiting for the earlier ones, most of them short, to keep at most 5
+// open at once. Both lists end after 30 s. A Connect also gives a slow server
+// (e.g. one that is just starting) CONTROL_TIMEOUT_MS, twice.
+const TRY_INTERVAL_MS = 1000;
+const SHORT_TRY_MS = 4000;
+const CONNECT_TRIES_MS = [CONTROL_TIMEOUT_MS, ...Array(14).fill(SHORT_TRY_MS), CONTROL_TIMEOUT_MS];
+const RESUME_TRIES_MS = Array(27).fill(SHORT_TRY_MS);
 
 // The longest delay setTimeout supports (a signed 32-bit millisecond count).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
@@ -924,9 +925,7 @@ class GeminiLiveAPI {
         try {
             return await this.postWithRetry(this.controlUrl, postRequestBody, {
                 attempts: resuming ? RESUME_ATTEMPTS : CONNECT_ATTEMPTS,
-                maxTimeouts: resuming ? RESUME_TIMEOUTS : CONNECT_TIMEOUTS,
-                timeoutMs: resuming ? RESUME_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
-                overlapMs: resuming ? RESUME_OVERLAP_MS : 0,
+                triesMs: resuming ? RESUME_TRIES_MS : CONNECT_TRIES_MS,
                 isCurrent,
                 signal,
             });
@@ -1843,16 +1842,17 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Like sendPostRequest(), but starts another try every `overlapMs` until
-     * one is answered, `tries` at most. The first reply, or failure other than
-     * a timeout, settles it and aborts the other tries.
+     * Like sendPostRequest(), but starts another try every TRY_INTERVAL_MS
+     * until one is answered. The first reply, or failure other than a timeout,
+     * settles it and aborts the other tries.
      * @param {string} url
      * @param {Object} data
-     * @param {{signal?: AbortSignal, timeoutMs: number, overlapMs: number, tries: number}} options
+     * @param {number[]} triesMs - Each try's timeout.
+     * @param {AbortSignal} [signal]
      * @returns {Promise<Object>} Rejects with an error whose `unanswered`
      *     counts the tries the server may still act on.
      */
-    async postOverlapping(url, data, { signal, timeoutMs, overlapMs, tries }) {
+    async postOverlapping(url, data, triesMs, signal) {
         const controller = new AbortController();
         const forwardAbort = () => controller.abort(signal?.reason);
         signal?.addEventListener("abort", forwardAbort, { once: true });
@@ -1863,13 +1863,13 @@ class GeminiLiveAPI {
                 let started = 0;
                 let timeouts = 0;
                 const start = () => {
-                    started++;
-                    if (started < tries) timer = setTimeout(start, overlapMs);
+                    const timeoutMs = triesMs[started++];
+                    if (started < triesMs.length) timer = setTimeout(start, TRY_INTERVAL_MS);
                     this.sendPostRequest(url, data, { signal: controller.signal, timeoutMs }).then(resolve, (error) => {
                         if (!error?.timeout) {
                             reject(Object.assign(error, { unanswered: started - 1 }));
-                        } else if (++timeouts === tries) {
-                            reject(Object.assign(error, { unanswered: tries }));
+                        } else if (++timeouts === triesMs.length) {
+                            reject(Object.assign(error, { unanswered: timeouts }));
                         }
                     });
                 };
@@ -1883,19 +1883,16 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Like sendPostRequest(), but retries network failures (not HTTP errors),
-     * e.g. while the backend restarts, and timeouts until there have been
-     * `maxTimeouts`. The request must be safe to repeat.
+     * Like postOverlapping(), but retries network failures (not HTTP errors),
+     * e.g. while the backend restarts, up to `attempts` times in all. The
+     * request must be safe to repeat.
      * @param {string} url
      * @param {Object} data
-     * @param {{attempts?: number, maxTimeouts?: number, timeoutMs?: number, overlapMs?: number,
-     *     isCurrent?: () => boolean, signal?: AbortSignal}} [options] -
-     *     `overlapMs` starts the next try that long after the last one instead
-     *     of waiting for it to time out (see postOverlapping()).
-     *     `isCurrent` returning false or `signal` aborting (e.g. after
-     *     disconnect()) stops the request and retries; the error then has
-     *     `cancelled` set, and `abortedInFlight` if an active request was
-     *     aborted.
+     * @param {{attempts?: number, triesMs?: number[], isCurrent?: () => boolean,
+     *     signal?: AbortSignal}} [options] - `isCurrent` returning false or
+     *     `signal` aborting (e.g. after disconnect()) stops the request and
+     *     retries; the error then has `cancelled` set, and `abortedInFlight`
+     *     if an active request was aborted.
      * @returns {Promise<Object>} Rejects with the last error, whose `timeouts`
      *     counts the tries that got no answer (the server may still act on
      *     those).
@@ -1905,48 +1902,27 @@ class GeminiLiveAPI {
         data,
         {
             attempts = CONNECT_ATTEMPTS,
-            maxTimeouts = CONNECT_TIMEOUTS,
-            timeoutMs = CONTROL_TIMEOUT_MS,
-            overlapMs = 0,
+            triesMs = CONNECT_TRIES_MS,
             isCurrent = () => true,
             signal,
         } = {}
     ) {
         let timeouts = 0;
-        const withTimeouts = (error) => {
-            if (error && typeof error === "object") {
-                try {
-                    return Object.assign(error, { timeouts });
-                } catch {
-                    // Frozen or non-extensible error object; fall through to wrap.
-                }
-            }
-            return Object.assign(new Error(formatErrorReason(error), { cause: error }), {
-                timeouts,
-                ...(error?.cancelled ? { cancelled: true } : {}),
-                ...(error?.status !== undefined ? { status: error.status } : {}),
-            });
-        };
         for (let attempt = 1; ; attempt++) {
             try {
                 if (!isCurrent() || signal?.aborted) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true });
                 }
-                if (overlapMs > 0) {
-                    const tries = Math.max(1, maxTimeouts - timeouts);
-                    return await this.postOverlapping(url, data, { signal, timeoutMs, overlapMs, tries });
-                }
-                return await this.sendPostRequest(url, data, { signal, timeoutMs });
+                // At least one: the last try can be the one that failed.
+                const left = triesMs.slice(Math.min(timeouts, triesMs.length - 1));
+                return await this.postOverlapping(url, data, left, signal);
             } catch (error) {
                 if (error?.cancelled) {
-                    throw withTimeouts(error);
+                    throw Object.assign(error, { timeouts });
                 }
                 // fetch() rejects with a TypeError when the server is
-                // unreachable; a proxy in front of it answers 502-504. A
-                // timeout is retried too, since a new connection can get past
-                // a dead one, but only maxTimeouts times: a server that is up
-                // and stuck would only make the user wait longer.
-                timeouts += error?.unanswered ?? (error?.timeout ? 1 : 0);
+                // unreachable; a proxy in front of it answers 502-504.
+                timeouts += error?.unanswered ?? 0;
                 if (signal?.aborted) {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
@@ -1957,18 +1933,14 @@ class GeminiLiveAPI {
                         timeouts,
                     });
                 }
-                const transient =
-                    error instanceof TypeError ||
-                    [502, 503, 504].includes(error?.status) ||
-                    (error?.timeout && timeouts < maxTimeouts);
+                const transient = error instanceof TypeError || [502, 503, 504].includes(error?.status);
                 if (!transient || attempt >= attempts) {
-                    throw withTimeouts(error);
+                    throw Object.assign(error, { timeouts });
                 }
                 if (!isCurrent()) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 console.warn(`POST ${url} failed (${formatErrorReason(error)}); retrying...`);
-                if (error?.timeout) continue; // It has waited long enough already.
                 await /** @type {Promise<void>} */ (
                     new Promise((resolve) => {
                         if (signal?.aborted) {
