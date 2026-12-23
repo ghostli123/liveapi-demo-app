@@ -116,6 +116,7 @@ gcloud run deploy SERVICE_NAME \
 - The service account needs the Vertex AI User role (`roles/aiplatform.user`) in `PROJECT_ID`.
 - Anyone who can reach the service can start sessions billed to your project. Add `--no-allow-unauthenticated` or put it behind IAP unless the demo is meant to be public.
 - To set [server options](#server-options), add `--args` with a comma-separated list, such as `--args=--max_sessions=10,--allowed_hosts=demo.example.com` for a session limit per instance and a custom domain. With `docker run`, put them after the image name.
+- The image holds a gzip copy of each frontend file, which cuts a first page load from about 540 kB of the app's own files to 125 kB. A server started from a checkout sends the files uncompressed.
 
 ## Development
 

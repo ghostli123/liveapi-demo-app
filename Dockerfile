@@ -15,6 +15,10 @@ RUN pip install --no-cache-dir -r backend/requirements.txt
 
 COPY backend backend
 COPY frontend frontend
+# aiohttp sends FILE.gz instead of FILE to browsers that accept gzip. Built here
+# only, so an edited file in a checkout can't be hidden by an old .gz. The
+# avatar image is a PNG, already compressed.
+RUN find frontend -type f ! -name '*.png' -exec gzip -9 -k {} +
 
 RUN useradd --system --uid 10001 app
 USER app
