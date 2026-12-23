@@ -30,6 +30,7 @@ const AppConfig = {
  *     value: string,
  *     checked: boolean,
  *     disabled: boolean,
+ *     softDisabled?: boolean,
  *     options?: Iterable<{value: string}>,
  *     updateComplete?: Promise<unknown>,
  * }} FormControl
@@ -55,6 +56,11 @@ const AppUI = {
     setDisabled(id, disabled) {
         const el = this.getControl(id);
         if (el) el.disabled = disabled;
+    },
+    /** Disables a Material button, which ignores clicks but keeps the keyboard focus. */
+    setSoftDisabled(id, disabled) {
+        const el = this.getControl(id);
+        if (el) el.softDisabled = disabled;
     },
     /**
      * Disables a Material select and says so in aria-disabled, which axe
@@ -1679,10 +1685,6 @@ async function turnBtnClick() {
         return;
     }
     if (AppState.turnStarting) return; // Already waiting for the microphone.
-    if (!AppState.geminiLiveApi.isSetupComplete) {
-        AppUI.showModal(notReadyMessage("speaking"));
-        return;
-    }
     const attempt = ++AppState.turnAttempt;
     AppState.turnStarting = true;
     try {
@@ -1696,7 +1698,7 @@ async function turnBtnClick() {
         // Over WebSocket, audio is sent every audioInterval ms; send what the mic
         // captured before the click first, or it arrives inside the turn.
         if (!isWebRtcTransport()) AppState.liveAudioInputManager.recordChunk();
-        // The session may have started resuming during the permission prompt.
+        // The connection may be closing.
         if (!AppState.geminiLiveApi.sendVoiceActivityMessage(true)) {
             AppUI.showModal(notReadyMessage("speaking"));
             return;
@@ -1981,9 +1983,12 @@ function setAppStatus(status) {
             AppUI.setDisabled("connectBtn", true);
             // Disconnect cancels a connect that is taking too long.
             AppUI.setDisabled("disconnectBtn", false);
+            // It shows during a resume, when no turn can start yet.
+            AppUI.setSoftDisabled("turnBtn", true);
             break;
         case "connected":
             AppUI.setHidden("connected", false);
+            AppUI.setSoftDisabled("turnBtn", false);
             AppUI.setDisabled("connectBtn", true);
             AppUI.setDisabled("disconnectBtn", false);
             break;

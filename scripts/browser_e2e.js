@@ -495,8 +495,10 @@ const scenarios = {
             api.resume = (handle) => {
                 const resumed = resume(handle);
                 const dialogText = () => document.getElementById("dialogMessage").textContent;
-                document.getElementById("turnBtn").click();
-                window.duringResume = { turn: dialogText() };
+                const before = dialogText();
+                const turnBtn = document.getElementById("turnBtn");
+                turnBtn.click();
+                window.duringResume = { silent: dialogText() === before, disabled: turnBtn.softDisabled };
                 document.getElementById("text-message").value = "Sent too early.";
                 document.getElementById("sendMessageBtn").click();
                 window.duringResume.text = dialogText();
@@ -512,7 +514,8 @@ const scenarios = {
                 throw new Error("no new connection after GoAway");
             });
         const during = await page.evaluate(() => window.duringResume);
-        check(/still connecting.*speaking/.test(during.turn), `Start speaking while resuming showed: ${during.turn}`);
+        check(during.disabled, "Start speaking wasn't disabled while resuming");
+        check(during.silent, "Start speaking showed a dialog while resuming");
         check(/still connecting.*sending/.test(during.text), `text while resuming showed: ${during.text}`);
         const turnText = () => page.evaluate(() => document.getElementById("turnBtn").textContent);
         check((await turnText()) === "Start speaking", `turn button while resuming: ${await turnText()}`);

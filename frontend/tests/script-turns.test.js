@@ -265,29 +265,31 @@ test("late ACTIVITY_START after Mic off or Done speaking doesn't clear turnEnded
     assert.equal(latency(), "400 ms after last transcript");
 });
 
-test("Start speaking while the session resumes doesn't start a turn", async () => {
-    const { context, element, api, mic, dialogText } = loadSession();
-    element("micBtn").hidden = false; // The mic is already on.
-    await context.turnBtnClick();
-    assert.deepEqual(api.sent, []);
-    assert.equal(context.AppState.userTurnActive, false);
-    assert.equal(element("turnBtn").textContent, undefined);
-    assert.equal(dialogText(), "The session is still connecting. Try speaking again once it's connected.");
-    assert.equal(mic.starts.length, 0);
-
+test("Start speaking is disabled from the start of a resume until the session is connected again", async () => {
+    const { context, element, api } = loadSession();
+    const button = element("turnBtn");
     api.isSetupComplete = true;
-    await context.turnBtnClick();
-    assert.deepEqual(api.sent, [["activity", true]]);
-    assert.equal(element("turnBtn").textContent, "Done speaking");
+    context.setAppStatus("connected");
+    assert.equal(button.softDisabled, false);
+    context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+    let duringResume;
+    api.resume = async () => {
+        duringResume = button.softDisabled;
+    };
+    await context.handleSessionResumptionReconnect();
+    assert.equal(duringResume, true);
+    assert.equal(button.softDisabled, true); // Until setup completes.
+    context.setAppStatus("connected");
+    assert.equal(button.softDisabled, false);
 });
 
-test("a resume during the microphone prompt doesn't start a turn", async () => {
+test("Start speaking on a connection that closes during the microphone prompt doesn't start a turn", async () => {
     const { context, element, api, mic, dialogText } = loadSession();
     api.isSetupComplete = true;
     element("micBtn").hidden = true; // The mic is off, so the click starts it.
     const click = context.turnBtnClick();
     assert.equal(mic.starts.length, 1);
-    api.isSetupComplete = false; // A GoAway: resume() replaces the connection.
+    api.sendVoiceActivityMessage = () => false; // The close event hasn't arrived yet.
     mic.starts[0]();
     await click;
     assert.deepEqual(api.sent, []);
@@ -459,17 +461,10 @@ test("Start speaking with the mic on sends the audio captured before the click a
     assert.equal(context.AppState.userTurnActive, true);
 });
 
-test("Start speaking over WebRTC or during a resume flushes nothing ahead of the turn", async () => {
-    // WebRTC: the mic's audio is on the peer connection, with nothing buffered here.
-    let app = sessionWithBufferedAudio();
-    app.api.transportMode = "webrtc";
-    await app.context.turnBtnClick();
-    assert.deepEqual(app.api.sent, [["activity", true]]);
-
-    // During a resume the click is refused, and the buffered audio is sent later as usual.
-    app = sessionWithBufferedAudio();
-    app.api.isSetupComplete = false;
-    await app.context.turnBtnClick();
-    assert.deepEqual(app.api.sent, []);
-    assert.equal(app.context.AppState.liveAudioInputManager.buffered, true);
+test("Start speaking over WebRTC flushes nothing ahead of the turn", async () => {
+    // The mic's audio is on the peer connection, with nothing buffered here.
+    const { context, api } = sessionWithBufferedAudio();
+    api.transportMode = "webrtc";
+    await context.turnBtnClick();
+    assert.deepEqual(api.sent, [["activity", true]]);
 });
