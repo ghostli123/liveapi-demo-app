@@ -30476,6 +30476,7 @@ test("handleRecordClick() recorder.onstop suppresses cancelled takes across arra
                 cancelAnimationFrame() {},
                 setInterval: () => 1,
                 clearInterval() {},
+                document: { getElementById: () => null },
             }
         );
         const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
@@ -30488,6 +30489,9 @@ test("handleRecordClick() recorder.onstop suppresses cancelled takes across arra
             fetch: () => new Promise(() => {}),
             setTimeout,
             clearTimeout,
+            setInterval: () => 1,
+            clearInterval() {},
+            document: { getElementById: () => null },
         });
         const { context } = loadApp({
             GeminiLiveAPI,
