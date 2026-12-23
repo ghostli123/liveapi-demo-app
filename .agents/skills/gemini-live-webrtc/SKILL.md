@@ -127,6 +127,7 @@ resumption, read `references/protocol.md`. Complete, working pages are in
 | Close code 1007, `rtc_setup.offer_sdp is required.` | `setup` was sent before `setLocalDescription()` finished, or with an empty SDP. |
 | Close code 1008, `Publisher model ... was not found` | Use `gemini-3.8-live` with the `us` or `eu` endpoint, and the same location in the model name. |
 | Close code 1011 right after `setup` | The offer couldn't be parsed. Send `pc.localDescription.sdp` unchanged. |
+| `ws_proxy.py` answers HTTP 403, `invalid Origin header` | The page isn't served from localhost. Start the proxy with `ORIGINS` set to the page's origin, such as `ORIGINS=https://demo.example.com`. |
 | `connectionState` becomes `failed` | Outbound UDP and TCP port 19305 are blocked. Allow them, or fall back to WebSocket media. |
 | Connected but silent | Playback wasn't started from a user gesture, or the remote track isn't attached to a playing media element. |
 | Close code 1008, `Request had invalid authentication credentials` or `Request is missing required authentication credential` | The access token is missing, invalid, or expired (tokens last about an hour). Mint a fresh one for an account with the Vertex AI User role. |
@@ -156,4 +157,5 @@ A working session shows all of the following:
 - `examples/avatar-camera-tools.html`: avatar video, camera, a tool call, text
   input, and session resumption.
 - `examples/ws_proxy.py`: backend proxy that adds the `Authorization` header
-  using Application Default Credentials.
+  using Application Default Credentials. It accepts only pages on localhost
+  unless `ORIGINS` lists others.

@@ -6,18 +6,20 @@ token from Application Default Credentials. Frames are forwarded unchanged in
 both directions, and the server's close code and reason are passed back to the
 browser.
 
-    pip install "websockets>=14" google-auth requests
+    pip install "websockets>=14.2" google-auth requests
     gcloud auth application-default login
     LOCATION=us python ws_proxy.py     # Listens on ws://localhost:8080.
 
 LOCATION must match the location in the model name that the page sends. Set
 HOST=0.0.0.0 to accept connections from outside the machine, for example in a
-container. For production, authenticate your own users before proxying, and
-restrict allowed origins (the `origins` argument of `websockets.serve`).
+container. Only pages served from localhost may connect; for others, set ORIGINS
+to a comma-separated list, for example ORIGINS=https://demo.example.com. For
+production, also authenticate your own users before proxying.
 """
 
 import asyncio
 import os
+import re
 import threading
 
 import google.auth
@@ -27,6 +29,14 @@ import websockets
 LOCATION = os.environ.get("LOCATION", "us")  # "us" or "eu".
 HOST = os.environ.get("HOST", "localhost")
 PORT = int(os.environ.get("PORT", "8080"))
+# Not every browser keeps other websites from opening a WebSocket to localhost, so
+# without this check a page you visit could start sessions on your credentials.
+# None admits clients that aren't browsers, which send no Origin header.
+ORIGINS = [None] + (
+    [origin.strip() for origin in os.environ["ORIGINS"].split(",")]
+    if os.environ.get("ORIGINS")
+    else [re.compile(r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?")]
+)
 LIVE_API_URL = (
     f"wss://aiplatform.{LOCATION}.rep.googleapis.com/ws/"
     "google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
@@ -86,7 +96,7 @@ async def _handle(client) -> None:
 
 
 async def main() -> None:
-    async with websockets.serve(_handle, HOST, PORT, max_size=None):
+    async with websockets.serve(_handle, HOST, PORT, origins=ORIGINS, max_size=None):
         print(f"Proxying ws://{HOST}:{PORT} to {LIVE_API_URL}")
         await asyncio.Future()
 
