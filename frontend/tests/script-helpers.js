@@ -90,6 +90,9 @@ function fakeElement(id) {
         },
         replaceChildren() {},
         appendChild() {},
+        append(text) {
+            this.textContent += text;
+        },
         focus() {},
         contains(other) {
             return other === this;

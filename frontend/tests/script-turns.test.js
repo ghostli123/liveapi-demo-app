@@ -468,3 +468,29 @@ test("Start speaking over WebRTC flushes nothing ahead of the turn", async () =>
     await context.turnBtnClick();
     assert.deepEqual(api.sent, [["activity", true]]);
 });
+
+test("a streamed reply adds each fragment to its chat line once", () => {
+    const { element, at } = loadLatencySession();
+    const lines = [];
+    element("text-chat").appendChild = (line) => {
+        line.isConnected = true;
+        line.added = [];
+        line.append = (text) => {
+            line.added.push(text);
+            line.textContent += text;
+        };
+        lines.push(line);
+    };
+    at(0, "INPUT_TRANSCRIPTION", "Tell me about");
+    at(100, "INPUT_TRANSCRIPTION", " your dog.");
+    at(500, "OUTPUT_TRANSCRIPTION", "I have a dog.");
+    at(600, "OUTPUT_TRANSCRIPTION", "She is 3"); // The space after a sentence is sometimes missing.
+    at(700, "OUTPUT_TRANSCRIPTION", ".5.");
+    at(800, "END_OF_TURN");
+    at(900, "OUTPUT_TRANSCRIPTION", "Anything else?");
+    assert.deepEqual(
+        lines.map((line) => line.textContent),
+        ["You: Tell me about your dog.", "Gemini: I have a dog. She is 3.5.", "Gemini: Anything else?"]
+    );
+    assert.deepEqual(lines[1].added, ["I have a dog.", " She is 3", ".5."]);
+});

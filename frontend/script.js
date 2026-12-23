@@ -1481,7 +1481,9 @@ function appendTranscript(stream, text, { fixSpacing = true } = {}) {
     if (fixSpacing && /[.!?]$/.test(line.textContent) && /^\p{L}/u.test(text)) {
         text = " " + text;
     }
-    line.textContent += text;
+    // A new text node, not `textContent +=`: replacing the line's text can make
+    // a screen reader read it all again, and drops the user's selection in it.
+    line.append(text);
     if (atBottom) {
         textChat.scrollTop = textChat.scrollHeight;
     }

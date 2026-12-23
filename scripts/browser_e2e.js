@@ -370,8 +370,18 @@ const scenarios = {
         const page = await run.newPage(browser);
         await connect(page, { transport: "websocket" });
         await waitConnected(page);
+        // The chat is a live region: a screen reader reads what's added to it.
+        await page.evaluate(() => {
+            window.announced = "";
+            new MutationObserver((records) => {
+                for (const { addedNodes } of records) for (const node of addedNodes) window.announced += node.textContent;
+            }).observe(document.getElementById("text-chat"), { childList: true, subtree: true });
+        });
         await say(page, "Say hello in one short sentence.");
-        check((await modelLines(page)).length > 0, "no model reply");
+        const replies = (await modelLines(page)).length;
+        check(replies > 0, "no model reply");
+        const heard = await page.evaluate(() => window.announced);
+        check(heard.split("Gemini: ").length - 1 === replies, `a reply was announced twice: ${heard}`);
         if (MOCK) {
             run.notChecked("avatar video (the mock sends none)");
         } else {
