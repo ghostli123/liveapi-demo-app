@@ -502,6 +502,9 @@ const scenarios = {
             { width: 667, height: 375 }, // Held sideways
             { width: 844, height: 390 },
             { width: 820, height: 600 },
+            { width: 820, height: 701 },
+            { width: 900, height: 701 },
+            { width: 1024, height: 768 }, // A tablet held sideways
             { width: 1366, height: 625 }, // A small laptop
         ];
         for (const camera of ["off", "on"]) {
@@ -633,6 +636,7 @@ const scenarios = {
         for (const size of [
             { width: 412, height: 839 },
             { width: 800, height: 900 },
+            { width: 820, height: 701 },
             { width: 1024, height: 768 },
             { width: 1280, height: 720 },
             { width: 1440, height: 900 },
