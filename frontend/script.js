@@ -2329,8 +2329,11 @@ async function handleRecordClick() {
         let cancel = null;
         // A second click while the first waits for the microphone supersedes it.
         const attempt = ++AppState.recordingAttempt;
+        const deviceId = AppUI.getValue("audioSource"); // Empty until the user grants access.
         try {
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            stream = await navigator.mediaDevices.getUserMedia({
+                audio: deviceId ? { deviceId: { exact: deviceId } } : true,
+            });
             if (attempt !== AppState.recordingAttempt) {
                 // The dialog was closed, or Record clicked again, meanwhile.
                 stream.getTracks().forEach((track) => track.stop());

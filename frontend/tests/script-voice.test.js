@@ -42,11 +42,12 @@ function fakeRecordingDevices({ deferStop = false } = {}) {
     const prompts = [];
     const recorders = [];
     const timers = [];
-    const getUserMedia = () =>
+    const getUserMedia = (constraints) =>
         new Promise((resolve, reject) => {
             const track = { stopped: false, stop() { this.stopped = true; } };
             const stream = { track, getTracks: () => [track] };
             prompts.push({
+                constraints,
                 track,
                 grant: () => resolve(stream),
                 deny: (err = Object.assign(new Error("Permission denied"), { name: "NotAllowedError" })) =>
@@ -103,6 +104,22 @@ test("a double-click on Record leaves one recording, and closing the dialog free
     assert.ok(devices.prompts.length > 0);
     for (const prompt of devices.prompts) assert.equal(prompt.track.stopped, true);
     assert.equal(context.AppState.isRecording, false);
+});
+
+test("a branded voice is recorded with the microphone picked in the menu, or any before one can be picked", async () => {
+    const devices = fakeRecordingDevices();
+    const { context, element } = loadApp(devices.globals);
+    context.openModal();
+    element("newVoiceName").value = "Kai";
+
+    element("audioSource").value = ""; // As before the user grants access.
+    context.handleRecordClick();
+    element("audioSource").value = "headset";
+    context.handleRecordClick();
+    assert.deepEqual(plainJson(devices.prompts.map((prompt) => prompt.constraints)), [
+        { audio: true },
+        { audio: { deviceId: { exact: "headset" } } },
+    ]);
 });
 
 test("a mic granted after the recording dialog closed is released, not recorded", async () => {
