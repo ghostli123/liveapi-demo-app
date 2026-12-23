@@ -239,9 +239,9 @@ details .details-content {
   #hearing .material-symbols-outlined { animation: none; }
 }
 /* Beside "model speaking" both labels would wrap on a phone, growing the row
-   while the user talks, and in a low window the title shares that row; the ear
-   icon says it there, the label stays for screen readers. */
-@media (max-width: 480px), (max-height: 700px), (max-width: 800px) and (max-height: 820px) {
+   while the user talks, and in a wider or low window the buttons or the title
+   share that row; the ear icon says it there, the label stays for screen readers. */
+@media (max-width: 800px), (max-height: 700px) {
   #hearing { padding: 8px 12px; }
   #hearing .icon-text {
     position: absolute;
@@ -830,12 +830,7 @@ video {
   .main-content {
     box-sizing: border-box;
     min-height: calc(100svh - 109px);
-    padding: 16px;
     overflow: visible;
-  }
-
-  #text-chat {
-    height: 100px;
   }
 
   .right-sidebar {
@@ -845,20 +840,10 @@ video {
     overflow: visible;
   }
 
-  #video-preview-container {
-    margin-bottom: 0; /* The controls below have their own. */
-  }
-
   #video-preview-container.avatar-mode .avatar-output-container {
     flex: 1 1 100%;
     min-width: 0;
     padding: 8px;
-  }
-
-  /* What the rest of the column leaves, with device names on two lines, so that
-     the message box stays in view. */
-  .avatar-mode #video_player {
-    max-height: clamp(240px, 100svh - 580px, 55svh);
   }
 
   #video-preview-container > div {
@@ -876,8 +861,6 @@ video {
   }
 
   .metrics-panel {
-    left: 0;
-    right: 0;
     min-width: 0;
   }
 }
@@ -928,11 +911,14 @@ video {
   }
 }
 
-/* --- Low windows: small laptops, and phones with the browser's bars. Stacked, the
-   page needs 810px without this. --- */
-@media (max-height: 700px), (max-width: 800px) and (max-height: 820px) {
-  .main-content {
+/* --- Stacked, and in low windows such as a small laptop's, height is scarce. --- */
+@media (max-width: 800px), (max-height: 700px) {
+  body {
     --header-height: 49px;
+  }
+
+  .main-content {
+    --other-height: 405px; /* The status, the controls and the chat. */
     padding: 8px 16px;
   }
 
@@ -980,9 +966,18 @@ video {
     padding: 8px;
   }
 
-  /* What the header, the status, the controls and the chat leave. */
   .avatar-mode #video_player {
-    max-height: max(150px, 100svh - var(--header-height) - 405px);
+    max-height: clamp(150px, 100svh - var(--header-height) - var(--other-height), 55svh);
+  }
+}
+
+@media (max-width: 800px) and (min-height: 821px) {
+  .main-content {
+    --other-height: 433px;
+  }
+
+  .main-content #text-chat {
+    height: 100px;
   }
 }
 
@@ -992,13 +987,13 @@ video {
     display: none;
   }
 
-  .main-content {
+  body {
     --header-height: 0px;
   }
 }
 
-/* No room for the title beside "model speaking". */
-@media (max-height: 820px) and (max-width: 480px) {
+/* The title has no room beside "model speaking", or beside the buttons below. */
+@media (max-width: 800px) {
   .main-header {
     position: absolute;
     width: 1px;
@@ -1007,9 +1002,63 @@ video {
     overflow: hidden;
     clip-path: inset(50%);
   }
+}
+
+/* The settings are below the chat, but their Connect and Disconnect stay in
+   view: along the bottom edge on a phone, beside the status in a wider window. */
+@media (max-width: 559px) {
+  .main-content {
+    min-height: calc(100svh - 106px); /* The header and the buttons. */
+  }
 
   #model-state {
     justify-content: center;
+  }
+
+  .connection-buttons {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 10;
+    justify-content: center;
+    padding: 8px 16px;
+    border-top: 1px solid var(--gcp-border);
+    background-color: var(--gcp-surface);
+  }
+
+  /* Neither the last setting nor a focused one ends up behind them. */
+  .right-sidebar {
+    padding-bottom: 73px;
+  }
+
+  html {
+    scroll-padding-bottom: 73px;
+  }
+}
+
+@media (max-width: 559px) and (min-height: 821px) {
+  .main-content {
+    --other-height: 490px; /* And the buttons. */
+  }
+}
+
+/* Here they would cover the message box, which is of no use until a session
+   starts; from then on they are in the settings. */
+@media (max-width: 559px) and (max-height: 820px) {
+  body:has(#disconnected[hidden]) .connection-buttons {
+    position: static;
+    padding: 0;
+    border: none;
+  }
+}
+
+@media (min-width: 560px) and (max-width: 800px) {
+  .connection-buttons {
+    position: absolute;
+    top: calc(var(--header-height) + 12px);
+    left: 16px;
+    margin: 0;
   }
 }
 
@@ -1081,7 +1130,21 @@ video {
   }
 }
 
-/* A phone held sideways. */
+/* A phone held sideways. Connect ends the settings that fit beside the chat. */
+@media (min-width: 801px) and (max-height: 440px) {
+  .right-sidebar {
+    --md-outlined-field-top-space: 8px;
+    --md-outlined-field-bottom-space: 8px;
+    --md-outlined-text-field-top-space: 8px;
+    --md-outlined-text-field-bottom-space: 8px;
+  }
+
+  .right-sidebar md-outlined-select,
+  .right-sidebar md-outlined-text-field {
+    margin-bottom: 8px;
+  }
+}
+
 @media (max-height: 400px) {
   .main-content {
     --md-outlined-field-top-space: 8px;

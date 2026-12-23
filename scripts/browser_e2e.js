@@ -498,6 +498,57 @@ const scenarios = {
         checkNoErrors(page);
     },
 
+    async "Connect is in view without scrolling, and covers nothing in use"(browser, run) {
+        const page = await run.newPage(browser);
+        const sizes = [
+            { width: 360, height: 640, disconnectBelow: true },
+            { width: 390, height: 664, disconnectBelow: true },
+            { width: 412, height: 839 },
+            { width: 560, height: 820 },
+            { width: 667, height: 375 }, // Held sideways
+            { width: 844, height: 390 },
+            { width: 768, height: 1024 },
+            { width: 1366, height: 625 },
+        ];
+        const look = async (id, status) => {
+            await page.waitForTimeout(300);
+            return page.evaluate(([id, status]) => {
+                const box = (element) => element.getBoundingClientRect();
+                const button = document.getElementById(id);
+                const { left, top, right, bottom } = box(button);
+                const overlaps = (selector) => {
+                    const other = box(document.querySelector(selector));
+                    return other.left < right && other.right > left && other.top < bottom && other.bottom > top;
+                };
+                return {
+                    top,
+                    bottom,
+                    onTop: button.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2)),
+                    covers: [`#${status}`, ".media-controls", ".avatar-output-container"].filter(overlaps),
+                    coversMessage: overlaps(".text-input-area"),
+                };
+            }, [id, status]);
+        };
+        for (const size of sizes) {
+            await page.setViewportSize(size);
+            const shown = await look("connectBtn", "disconnected");
+            const at = `at ${size.width}x${size.height}: ${JSON.stringify(shown)}`;
+            check(shown.top >= 0 && shown.bottom <= size.height && shown.onTop, `Connect is out of view ${at}`);
+            check(shown.covers.length === 0, `Connect covers something ${at}`);
+        }
+        await connect(page, { transport: "websocket", modality: "AUDIO" });
+        await waitConnected(page);
+        for (const size of sizes) {
+            await page.setViewportSize(size);
+            const shown = await look("disconnectBtn", "connected");
+            const at = `at ${size.width}x${size.height}: ${JSON.stringify(shown)}`;
+            check(shown.covers.length === 0 && !shown.coversMessage, `Disconnect covers something in use ${at}`);
+            check(size.disconnectBelow || (shown.bottom <= size.height && shown.onTop), `Disconnect is out of view ${at}`);
+        }
+        await endSession(page);
+        checkNoErrors(page);
+    },
+
     async "the branded-voice dialog fits small windows, or scrolls"(browser, run) {
         const page = await run.newPage(browser);
         await page.click("#createVoiceBtn");
