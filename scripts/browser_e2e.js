@@ -305,7 +305,10 @@ const scenarios = {
                 el.getAnimations({ subtree: true }).forEach((a) => a.play());
             });
         }, shown);
-        await page.evaluate(() => document.querySelectorAll("details").forEach((d) => (d.open = true)));
+        for (const card of await page.$$("details")) {
+            await card.click({ position: { x: 5, y: 5 } }); // The whole closed card is the button.
+            check(await card.evaluate((d) => d.open), "a click on a closed settings card's edge didn't open it");
+        }
         await audit("settings open");
         await page.click("#createVoiceBtn");
         await audit("branded-voice dialog");

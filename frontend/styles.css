@@ -12,15 +12,29 @@
 
 /* Configuration Column */
 
+/* The summary covers its card's padding, so a click anywhere on a closed card
+   opens it. The chevron replaces the browser's marker. */
 details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: -16px;
+  padding: 16px;
+  border-radius: 8px;
   list-style: none;
   cursor: pointer;
 }
 details > summary::-webkit-details-marker {
   display: none;
 }
+details > summary .material-icons {
+  color: var(--gcp-text-secondary);
+}
+details[open] > summary .material-icons {
+  transform: rotate(180deg);
+}
 details .details-content {
-    padding-top: 16px;
+    padding-top: 24px; /* Clear of the summary's focus ring. */
 }
 
 /* Interaction Column */
@@ -536,6 +550,9 @@ video {
   margin: 0 0 16px;
   font-size: 14px;
   font-weight: 500;
+}
+.config-section summary h3 {
+  margin: 0;
 }
 
 .config-section md-outlined-text-field,
