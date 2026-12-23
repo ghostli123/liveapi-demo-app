@@ -388,8 +388,19 @@ const scenarios = {
             video.muted = true;
             video.srcObject = canvas.captureStream(20);
             await video.play();
+            // Real device names are longer than the fake ones, and widen their menus.
+            navigator.mediaDevices.enumerateDevices = async () => [
+                { kind: "videoinput", deviceId: "camera", label: "FaceTime HD Camera (05ac:8514)" },
+                { kind: "audioinput", deviceId: "mic", label: "Default - MacBook Pro Microphone (Built-in)" },
+            ];
+            navigator.mediaDevices.dispatchEvent(new Event("devicechange"));
         });
+        await page.waitForFunction(() => /MacBook/.test(document.getElementById("audioSource").displayText));
         for (const size of [
+            { width: 820, height: 1106 }, // iPads, upright and on their side
+            { width: 1024, height: 1292 },
+            { width: 1080, height: 735 },
+            { width: 1024, height: 768 },
             { width: 1100, height: 800 },
             { width: 1280, height: 720 },
             { width: 1920, height: 1080 },
@@ -398,19 +409,26 @@ const scenarios = {
             await page.waitForTimeout(300);
             const shown = await page.evaluate(() => {
                 const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+                const avatar = box(".avatar-output-container");
                 return {
                     video: box("#video_player").height,
                     videoBottom: box("#video_player").bottom,
-                    avatarLeft: box(".avatar-output-container").left,
-                    previewRight: box(".input-container").right,
-                    chatRight: box("#chat-container").right,
+                    chat: box("#text-chat").width,
                     messageBottom: box(".text-input-area").bottom,
+                    covered: [".media-controls", ".input-container", "#chat-container"].filter((selector) => {
+                        const other = box(selector);
+                        return (
+                            Math.min(other.right, avatar.right) - Math.max(other.left, avatar.left) > 1 &&
+                            Math.min(other.bottom, avatar.bottom) - Math.max(other.top, avatar.top) > 1
+                        );
+                    }),
                 };
             });
             const at = `at ${size.width}x${size.height}: ${JSON.stringify(shown)}`;
             check(shown.video > 300, `the avatar video is too small ${at}`);
             check(Math.max(shown.messageBottom, shown.videoBottom) <= size.height, `the page needs scrolling ${at}`);
-            check(Math.max(shown.previewRight, shown.chatRight) <= shown.avatarLeft, `the avatar is covered ${at}`);
+            check(shown.covered.length === 0, `the avatar overlaps its neighbors ${at}`);
+            check(shown.chat > 250, `the chat is too narrow ${at}`);
         }
     },
 

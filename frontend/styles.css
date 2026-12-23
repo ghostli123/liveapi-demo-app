@@ -127,6 +127,13 @@ details .details-content {
   gap: 16px;
 }
 
+/* A long device name breaks onto a second line rather than pushing the buttons
+   onto another row. */
+.media-controls md-outlined-select {
+  flex: 1 1 210px;
+  max-width: max-content;
+}
+
 .mic-level {
   align-self: center;
   width: 6px;
@@ -268,6 +275,10 @@ details .details-content {
   align-items: center;
   gap: 8px;
   margin-bottom: 12px;
+}
+
+.checkbox-row md-checkbox {
+  flex-shrink: 0; /* A label that wraps would squash it. */
 }
 
 .settings-subtitle {
@@ -536,7 +547,8 @@ video {
 
 /* --- Right Sidebar --- */
 .right-sidebar {
-  width: 360px;
+  /* Gives way first when the window is narrow. */
+  width: clamp(280px, 100vw - 740px, 360px);
   background-color: var(--gcp-surface);
   border-left: 1px solid var(--gcp-border);
   padding: 16px;
@@ -570,7 +582,8 @@ video {
 
 .form-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /* One column when the settings column is narrow. */
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   gap: 16px;
 }
 
@@ -701,6 +714,7 @@ video {
   }
 }
 
+/* --- Wider than a phone --- */
 @media (min-width: 801px) {
   /* Without the avatar pane, the preview and the chat share the window's height:
      neither may squeeze the other out. 338px is 16:9 at the preview's width. */
@@ -713,10 +727,7 @@ video {
   #video-preview-container:not(.avatar-mode) ~ #chat-container #text-chat {
     height: 80px;
   }
-}
 
-/* --- Wide screens --- */
-@media (min-width: 1100px) {
   /* The chat sits under the input preview, beside the avatar, so that both stay
      in view: a portrait avatar above it would push it below the window. */
   .main-content:has(> .avatar-mode) {
@@ -751,6 +762,7 @@ video {
   #video-preview-container.avatar-mode .avatar-output-container {
     grid-area: 4 / 2 / span 2;
     align-self: start;
+    min-width: 0;
   }
 
   .main-content > .avatar-mode ~ #chat-container {
@@ -770,6 +782,17 @@ video {
   /* It grows to fill the card; the resize handle's inline height wins. */
   .avatar-mode ~ #chat-container #text-chat {
     height: 80px;
+  }
+}
+
+/* A tablet held upright has room below the avatar, but little beside it. */
+@media (min-width: 801px) and (max-aspect-ratio: 5/6) {
+  #video-preview-container.avatar-mode .avatar-output-container {
+    grid-row: 4;
+  }
+
+  .main-content > .avatar-mode ~ #chat-container {
+    grid-column: 1 / -1;
   }
 }
 
@@ -858,6 +881,7 @@ video {
   justify-content: center;
   color: #bdc1c6;
   font-size: 14px;
+  text-align: center;
   pointer-events: none;
 }
 
