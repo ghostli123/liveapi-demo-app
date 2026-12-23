@@ -1153,6 +1153,43 @@ test("a new connect() aborts an earlier hung prepare() without cancelling itself
     assert.ok(timers.every((t) => t.cleared));
 });
 
+test("a resume keeps trying to reach the server for 30 s, a Connect for 6 s", async () => {
+    const run = async (start, connectsBeforeRecovery) => {
+        let connects = 0;
+        const { api, timers } = apiWithFetch(() =>
+            ++connects > connectsBeforeRecovery ? { type: "application/json", text: "{}" } : "network"
+        );
+        const errors = [];
+        api.onErrorMessage = (message) => errors.push(message);
+        let opened = 0;
+        api.setupWebSocketToService = () => opened++;
+        let settled = false;
+        const done = start(api).catch(() => {}).finally(() => (settled = true));
+        let waited = 0;
+        for (;;) {
+            await new Promise((resolve) => setImmediate(resolve));
+            if (settled) break;
+            waited += await fireNextTimer(timers);
+        }
+        await done;
+        return { waited, opened, errors };
+    };
+    const connect = (api) => api.connect();
+    const resume = (api) => api.resume("h1");
+    assert.deepEqual(await run(connect, Infinity), {
+        waited: 6000,
+        opened: 0,
+        errors: ["Could not start the session: Failed to fetch"],
+    });
+    assert.deepEqual(await run(resume, Infinity), {
+        waited: 30000,
+        opened: 0,
+        errors: ["Could not resume the session: Failed to fetch"],
+    });
+    // Back after about 20 s.
+    assert.deepEqual(await run(resume, 8), { waited: 21000, opened: 1, errors: [] });
+});
+
 test("a connect that timed out once and then failed otherwise is still released", async () => {
     // The server may create the record for the timed-out attempt late.
     let connects = 0;
@@ -2240,7 +2277,7 @@ test("prepare() failure during resume() clears idleTimer even if onErrorMessage 
     const errors = [];
     api.onErrorMessage = (message) => errors.push(message); // Standalone caller: no disconnect().
 
-    await assert.rejects(() => api.resume("h"), /Could not start the session/);
+    await assert.rejects(() => api.resume("h"), /Could not resume the session/);
     assert.equal(errors.length, 1);
     assert.equal(oldTimer.cleared, true);
     assert.equal(api.idleTimer, null);

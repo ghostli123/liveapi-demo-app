@@ -139,6 +139,14 @@ const SETUP_TIMEOUT_MS = 30000;
 // declarations), so a server that accepts the connection and never answers
 // (a wedged process, a dead pooled connection) can't leave "Connecting" forever.
 const CONTROL_TIMEOUT_MS = 15000;
+
+// Tries for a "connect" while the server can't be reached, waiting 1, 2, then
+// 3 s between them: about 6 s for a Connect, where the user is waiting to see
+// if it works, and 30 s for a resume, which has a conversation to save.
+const CONNECT_ATTEMPTS = 4;
+const RESUME_ATTEMPTS = 12;
+const MAX_RETRY_DELAY_MS = 3000;
+
 // The longest delay setTimeout supports (a signed 32-bit millisecond count).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 // Most automatic resumes (GoAway, or close code 1001 or 1006) allowed per minute.
@@ -560,10 +568,12 @@ class GeminiLiveAPI {
     /**
      * Performs all asynchronous HTTP and media initialization steps required before
      * establishing the WebSocket connection.
+     * @param {number} [attempt]
+     * @param {boolean} [resuming] - Whether this continues a session that was connected.
      * @returns {Promise<boolean>} Whether the session is ready for its
      *     WebSocket; false if disconnect() abandoned the attempt meanwhile.
      */
-    async prepare(attempt = this.connectAttempt) {
+    async prepare(attempt = this.connectAttempt, resuming = false) {
         // An attempt that disconnect() abandoned must neither report errors
         // (which would end the next attempt's session) nor touch its state.
         const isCurrent = () => attempt === this.connectAttempt;
@@ -579,7 +589,7 @@ class GeminiLiveAPI {
         let created = false;
         try {
             console.log("prepare(): Initializing backend service...");
-            const control = await this.initBackendService(sessionId, isCurrent, signal);
+            const control = await this.initBackendService(sessionId, isCurrent, signal, resuming);
             created = true;
             this.lostSessionId = "";
             if (!isCurrent()) {
@@ -828,7 +838,7 @@ class GeminiLiveAPI {
         // immediately rather than waiting on a stalled close handshake.
         let ready;
         try {
-            [, ready] = await Promise.all([closed, this.prepare(attempt)]);
+            [, ready] = await Promise.all([closed, this.prepare(attempt, true)]);
         } finally {
             if (this.cancelResumeClose === finishClose) {
                 this.cancelResumeClose = null;
@@ -851,9 +861,15 @@ class GeminiLiveAPI {
      * @param {string} [sessionId]
      * @param {() => boolean} [isCurrent] - Stops retrying once false.
      * @param {AbortSignal} [signal] - Aborts an in-flight request or backoff.
+     * @param {boolean} [resuming] - Keeps trying for longer, and words the error for a resume.
      * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s.
      */
-    async initBackendService(sessionId = this.sessionId, isCurrent = () => true, signal = undefined) {
+    async initBackendService(
+        sessionId = this.sessionId,
+        isCurrent = () => true,
+        signal = undefined,
+        resuming = false
+    ) {
         if (this.model === "gemini-3.5-live-early-exp") {
             this.location = "us-central1";
             if (
@@ -881,7 +897,11 @@ class GeminiLiveAPI {
             ...(this.lostSessionId ? { replaces: this.lostSessionId } : {}),
         };
         try {
-            return await this.postWithRetry(this.controlUrl, postRequestBody, { isCurrent, signal });
+            return await this.postWithRetry(this.controlUrl, postRequestBody, {
+                attempts: resuming ? RESUME_ATTEMPTS : CONNECT_ATTEMPTS,
+                isCurrent,
+                signal,
+            });
         } catch (error) {
             if (!error?.cancelled) {
                 console.error("Error in initBackendService:", error);
@@ -891,7 +911,8 @@ class GeminiLiveAPI {
                 // gave up on, even if a later one failed another way.
                 this.abandonSession(sessionId);
             }
-            throw new Error(`Could not start the session: ${formatErrorReason(error)}`, { cause: error });
+            const action = resuming ? "resume" : "start";
+            throw new Error(`Could not ${action} the session: ${formatErrorReason(error)}`, { cause: error });
         }
     }
 
@@ -1781,7 +1802,7 @@ class GeminiLiveAPI {
      *     counts the attempts that timed out (the server may still act on
      *     those).
      */
-    async postWithRetry(url, data, { attempts = 4, isCurrent = () => true, signal } = {}) {
+    async postWithRetry(url, data, { attempts = CONNECT_ATTEMPTS, isCurrent = () => true, signal } = {}) {
         let timeouts = 0;
         const withTimeouts = (error) => {
             if (error && typeof error === "object") {
@@ -1847,7 +1868,7 @@ class GeminiLiveAPI {
                         const timer = setTimeout(() => {
                             signal?.removeEventListener("abort", onAbort);
                             resolve();
-                        }, 1000 * attempt);
+                        }, Math.min(1000 * attempt, MAX_RETRY_DELAY_MS));
                         signal?.addEventListener("abort", onAbort, { once: true });
                     })
                 );
