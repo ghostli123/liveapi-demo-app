@@ -334,6 +334,47 @@ const scenarios = {
         await endSession(page);
     },
 
+    async "the chat fills its card and keeps the newest line in view"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.setViewportSize({ width: 1600, height: 1200 });
+        const chat = () =>
+            page.evaluate(() => {
+                const textChat = document.getElementById("text-chat");
+                const card = document.getElementById("chat-container");
+                const input = document.querySelector(".text-input-area");
+                return {
+                    height: textChat.clientHeight,
+                    hidden: textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight,
+                    space: card.getBoundingClientRect().bottom - input.getBoundingClientRect().bottom,
+                };
+            });
+        const tall = await chat();
+        check(tall.space < 20, `${tall.space} px are empty below the message box`);
+        await page.evaluate(() => {
+            for (let i = 0; i < 60; i++) addMessageToChat(`Line ${i}`, "model");
+        });
+        await page.waitForTimeout(300);
+        // The avatar video takes the room as a line arrives, so the line's
+        // scroll event comes after the chat has shrunk.
+        await page.evaluate(() => {
+            addMessageToChat("The newest line", "model");
+            document.getElementById("video_player").style.height = "500px";
+        });
+        await page.waitForTimeout(300);
+        const short = await chat();
+        check(short.height < tall.height, "a taller avatar video didn't shrink the chat");
+        check(short.hidden < 24, `the newest line is ${short.hidden} px below the chat's view`);
+        // The resize handle sets an inline height.
+        await page.evaluate(() => {
+            document.getElementById("video_player").style.height = "";
+            document.getElementById("text-chat").style.height = "120px";
+        });
+        await page.waitForTimeout(300);
+        const dragged = await chat();
+        check(dragged.height < 150, `the chat is ${dragged.height} px high after being dragged to 120 px`);
+        check(dragged.hidden < 24, "the newest line went out of view after dragging the chat's handle");
+    },
+
     async "every icon is in the app's icon fonts"(browser, run) {
         const page = await run.newPage(browser);
         // An icon is a ligature one em wide. A name its font lacks, or a font

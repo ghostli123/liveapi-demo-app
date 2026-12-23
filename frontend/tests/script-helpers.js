@@ -177,6 +177,9 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         document,
         localStorage: fakeStorage(),
         customElements: { whenDefined: () => Promise.resolve() },
+        ResizeObserver: class {
+            observe() {}
+        },
         GeminiLiveAPI: FakeGeminiLiveAPI,
         LiveAudioOutputManager: FakeManager,
         LiveVideoOutputManager: FakeManager,

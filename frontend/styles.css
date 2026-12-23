@@ -158,7 +158,10 @@ details .details-content {
   gap: 12px;
 }
 
+/* Fills the card, until the user drags the resize handle: that sets an inline
+   height, which growing would override. */
 #text-chat {
+    flex: 1 0 auto;
     height: 200px;
     min-height: 80px;
     resize: vertical;
@@ -167,6 +170,9 @@ details .details-content {
     border-radius: 8px;
     padding: 8px;
     background-color: var(--md-sys-color-surface-container);
+}
+#text-chat[style*="height"] {
+    flex-grow: 0;
 }
 
 .chat-line {

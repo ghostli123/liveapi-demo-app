@@ -407,6 +407,7 @@ window.addEventListener("load", () => {
     }
 
     initDOMEventListeners();
+    keepChatAtBottom();
     restoreSettings();
     refreshDeviceLists();
     if (navigator.mediaDevices) {
@@ -1440,6 +1441,26 @@ function addMessageToChat(text, kind = "system") {
         textChat.scrollTop = textChat.scrollHeight;
     }
     return line;
+}
+
+/**
+ * Keeps the newest message in view when the chat's height changes (the window,
+ * the avatar video or the resize handle), unless the user has scrolled up.
+ */
+function keepChatAtBottom() {
+    const textChat = AppUI.getElement("text-chat");
+    if (!textChat) return;
+    let atBottom = true;
+    let height = textChat.clientHeight;
+    textChat.addEventListener("scroll", () => {
+        // An event queued before a height change would look like scrolling up.
+        if (textChat.clientHeight !== height) return;
+        atBottom = textChat.scrollHeight - textChat.scrollTop - height < 24;
+    });
+    new ResizeObserver(() => {
+        height = textChat.clientHeight;
+        if (atBottom) textChat.scrollTop = textChat.scrollHeight;
+    }).observe(textChat);
 }
 
 function newSystemMessage(message) {
