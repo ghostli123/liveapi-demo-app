@@ -750,8 +750,9 @@ video {
      in view: a portrait avatar above it would push it below the window. */
   .main-content:has(> .avatar-mode) {
     display: grid;
-    /* The avatar's column is as wide as its video, up to half. */
-    grid-template-columns: minmax(0, 1fr) fit-content(50%);
+    /* The avatar's column is as wide as its video. A landscape one gets more than
+       half where that leaves 288px for the chat. */
+    grid-template-columns: minmax(0, 1fr) fit-content(min(62%, max(50%, 100% - 312px)));
     grid-template-rows: auto auto auto auto 1fr;
     column-gap: 24px;
   }
@@ -800,17 +801,6 @@ video {
   /* It grows to fill the card; the resize handle's inline height wins. */
   .avatar-mode ~ #chat-container #text-chat {
     height: 80px;
-  }
-}
-
-/* A tablet held upright has room below the avatar, but little beside it. */
-@media (min-width: 801px) and (max-aspect-ratio: 5/6) {
-  #video-preview-container.avatar-mode .avatar-output-container {
-    grid-row: 4;
-  }
-
-  .main-content > .avatar-mode ~ #chat-container {
-    grid-column: 1 / -1;
   }
 }
 
@@ -874,8 +864,8 @@ video {
   }
 }
 
-/* --- Phones and low windows --- */
-@media (max-width: 800px), (max-height: 700px) {
+/* --- Phones, tablets held upright and low windows --- */
+@media (max-width: 800px), (max-height: 700px), (max-aspect-ratio: 5/6) {
   /* Not shown, but it keeps the heading order for screen readers. */
   #video-preview-container.avatar-mode h2 {
     position: absolute;
@@ -908,6 +898,32 @@ video {
     max-width: 112px;
     max-height: 140px;
     aspect-ratio: auto;
+  }
+}
+
+/* A tablet held upright has room below the avatar, but little beside it: the
+   controls and the chat go below, as on a phone. */
+@media (min-width: 801px) and (max-aspect-ratio: 5/6) {
+  .main-content:has(> .avatar-mode),
+  #video-preview-container.avatar-mode {
+    display: flex;
+  }
+
+  #video-preview-container.avatar-mode {
+    margin-bottom: 0;
+  }
+
+  #video-preview-container.avatar-mode > div {
+    margin-top: 0;
+  }
+
+  .avatar-mode #video_player {
+    max-height: clamp(322px, 100vh - 680px, 55vh);
+  }
+
+  #video-preview-container.avatar-mode #video {
+    max-width: min(17vw, 200px);
+    max-height: min(17vw, 200px);
   }
 }
 

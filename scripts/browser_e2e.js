@@ -225,18 +225,18 @@ const skip = (reason) => {
 };
 
 // Stands in for the avatar video, at the size the API sends.
-async function showPortraitAvatar(page) {
-    await page.evaluate(async () => {
+async function showAvatar(page, width = 704, height = 1280) {
+    await page.evaluate(async ([width, height]) => {
         const canvas = document.createElement("canvas");
-        canvas.width = 704;
-        canvas.height = 1280;
+        canvas.width = width;
+        canvas.height = height;
         const context = canvas.getContext("2d");
         setInterval(() => context.fillRect(0, 0, canvas.width, canvas.height), 50);
         const video = document.getElementById("video_player");
         video.muted = true;
         video.srcObject = canvas.captureStream(20);
         await video.play();
-    });
+    }, [width, height]);
 }
 
 // Each scenario gets one of these: pages it opens are closed after it ends,
@@ -392,7 +392,7 @@ const scenarios = {
 
     async "the chat stays in view beside a portrait avatar"(browser, run) {
         const page = await run.newPage(browser);
-        await showPortraitAvatar(page);
+        await showAvatar(page);
         await page.evaluate(() => {
             // Real device names are longer than the fake ones, and widen their menus.
             navigator.mediaDevices.enumerateDevices = async () => [
@@ -422,6 +422,7 @@ const scenarios = {
                     chat: box("#text-chat").width,
                     messageBottom: box(".text-input-area").bottom,
                     covered: [".media-controls", ".input-container", "#chat-container"].filter((selector) => {
+                        if (getComputedStyle(document.querySelector(selector)).visibility === "hidden") return false;
                         const other = box(selector);
                         return (
                             Math.min(other.right, avatar.right) - Math.max(other.left, avatar.left) > 1 &&
@@ -438,11 +439,39 @@ const scenarios = {
         }
     },
 
-    async "on phones and in low windows the chat stays in view, with the camera's picture over the avatar"(browser, run) {
+    async "a landscape avatar gets most of the width, and the chat stays in view"(browser, run) {
+        const page = await run.newPage(browser);
+        await showAvatar(page, 1280, 704);
+        for (const [width, height, minVideo] of [
+            [768, 1024, 700],
+            [820, 1106, 400], // iPads, upright and on their side
+            [1024, 1292, 600],
+            [1024, 768, 290],
+            [1280, 720, 450],
+            [1920, 1080, 700],
+        ]) {
+            await page.setViewportSize({ width, height });
+            await page.waitForTimeout(300);
+            const shown = await page.evaluate(() => {
+                const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+                return {
+                    video: box("#video_player").width,
+                    chat: box("#text-chat").width,
+                    messageBottom: box(".text-input-area").bottom,
+                };
+            });
+            const at = `at ${width}x${height}: ${JSON.stringify(shown)}`;
+            check(shown.video >= minVideo, `the avatar video is too narrow ${at}`);
+            check(shown.chat > 250, `the chat is too narrow ${at}`);
+            check(shown.messageBottom <= height, `the message box is below the window ${at}`);
+        }
+    },
+
+    async "on phones, upright tablets and in low windows the chat stays in view, with the camera's picture over the avatar"(browser, run) {
         const page = await run.newPage(browser);
         await connect(page, { transport: "websocket", modality: "AUDIO" });
         await waitConnected(page);
-        await showPortraitAvatar(page); // Connecting resets the video.
+        await showAvatar(page); // Connecting resets the video.
         const layout = () =>
             page.evaluate(() => {
                 const box = (selector) => document.querySelector(selector).getBoundingClientRect();
@@ -467,6 +496,7 @@ const scenarios = {
             { width: 412, height: 839 },
             { width: 600, height: 960 },
             { width: 800, height: 900 },
+            { width: 820, height: 1106 },
             { width: 430, height: 739 }, // With the browser's bars
             { width: 390, height: 664 },
             { width: 667, height: 375 }, // Held sideways
