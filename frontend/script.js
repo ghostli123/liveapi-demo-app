@@ -62,6 +62,11 @@ const AppUI = {
         const el = this.getControl(id);
         if (el) el.softDisabled = disabled;
     },
+    /** The same for a native button, whose click handler has to ignore the clicks. */
+    setAriaDisabled(id, disabled) {
+        const el = this.getElement(id);
+        if (el) el.setAttribute("aria-disabled", String(disabled));
+    },
     /** Shows one element in place of another, which passes on the keyboard focus if it has it. */
     swap(hideId, showId) {
         this.setHidden(showId, false);
@@ -2303,7 +2308,9 @@ function setRecording(recording) {
 /** Shows the Record button ready for a new take. */
 function resetRecordButton() {
     AppUI.setDisabled("recordButton", false);
+    AppUI.setAriaDisabled("recordButton", false);
     AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice");
+    AppUI.setText("recordTime", "");
     AppUI.setText("recordStatus", "");
     AppUI.setHidden("processingSpinner", true);
 }
@@ -2319,19 +2326,16 @@ function closeModal() {
     setRecording(false);
 }
 
+function recordedSeconds() {
+    return (performance.now() - AppState.recordingStartTime) / 1000;
+}
+
 async function handleRecordClick() {
     if (AppState.isRecording) {
         // The take is saved under the name it started with, so Stop works
-        // even if the name box has since been cleared.
-        const duration = (performance.now() - AppState.recordingStartTime) / 1000;
-        if (duration < 10) {
-            AppUI.showModal(
-                "A recording of at least 10 seconds is required to ensure reference voice quality."
-            );
-            return;
-        }
-
-        stopRecording();
+        // even if the name box has since been cleared. It is shown as
+        // unavailable until the take is long enough.
+        if (recordedSeconds() >= MIN_VOICE_SAMPLE_S) stopRecording();
     } else {
         const nameInput = AppUI.getControl("newVoiceName");
         const voiceName = nameInput ? nameInput.value.trim() : "";
@@ -2345,8 +2349,8 @@ async function handleRecordClick() {
         let stream = null;
         /** @type {MediaRecorder | null} */
         let recorder = null;
-        /** @type {number | null} */
-        let limitTimer = null;
+        /** @type {number | undefined} */
+        let timer;
         /** @type {(() => void) | null} */
         let cancel = null;
         // A second click while the first waits for the microphone supersedes it.
@@ -2371,13 +2375,6 @@ async function handleRecordClick() {
             const chunks = [];
             let cancelled = false;
             let reachedLimit = false;
-            // Stop at the sample limit rather than refuse the whole recording
-            // once the user stops it.
-            limitTimer = setTimeout(() => {
-                if (attempt !== AppState.recordingAttempt || !AppState.isRecording) return;
-                reachedLimit = true;
-                stopRecording();
-            }, MAX_VOICE_SAMPLE_S * 1000);
             const activeRecorder = recorder;
             cancel = () => {
                 cancelled = true;
@@ -2393,7 +2390,7 @@ async function handleRecordClick() {
                 // Release the microphone; otherwise the browser keeps showing
                 // it as in use.
                 activeRecorder.stream.getTracks().forEach((track) => track.stop());
-                if (limitTimer !== null) clearTimeout(limitTimer);
+                clearInterval(timer);
                 if (AppState.cancelRecording === cancel) AppState.cancelRecording = null;
                 if (AppState.mediaRecorder === activeRecorder) AppState.mediaRecorder = null;
                 // Closing the dialog while the take is stopping or processing
@@ -2451,13 +2448,29 @@ async function handleRecordClick() {
             setRecording(true);
 
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");
-            AppUI.setText(
-                "recordStatus",
-                `Recording... (Please speak for at least 10 seconds; it stops at ${MAX_VOICE_SAMPLE_S} seconds)`
-            );
+            AppUI.setAriaDisabled("recordButton", true);
+            AppUI.setText("recordStatus", `Recording. You can stop after ${MIN_VOICE_SAMPLE_S} seconds.`);
+            let canStop = false;
+            const showTime = () => {
+                if (attempt !== AppState.recordingAttempt || !AppState.isRecording) return;
+                const seconds = recordedSeconds();
+                if (seconds >= MAX_VOICE_SAMPLE_S) {
+                    // Stop here rather than refuse the whole recording once the user stops it.
+                    reachedLimit = true;
+                    stopRecording();
+                    return;
+                }
+                AppUI.setText("recordTime", `${Math.floor(seconds)} s of ${MAX_VOICE_SAMPLE_S}`);
+                if (!canStop && seconds >= MIN_VOICE_SAMPLE_S) {
+                    canStop = true;
+                    AppUI.setAriaDisabled("recordButton", false);
+                    AppUI.setText("recordStatus", "Recording. You can stop now."); // Once: it is read out.
+                }
+            };
+            showTime();
+            timer = setInterval(showTime, 100);
         } catch (error) {
             console.error("Could not start the reference voice recording:", error);
-            if (limitTimer !== null) clearTimeout(limitTimer);
             if (cancel && AppState.cancelRecording === cancel) AppState.cancelRecording = null;
             if (recorder && AppState.mediaRecorder === recorder) AppState.mediaRecorder = null;
             if (stream) stream.getTracks().forEach((track) => track.stop());
@@ -2482,6 +2495,7 @@ function stopRecording() {
 /** The take is over; its onstop handler is processing it. */
 function showRecordingProcessing() {
     AppUI.setDisabled("recordButton", true);
+    AppUI.setText("recordTime", "");
     AppUI.setText("recordStatus", "Processing recorded sample...");
     AppUI.setHidden("processingSpinner", false);
     AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...");

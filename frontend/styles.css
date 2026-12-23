@@ -678,7 +678,8 @@ video {
   margin-top: 16px;
   display: flex;
   align-items: center;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 8px 16px;
 }
 
 #recordButton {
@@ -694,16 +695,28 @@ video {
   gap: 8px;
 }
 
-#recordButton:disabled {
+#recordButton:disabled,
+#recordButton[aria-disabled="true"] {
   background-color: #E0E0E0;
   cursor: not-allowed;
   color: var(--gcp-text-secondary);
 }
 
+#recordTime,
 #recordStatus {
   font-size: 14px;
   font-weight: 500;
   color: var(--gcp-text-secondary);
+}
+
+#recordTime {
+  color: var(--gcp-text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+#recordTime:empty {
+  display: none;
 }
 
 /* Without the avatar pane, the preview and the chat share the window's height:

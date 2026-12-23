@@ -36,7 +36,7 @@ test("bufferToWave writes a 16-bit PCM WAV, clamping samples", async () => {
 /**
  * A getUserMedia that answers when the test says, and a MediaRecorder that
  * records what happens to it; for the branded-voice recording dialog.
- * `timers` holds the callbacks script.js scheduled.
+ * `timers` holds the intervals script.js started.
  */
 function fakeRecordingDevices({ deferStop = false } = {}) {
     const prompts = [];
@@ -78,8 +78,8 @@ function fakeRecordingDevices({ deferStop = false } = {}) {
         globals: {
             navigator: { mediaDevices: { getUserMedia } },
             MediaRecorder: FakeMediaRecorder,
-            setTimeout: (callback, ms) => timers.push({ callback, ms }) - 1,
-            clearTimeout: (id) => {
+            setInterval: (callback, ms) => timers.push({ callback, ms }) - 1,
+            clearInterval: (id) => {
                 if (timers[id]) timers[id].cleared = true;
             },
         },
@@ -550,9 +550,10 @@ test("a recording stops itself at the sample limit and is kept, cut to the limit
     const click = context.handleRecordClick();
     devices.prompts[0].grant();
     await click;
-    assert.match(element("recordStatus").textContent, /it stops at 20 seconds/);
-    assert.deepEqual(plainJson(timers.map((t) => t.ms)), [20000]);
-
+    context.AppState.recordingStartTime -= 19000;
+    timers[0].callback();
+    assert.equal(devices.recorders[0].state, "recording");
+    context.AppState.recordingStartTime -= 1000;
     timers[0].callback();
     assert.equal(devices.recorders[0].state, "inactive");
     assert.equal(context.AppState.isRecording, false);
@@ -567,7 +568,49 @@ test("a recording stops itself at the sample limit and is kept, cut to the limit
     );
 });
 
-test("closing the dialog cancels the recording's limit timer", async () => {
+test("the dialog counts a recording's seconds, and Stop waits for 10 without a message", async () => {
+    const devices = fakeRecordingDevices();
+    const now = { ms: 5000 };
+    const { context, element } = loadApp({ ...devices.globals, performance: { now: () => now.ms } });
+    const dialogs = recordDialogs(context);
+    context.openModal();
+    element("newVoiceName").value = "Kai";
+    const click = context.handleRecordClick();
+    devices.prompts[0].grant();
+    await click;
+    const announced = [];
+    const status = element("recordStatus");
+    let text = status.textContent;
+    Object.defineProperty(status, "textContent", {
+        get: () => text,
+        set(value) {
+            text = value;
+            announced.push(value);
+        },
+    });
+    const shown = () => [element("recordTime").textContent, element("recordButton").attributes["aria-disabled"], text];
+    const at = (seconds) => {
+        now.ms = 5000 + seconds * 1000;
+        devices.timers[0].callback();
+        return shown();
+    };
+
+    assert.deepEqual(shown(), ["0 s of 20", "true", "Recording. You can stop after 10 seconds."]);
+    assert.deepEqual(at(7.9), ["7 s of 20", "true", "Recording. You can stop after 10 seconds."]);
+    await context.handleRecordClick();
+    assert.equal(devices.recorders[0].state, "recording");
+    assert.deepEqual(at(10), ["10 s of 20", "false", "Recording. You can stop now."]);
+    assert.deepEqual(at(11), ["11 s of 20", "false", "Recording. You can stop now."]);
+    await context.handleRecordClick();
+    assert.equal(devices.recorders[0].state, "inactive");
+    assert.equal(element("recordTime").textContent, "");
+    // A screen reader hears each state once, not every second.
+    assert.deepEqual(announced, ["Recording. You can stop now.", "Processing recorded sample..."]);
+    assert.deepEqual(dialogs, []);
+    context.closeModal();
+});
+
+test("closing the dialog cancels the recording's timer", async () => {
     const devices = fakeRecordingDevices();
     const { timers } = devices;
     const { context, element } = loadApp(devices.globals);
@@ -861,7 +904,7 @@ test("a superseded or closed recording prompt rejection shows no error dialog", 
     }
 });
 
-test("a failing MediaRecorder.start() clears the limit timer and cancel handle", async () => {
+test("a failing MediaRecorder.start() leaves no timer or cancel handle", async () => {
     const devices = fakeRecordingDevices();
     class ThrowingMediaRecorder extends devices.globals.MediaRecorder {
         start() {
@@ -877,7 +920,7 @@ test("a failing MediaRecorder.start() clears the limit timer and cancel handle",
     await click;
 
     assert.equal(devices.prompts[0].track.stopped, true);
-    assert.equal(devices.timers[0].cleared, true);
+    assert.equal(devices.timers.length, 0);
     assert.equal(context.AppState.cancelRecording, null);
     assert.equal(context.AppState.mediaRecorder, null);
     assert.equal(context.AppState.isRecording, false);
