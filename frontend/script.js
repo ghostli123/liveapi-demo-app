@@ -994,9 +994,6 @@ function handleReceiveResponse(messageResponse) {
             break;
         case "RESUMPTION": {
             console.log("Resumption handle received: ", messageResponse.data);
-            const enableResumption = AppUI.getControl("resumption");
-            if (enableResumption) enableResumption.checked = true;
-
             const resumptionHandle = AppUI.getControl("handle");
             if (resumptionHandle) resumptionHandle.value = messageResponse.data;
             break;

@@ -150,6 +150,14 @@ test("a session's last handle moves from the field into the chat when it ends", 
     assert.equal(chat.length, 1);
 });
 
+test("a new handle doesn't turn resumption back on for the next connection", () => {
+    const { context, element } = loadSession();
+    element("resumption").checked = false; // Unchecked during the session.
+    context.handleReceiveResponse({ type: "RESUMPTION", data: "server-handle" });
+    assert.equal(element("resumption").checked, false);
+    assert.equal(element("handle").value, "server-handle");
+});
+
 test("a pasted handle stays in the field when Connect fails or is cancelled", () => {
     const app = loadSession();
     const chat = [];
