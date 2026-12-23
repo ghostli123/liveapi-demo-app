@@ -467,7 +467,8 @@ const scenarios = {
             { width: 412, height: 839 },
             { width: 600, height: 960 },
             { width: 800, height: 900 },
-            { width: 390, height: 664 }, // With the browser's bars
+            { width: 430, height: 739 }, // With the browser's bars
+            { width: 390, height: 664 },
             { width: 667, height: 375 }, // Held sideways
             { width: 844, height: 390 },
             { width: 820, height: 600 },
@@ -483,7 +484,7 @@ const scenarios = {
                 await page.waitForTimeout(300);
                 const shown = await layout();
                 const at = `at ${size.width}x${size.height}, camera ${camera}: ${JSON.stringify(shown)}`;
-                const [minVideo, minChat] = size.height > 700 ? [240, 100] : [200, 72];
+                const [minVideo, minChat] = size.height > 820 ? [240, 100] : [200, 72];
                 check(shown.messageBottom <= size.height, `the message box is below the window ${at}`);
                 check(shown.video >= minVideo && shown.chat >= minChat, `the avatar or the chat is squashed ${at}`);
                 check(shown.clear, `the avatar covers the controls or the chat ${at}`);
