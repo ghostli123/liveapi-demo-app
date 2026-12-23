@@ -590,7 +590,10 @@ const scenarios = {
             });
         });
         check(hidden.length === 0, `out of view while recording: ${hidden.join(", ")}`);
+        const avatarMuted = () => page.evaluate(() => document.getElementById("video_player").muted);
+        check(await avatarMuted(), "the avatar can be heard in the recording");
         await page.keyboard.press("Escape");
+        check(!(await avatarMuted()), "the avatar stayed muted after the recording");
         checkNoErrors(page);
     },
 

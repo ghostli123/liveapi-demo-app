@@ -152,6 +152,7 @@ const AppState = {
     /** @type {MediaRecorder | null} */
     mediaRecorder: null,
     isRecording: false,
+    avatarWasMuted: false, // The avatar player's own mute, restored after a voice recording
     userTurnActive: false, // Between "Start speaking" and "Done speaking"
     wsAudioStreamActive: false, // WebSocket mic capture started on the current connection
     /** @type {(() => void) | null} */
@@ -2300,9 +2301,20 @@ function openModal() {
 }
 
 function setRecording(recording) {
+    const changed = recording !== AppState.isRecording;
     AppState.isRecording = recording;
     if (recording) endUserTurn(); // Before the mute, which would leave the turn open and silent.
     muteMicWhileRecording();
+    if (changed) muteModelWhileRecording();
+}
+
+/** Silences the model during a take, or the microphone could pick it up from the speakers. */
+function muteModelWhileRecording() {
+    AppState.liveAudioOutputManager.setMuted(AppState.isRecording);
+    const avatarVideo = getAvatarVideoElement(); // Also plays WebRTC audio.
+    if (!avatarVideo) return;
+    if (AppState.isRecording) AppState.avatarWasMuted = avatarVideo.muted;
+    avatarVideo.muted = AppState.isRecording || AppState.avatarWasMuted;
 }
 
 /** Shows the Record button ready for a new take. */

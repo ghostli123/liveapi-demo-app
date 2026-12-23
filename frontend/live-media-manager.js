@@ -32,6 +32,9 @@ class LiveAudioOutputManager {
         this.startedAt = 0;
         this.crashReported = false;
         this.suspendedSamples = 0; // Posted since the context last ran; see postAudio().
+        this.muted = false;
+        /** @type {GainNode | null} */
+        this.gainNode = null; // Between the worklet and the speakers; see setMuted().
         // Called with a message for the user the first time after a Connect
         // that the player crashes or a chunk is dropped because it couldn't
         // start; see reportFailure().
@@ -108,6 +111,15 @@ class LiveAudioOutputManager {
                 })
                 .catch(() => {}); // The worklet failed to load; nothing to clear.
         }
+    }
+
+    /**
+     * Silences playback, which goes on unheard, until called with false.
+     * @param {boolean} muted
+     */
+    setMuted(muted) {
+        this.muted = muted;
+        if (this.gainNode) this.gainNode.gain.value = muted ? 0 : 1;
     }
 
     /**
@@ -235,7 +247,11 @@ class LiveAudioOutputManager {
                 outputChannelCount: [1],
             });
             workletNode.onprocessorerror = (event) => this.processorFailed(workletNode, event);
-            workletNode.connect(audioContext.destination);
+            const gainNode = audioContext.createGain();
+            this.gainNode = gainNode;
+            this.setMuted(this.muted); // E.g. the player restarts during a branded-voice take.
+            workletNode.connect(gainNode);
+            gainNode.connect(audioContext.destination);
             this.workletNode = workletNode;
             this.startedAt = performance.now();
             this.suspendedSamples = 0;

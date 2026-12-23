@@ -698,6 +698,32 @@ test("recording a branded voice ends an open turn and silences the session's mic
     }
 });
 
+test("the model is silent while a branded voice records, and the avatar keeps the user's own mute", async () => {
+    for (const userMuted of [false, true]) {
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp({ ...devices.globals, performance });
+        const player = context.AppState.liveAudioOutputManager;
+        const avatar = element("video_player");
+        avatar.muted = userMuted;
+        context.openModal();
+        element("newVoiceName").value = "Kai";
+        const click = context.handleRecordClick();
+        assert.ok(!player.muted, "the model is heard while the permission prompt is open");
+        assert.equal(avatar.muted, userMuted);
+        devices.prompts[0].grant();
+        await click;
+        assert.equal(player.muted, true);
+        assert.equal(avatar.muted, true);
+
+        context.AppState.recordingStartTime -= 11000; // Past the 10 s minimum.
+        await context.handleRecordClick(); // Stop, then close while the take is processed.
+        assert.equal(player.muted, false);
+        assert.equal(avatar.muted, userMuted);
+        context.closeModal();
+        assert.equal(avatar.muted, userMuted);
+    }
+});
+
 test("a mic restarted while a branded voice records, as by a WebSocket fallback, starts silent", async () => {
     const { context, element, api, mic } = loadSession();
     const { AppState } = context;

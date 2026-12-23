@@ -1958,6 +1958,10 @@ function audioOutputWithFakeContexts({ holdAddModule = false } = {}) {
                   };
             fake.contexts.push(this);
         }
+        createGain() {
+            this.gainNode = { gain: { value: 1 }, connect: (to) => (this.gainNode.output = to) };
+            return this.gainNode;
+        }
         resume() {
             this.state = "running";
             return Promise.resolve();
@@ -1974,7 +1978,9 @@ function audioOutputWithFakeContexts({ holdAddModule = false } = {}) {
             this.disconnected = false;
             this.port = { postMessage: (message) => this.posted.push(message) };
         }
-        connect() {}
+        connect(to) {
+            this.output = to;
+        }
         disconnect() {
             this.disconnected = true;
         }
@@ -2443,6 +2449,23 @@ test("close() tears down the playback context, suppresses late crashes, and aban
     } finally {
         process.off("unhandledRejection", onUnhandled);
     }
+});
+
+test("a muted player stays silent across a restart, until it is unmuted", async () => {
+    const { manager, fake } = audioOutputWithFakeContexts();
+    manager.setMuted(true); // Before the player exists.
+    for (const index of [0, 1]) {
+        manager.playAudioChunk(AUDIO_CHUNK);
+        await settle();
+        const { gainNode, destination } = fake.contexts[index];
+        assert.equal(manager.workletNode.output, gainNode);
+        assert.equal(gainNode.output, destination);
+        assert.equal(gainNode.gain.value, 0, `context ${index}`);
+        assert.equal(manager.workletNode.posted.length, 1); // Plays on unheard.
+        if (index === 0) manager.close();
+    }
+    manager.setMuted(false);
+    assert.equal(fake.contexts[1].gainNode.gain.value, 1);
 });
 
 test("close() still closes the playback context if node disconnect() throws", async () => {

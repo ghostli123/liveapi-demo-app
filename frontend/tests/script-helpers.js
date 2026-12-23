@@ -42,7 +42,11 @@ class FakeGeminiLiveAPI {
     noteActivity() {}
 }
 
-class FakeManager {}
+class FakeManager {
+    setMuted(muted) {
+        this.muted = muted;
+    }
+}
 
 class FakeMicLevelMeter {
     constructor(onLevel) {
@@ -183,6 +187,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         },
         GeminiLiveAPI: FakeGeminiLiveAPI,
         LiveAudioOutputManager: FakeManager,
+        getAvatarVideoElement: () => getElementById("video_player"),
         LiveVideoOutputManager: FakeManager,
         LiveAudioInputManager: FakeManager,
         MicLevelMeter: FakeMicLevelMeter,
