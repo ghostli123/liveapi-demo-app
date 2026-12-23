@@ -841,7 +841,7 @@ async function handleAvatarFileInputChange(event) {
 async function useSampleAvatar() {
     const attempt = ++AppState.avatarAttempt;
     try {
-        const response = await fetch("/frontend/assets/avatar_image.png");
+        const response = await fetch("/frontend/assets/avatar_image.jpg");
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         await setAvatarImage(await response.blob(), "sample image", attempt);
     } catch (error) {

@@ -1,6 +1,8 @@
 // script.js: Branded voice (recordings and files) and avatar images.
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const { FakeGeminiLiveAPI, loadApp, flush, plainJson, recordDialogs } = require("./script-helpers");
 
 test("bufferToWave writes a 16-bit PCM WAV, clamping samples", async () => {
@@ -258,6 +260,23 @@ test("an avatar image too large or of an unsupported type is refused and the pre
     await choose({ name: "face.jpg", type: "image/jpeg", size: 3, bytes: "abc" });
     assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "YWJj", mimeType: "image/jpeg" });
     assert.equal(element("avatarName").textContent, "Avatar: face.jpg");
+});
+
+test("the sample avatar is a file in the repo, small enough to send in every setup message on a slow link", async () => {
+    const { context } = loadApp({
+        FileReader: FakeFileReader,
+        fetch: async (url) => {
+            const bytes = fs.readFileSync(path.join(__dirname, "../..", url));
+            return { ok: true, blob: async () => ({ type: "image/jpeg", size: bytes.length, bytes }) };
+        },
+    });
+    const dialogs = recordDialogs(context);
+    await context.useSampleAvatar();
+    assert.deepEqual(dialogs, []);
+    const { image, mimeType } = context.AppState.customAvatar;
+    assert.equal(mimeType, "image/jpeg");
+    assert.equal(Buffer.from(image, "base64").toString("hex", 0, 3), "ffd8ff"); // A JPEG, as its type says.
+    assert.ok(image.length < 300_000, `${image.length} characters of base64`); // 8 s at 300 kbit/s.
 });
 
 test("empty avatar images are refused and parameterized or uppercase MIME types are normalized", async () => {
