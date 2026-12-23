@@ -5002,7 +5002,10 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
                     _accepts_connections, _non_loopback_ipv4(), port
                 )
             finally:
-                os.kill(os.getpid(), signal.SIGTERM)
+                # A server that already failed (e.g. its port was taken) has no
+                # signal handler left, so the signal would kill pytest.
+                if not server.done():
+                    os.kill(os.getpid(), signal.SIGTERM)
                 await asyncio.wait_for(server, timeout=10)
         return addresses, port, reachable
 
