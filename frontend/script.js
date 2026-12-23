@@ -1622,6 +1622,8 @@ async function startAudioInput() {
             }
         }
         if (attempt !== AppState.micAttempt) return false;
+        // E.g. a resume during a take fell back to WebSocket media.
+        if (AppState.isRecording) muteMicWhileRecording();
         if (isMicOn()) {
             startMicLevelMeter(webRtcManager ? webRtcManager.micStream : AppState.liveAudioInputManager.stream);
         }
@@ -1638,6 +1640,20 @@ async function startAudioInput() {
         stopAudioInput();
         showMicState(false);
         return false;
+    }
+}
+
+/**
+ * Silences the session's mic while the branded-voice dialog records, or the model
+ * would hear the reading as the user's turn and could answer into the recording.
+ * A disabled track sends silence, which also ends a turn that was under way, and
+ * needs no new permission prompt to come back.
+ */
+function muteMicWhileRecording() {
+    const webRtcManager = AppState.geminiLiveApi.webRtcManager;
+    for (const stream of [AppState.liveAudioInputManager.stream, webRtcManager && webRtcManager.micStream]) {
+        if (!stream) continue;
+        for (const track of stream.getAudioTracks()) track.enabled = !AppState.isRecording;
     }
 }
 
@@ -2275,7 +2291,13 @@ function openModal() {
 
     resetRecordButton();
 
-    AppState.isRecording = false;
+    setRecording(false);
+}
+
+function setRecording(recording) {
+    AppState.isRecording = recording;
+    if (recording) endUserTurn(); // Before the mute, which would leave the turn open and silent.
+    muteMicWhileRecording();
 }
 
 /** Shows the Record button ready for a new take. */
@@ -2294,7 +2316,7 @@ function closeModal() {
     const cancel = AppState.cancelRecording;
     AppState.cancelRecording = null;
     if (cancel) cancel();
-    AppState.isRecording = false;
+    setRecording(false);
 }
 
 async function handleRecordClick() {
@@ -2426,7 +2448,7 @@ async function handleRecordClick() {
 
             recorder.start();
             AppState.recordingStartTime = performance.now();
-            AppState.isRecording = true;
+            setRecording(true);
 
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");
             AppUI.setText(
@@ -2464,7 +2486,7 @@ function showRecordingProcessing() {
     AppUI.setHidden("processingSpinner", false);
     AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...");
 
-    AppState.isRecording = false;
+    setRecording(false);
 }
 
 function bufferToWave(abuffer) {

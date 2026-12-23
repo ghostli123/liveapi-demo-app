@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { FakeGeminiLiveAPI, loadApp, flush, plainJson, recordDialogs } = require("./script-helpers");
+const { FakeGeminiLiveAPI, loadApp, loadSession, flush, plainJson, recordDialogs } = require("./script-helpers");
 
 test("bufferToWave writes a 16-bit PCM WAV, clamping samples", async () => {
     const { context } = loadApp();
@@ -611,6 +611,64 @@ test("Stop works after the voice name is cleared, and the voice keeps the name i
     await context.handleRecordClick();
     assert.equal(devices.prompts.length, 1);
     assert.equal(element("dialogMessage").textContent, "Please enter a name for the reference voice.");
+});
+
+test("recording a branded voice ends an open turn and silences the session's mic until the take ends", async () => {
+    for (const transport of ["websocket", "webrtc"]) {
+        for (const end of ["stop", "close", "mic ended"]) {
+            const devices = fakeRecordingDevices();
+            const { context, element } = loadApp({ ...devices.globals, performance });
+            const { AppState } = context;
+            const api = AppState.geminiLiveApi;
+            const track = { enabled: true };
+            const stream = { getAudioTracks: () => [track] };
+            api.transportMode = transport;
+            api.webRtcManager = { micStream: transport === "webrtc" ? stream : null };
+            AppState.liveAudioInputManager.stream = transport === "websocket" ? stream : null;
+            AppState.liveAudioInputManager.recordChunk = () => api.sent.push(["audio", track.enabled]);
+            api.isSetupComplete = true;
+            AppState.userTurnActive = true;
+
+            context.openModal();
+            element("newVoiceName").value = "Kai";
+            const click = context.handleRecordClick();
+            assert.equal(track.enabled, true, "the mic stays on while the permission prompt is open");
+            devices.prompts[0].grant();
+            await click;
+            const label = `${transport}, ${end}`;
+            assert.equal(track.enabled, false, label);
+            // What the mic had captured goes out before the turn ends.
+            const buffered = transport === "websocket" ? [["audio", true]] : [];
+            assert.deepEqual(plainJson(api.sent), [...buffered, ["activity", false]], label);
+
+            if (end === "stop") {
+                AppState.recordingStartTime -= 11000; // Past the 10 s minimum.
+                await context.handleRecordClick();
+            } else if (end === "close") {
+                context.closeModal();
+            } else {
+                devices.recorders[0].stop();
+                await flush();
+            }
+            assert.equal(track.enabled, true, label);
+        }
+    }
+});
+
+test("a mic restarted while a branded voice records, as by a WebSocket fallback, starts silent", async () => {
+    const { context, element, api, mic } = loadSession();
+    const { AppState } = context;
+    AppState.liveVideoOutputManager.initMediaSource = () => {};
+    element("micBtn").hidden = false; // The mic is on.
+    AppState.isRecording = true;
+    api.onTransportFallback();
+    const track = { enabled: true, getSettings: () => ({}) };
+    AppState.liveAudioInputManager.stream = { getAudioTracks: () => [track], getTracks: () => [track] };
+    mic.starts[0]();
+    await flush();
+    assert.equal(track.enabled, false);
+    context.closeModal();
+    assert.equal(track.enabled, true);
 });
 
 test("a take the microphone ended is refused under 10 s and saved with a note past it", async () => {
