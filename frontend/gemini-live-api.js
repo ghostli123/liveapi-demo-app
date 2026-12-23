@@ -332,6 +332,7 @@ class GeminiLiveAPI {
         this.googleSearchEnabled = false; // Enable/disable Google Search tool
         this.isSetupComplete = false; // Whether the server confirmed the setup message
         this.latestResumptionHandle = ""; // Last handle the server sent this session
+        this.lostSessionId = ""; // Session whose connection dropped, until the backend is told
         this.connectAttempt = 0; // Bumped to cancel a connect in progress
         this.prepareController = /** @type {AbortController | null} */ (null);
         this.cancelResumeClose = /** @type {(() => void) | null} */ (null);
@@ -580,6 +581,7 @@ class GeminiLiveAPI {
             console.log("prepare(): Initializing backend service...");
             const control = await this.initBackendService(sessionId, isCurrent, signal);
             created = true;
+            this.lostSessionId = "";
             if (!isCurrent()) {
                 this.abandonSession(sessionId);
                 return false;
@@ -875,6 +877,8 @@ class GeminiLiveAPI {
             session_id: sessionId,
             endpoint: this.endPoint,
             location: this.location,
+            // The backend may not have noticed that this connection is gone.
+            ...(this.lostSessionId ? { replaces: this.lostSessionId } : {}),
         };
         try {
             return await this.postWithRetry(this.controlUrl, postRequestBody, { isCurrent, signal });
@@ -1167,6 +1171,8 @@ class GeminiLiveAPI {
                 // The handshake failed (e.g. a proxy that drops upgrades), so
                 // the server may still hold the record waiting for it.
                 this.abandonSession(sessionId);
+            } else if (event.code === 1006) {
+                this.lostSessionId = sessionId;
             }
             // 1001 means the server is going away (e.g. the backend restarts
             // for a deploy), 1006 that the connection to the backend dropped

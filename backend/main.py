@@ -97,6 +97,8 @@ _MODEL_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _ASCII_WHITESPACE = " \t\r\n"
 
 SESSION_MANAGER = session_management.SessionManager()
+# Tasks ending replaced sessions; the event loop only keeps weak references.
+_ENDING_SESSIONS: set[asyncio.Task] = set()
 
 # Flags
 PROJECT_ID = flags.DEFINE_string(
@@ -767,6 +769,7 @@ async def handle_control_request(request: web.Request):
         logging.info("Websocket host for session %s is set to: %s", session_id, ws_host)
         _arm_pending_expiry(session_id, existing)
         return _session_initialized_response()
+    await _end_replaced_session(request_body.get("replaces"))
     # Before the simulator init: a rejected connect shouldn't build a chat.
     try:
         await SESSION_MANAGER.check_can_add(session_id, MAX_SESSIONS.value)
@@ -815,6 +818,25 @@ async def handle_control_request(request: web.Request):
     if record is not session_handler:
         await session_handler.del_session()
     return _session_initialized_response()
+
+
+async def _end_replaced_session(session_id: object) -> None:
+    """Ends the session a browser says it lost its connection to.
+
+    After a network change no close frame or reset arrives here, so the old
+    session would hold its --max_sessions slot and upstream connection until a
+    ping goes unanswered. The slot frees at once; closing upstream can take
+    UPSTREAM_CLOSE_TIMEOUT_S, so that isn't waited for.
+    """
+    if not _is_valid_session_id(session_id):
+        return
+    record = await SESSION_MANAGER.take_connected(session_id)
+    if record is None:
+        return
+    logging.info("Ending session %s: its browser lost the connection", session_id)
+    task = asyncio.create_task(record.del_session())
+    _ENDING_SESSIONS.add(task)
+    task.add_done_callback(_ENDING_SESSIONS.discard)
 
 
 async def _send_simulator_message(chat, content, session_id: str):

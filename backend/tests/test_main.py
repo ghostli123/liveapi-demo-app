@@ -2948,6 +2948,53 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.02)
                 self.assertEqual(handler.close_code, 1006)
 
+    async def test_connect_ends_the_session_it_replaces(self):
+        # After a network change the browser's socket is dead but no close
+        # reaches the server, so the resume was refused at the limit until a
+        # ping timed out.
+        async with UnresponsiveUpstream() as upstream:
+            with (
+                flagsaver.flagsaver(
+                    common_bag_ws_port=upstream.port, max_sessions=1, ws_heartbeat_s=0
+                ),
+                mock.patch.object(websocket_handler, "UPSTREAM_CLOSE_TIMEOUT_S", 1.5),
+            ):
+                status, body = await self.connect_session("s-lost")
+                self.assertEqual(status, 200, body)
+                await self.client.ws_connect("/ws?session_id=s-lost")
+                record = await main.SESSION_MANAGER.search_item("s-lost")
+                assert record is not None and record.websocket_handler is not None
+                handler = record.websocket_handler
+                async with asyncio.timeout(5):
+                    while handler.server_websocket is None:
+                        await asyncio.sleep(0.02)
+
+                connect = {
+                    "command": "connect",
+                    "session_id": "s-resumed",
+                    "endpoint": "autopush-common",
+                    "location": "us-central1",
+                }
+                # An unknown or malformed ID ends nothing.
+                for replaces in ("s-other", "", 7, None):
+                    resp = await self.client.post(
+                        "/api/control", json={**connect, "replaces": replaces}
+                    )
+                    self.assertEqual(resp.status, 503, replaces)
+                # Doesn't wait for the upstream close.
+                async with asyncio.timeout(1):
+                    resp = await self.client.post(
+                        "/api/control", json={**connect, "replaces": "s-lost"}
+                    )
+                self.assertEqual(resp.status, 200, await resp.text())
+                async with asyncio.timeout(5):
+                    while handler.server_websocket or main._ENDING_SESSIONS:
+                        await asyncio.sleep(0.02)
+                # The old session's cleanup leaves the new one alone.
+                self.assertIsNotNone(
+                    await main.SESSION_MANAGER.search_item("s-resumed")
+                )
+
     async def test_slot_frees_when_browser_leaves_during_handshake(self):
         # Nothing read the browser socket until the proxy started, so its
         # Close went unanswered and the slot stayed held until the upstream

@@ -722,6 +722,29 @@ test("a dropped connection (1006) resumes when the session has a handle", () => 
     assert.deepEqual(plain(api.errors), []);
 });
 
+test("the connect after a dropped connection names the lost session until one succeeds", async () => {
+    const api = connectedApi();
+    api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+    const bodies = [];
+    let up = false;
+    api.sendPostRequest = async (url, body) => {
+        bodies.push(body);
+        if (!up) throw Object.assign(new Error("HTTP 500"), { status: 500 });
+        return {};
+    };
+    api.setupWebSocketToService = () => {};
+    api.webSocket.onclose({ code: 1006, reason: "" });
+    await api.connect();
+    up = true;
+    await api.connect();
+    await api.connect();
+    assert.deepEqual(plain(bodies.map((b) => [b.command, b.replaces ?? null])), [
+        ["connect", "s-1"],
+        ["connect", "s-1"],
+        ["connect", null],
+    ]);
+});
+
 test("a dropped connection without a handle, or before setup, is reported as an error", () => {
     const noHandle = connectedApi();
     noHandle.setResumption(true, "");

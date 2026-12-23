@@ -181,6 +181,19 @@ class SessionManager:
         logging.info("Released session %s while it closes", session_id)
         return True
 
+    async def take_connected(self, session_id: str) -> Optional[SessionBaseModel]:
+        """Removes session_id's record if it has a WebSocket, without ending it.
+
+        Returns:
+            The record, for the caller to end; None if there is none.
+        """
+        async with self._lock:
+            record = self._sessions.get(session_id)
+            if record is None or not record.websocket_handler:
+                return None
+            del self._sessions[session_id]
+            return record
+
     async def remove_pending(self, session_id: str) -> bool:
         """Removes and ends session_id's record if it has no WebSocket yet.
 
