@@ -3773,173 +3773,11 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 "http10_ws_no_host_no_origin",
                 b"GET /ws?session_id=s-http10 HTTP/1.0\r\n\r\n",
             ),
-            (
-                "http11_absolute_uri_mismatched_host",
-                (
-                    f"POST http://evil.example/api/control HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_absolute_uri_mismatched_port",
-                (
-                    f"POST http://127.0.0.1:9999/api/control HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_absolute_uri_evil_host_header",
-                (
-                    f"POST http://127.0.0.1:{port}/api/control HTTP/1.1\r\n"
-                    f"Host: evil.example\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_absolute_uri_port_vs_portless_host",
-                (
-                    f"POST http://127.0.0.1:9999/api/control HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_absolute_uri_portless_vs_host_port",
-                (
-                    f"POST http://127.0.0.1/api/control HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_absolute_uri_https_vs_host_port_80",
-                (
-                    f"POST https://127.0.0.1/api/control HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:80\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_absolute_uri_ipv6_port_vs_portless_host",
-                (
-                    f"POST http://[::1]:9999/api/control HTTP/1.1\r\n"
-                    f"Host: [::1]\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_absolute_uri_ipv6_portless_vs_host_port",
-                (
-                    f"POST http://[::1]/api/control HTTP/1.1\r\n"
-                    f"Host: [::1]:{port}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_absolute_uri_userinfo",
-                (
-                    f"POST http://user:pass@127.0.0.1:{port}/api/control HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_absolute_uri_non_http_scheme",
-                (
-                    f"POST ftp://127.0.0.1:{port}/api/control HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Content-Type: application/json\r\n"
-                    f"Content-Length: {len(body)}\r\n"
-                    f"Connection: close\r\n\r\n"
-                ).encode()
-                + body,
-            ),
-            (
-                "http11_ws_absolute_uri_port_vs_portless_host",
-                (
-                    "GET http://127.0.0.1:9999/ws?session_id=s-abs HTTP/1.1\r\n"
-                    "Host: 127.0.0.1\r\n"
-                    "Connection: close\r\n\r\n"
-                ).encode(),
-            ),
         ):
             with self.subTest(case=name):
                 status, response = await self._raw_bytes_exchange(raw)
                 self.assertEqual(status, 400, response)
                 self.assertIn(b"Invalid Host header", response)
-
-        # Valid absolute-form HTTP/1.1 with matching Host (including IPv6 and
-        # equivalent scheme default ports) works.
-        for label, target, host_hdr in (
-            ("ipv4", f"http://127.0.0.1:{port}/api/control", f"127.0.0.1:{port}"),
-            ("ipv6", f"http://[::1]:{port}/api/control", f"[::1]:{port}"),
-            (
-                "case_insensitive",
-                f"http://LOCALHOST:{port}/api/control",
-                f"localhost:{port}",
-            ),
-            (
-                "http_explicit_80_vs_portless",
-                "http://127.0.0.1:80/api/control",
-                "127.0.0.1",
-            ),
-            (
-                "http_portless_vs_explicit_80",
-                "http://127.0.0.1/api/control",
-                "127.0.0.1:80",
-            ),
-            (
-                "https_portless_vs_explicit_443",
-                "https://127.0.0.1/api/control",
-                "127.0.0.1:443",
-            ),
-            (
-                "https_explicit_443_vs_portless",
-                "https://127.0.0.1:443/api/control",
-                "127.0.0.1",
-            ),
-        ):
-            with self.subTest(absolute_ok=label):
-                status, response = await self._raw_bytes_exchange(
-                    (
-                        f"POST {target} HTTP/1.1\r\n"
-                        f"Host: {host_hdr}\r\n"
-                        f"Content-Type: application/json\r\n"
-                        f"Content-Length: {len(body)}\r\n"
-                        f"Connection: close\r\n\r\n"
-                    ).encode()
-                    + body
-                )
-                self.assertEqual(status, 200, response)
 
         # Duplicate Host headers on HTTP/1.0 are also rejected with 400.
         status, response = await self._raw_bytes_exchange(
@@ -3998,101 +3836,34 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.text, "Invalid Host header")
                 self.assertFalse(called)
 
-    async def test_request_target_matches_host_handles_unbracketed_ipv6_and_url_errors(
-        self,
-    ):
-        req_ipv6 = test_utils.make_mocked_request(
-            "POST", "/api/control", headers={"Host": "[::1]"}
-        )
-        self.assertTrue(
-            main._request_target_matches_host(
-                req_ipv6.clone(host="::1"), "[::1]", "::1", None
-            )
-        )
-        self.assertTrue(
-            main._request_target_matches_host(
-                req_ipv6.clone(host="2001:DB8::1"),
-                "[2001:db8::1]",
-                "2001:db8::1",
-                None,
-            )
-        )
-        self.assertFalse(
-            main._request_target_matches_host(
-                req_ipv6.clone(host="::1"), "[::1]:8080", "::1", 8080
-            )
-        )
-        self.assertFalse(
-            main._request_target_matches_host(
-                req_ipv6.clone(host="::2"), "[::1]", "::1", None
-            )
-        )
-
-        # When aiohttp already cached a URL with an explicit port alongside an
-        # unbracketed IPv6 request.host, the explicit port check still runs.
-        req_scheme_rel_mismatch = test_utils.make_mocked_request(
-            "POST", "//[::1]:9999/api/control", headers={"Host": "[::1]"}
-        )
-        self.assertEqual(req_scheme_rel_mismatch.host, "::1")
-        self.assertFalse(
-            main._request_target_matches_host(
-                req_scheme_rel_mismatch, "[::1]", "::1", None
-            )
-        )
-        req_scheme_rel_match = test_utils.make_mocked_request(
-            "POST", "//[::1]:8080/api/control", headers={"Host": "[::1]:8080"}
-        )
-        self.assertEqual(req_scheme_rel_match.host, "::1")
-        self.assertTrue(
-            main._request_target_matches_host(
-                req_scheme_rel_match, "[::1]:8080", "::1", 8080
-            )
-        )
-
-        # A ValueError from request.url on a non-unbracketed-IPv6 host fails
-        # closed (False) instead of bubbling up as a 500.
-        class _BadUrlRequest:
-            raw_path = "/api/control"
-            host = "LOCALHOST"
-
-            @property
-            def url(self):
-                raise ValueError("invalid URL")
-
-        self.assertFalse(
-            main._request_target_matches_host(
-                _BadUrlRequest(),  # type: ignore[arg-type]
-                "localhost",
-                "localhost",
-                None,
-            )
-        )
-
-        # Full middleware check: cloned unbracketed IPv6 request.host does not
-        # raise ValueError; matching Host succeeds and mismatched port gets 400.
-        calls = 0
-
-        async def ok_handler(_req):
-            nonlocal calls
-            calls += 1
-            return web.Response(text="ok")
-
-        resp_ok = await main.reject_cross_origin(req_ipv6.clone(host="::1"), ok_handler)
-        self.assertEqual(resp_ok.status, 200)
-        self.assertEqual(calls, 1)
-
-        req_ipv6_port = test_utils.make_mocked_request(
-            "POST", "/api/control", headers={"Host": "[::1]:8080"}
-        )
-        for label, req in (
-            ("unbracketed_ipv6_missing_port", req_ipv6_port.clone(host="::1")),
-            ("scheme_rel_ipv6_port_mismatch", req_scheme_rel_mismatch),
+    async def test_absolute_form_target_does_not_bypass_host_and_origin_checks(self):
+        # "POST http://host/path", as sent to a forward proxy: the Host and
+        # Origin headers decide, whatever the target names.
+        own = f"127.0.0.1:{self.client.port}"
+        body = b'{"command":"disconnect","session_id":"s-absolute"}'
+        for method, target, host, origin, expected in (
+            ("POST", f"http://{own}/api/control", own, f"http://{own}", 200),
+            ("POST", f"http://{own}/api/control", "evil.example", None, 403),
+            ("POST", f"http://{own}/api/control", own, "http://evil.example", 403),
+            (
+                "POST",
+                "http://evil.example/api/control",
+                own,
+                "http://evil.example",
+                403,
+            ),
+            ("GET", f"http://{own}/ws", "evil.example", None, 403),
+            ("GET", "http://evil.example/ws", own, "http://evil.example", 403),
         ):
-            with self.subTest(middleware_case=label):
-                resp = await main.reject_cross_origin(req, ok_handler)
-                self.assertEqual(resp.status, 400)
-                self.assertEqual(resp.text, "Invalid Host header")
-        self.assertEqual(calls, 1)
+            with self.subTest(method=method, target=target, host=host, origin=origin):
+                origin_line = f"Origin: {origin}\r\n" if origin else ""
+                status, response = await self._raw_bytes_exchange(
+                    f"{method} {target} HTTP/1.1\r\nHost: {host}\r\n{origin_line}"
+                    f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n".encode()
+                    + body
+                )
+                self.assertEqual(status, expected, response)
 
     async def test_rejects_dns_rebinding_and_foreign_ip_origins(self):
         body = {

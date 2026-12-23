@@ -1400,64 +1400,6 @@ def _is_same_origin(host: str, host_port: int | None, origin: str) -> bool:
     return origin_host == host and origin_port == effective_host_port
 
 
-def _request_target_matches_host(
-    request: web.Request,
-    raw_host_header: str,
-    host: str,
-    host_port: int | None,
-) -> bool:
-    """Whether an absolute-form request target (or custom request.host) agrees with Host."""
-    raw_path = request.raw_path
-    if isinstance(raw_path, str) and not raw_path.startswith("/"):
-        # Absolute-form request target (RFC 9110 §7.1): parse raw_path directly
-        # because aiohttp omits the URI port from request.host (so
-        # `request.host == hosts[0]` even when URI port disagrees with a
-        # portless Host) and overwrites request.url.scheme with the transport's
-        # scheme (losing https's default port 443).
-        try:
-            target = urllib.parse.urlsplit(raw_path)
-            target_scheme = target.scheme.lower()
-            if (
-                not target.scheme.isascii()
-                or target_scheme not in _DEFAULT_PORTS
-                or not raw_path[len(target.scheme) :].startswith("://")
-                or not target.netloc
-            ):
-                return False
-            target_host, target_port = _parse_host_header(target.netloc)
-        except ValueError:
-            return False
-        default_port = _DEFAULT_PORTS[target_scheme]
-        effective_target_port = target_port if target_port is not None else default_port
-        effective_host_port = host_port if host_port is not None else default_port
-        return target_host == host and effective_target_port == effective_host_port
-    req_host_value = request.host
-    if req_host_value != raw_host_header:
-        if not isinstance(req_host_value, str):
-            return False
-        req_host_raw = (
-            f"[{req_host_value}]"
-            if req_host_value.count(":") >= 2 and not req_host_value.startswith("[")
-            else req_host_value
-        )
-        try:
-            req_host, req_port = _parse_host_header(req_host_raw)
-        except ValueError:
-            return False
-        if req_port is None:
-            try:
-                req_port = request.url.explicit_port
-            except ValueError:
-                # aiohttp builds request.url lazily with authority=request.host,
-                # so an unbracketed IPv6 override (e.g. clone(host="::1")) makes
-                # yarl raise ValueError; unbracketed IPv6 carries no port.
-                if req_host_raw == req_host_value:
-                    return False
-        if req_host != host or req_port != host_port:
-            return False
-    return True
-
-
 @web.middleware
 async def reject_cross_origin(request: web.Request, handler):
     """Rejects API and WebSocket requests that other websites' pages make.
@@ -1468,19 +1410,16 @@ async def reject_cross_origin(request: web.Request, handler):
     Host.
     """
     if request.method != "GET" or request.path == "/ws":
-        # Read the Host header directly instead of relying on request.host alone:
-        # on HTTP/1.0 without Host, aiohttp falls back to the portless local
-        # socket IP, which would let Origin: http://127.0.0.1 match on any port.
-        # Also reject absolute-form request targets whose host, scheme,
-        # userinfo, or effective port disagrees with the Host header.
+        # Read the Host header, not request.host: aiohttp takes that from an
+        # absolute-form request target, or on HTTP/1.0 without Host from the
+        # portless local socket IP, which would let Origin: http://127.0.0.1
+        # match on any port.
         hosts = request.headers.getall("Host", ())
         if len(hosts) != 1:
             return web.Response(text="Invalid Host header", status=400)
         try:
             host, host_port = _parse_host_header(hosts[0])
         except ValueError:  # e.g. userinfo/path tricks, bad port, unclosed IPv6
-            return web.Response(text="Invalid Host header", status=400)
-        if not _request_target_matches_host(request, hosts[0], host, host_port):
             return web.Response(text="Invalid Host header", status=400)
         if not await _is_allowed_host(host):
             # %r: the path (percent-decoded) and headers come from the client,
