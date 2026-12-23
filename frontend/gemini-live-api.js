@@ -2391,7 +2391,7 @@ function runGeminiTeardownFallback(instance, methodName, ...args) {
 /**
  * Clears a timeout handle best-effort without letting a throwing `clearTimeout`
  * mask an error or abort rollback.
- * @param {ReturnType<typeof setTimeout> | null | undefined} timer
+ * @param {any} timer
  */
 function clearTimeoutQuietly(timer) {
     if (timer === null || timer === undefined) return;
@@ -2405,7 +2405,7 @@ function clearTimeoutQuietly(timer) {
 /**
  * Clears an interval handle best-effort without letting a throwing
  * `clearInterval` mask an error or abort rollback.
- * @param {ReturnType<typeof setInterval> | null | undefined} interval
+ * @param {any} interval
  */
 function clearIntervalQuietly(interval) {
     if (interval === null || interval === undefined) return;

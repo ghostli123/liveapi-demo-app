@@ -10628,7 +10628,7 @@ function connectBtnClick() {
             isCurrentConnectAttempt
         );
         if (!isCurrentConnectAttempt()) return;
-        const avatarVideo = getAvatarVideoElement(isCurrentConnectAttempt);
+        const avatarVideo = getAvatarVideoElement();
         if (!isCurrentConnectAttempt()) return;
         if (avatarVideo) {
             // No source yet; this only unlocks autoplay.
@@ -11045,7 +11045,7 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
     if (!cleaned) {
         runCleanupStep(
             "stop voice recording stream",
-            () => stopStreamTracks(recorderStream(recorder, isSameTake), "voice recording", isSameTake),
+            () => stopStreamTracks(recorderStream(recorder, isSameTake)),
             isSameTake
         );
     }
@@ -11667,7 +11667,7 @@ async function handleRecordClick() {
             } else {
                 runCleanupStep(
                     "stop voice recording stream",
-                    () => stopStreamTracks(recorderStream(recorder, () => false) || stream, "voice recording", () => false),
+                    () => stopStreamTracks(recorderStream(recorder, () => false) || stream),
                     () => false
                 );
                 clearOwnedRecordingFields();
@@ -11694,12 +11694,7 @@ async function handleRecordClick() {
                 if (!lateStream) return;
                 runCleanupStep(
                     "stop voice recording stream",
-                    () =>
-                        stopStreamTracks(
-                            /** @type {MediaStream | null | undefined} */ (lateStream),
-                            "voice recording",
-                            () => false
-                        ),
+                    () => stopStreamTracks(/** @type {MediaStream | null} */ (lateStream)),
                     () => false
                 );
             };
@@ -11731,15 +11726,15 @@ async function handleRecordClick() {
             stream = /** @type {MediaStream | null} */ (streamResult.value ?? null);
             if (streamResult.superseded || isAttemptStale("recordingAttempt", attempt, attemptCount)) {
                 // The dialog was closed, or Record clicked again, meanwhile.
-                stopStreamTracks(stream, "voice recording", () => false);
+                stopStreamTracks(stream);
                 return;
             }
             if (recordingAbandonCount !== abandonCountAtStart || (modalWasOpen && !isModalOpen())) {
-                stopStreamTracks(stream, "voice recording", () => false);
+                stopStreamTracks(stream);
                 return;
             }
             if (cancelled) {
-                stopStreamTracks(stream, "voice recording", () => false);
+                stopStreamTracks(stream);
                 return;
             }
             if (!stream || typeof stream !== "object") {
@@ -11809,7 +11804,7 @@ async function handleRecordClick() {
                         : isCurrentTake;
                 runCleanupStep(
                     "stop voice recording stream",
-                    () => stopStreamTracks(recorderStream(activeRecorder, isStreamOwned) || stream, "voice recording", isStreamOwned),
+                    () => stopStreamTracks(recorderStream(activeRecorder, isStreamOwned) || stream),
                     isStreamOwned
                 );
                 clearLimitTimer();
@@ -12335,7 +12330,7 @@ async function handleRecordClick() {
                 const isCatchStreamOwned = () => !isCatchFallbackSuperseded();
                 runCleanupStep(
                     "stop voice recording stream",
-                    () => stopStreamTracks(recorderStream(recorder, isCatchStreamOwned) || stream, "voice recording", isCatchStreamOwned),
+                    () => stopStreamTracks(recorderStream(recorder, isCatchStreamOwned) || stream),
                     isCatchStreamOwned
                 );
                 clearLimitTimer();

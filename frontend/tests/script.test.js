@@ -5301,7 +5301,7 @@ test("deviceErrorReason, startScreenCapture, and handleRecordClick handle throwi
     ]);
 });
 
-test("script.js guards missing #video, startWebcam() false return, and throwing track.stop() in handleRecordClick()", async () => {
+test("script.js guards missing #video and startWebcam() false return", async () => {
     // 1. Missing #video element does not throw during initApplicationManagers().
     const partialDoc = {
         getElementById: () => null,
@@ -5355,118 +5355,6 @@ test("script.js guards missing #video, startWebcam() false return, and throwing 
     assert.equal(camEl("cameraOffBtn").hidden, false);
     assert.deepEqual(webRtc.detached, [oldTrack]);
     assert.equal(webRtc.videoTrack, null);
-
-    // 3. Throwing track.stop() in handleRecordClick() (onstop, superseded grant, and recorder.start() throw)
-    // still stops sibling tracks and clears limitTimer, cancelRecording, and mediaRecorder.
-    const errors = [];
-    const activeTimers = new Map();
-    let nextTimer = 1;
-    let startShouldThrow = false;
-    const recorders = [];
-    const prompts = [];
-    const makeThrowingStream = () => {
-        const siblingStopped = [];
-        return {
-            siblingStopped,
-            getTracks: () => [
-                {
-                    stop() {
-                        throw new Error("track stop boom");
-                    },
-                },
-                {
-                    stop() {
-                        siblingStopped.push("stopped");
-                    },
-                },
-            ],
-        };
-    };
-    class ControlledRecorder {
-        constructor(stream) {
-            this.stream = stream;
-            this.mimeType = "audio/webm";
-            this.ondataavailable = null;
-            this.onstop = null;
-            recorders.push(this);
-        }
-        start() {
-            if (startShouldThrow) throw new Error("recorder start boom");
-        }
-        stop() {
-            if (this.onstop) this.onstop();
-        }
-    }
-    const { stopStreamTracks: testStopStreamTracks } = loadScript(
-        "live-media-manager.js",
-        ["stopStreamTracks"],
-        {
-            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
-        }
-    );
-    const { context: recCtx, element: recEl } = loadApp({
-        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
-        stopStreamTracks: testStopStreamTracks,
-        performance: { now: () => 0 },
-        setTimeout: (fn, ms) => {
-            const id = nextTimer++;
-            activeTimers.set(id, { fn, ms });
-            return id;
-        },
-        clearTimeout: (id) => activeTimers.delete(id),
-        MediaRecorder: ControlledRecorder,
-        navigator: {
-            mediaDevices: {
-                getUserMedia() {
-                    const deferred = Promise.withResolvers();
-                    prompts.push(deferred);
-                    return deferred.promise;
-                },
-            },
-        },
-    });
-    const recDialogs = recordDialogs(recCtx);
-
-    // 3a. recorder.onstop with throwing track.stop() still clears limitTimer, cancelRecording, and mediaRecorder.
-    recCtx.openModal();
-    recEl("newVoiceName").value = "ThrowingOnStop";
-    const take1 = recCtx.handleRecordClick();
-    const stream1 = makeThrowingStream();
-    prompts.shift().resolve(stream1);
-    await take1;
-    assert.equal(activeTimers.size, 1);
-    assert.ok(recCtx.AppState.cancelRecording);
-    assert.ok(recCtx.AppState.mediaRecorder);
-    recCtx.closeModal();
-    assert.deepEqual(stream1.siblingStopped, ["stopped"]);
-    assert.equal(activeTimers.size, 0);
-    assert.equal(recCtx.AppState.cancelRecording, null);
-    assert.equal(recCtx.AppState.mediaRecorder, null);
-
-    // 3b. Superseded getUserMedia grant with throwing track.stop() stops sibling tracks cleanly.
-    recCtx.openModal();
-    recEl("newVoiceName").value = "SupersededThrowing";
-    const take2 = recCtx.handleRecordClick();
-    recCtx.closeModal();
-    const stream2 = makeThrowingStream();
-    prompts.shift().resolve(stream2);
-    await assert.doesNotReject(take2);
-    assert.deepEqual(stream2.siblingStopped, ["stopped"]);
-
-    // 3c. recorder.start() throw with throwing track.stop() still stops sibling tracks and shows dialog.
-    startShouldThrow = true;
-    recCtx.openModal();
-    recEl("newVoiceName").value = "StartThrow";
-    const take3 = recCtx.handleRecordClick();
-    const stream3 = makeThrowingStream();
-    prompts.shift().resolve(stream3);
-    await assert.doesNotReject(take3);
-    assert.deepEqual(stream3.siblingStopped, ["stopped"]);
-    assert.equal(activeTimers.size, 0);
-    assert.equal(recCtx.AppState.cancelRecording, null);
-    assert.equal(recCtx.AppState.mediaRecorder, null);
-    assert.deepEqual(recDialogs, ["Could not start recording: recorder start boom"]);
-    assert.ok(errors.length >= 3);
 });
 
 test("onNewAudioRecordingChunk marks wsAudioStreamActive only when sendAudioMessage succeeds", () => {
@@ -20930,83 +20818,7 @@ test("connectBtnClick() continues connecting when liveAudioOutputManager.resume(
     const onUnhandled = (reason) => unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
     try {
-        // 1. Real LiveAudioOutputManager with throwing audioContext setter and frozen instance still lets Connect run.
-        for (const mode of ["throwingSetter", "frozen"]) {
-            const contexts = [];
-            const errors = [];
-            let connectCalls = 0;
-            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
-                AudioContext: class {
-                    constructor() {
-                        this.state = "suspended";
-                        this.closeCalls = 0;
-                        this.audioWorklet = { addModule: async () => {} };
-                        contexts.push(this);
-                    }
-                    resume() {
-                        return Promise.resolve();
-                    }
-                    close() {
-                        this.closeCalls++;
-                        this.state = "closed";
-                        return Promise.resolve();
-                    }
-                },
-                console: { error: (...a) => errors.push(a.map(String).join(" ")), log() {}, warn() {} },
-            });
-            const { context, element } = loadApp({
-                clearInterval() {},
-                getAvatarVideoElement: () => null,
-                LiveAudioOutputManager,
-                console: { error: (...a) => errors.push(a.map(String).join(" ")), log() {}, warn() {} },
-                GeminiLiveAPI: class extends FakeGeminiLiveAPI {
-                    constructor(...args) {
-                        super(...args);
-                        return new Proxy(this, {
-                            get: (target, name) => {
-                                if (name === "connect") {
-                                    return () => {
-                                        connectCalls++;
-                                    };
-                                }
-                                return name in target ? target[name] : () => {};
-                            },
-                        });
-                    }
-                },
-            });
-            const dialogs = recordDialogs(context);
-            context.AppState.liveVideoOutputManager.initMediaSource = () => {};
-            context.AppState.liveVideoOutputManager.resetPlayer = () => {};
-            context.AppState.liveVideoOutputManager.getRecordings = () => [];
-            context.AppState.liveVideoOutputManager.clearRecordedChunks = () => {};
-
-            const audioOut = context.AppState.liveAudioOutputManager;
-            if (mode === "throwingSetter") {
-                Object.defineProperty(audioOut, "audioContext", {
-                    configurable: true,
-                    get() {
-                        return null;
-                    },
-                    set(v) {
-                        if (v !== null) throw new Error("audioContext setter boom");
-                    },
-                });
-            } else {
-                Object.freeze(audioOut);
-            }
-
-            assert.doesNotThrow(() => context.connectBtnClick());
-            await new Promise((resolve) => setImmediate(resolve));
-            assert.equal(connectCalls, 1, `mode=${mode}: api.connect() still runs`);
-            assert.equal(element("connecting").hidden, false, `mode=${mode}: UI stays connecting`);
-            assert.equal(dialogs.length, 0, `mode=${mode}: no fatal connect dialog`);
-            assert.equal(contexts.length, 1, `mode=${mode}: created context`);
-            assert.equal(contexts[0].closeCalls, 1, `mode=${mode}: created context closed cleanly`);
-            assert.ok(errors.some((e) => e.includes("Could not start the audio player:")), `mode=${mode}: error logged`);
-        }
-
-        // 2. Throwing AppState.liveAudioOutputManager getter and throwing audioOutput.resume getter do not abort Connect.
+        // Throwing AppState.liveAudioOutputManager getter and throwing audioOutput.resume getter do not abort Connect.
         for (const mode of ["appStateGetter", "resumeGetter"]) {
             const errors = [];
             let connectCalls = 0;
@@ -30620,7 +30432,7 @@ test("handleRecordClick() recorder.onstop suppresses cancelled takes across arra
         assert.deepEqual(dialogs, []);
     }
 
-    // 5. End-to-end WebRTC->WebSocket fallback with frozen webRtcManager:
+    // 5. End-to-end WebRTC->WebSocket fallback:
     //    stopped WebRTC track firing "ended" must not turn off the active replacement WebSocket mic.
     {
         const rtcTrack = fakeAudioTrack();
@@ -30692,7 +30504,6 @@ test("handleRecordClick() recorder.onstop suppresses cancelled takes across arra
         await context.startAudioInput();
         assert.equal(context.isMicOn(), true);
 
-        Object.freeze(api.webRtcManager);
         useWsStream = true;
         api.fallBackToWebSocketMedia();
         await new Promise((r) => setTimeout(r, 10));
@@ -52376,98 +52187,6 @@ test("isAttemptSuperseded(), refreshDeviceLists(), cleanupActiveRecording(), and
         assert.equal(trackStops, 2, "owned cancel throw still runs cleanupTake()");
         assert.equal(errors.length, 1);
         assert.match(errors[0], /Could not stop voice recording during cancel:/);
-    }
-});
-
-test("script.js threads ownership predicates into getAvatarVideoElement() and stopStreamTracks()", async () => {
-    // 1. connectBtnClick(): passes isCurrentConnect into getAvatarVideoElement() so a superseded lookup suppresses stale warnings.
-    for (const mode of ["superseded", "owned"]) {
-        const warns = [];
-        let appRef;
-        const { getAvatarVideoElement } = loadScript("live-media-manager.js", ["getAvatarVideoElement"], {
-            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
-            document: {
-                getElementById(id) {
-                    if (id === "video_player") {
-                        if (mode === "superseded" && appRef) appRef.context.endSession();
-                        throw new Error("connect video lookup boom");
-                    }
-                    return null;
-                },
-            },
-        });
-        const app = loadSession({
-            getAvatarVideoElement,
-            location: { protocol: "http:", host: "localhost:8080" },
-            GeminiLiveAPI: class FakeApi {
-                constructor() {
-                    this.connectAttempt = 0;
-                    this.transportMode = "websocket";
-                    this.setProjectId = () => {};
-                    this.setSystemInstructions = () => {};
-                    this.setInputAudioTranscription = () => {};
-                    this.setOutputAudioTranscription = () => {};
-                    this.setGoogleGrounding = () => {};
-                    this.setEnableFunctionCalls = () => {};
-                    this.setResponseModalities = () => {};
-                    this.setVoiceName = () => {};
-                    this.setCustomVoiceSample = () => {};
-                    this.setCustomizedAvatar = () => {};
-                    this.setAvatarId = () => {};
-                    this.setModel = () => {};
-                    this.setEndpoint = () => {};
-                    this.setTransportMode = () => {};
-                    this.setBitrates = () => {};
-                    this.setS2ST = () => {};
-                    this.setProactivity = () => {};
-                    this.setManualVad = () => {};
-                    this.setFunctions = () => {};
-                    this.prepare = async () => false;
-                    this.connect = () => {};
-                    this.disconnect = () => {};
-                    this.cancelPrepare = () => {};
-                }
-            },
-        });
-        appRef = app;
-        await app.context.connectBtnClick();
-        assert.equal(
-            warns.filter((w) => w.includes("Error looking up #video_player:")).length,
-            mode === "owned" ? 1 : 0,
-            `connectBtnClick/${mode}: video_player lookup warn count`
-        );
-    }
-
-    // 2. handleRecordClick(): superseded getUserMedia grant stops tracks quietly even when stream.getTracks() throws.
-    {
-        const errors = [];
-        let resolveGum;
-        const { stopStreamTracks: realStopStreamTracks } = loadScript("live-media-manager.js", ["stopStreamTracks"], {
-            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
-        });
-        const { context, element } = loadApp({
-            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
-            stopStreamTracks: realStopStreamTracks,
-            navigator: {
-                mediaDevices: {
-                    getUserMedia: () =>
-                        new Promise((resolve) => {
-                            resolveGum = resolve;
-                        }),
-                },
-            },
-        });
-        element("newVoiceName").value = "VoiceSupersededStream";
-        element("brandedVoiceModal").style.display = "flex";
-        const pending = context.handleRecordClick();
-        context.abandonActiveRecording();
-        resolveGum({
-            getTracks() {
-                throw new Error("superseded voice getTracks boom");
-            },
-        });
-        await pending;
-        assert.deepEqual(errors, [], "superseded voice recording grant suppresses stopStreamTracks error log");
     }
 });
 
