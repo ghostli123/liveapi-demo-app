@@ -414,6 +414,36 @@ const scenarios = {
         }
     },
 
+    async "the input preview and the chat share the window without the avatar pane"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.click("#enableAvatarMode");
+        for (const size of [
+            { width: 1024, height: 768 },
+            { width: 1280, height: 720 },
+            { width: 1440, height: 900 },
+            { width: 2560, height: 1440 },
+        ]) {
+            await page.setViewportSize(size);
+            await page.waitForTimeout(300);
+            const shown = await page.evaluate(() => {
+                const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+                return {
+                    avatar: box(".avatar-output-container").height,
+                    preview: box("#video-preview-container").height,
+                    cutOff: box("#video").bottom - box("#video-preview-container").bottom,
+                    chat: box("#text-chat").height,
+                    messageBottom: box(".text-input-area").bottom,
+                };
+            });
+            const at = `at ${size.width}x${size.height}: ${JSON.stringify(shown)}`;
+            check(shown.avatar === 0, `the avatar pane still shows ${at}`);
+            check(shown.preview >= 140 && shown.chat >= 80, `the preview or the chat is squashed ${at}`);
+            check(shown.preview < 340, `the preview takes the chat's room ${at}`);
+            check(shown.cutOff < 1, `the preview's bottom edge is cut off ${at}`);
+            check(shown.messageBottom <= size.height, `the page needs scrolling ${at}`);
+        }
+    },
+
     async "every icon is in the app's icon fonts"(browser, run) {
         const page = await run.newPage(browser);
         // An icon is a ligature one em wide. A name its font lacks, or a font
