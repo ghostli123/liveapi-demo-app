@@ -485,6 +485,51 @@ const scenarios = {
         checkNoErrors(page);
     },
 
+    async "the branded-voice dialog fits small windows, or scrolls"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.click("#createVoiceBtn");
+        for (const size of [
+            { width: 1280, height: 720 },
+            { width: 844, height: 390 }, // A phone held sideways
+            { width: 412, height: 839 },
+            { width: 320, height: 480 },
+        ]) {
+            await page.setViewportSize(size);
+            await page.waitForTimeout(300);
+            const outside = await page.evaluate(({ width, height }) => {
+                const dialog = document.querySelector("#brandedVoiceModal .modal-content");
+                const isOutside = (selector) => {
+                    const box = document.querySelector(selector).getBoundingClientRect();
+                    return box.top < 0 || box.left < 0 || box.bottom > height || box.right > width;
+                };
+                dialog.scrollTop = 0;
+                const parts = ["#brandedVoiceModal .modal-content", "#closeModalBtn", "#newVoiceName"].filter(isOutside);
+                dialog.scrollTop = dialog.scrollHeight;
+                if (isOutside("#recordButton")) parts.push("#recordButton");
+                return parts;
+            }, size);
+            check(outside.length === 0, `at ${size.width}x${size.height}, out of reach: ${outside.join(", ")}`);
+        }
+        // A tap on a button that is only half in view doesn't scroll to it, unlike Playwright's click.
+        await page.setViewportSize({ width: 667, height: 375 });
+        await page.fill("#newVoiceName", "Test");
+        await page.evaluate(() => {
+            document.querySelector("#brandedVoiceModal .modal-content").scrollTop = 0;
+            document.getElementById("recordButton").click();
+        });
+        await page.waitForFunction(() => document.getElementById("recordTime").textContent !== "");
+        const hidden = await page.evaluate(() => {
+            const dialog = document.querySelector("#brandedVoiceModal .modal-content").getBoundingClientRect();
+            return ["recordButton", "recordTime", "recordStatus"].filter((id) => {
+                const box = document.getElementById(id).getBoundingClientRect();
+                return box.top < dialog.top || box.bottom > dialog.bottom + 1;
+            });
+        });
+        check(hidden.length === 0, `out of view while recording: ${hidden.join(", ")}`);
+        await page.keyboard.press("Escape");
+        checkNoErrors(page);
+    },
+
     async "the input preview and the chat share the window without the avatar pane"(browser, run) {
         const page = await run.newPage(browser);
         await page.click("#enableAvatarMode");

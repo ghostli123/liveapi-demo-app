@@ -2469,6 +2469,9 @@ async function handleRecordClick() {
             };
             showTime();
             timer = setInterval(showTime, 100);
+            // In a short window the time and Stop can be below the dialog's view.
+            const controls = AppUI.getElement("recordControls");
+            if (controls) controls.scrollIntoView({ block: "nearest" });
         } catch (error) {
             console.error("Could not start the reference voice recording:", error);
             if (cancel && AppState.cancelRecording === cancel) AppState.cancelRecording = null;

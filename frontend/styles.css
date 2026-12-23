@@ -631,8 +631,13 @@ video {
   background-color: var(--gcp-surface);
   padding: 24px;
   border-radius: 8px;
+  box-sizing: border-box;
   width: 90%;
-  max-width: 600px;
+  max-width: 648px;
+  /* It scrolls in a window too short for it, such as a phone held sideways. */
+  max-height: calc(100% - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
 }
 

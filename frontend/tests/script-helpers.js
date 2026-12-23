@@ -99,6 +99,7 @@ function fakeElement(id) {
             this.textContent += text;
         },
         focus() {},
+        scrollIntoView() {},
         contains(other) {
             return other === this;
         },
