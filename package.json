@@ -7,6 +7,7 @@
     "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.worklet.json",
     "e2e": "node scripts/browser_e2e.js",
+    "build:icons": "node scripts/build_icon_fonts.js",
     "build:material": "node scripts/build_material_web.js"
   },
   "devDependencies": {

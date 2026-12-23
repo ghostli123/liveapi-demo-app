@@ -20,11 +20,12 @@
 // scenario that passes with some of its checks left out prints "PASS*" and
 // says which.
 
-/* global window, document, customElements, MutationObserver, AppState, handleSessionResumptionReconnect, axe -- used in
+/* global window, document, customElements, getComputedStyle, MutationObserver, AppState, handleSessionResumptionReconnect, axe -- used in
    page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox } = require("playwright-core");
 const fs = require("fs");
 const path = require("path");
+const { usedIcons } = require("./build_icon_fonts.js");
 
 const FLAGS = ["server", "environment", "model", "browser", "chrome", "speech", "mock"];
 const args = {};
@@ -318,6 +319,31 @@ const scenarios = {
         await say(page, "Say hello in one short sentence.", 4000);
         await audit("connected");
         await endSession(page);
+    },
+
+    async "every icon is in the app's icon fonts"(browser, run) {
+        const page = await run.newPage(browser);
+        // An icon is a ligature one em wide. A name its font lacks, or a font
+        // that didn't load, draws the name as text, which is wider.
+        const [icons, symbols] = usedIcons(); // Includes those script.js sets later.
+        const listed = [
+            ...icons.map((name) => ['"Material Icons"', name]),
+            ...symbols.map((name) => ['"Material Symbols Outlined"', name]),
+        ];
+        const asText = await page.evaluate(async (listed) => {
+            const context = document.createElement("canvas").getContext("2d");
+            const shown = [...document.querySelectorAll(".material-icons, .material-symbols-outlined, md-icon")].map(
+                (icon) => [getComputedStyle(icon).fontFamily, icon.textContent.trim()]
+            );
+            const asText = [];
+            for (const [family, name] of [...listed, ...shown]) {
+                context.font = `24px ${family}`;
+                await document.fonts.load(context.font, name);
+                if (Math.abs(context.measureText(name).width - 24) > 0.5) asText.push(`${name} (${family})`);
+            }
+            return asText;
+        }, listed);
+        check(asText.length === 0, `drawn as text: ${asText.join(", ")}`);
     },
 
     async "status icons hold still with reduced motion"(browser, run) {

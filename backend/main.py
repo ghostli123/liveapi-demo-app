@@ -1083,7 +1083,7 @@ CONTENT_SECURITY_POLICY = "; ".join(
         "script-src 'self'",
         "style-src 'self' https://fonts.googleapis.com",
         "style-src-attr 'unsafe-inline'",
-        "font-src https://fonts.gstatic.com",
+        "font-src 'self' https://fonts.gstatic.com",
         "img-src 'self' data: blob:",
         "media-src 'self' blob:",
         "connect-src 'self'",

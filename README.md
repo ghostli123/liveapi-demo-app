@@ -136,6 +136,8 @@ The tests for `script.js` are split by feature: `script-session`, `script-turns`
 
 `frontend/vendor/material-web.js` holds the Material Web components the page uses, bundled from the versions in `package-lock.json` so that the page needs no script CDN. To use another component, add it to the list in `scripts/build_material_web.js`, run `npm install && npm run build:material`, and commit the result. Do the same after updating `@material/web` or `esbuild`; CI fails if the bundle is out of date.
 
+The icons come from Google's Material Icons (`class="material-icons"`) and Material Symbols (`md-icon` and `class="material-symbols-outlined"`) fonts, cut down to the icons the page uses and served from `frontend/vendor/`. After using a new icon, run `npm run build:icons`, which downloads both fonts again from Google Fonts, and commit the result; `icon-fonts.test.js` fails until you do.
+
 `npm run typecheck` runs `tsc` over the frontend scripts with no build or emit. Only files that start with `// @ts-check` report errors; every frontend script does, except the Material Web bundle. A new script needs that line and an entry in the config's `include`. Material Web elements (`md-outlined-select`, `md-checkbox`, ...) have no types here, so `script.js` reads their `value` and `checked` through `AppUI.getControl()`, typed as its `FormControl`. The check is strict about `null` but lets untyped parameters stay `any`. The worklets run in `AudioWorkletGlobalScope`, which has no DOM, so they are checked separately by `tsconfig.worklet.json` against `types/audioworklet.d.ts`; add a new worklet there, not to `tsconfig.json`.
 
 `scripts/smoke_test.py` runs a real session through a running server, the way the browser does, and reports setup latency, media received, and the transcript:
@@ -144,7 +146,7 @@ The tests for `script.js` are split by feature: `script-session`, `script-turns`
 python scripts/smoke_test.py --environment=prod-us-rep --model=gemini-3.8-live --modality=VIDEO
 ```
 
-`scripts/browser_e2e.js` drives the app in headless Chrome (or Firefox, with `--browser=firefox`) against a running server and a real endpoint: an accessibility audit (axe-core's WCAG 2.1 A/AA and best-practice rules on the idle page, the open settings, the branded-voice dialog and a connected session, each at desktop and phone width so settings below the sidebar's fold are checked too), status icons that stop pulsing when the OS asks for reduced motion, text turns over both transports, resumption, function calling, error reporting, and (with `--speech=file.wav`, Chrome only) a spoken turn through the fake microphone and one cut off by Mic off. Each scenario also fails on browser console errors or Content-Security-Policy violations, and an unknown flag stops the script rather than running with the defaults:
+`scripts/browser_e2e.js` drives the app in headless Chrome (or Firefox, with `--browser=firefox`) against a running server and a real endpoint: an accessibility audit (axe-core's WCAG 2.1 A/AA and best-practice rules on the idle page, the open settings, the branded-voice dialog and a connected session, each at desktop and phone width so settings below the sidebar's fold are checked too), every icon drawn from the app's icon fonts, status icons that stop pulsing when the OS asks for reduced motion, text turns over both transports, resumption, function calling, error reporting, and (with `--speech=file.wav`, Chrome only) a spoken turn through the fake microphone and one cut off by Mic off. Each scenario also fails on browser console errors or Content-Security-Policy violations, and an unknown flag stops the script rather than running with the defaults:
 
 ```sh
 npm install
@@ -175,7 +177,7 @@ GitHub Actions runs lint, the unit tests, the browser e2e checks (in Chrome and 
 | `backend/session_management.py` | Per-session state. |
 | `frontend/index.html` | Page layout and settings. |
 | `frontend/script.js` | UI logic: connect, media controls, chat. |
-| `frontend/vendor/` | Material Web components and their licenses, built by `scripts/build_material_web.js`. |
+| `frontend/vendor/` | Material Web components and icon fonts with their licenses, built by `scripts/build_material_web.js` and `scripts/build_icon_fonts.js`. |
 | `frontend/gemini-live-api.js` | Live API client: setup message, message parsing, reconnects. |
 | `frontend/live-media-manager.js` | Microphone, camera, screen, audio and video playback, WebRTC. |
 | `frontend/pcm-processor.js`, `frontend/input-processor.js` | Audio worklets for playback and capture. |
