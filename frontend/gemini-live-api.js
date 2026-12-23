@@ -146,13 +146,15 @@ const CONTROL_TIMEOUT_MS = 15000;
 const CONNECT_ATTEMPTS = 4;
 const RESUME_ATTEMPTS = 12;
 const MAX_RETRY_DELAY_MS = 3000;
-// How often a "connect" may time out. When a link dies silently, the browser's
-// idle HTTP connections (up to 6 per host) die with it, and each one it reuses
-// costs a timeout. So a resume makes 8 short tries, also about 30 s; a Connect
-// gives a slow server CONTROL_TIMEOUT_MS, twice.
+// How often a "connect" may time out. A Connect gives a slow server
+// CONTROL_TIMEOUT_MS, twice. When a link dies silently, the browser's idle HTTP
+// connections (up to 6 per host) die with it, and each one it reuses costs a
+// try. So a resume starts a short try every second without waiting for the
+// earlier ones: 4 at a time, and the last of the 27 ends after 30 s.
 const CONNECT_TIMEOUTS = 2;
-const RESUME_TIMEOUTS = 8;
+const RESUME_TIMEOUTS = 27;
 const RESUME_TIMEOUT_MS = 4000;
+const RESUME_OVERLAP_MS = 1000;
 
 // The longest delay setTimeout supports (a signed 32-bit millisecond count).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
@@ -924,6 +926,7 @@ class GeminiLiveAPI {
                 attempts: resuming ? RESUME_ATTEMPTS : CONNECT_ATTEMPTS,
                 maxTimeouts: resuming ? RESUME_TIMEOUTS : CONNECT_TIMEOUTS,
                 timeoutMs: resuming ? RESUME_TIMEOUT_MS : CONTROL_TIMEOUT_MS,
+                overlapMs: resuming ? RESUME_OVERLAP_MS : 0,
                 isCurrent,
                 signal,
             });
@@ -1840,19 +1843,61 @@ class GeminiLiveAPI {
     }
 
     /**
+     * Like sendPostRequest(), but starts another try every `overlapMs` until
+     * one is answered, `tries` at most. The first reply, or failure other than
+     * a timeout, settles it and aborts the other tries.
+     * @param {string} url
+     * @param {Object} data
+     * @param {{signal?: AbortSignal, timeoutMs: number, overlapMs: number, tries: number}} options
+     * @returns {Promise<Object>} Rejects with an error whose `unanswered`
+     *     counts the tries the server may still act on.
+     */
+    async postOverlapping(url, data, { signal, timeoutMs, overlapMs, tries }) {
+        const controller = new AbortController();
+        const forwardAbort = () => controller.abort(signal?.reason);
+        signal?.addEventListener("abort", forwardAbort, { once: true });
+        /** @type {ReturnType<typeof setTimeout> | undefined} */
+        let timer;
+        try {
+            return await new Promise((resolve, reject) => {
+                let started = 0;
+                let timeouts = 0;
+                const start = () => {
+                    started++;
+                    if (started < tries) timer = setTimeout(start, overlapMs);
+                    this.sendPostRequest(url, data, { signal: controller.signal, timeoutMs }).then(resolve, (error) => {
+                        if (!error?.timeout) {
+                            reject(Object.assign(error, { unanswered: started - 1 }));
+                        } else if (++timeouts === tries) {
+                            reject(Object.assign(error, { unanswered: tries }));
+                        }
+                    });
+                };
+                start();
+            });
+        } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", forwardAbort);
+            controller.abort();
+        }
+    }
+
+    /**
      * Like sendPostRequest(), but retries network failures (not HTTP errors),
      * e.g. while the backend restarts, and timeouts until there have been
      * `maxTimeouts`. The request must be safe to repeat.
      * @param {string} url
      * @param {Object} data
-     * @param {{attempts?: number, maxTimeouts?: number, timeoutMs?: number, isCurrent?: () => boolean,
-     *     signal?: AbortSignal}} [options] -
+     * @param {{attempts?: number, maxTimeouts?: number, timeoutMs?: number, overlapMs?: number,
+     *     isCurrent?: () => boolean, signal?: AbortSignal}} [options] -
+     *     `overlapMs` starts the next try that long after the last one instead
+     *     of waiting for it to time out (see postOverlapping()).
      *     `isCurrent` returning false or `signal` aborting (e.g. after
      *     disconnect()) stops the request and retries; the error then has
      *     `cancelled` set, and `abortedInFlight` if an active request was
      *     aborted.
      * @returns {Promise<Object>} Rejects with the last error, whose `timeouts`
-     *     counts the attempts that timed out (the server may still act on
+     *     counts the tries that got no answer (the server may still act on
      *     those).
      */
     async postWithRetry(
@@ -1862,6 +1907,7 @@ class GeminiLiveAPI {
             attempts = CONNECT_ATTEMPTS,
             maxTimeouts = CONNECT_TIMEOUTS,
             timeoutMs = CONTROL_TIMEOUT_MS,
+            overlapMs = 0,
             isCurrent = () => true,
             signal,
         } = {}
@@ -1886,6 +1932,10 @@ class GeminiLiveAPI {
                 if (!isCurrent() || signal?.aborted) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true });
                 }
+                if (overlapMs > 0) {
+                    const tries = Math.max(1, maxTimeouts - timeouts);
+                    return await this.postOverlapping(url, data, { signal, timeoutMs, overlapMs, tries });
+                }
                 return await this.sendPostRequest(url, data, { signal, timeoutMs });
             } catch (error) {
                 if (error?.cancelled) {
@@ -1896,7 +1946,7 @@ class GeminiLiveAPI {
                 // timeout is retried too, since a new connection can get past
                 // a dead one, but only maxTimeouts times: a server that is up
                 // and stuck would only make the user wait longer.
-                if (error?.timeout) timeouts++;
+                timeouts += error?.unanswered ?? (error?.timeout ? 1 : 0);
                 if (signal?.aborted) {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.

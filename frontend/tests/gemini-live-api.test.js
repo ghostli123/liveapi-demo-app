@@ -1293,7 +1293,29 @@ test("a resume keeps trying to reach the server for 30 s, a Connect for 6 s", as
     assert.deepEqual(await run(resume, 8), { waited: 21000, opened: 1, errors: [] });
 });
 
-test("a resume gets past every idle connection that died with the link", async () => {
+// Runs the live timers in the order they would fire until `done` settles.
+// Returns how long that took, in ms, and the most POSTs open at once.
+async function runTimers(timers, done, openPosts = () => 0) {
+    let settled = false;
+    done.catch(() => {}).finally(() => (settled = true));
+    const due = new Map(); // Timer -> when it fires.
+    let now = 0;
+    let mostOpen = 0;
+    for (;;) {
+        await new Promise((resolve) => setImmediate(resolve));
+        mostOpen = Math.max(mostOpen, openPosts());
+        if (settled) return { now, mostOpen };
+        for (const timer of timers) if (!due.has(timer)) due.set(timer, now + timer.ms);
+        const live = timers.filter((t) => !t.cleared && !t.fired);
+        assert.ok(live.length, "no pending timer");
+        const next = live.reduce((a, b) => (due.get(b) < due.get(a) ? b : a));
+        now = due.get(next);
+        next.fired = true;
+        next.fn();
+    }
+}
+
+test("a resume gets past idle connections that died with the link in a second each", async () => {
     // The browser reuses its idle connections (up to 6 per host) first.
     let connects = 0;
     const { api, posts, timers } = apiWithFetch(() =>
@@ -1301,25 +1323,62 @@ test("a resume gets past every idle connection that died with the link", async (
     );
     let opened = 0;
     api.setupWebSocketToService = () => opened++;
-    const resuming = api.resume("h1");
-    const fired = [];
-    for (let i = 0; i < 6; i++) fired.push(await fireNextTimer(timers));
-    await resuming;
-    assert.deepEqual(fired, Array(6).fill(4000));
+    const { now } = await runTimers(timers, api.resume("h1"));
+    assert.equal(now, 6000);
     assert.equal(opened, 1);
+    // One session, not released, and nothing left running.
+    assert.deepEqual(plain(posts.map((b) => b.command)), Array(7).fill("connect"));
     assert.equal(new Set(posts.map((b) => b.session_id)).size, 1);
+    assert.ok(timers.every((t) => t.cleared || t.fired));
 });
 
-test("a resume the server never answers ends after about 30 s", async () => {
-    const { api, timers } = apiWithFetch((body) => (body.command === "connect" ? "hang" : { text: "{}" }));
+test("a slow reply to a resume's first try still counts", async () => {
+    let answer;
+    const { api, timers } = apiWithFetch(() => "hang");
+    const { fetchJson } = api;
+    let tries = 0;
+    api.fetchJson = (...args) =>
+        ++tries === 1 ? new Promise((resolve) => (answer = resolve)) : fetchJson.apply(api, args);
+    let opened = 0;
+    api.setupWebSocketToService = () => opened++;
+    const resuming = api.resume("h1");
+    await new Promise((resolve) => setImmediate(resolve));
+    const overlap = timers.find((t) => t.ms === 1000);
+    overlap.fired = true;
+    overlap.fn();
+    assert.equal(tries, 2);
+    answer({});
+    await resuming;
+    assert.equal(opened, 1);
+    assert.ok(timers.every((t) => t.cleared || t.fired));
+});
+
+test("a resume the server never answers ends after 30 s, with a few tries at a time", async () => {
+    const { api, posts, timers } = apiWithFetch((body) => (body.command === "connect" ? "hang" : { text: "{}" }));
     const errors = [];
     api.onErrorMessage = (message) => errors.push(message);
-    const resuming = assert.rejects(api.resume("h1"));
-    let waited = 0;
-    for (let i = 0; i < 8; i++) waited += await fireNextTimer(timers);
-    await resuming;
-    assert.equal(waited, 32000);
+    // Each open try has a live 4 s timeout.
+    const openPosts = () => timers.filter((t) => t.ms === 4000 && !t.cleared && !t.fired).length;
+    const { now, mostOpen } = await runTimers(timers, api.resume("h1"), openPosts);
+    assert.equal(now, 30000);
+    assert.ok(mostOpen > 1 && mostOpen < 6, `${mostOpen} at once`); // Browsers allow 6 per host.
     assert.deepEqual(errors, ["Could not resume the session: the server didn't answer within 4 s"]);
+    assert.equal(posts.at(-1).command, "disconnect");
+});
+
+test("a resume whose tries hang and then fail is released", async () => {
+    // The server may still act on the ones that got no answer.
+    let connects = 0;
+    const { api, posts, timers } = apiWithFetch((body) =>
+        body.command === "disconnect" ? { type: "application/json", text: "{}" } : ++connects <= 2 ? "hang" : "network"
+    );
+    const errors = [];
+    api.onErrorMessage = (message) => errors.push(message);
+    await runTimers(timers, api.resume("h1"));
+    assert.deepEqual(errors, ["Could not resume the session: Failed to fetch"]);
+    assert.equal(posts.at(-1).command, "disconnect");
+    await new Promise((resolve) => setImmediate(resolve)); // The release's reply.
+    assert.ok(timers.every((t) => t.cleared || t.fired));
 });
 
 test("a connect that timed out once and then failed otherwise is still released", async () => {
