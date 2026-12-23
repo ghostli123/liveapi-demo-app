@@ -16,11 +16,8 @@ def _reset_credentials_state() -> None:
 
     with get_credentials._cache_lock:
         get_credentials._cached_token = None
-        get_credentials._clear_adc_credentials_locked()
-        get_credentials._preferred_source = None
-        get_credentials._demoted_sources.clear()
-        get_credentials._source_by_tag.clear()
-        get_credentials._recent_invalidations.clear()
+        get_credentials._adc_credentials = None
+        get_credentials._sources = get_credentials._SOURCES
 
 
 @pytest.fixture(autouse=True)

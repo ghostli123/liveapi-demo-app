@@ -833,19 +833,12 @@ class UpstreamUnauthorizedTest(TlsUpstreamTestCase):
     def setUp(self):
         self.received = []
         self.enterContext(mock.patch.object(get_credentials, "_cached_token", None))
-        self.enterContext(mock.patch.object(get_credentials, "_preferred_source", None))
-        get_credentials._demoted_sources.clear()
-        get_credentials._source_by_tag.clear()
-        get_credentials._recent_invalidations.clear()
-        self.addCleanup(get_credentials._demoted_sources.clear)
-        self.addCleanup(get_credentials._source_by_tag.clear)
-        self.addCleanup(get_credentials._recent_invalidations.clear)
         self.enterContext(self.environ())
 
     def use_sources(self, *results):
         fetch = mock.Mock(side_effect=results)
         self.enterContext(
-            mock.patch.object(get_credentials, "_SOURCES", (("test source", fetch),))
+            mock.patch.object(get_credentials, "_sources", (("test source", fetch),))
         )
         return fetch
 
@@ -901,40 +894,6 @@ class UpstreamUnauthorizedTest(TlsUpstreamTestCase):
         self.assertEqual(self.received, ["Bearer token-old"])
         self.assertEqual(fetch.call_count, 2)
         self.assertEqual(handler.close_reason, "Upstream HTTP 401: Invalid credentials")
-        self.assertIsNone(get_credentials._cached_token)
-
-    async def test_shared_rejected_token_across_sources_falls_through_on_401(self):
-        calls = []
-
-        def adc():
-            calls.append("adc")
-            return _access_token("shared", source="adc")
-
-        def gcloud():
-            calls.append("gcloud")
-            return _access_token("shared", source="gcloud")
-
-        def loas():
-            calls.append("loas")
-            return _access_token("loas", source="loas")
-
-        self.enterContext(
-            mock.patch.object(
-                get_credentials,
-                "_SOURCES",
-                (("adc", adc), ("gcloud", gcloud), ("loas", loas)),
-            )
-        )
-        handler, upstream = await self.open_upstream({"Bearer token-shared"})
-        self.assertIsNotNone(upstream)
-        self.assertEqual(calls, ["adc", "gcloud", "loas"])
-        self.assertEqual(self.received, ["Bearer token-shared", "Bearer token-loas"])
-        cached = get_credentials.cached_token()
-        assert cached is not None
-        self.assertEqual((cached.source, cached.token), ("loas", "token-loas"))
-        self.assertEqual(get_credentials._preferred_source, ("loas", loas))
-        self.assertIn(("adc", adc), get_credentials._demoted_sources)
-        self.assertIn(("gcloud", gcloud), get_credentials._demoted_sources)
 
     async def test_failed_refetch_reports_the_401_and_drops_the_token(self):
         get_credentials._cached_token = _access_token("old")

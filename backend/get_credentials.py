@@ -8,13 +8,14 @@ Token sources are tried in order:
    gcloud refreshes through its mTLS token endpoint and still works.
 3. The LOAS helper (common_bag_ws_proxy.par), if present next to this file.
 
+The source that worked last is tried first the next time, and one whose token
+the upstream rejected is tried last.
+
 The token is cached and shared by every session until shortly before it
 expires, so opening a session doesn't cost a token fetch.
 """
 
 import asyncio
-import collections
-from collections.abc import Callable
 import concurrent.futures
 import contextlib
 import contextvars
@@ -69,39 +70,14 @@ class AccessToken:
 
 _lock = threading.Lock()
 _cached_token: AccessToken | None = None
-# Guards writes to _cached_token, _adc_credentials, and source-invalidation
-# state, which invalidate() updates from the event loop while a fetch may hold
-# _lock for many seconds.
+# Guards writes to _cached_token and _sources, which invalidate() makes from the
+# event loop while a fetch may hold _lock for many seconds.
 _cache_lock = threading.Lock()
 # Failed fetches so far, and the last one's error. Callers that waited on _lock
 # while a fetch failed get its error instead of each trying every source again.
 _failed_fetches = 0
 _last_failure = ""
 _adc_credentials: google.auth.credentials.Credentials | None = None
-# Monotonic generation bumped whenever _adc_credentials is cleared under
-# _cache_lock, so an in-flight _token_from_adc() cannot re-store credentials
-# loaded before a concurrent invalidate().
-_adc_credentials_gen = 0
-_SourceEntry = tuple[str, Callable[[], AccessToken]]
-# Last source that succeeded; tried first on future refreshes so environments
-# that rely on a fallback (e.g. LOAS helper when ADC/gcloud are restricted)
-# don't spend ~12 s retrying failing earlier sources against FETCH_TIMEOUT_S.
-_preferred_source: _SourceEntry | None = None
-# Sources whose token was rejected by upstream (invalidate()); tried after
-# other sources so a token valid only for one environment (e.g. gcloud ADC on
-# staging) falls through to another working source (e.g. LOAS) instead of
-# looping on the same rejected source.
-_demoted_sources: set[_SourceEntry] = set()
-_source_by_tag: dict[str, _SourceEntry] = {}
-# Monotonic generation and bounded log of successful invalidate() calls under
-# _cache_lock so get_access_token() can skip recently invalidated token values
-# across sources/calls and tell if an in-flight fetch()'s source was rejected
-# while fetch() was running.
-_invalidation_gen = 0
-_InvalidationEntry = tuple[int, str, tuple[tuple[str, _SourceEntry | None], ...]]
-_recent_invalidations: collections.deque[_InvalidationEntry] = collections.deque(
-    maxlen=16
-)
 
 
 def _utcnow() -> datetime.datetime:
@@ -113,10 +89,7 @@ def _as_utc(expiry: datetime.datetime | None) -> datetime.datetime:
         return _utcnow() + _ASSUMED_LIFETIME
     if expiry.tzinfo is None or expiry.utcoffset() is None:
         return expiry.replace(tzinfo=datetime.timezone.utc)
-    try:
-        return expiry.astimezone(datetime.timezone.utc)
-    except OverflowError:
-        return _utcnow() + _ASSUMED_LIFETIME
+    return expiry.astimezone(datetime.timezone.utc)
 
 
 class _TimedRequest(google.auth.transport.requests.Request):
@@ -151,45 +124,18 @@ def _validate_token(raw: object, source: str) -> str:
     return token
 
 
-def _clear_adc_credentials_locked(
-    expected: google.auth.credentials.Credentials | None = None,
-) -> None:
-    """Clears cached ADC credentials (caller must hold _cache_lock).
-
-    When expected is provided, only clears if _adc_credentials is still that
-    same object. Always bumps _adc_credentials_gen when clearing (or when
-    clearing unconditionally) so an in-flight _token_from_adc() cannot cache
-    credentials loaded before the invalidation.
-    """
-    global _adc_credentials, _adc_credentials_gen
-    if expected is None or _adc_credentials is expected:
-        _adc_credentials = None
-        _adc_credentials_gen += 1
-
-
 def _token_from_adc() -> AccessToken:
     global _adc_credentials
-    with _cache_lock:
-        credentials = _adc_credentials
-        adc_gen = _adc_credentials_gen
-    loaded = credentials is None
+    credentials = _adc_credentials
     if credentials is None:
         credentials, _ = google.auth.default(scopes=list(_SCOPES))
-    try:
-        # Only called when the cache is stale, so always refresh.
-        credentials.refresh(_TimedRequest())
-        token = _validate_token(credentials.token, "ADC refresh")
-        expiry = _as_utc(credentials.expiry)
-    except Exception:
-        if not loaded:
-            with _cache_lock:
-                _clear_adc_credentials_locked(expected=credentials)
-        raise
-    if loaded:
-        with _cache_lock:
-            if _adc_credentials_gen == adc_gen and _adc_credentials is None:
-                _adc_credentials = credentials
-    return AccessToken(token, expiry, "adc")
+    # Kept only if the refresh works, so a new login on disk is picked up.
+    _adc_credentials = None
+    # Only called when the cache is stale, so always refresh.
+    credentials.refresh(_TimedRequest())
+    token = _validate_token(credentials.token, "ADC refresh")
+    _adc_credentials = credentials
+    return AccessToken(token, _as_utc(credentials.expiry), "adc")
 
 
 def _token_from_gcloud() -> AccessToken:
@@ -244,6 +190,8 @@ _SOURCES = (
     ("gcloud CLI", _token_from_gcloud),
     ("LOAS helper", _token_from_loas),
 )
+# _SOURCES in the order to try them. The cached token's source is first.
+_sources = _SOURCES
 
 
 def _fallback_token(error: str) -> AccessToken:
@@ -274,58 +222,9 @@ def _timeout_error() -> str:
     return f"Timed out after {FETCH_TIMEOUT_S} s waiting for an access token"
 
 
-def _ordered_sources_locked(
-    sources: tuple[_SourceEntry, ...] | None = None,
-) -> tuple[_SourceEntry, ...]:
-    """Returns sources with the last working source first and rejected ones last."""
-    first: list[_SourceEntry] = []
-    middle: list[_SourceEntry] = []
-    last: list[_SourceEntry] = []
-    for source in _SOURCES if sources is None else sources:
-        if source in _demoted_sources:
-            last.append(source)
-        elif source == _preferred_source:
-            first.append(source)
-        else:
-            middle.append(source)
-    return tuple(first + middle + last)
-
-
-def _ordered_sources() -> tuple[_SourceEntry, ...]:
-    """Returns _SOURCES with the last working source first and rejected ones last."""
-    with _cache_lock:
-        return _ordered_sources_locked()
-
-
-def _next_source(
-    sources: tuple[_SourceEntry, ...],
-    tried: set[_SourceEntry],
-) -> tuple[_SourceEntry | None, int]:
-    """Returns the highest-priority untried source and current invalidation gen."""
-    with _cache_lock:
-        for source in _ordered_sources_locked(sources):
-            if source not in tried:
-                return source, _invalidation_gen
-        return None, _invalidation_gen
-
-
-def _invalidations_since_locked(
-    gen: int,
-) -> tuple[list[_InvalidationEntry], bool]:
-    """Returns invalidation entries after gen and whether any were evicted."""
-    recent = [entry for entry in _recent_invalidations if entry[0] > gen]
-    overflowed = _invalidation_gen - gen > len(recent)
-    return recent, overflowed
-
-
-def _token_recently_invalidated_locked(token_value: str) -> bool:
-    """Returns whether token_value matches any entry in _recent_invalidations."""
-    return any(tok == token_value for _, tok, _ in _recent_invalidations)
-
-
 def get_access_token() -> AccessToken:
     """Returns a cached or freshly fetched token. Blocks; call off the event loop."""
-    global _cached_token, _failed_fetches, _last_failure, _preferred_source
+    global _cached_token, _failed_fetches, _last_failure, _sources
     failed_before = _failed_fetches
     # Waiting threads would otherwise pile up behind a stuck fetch.
     if not _lock.acquire(timeout=FETCH_TIMEOUT_S):
@@ -337,96 +236,25 @@ def get_access_token() -> AccessToken:
         # for gcloud) would otherwise add up per queued session.
         if _failed_fetches != failed_before:
             return _fallback_token(_last_failure)
-        sources = _SOURCES
-        with _cache_lock:
-            gen_start = _invalidation_gen
-        errors: list[str] = []
-        tried: set[_SourceEntry] = set()
-        # A token whose source was invalidated during fetch() or whose value
-        # was recently invalidated; kept only as a last resort if every other
-        # source fails.
-        deferred: tuple[_SourceEntry, AccessToken, bool] | None = None
-        while True:
-            source_entry, gen_before = _next_source(sources, tried)
-            if source_entry is None:
-                break
-            tried.add(source_entry)
-            name, fetch = source_entry
+        errors = []
+        for source in _sources:
+            name, fetch = source
             try:
                 token = fetch()
             except Exception as e:  # Each source fails in its own way.
                 errors.append(f"{name}: {type(e).__name__}: {e}")
                 continue
-            with _cache_lock:
-                _source_by_tag[token.source] = source_entry
-                _, overflowed_since_start = _invalidations_since_locked(gen_start)
-                same_as_invalidated = (
-                    overflowed_since_start
-                    or _token_recently_invalidated_locked(token.token)
-                )
-                recent_during_fetch, overflowed_during_fetch = (
-                    _invalidations_since_locked(gen_before)
-                )
-                source_invalidated = overflowed_during_fetch or any(
-                    src == source_entry
-                    or ((src is None or src not in sources) and tag == token.source)
-                    for _, _, entry_sources in recent_during_fetch
-                    for tag, src in entry_sources
-                )
-                if source_invalidated or same_as_invalidated:
-                    _demoted_sources.add(source_entry)
-                    if _preferred_source == source_entry:
-                        _preferred_source = None
-                    if token.source == "adc" or source_entry[1] is _token_from_adc:
-                        _clear_adc_credentials_locked()
-                    committed = False
-                else:
-                    _cached_token = token
-                    _preferred_source = source_entry
-                    _demoted_sources.discard(source_entry)
-                    committed = True
-            if committed:
-                if errors:
-                    logging.info("Skipped token sources: %s", "; ".join(errors))
-                logging.info(
-                    "Fetched access token from %s, expires %s",
-                    name,
-                    token.expiry.isoformat(),
-                )
-                return token
-            if source_invalidated:
-                logging.info(
-                    "Access token from %s was invalidated during fetch; "
-                    "keeping source demoted",
-                    name,
-                )
-            else:
-                logging.info(
-                    "Access token from %s matches a recently invalidated token; "
-                    "keeping source demoted",
-                    name,
-                )
-            if deferred is None or (deferred[2] and not same_as_invalidated):
-                deferred = (source_entry, token, same_as_invalidated)
-        if deferred is not None:
-            deferred_source, deferred_token, same_as_invalidated = deferred
             if errors:
                 logging.info("Skipped token sources: %s", "; ".join(errors))
-            with _cache_lock:
-                _, overflowed_since_start = _invalidations_since_locked(gen_start)
-                still_rejected = (
-                    same_as_invalidated
-                    or overflowed_since_start
-                    or _token_recently_invalidated_locked(deferred_token.token)
-                )
-                if not still_rejected:
-                    _cached_token = deferred_token
             logging.info(
                 "Fetched access token from %s, expires %s",
-                deferred_source[0],
-                deferred_token.expiry.isoformat(),
+                name,
+                token.expiry.isoformat(),
             )
-            return deferred_token
+            with _cache_lock:
+                _cached_token = token
+                _sources = (source, *(s for s in _sources if s != source))
+            return token
         _last_failure = "No access token available. " + " | ".join(errors)
         _failed_fetches += 1
         return _fallback_token(_last_failure)
@@ -444,40 +272,16 @@ def invalidate(token: AccessToken) -> bool:
 
     For a token the upstream rejected (revoked, or the ADC account changed, or
     a source whose lifetime was assumed): kept, it would fail every session
-    until it expires. Also demotes that token's source (and the cached token's
-    source, if a different source refreshed the same token value) so the next
-    fetch tries any alternative source before retrying a rejected one, and
-    clears cached ADC credentials when ADC was invalidated so the next ADC
-    attempt reloads them via google.auth.default(). A token another caller
-    already replaced stays replaced.
+    until it expires. Its source is tried last from now on, and ADC is reloaded
+    from disk. A token another caller already replaced stays replaced.
     """
-    global _cached_token, _preferred_source, _invalidation_gen
+    global _adc_credentials, _cached_token, _sources
     with _cache_lock:
-        cached = _cached_token
-        if cached is None or cached.token != token.token:
+        if _cached_token is None or _cached_token.token != token.token:
             return False
         _cached_token = None
-        tags = (
-            (token.source,)
-            if cached.source == token.source
-            else (token.source, cached.source)
-        )
-        rejected_sources: list[tuple[str, _SourceEntry | None]] = []
-        for tag in tags:
-            rejected_source = _source_by_tag.get(tag)
-            rejected_sources.append((tag, rejected_source))
-            if rejected_source is not None:
-                _demoted_sources.add(rejected_source)
-                if _preferred_source == rejected_source:
-                    _preferred_source = None
-        if "adc" in tags or any(
-            src is not None and src[1] is _token_from_adc for _, src in rejected_sources
-        ):
-            _clear_adc_credentials_locked()
-        _invalidation_gen += 1
-        _recent_invalidations.append(
-            (_invalidation_gen, token.token, tuple(rejected_sources))
-        )
+        _adc_credentials = None
+        _sources = (*_sources[1:], _sources[0])
         return True
 
 

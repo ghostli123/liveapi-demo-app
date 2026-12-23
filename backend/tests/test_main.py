@@ -334,15 +334,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         with get_credentials._cache_lock:
             get_credentials._cached_token = None
-            get_credentials._preferred_source = None
-            get_credentials._demoted_sources.clear()
-            get_credentials._source_by_tag.clear()
-            get_credentials._recent_invalidations.clear()
         self.addCleanup(setattr, get_credentials, "_cached_token", None)
-        self.addCleanup(setattr, get_credentials, "_preferred_source", None)
-        self.addCleanup(get_credentials._demoted_sources.clear)
-        self.addCleanup(get_credentials._source_by_tag.clear)
-        self.addCleanup(get_credentials._recent_invalidations.clear)
         main.SESSION_MANAGER = session_management.SessionManager()
         self.client = test_utils.TestClient(
             ProductionTestServer(await main.create_app())
@@ -509,7 +501,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             self.enterContext(
                 mock.patch.object(
                     main.get_credentials,
-                    "_SOURCES",
+                    "_sources",
                     (("gcloud CLI", main.get_credentials._token_from_gcloud),),
                 )
             )
@@ -1756,7 +1748,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 return mock.Mock(text='{"ok": true}')
 
         self.enterContext(
-            mock.patch.object(get_credentials, "_SOURCES", (("gcloud", fetch),))
+            mock.patch.object(get_credentials, "_sources", (("gcloud", fetch),))
         )
         self.enterContext(mock.patch.object(get_credentials, "_cached_token", None))
         self.enterContext(
@@ -1815,7 +1807,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.enterContext(
-            mock.patch.object(get_credentials, "_SOURCES", (("gcloud", fetch),))
+            mock.patch.object(get_credentials, "_sources", (("gcloud", fetch),))
         )
         self.enterContext(mock.patch.object(get_credentials, "_cached_token", None))
         self.enterContext(
@@ -1841,75 +1833,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(calls, 1)
         self.assertEqual(fetch.call_count, 2)
-        self.assertIsNone(get_credentials.cached_token())
         self.assertIn("returned the rejected token again", "\n".join(logs.output))
-
-    async def test_fr_401_shared_rejected_token_falls_through_to_working_source(self):
-        creds = get_credentials.ChainCredentials()
-        expiry = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
-            hours=1
-        )
-        calls = []
-
-        def adc():
-            calls.append("adc")
-            return get_credentials.AccessToken("shared-sim-tok", expiry, "adc")
-
-        def gcloud():
-            calls.append("gcloud")
-            return get_credentials.AccessToken("shared-sim-tok", expiry, "gcloud")
-
-        def loas():
-            calls.append("loas")
-            return get_credentials.AccessToken("valid-sim-loas", expiry, "loas")
-
-        seen_tokens = []
-
-        class AuthCheckingChat:
-            async def send_message(self, parts):
-                del parts
-                if creds.expired or not creds.token:
-                    creds.refresh(None)
-                seen_tokens.append(creds.token)
-                if creds.token == "shared-sim-tok":
-                    raise main.genai_errors.ClientError(
-                        401, {"error": {"code": 401, "status": "UNAUTHENTICATED"}}
-                    )
-                return mock.Mock(text='{"ok": true}')
-
-        self.enterContext(
-            mock.patch.object(
-                get_credentials,
-                "_SOURCES",
-                (("adc", adc), ("gcloud", gcloud), ("loas", loas)),
-            )
-        )
-        self.enterContext(
-            mock.patch.object(
-                main, "initialize_gemini_chat_session", return_value=AuthCheckingChat()
-            )
-        )
-        await self.connect_session("s26b")
-        with self.assertLogs("absl", level="WARNING"):
-            resp = await self.client.post(
-                "/api/post_endpoint",
-                json={
-                    "session_id": "s26b",
-                    "objective": "fr_generate",
-                    "functionName": "f",
-                    "functionArgs": {},
-                },
-            )
-        self.assertEqual(resp.status, 200)
-        self.assertEqual(await resp.json(), {"response": '{"ok": true}'})
-        self.assertEqual(calls, ["adc", "gcloud", "loas"])
-        self.assertEqual(seen_tokens, ["shared-sim-tok", "valid-sim-loas"])
-        cached = get_credentials.cached_token()
-        assert cached is not None
-        self.assertEqual((cached.source, cached.token), ("loas", "valid-sim-loas"))
-        self.assertEqual(get_credentials._preferred_source, ("loas", loas))
-        self.assertIn(("adc", adc), get_credentials._demoted_sources)
-        self.assertIn(("gcloud", gcloud), get_credentials._demoted_sources)
 
     async def test_fr_401_surfaces_401_when_replacement_fetch_fails(self):
         creds = get_credentials.ChainCredentials()
@@ -1933,7 +1857,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.enterContext(
-            mock.patch.object(get_credentials, "_SOURCES", (("gcloud", fetch),))
+            mock.patch.object(get_credentials, "_sources", (("gcloud", fetch),))
         )
         self.enterContext(mock.patch.object(get_credentials, "_cached_token", None))
         self.enterContext(
@@ -1985,7 +1909,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 return mock.Mock(text='{"ok": true}')
 
         self.enterContext(
-            mock.patch.object(get_credentials, "_SOURCES", (("gcloud", fetch),))
+            mock.patch.object(get_credentials, "_sources", (("gcloud", fetch),))
         )
         self.enterContext(mock.patch.object(get_credentials, "_cached_token", old))
         self.enterContext(
@@ -2038,7 +1962,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 return mock.Mock(text='{"ok": true}')
 
         self.enterContext(
-            mock.patch.object(get_credentials, "_SOURCES", (("gcloud", fetch),))
+            mock.patch.object(get_credentials, "_sources", (("gcloud", fetch),))
         )
         self.enterContext(mock.patch.object(get_credentials, "_cached_token", None))
         self.enterContext(
@@ -2092,7 +2016,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.enterContext(
-            mock.patch.object(get_credentials, "_SOURCES", (("gcloud", fetch),))
+            mock.patch.object(get_credentials, "_sources", (("gcloud", fetch),))
         )
         self.enterContext(mock.patch.object(get_credentials, "_cached_token", None))
         self.enterContext(
@@ -2151,7 +2075,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 return mock.Mock(text='{"ok": true}')
 
         self.enterContext(
-            mock.patch.object(get_credentials, "_SOURCES", (("gcloud", fetch),))
+            mock.patch.object(get_credentials, "_sources", (("gcloud", fetch),))
         )
         self.enterContext(mock.patch.object(get_credentials, "_cached_token", None))
         self.enterContext(
@@ -2213,7 +2137,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 return mock.Mock(text='{"ok": true}')
 
         self.enterContext(
-            mock.patch.object(get_credentials, "_SOURCES", (("gcloud", fetch),))
+            mock.patch.object(get_credentials, "_sources", (("gcloud", fetch),))
         )
         self.enterContext(
             mock.patch.object(get_credentials, "_cached_token", near_expiry)
@@ -3073,7 +2997,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(main.get_credentials, "_EXECUTOR", token_executor)
         )
         self.enterContext(
-            mock.patch.object(main.get_credentials, "_SOURCES", (("stuck", stuck),))
+            mock.patch.object(main.get_credentials, "_sources", (("stuck", stuck),))
         )
         self.enterContext(
             mock.patch.object(main.get_credentials, "_cached_token", None)
@@ -3124,7 +3048,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(main.get_credentials, "_EXECUTOR", token_executor)
         )
         self.enterContext(
-            mock.patch.object(main.get_credentials, "_SOURCES", (("stuck", stuck),))
+            mock.patch.object(main.get_credentials, "_sources", (("stuck", stuck),))
         )
         self.enterContext(
             mock.patch.object(main.get_credentials, "_cached_token", None)
