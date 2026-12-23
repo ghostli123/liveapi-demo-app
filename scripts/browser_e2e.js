@@ -438,7 +438,7 @@ const scenarios = {
         }
     },
 
-    async "on a phone the chat stays in view, with the camera's picture over the avatar"(browser, run) {
+    async "on phones and in low windows the chat stays in view, with the camera's picture over the avatar"(browser, run) {
         const page = await run.newPage(browser);
         await connect(page, { transport: "websocket", modality: "AUDIO" });
         await waitConnected(page);
@@ -446,12 +446,16 @@ const scenarios = {
         const layout = () =>
             page.evaluate(() => {
                 const box = (selector) => document.querySelector(selector).getBoundingClientRect();
-                const [preview, avatar] = [box("#video"), box(".avatar-output-container")];
+                const [preview, avatar] = [box(".input-container"), box(".avatar-output-container")];
                 return {
                     video: box("#video_player").height,
                     chat: box("#text-chat").height,
                     messageBottom: box(".text-input-area").bottom,
                     preview: getComputedStyle(document.getElementById("video")).visibility,
+                    previewCard: preview.height - box("#video").height,
+                    clear: [".media-controls", "#chat-container"].every(
+                        (selector) => box(selector).top >= avatar.bottom || box(selector).right <= avatar.left,
+                    ),
                     inAvatar:
                         preview.left >= avatar.left &&
                         preview.right <= avatar.right &&
@@ -463,6 +467,11 @@ const scenarios = {
             { width: 412, height: 839 },
             { width: 600, height: 960 },
             { width: 800, height: 900 },
+            { width: 390, height: 664 }, // With the browser's bars
+            { width: 667, height: 375 }, // Held sideways
+            { width: 844, height: 390 },
+            { width: 820, height: 600 },
+            { width: 1366, height: 625 }, // A small laptop
         ];
         for (const camera of ["off", "on"]) {
             if (camera === "on") {
@@ -474,10 +483,13 @@ const scenarios = {
                 await page.waitForTimeout(300);
                 const shown = await layout();
                 const at = `at ${size.width}x${size.height}, camera ${camera}: ${JSON.stringify(shown)}`;
+                const [minVideo, minChat] = size.height > 700 ? [240, 100] : [200, 72];
                 check(shown.messageBottom <= size.height, `the message box is below the window ${at}`);
-                check(shown.video >= 240 && shown.chat >= 100, `the avatar or the chat is squashed ${at}`);
+                check(shown.video >= minVideo && shown.chat >= minChat, `the avatar or the chat is squashed ${at}`);
+                check(shown.clear, `the avatar covers the controls or the chat ${at}`);
                 check(shown.preview === (camera === "on" ? "visible" : "hidden"), `wrong preview state ${at}`);
                 check(shown.inAvatar, `the preview is outside the avatar's card ${at}`);
+                check(shown.previewCard < 5, `the preview's card is bigger than its picture ${at}`);
             }
         }
         await page.click("#cameraBtn md-filled-icon-button");
@@ -540,6 +552,9 @@ const scenarios = {
             { width: 1280, height: 720 },
             { width: 1440, height: 900 },
             { width: 2560, height: 1440 },
+            { width: 390, height: 664 },
+            { width: 844, height: 390 },
+            { width: 1366, height: 625 },
         ]) {
             await page.setViewportSize(size);
             await page.waitForTimeout(300);
