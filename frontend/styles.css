@@ -107,6 +107,7 @@ details .details-content {
 
 .media-controls {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
   gap: 16px;
 }
@@ -714,10 +715,6 @@ video {
   #video-preview-container.avatar-mode #video {
     max-height: 25vh;
     object-fit: contain;
-  }
-
-  .media-controls {
-    flex-wrap: wrap;
   }
 
   #video-preview-container > div {

@@ -480,6 +480,11 @@ const scenarios = {
             before: () => (document.getElementById("disableDetection").checked = true),
         });
         await waitConnected(page);
+        const clipped = await page.evaluate(() => {
+            const row = document.querySelector(".media-controls");
+            return row.scrollWidth - row.clientWidth;
+        });
+        check(clipped <= 0, `the media controls run ${clipped} px out of their row`);
         await say(page, "Hello.", 1000);
         await page.waitForFunction(() => AppState.geminiLiveApi.latestResumptionHandle, null, { timeout: 15000 });
         // Press "Start speaking" and send text right after resume() drops the
