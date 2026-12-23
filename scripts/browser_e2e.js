@@ -224,6 +224,21 @@ const skip = (reason) => {
     throw new Skip(reason);
 };
 
+// Stands in for the avatar video, at the size the API sends.
+async function showPortraitAvatar(page) {
+    await page.evaluate(async () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 704;
+        canvas.height = 1280;
+        const context = canvas.getContext("2d");
+        setInterval(() => context.fillRect(0, 0, canvas.width, canvas.height), 50);
+        const video = document.getElementById("video_player");
+        video.muted = true;
+        video.srcObject = canvas.captureStream(20);
+        await video.play();
+    });
+}
+
 // Each scenario gets one of these: pages it opens are closed after it ends,
 // and notes say which of its checks it left out.
 class Run {
@@ -377,17 +392,8 @@ const scenarios = {
 
     async "the chat stays in view beside a portrait avatar"(browser, run) {
         const page = await run.newPage(browser);
-        // Stands in for the avatar video, at the size the API sends.
-        await page.evaluate(async () => {
-            const canvas = document.createElement("canvas");
-            canvas.width = 704;
-            canvas.height = 1280;
-            const context = canvas.getContext("2d");
-            setInterval(() => context.fillRect(0, 0, canvas.width, canvas.height), 50);
-            const video = document.getElementById("video_player");
-            video.muted = true;
-            video.srcObject = canvas.captureStream(20);
-            await video.play();
+        await showPortraitAvatar(page);
+        await page.evaluate(() => {
             // Real device names are longer than the fake ones, and widen their menus.
             navigator.mediaDevices.enumerateDevices = async () => [
                 { kind: "videoinput", deviceId: "camera", label: "FaceTime HD Camera (05ac:8514)" },
@@ -432,10 +438,59 @@ const scenarios = {
         }
     },
 
+    async "on a phone the chat stays in view, with the camera's picture over the avatar"(browser, run) {
+        const page = await run.newPage(browser);
+        await connect(page, { transport: "websocket", modality: "AUDIO" });
+        await waitConnected(page);
+        await showPortraitAvatar(page); // Connecting resets the video.
+        const layout = () =>
+            page.evaluate(() => {
+                const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+                const [preview, avatar] = [box("#video"), box(".avatar-output-container")];
+                return {
+                    video: box("#video_player").height,
+                    chat: box("#text-chat").height,
+                    messageBottom: box(".text-input-area").bottom,
+                    preview: getComputedStyle(document.getElementById("video")).visibility,
+                    inAvatar:
+                        preview.left >= avatar.left &&
+                        preview.right <= avatar.right &&
+                        preview.top >= avatar.top &&
+                        preview.bottom <= avatar.bottom,
+                };
+            });
+        const sizes = [
+            { width: 412, height: 839 },
+            { width: 600, height: 960 },
+            { width: 800, height: 900 },
+        ];
+        for (const camera of ["off", "on"]) {
+            if (camera === "on") {
+                await page.click("#cameraOffBtn md-filled-icon-button");
+                await page.waitForFunction(() => document.getElementById("video").videoWidth > 0);
+            }
+            for (const size of sizes) {
+                await page.setViewportSize(size);
+                await page.waitForTimeout(300);
+                const shown = await layout();
+                const at = `at ${size.width}x${size.height}, camera ${camera}: ${JSON.stringify(shown)}`;
+                check(shown.messageBottom <= size.height, `the message box is below the window ${at}`);
+                check(shown.video >= 240 && shown.chat >= 100, `the avatar or the chat is squashed ${at}`);
+                check(shown.preview === (camera === "on" ? "visible" : "hidden"), `wrong preview state ${at}`);
+                check(shown.inAvatar, `the preview is outside the avatar's card ${at}`);
+            }
+        }
+        await page.click("#cameraBtn md-filled-icon-button");
+        await endSession(page);
+        checkNoErrors(page);
+    },
+
     async "the input preview and the chat share the window without the avatar pane"(browser, run) {
         const page = await run.newPage(browser);
         await page.click("#enableAvatarMode");
         for (const size of [
+            { width: 412, height: 839 },
+            { width: 800, height: 900 },
             { width: 1024, height: 768 },
             { width: 1280, height: 720 },
             { width: 1440, height: 900 },

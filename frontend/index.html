@@ -106,7 +106,8 @@
 
       <div class="media-controls" style="margin-top: 16px;">
       <md-outlined-select id="cameraSource" label="Camera"></md-outlined-select>
-        <md-outlined-select id="audioSource" label="Microphone"></md-outlined-select>
+        <!-- On phones it's at the right edge, so its menu has to open leftward. -->
+        <md-outlined-select id="audioSource" label="Microphone" menu-align="end"></md-outlined-select>
         <span id="micBtn" hidden><md-filled-icon-button
             aria-label="Turn microphone off" title="Turn microphone off"><md-icon>mic</md-icon></md-filled-icon-button></span>
         <span id="micOffBtn"><md-filled-icon-button soft-disabled

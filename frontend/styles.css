@@ -706,6 +706,13 @@ video {
   color: var(--gcp-text-secondary);
 }
 
+/* Without the avatar pane, the preview and the chat share the window's height:
+   neither may squeeze the other out. 338px is 16:9 at the preview's width. */
+#video-preview-container:not(.avatar-mode) {
+  min-height: 140px;
+  max-height: min(338px, 30vh);
+}
+
 /* --- Narrow screens --- */
 @media (max-width: 1400px) {
   /* The navigation is decorative; give its width to the demo. */
@@ -716,13 +723,6 @@ video {
 
 /* --- Wider than a phone --- */
 @media (min-width: 801px) {
-  /* Without the avatar pane, the preview and the chat share the window's height:
-     neither may squeeze the other out. 338px is 16:9 at the preview's width. */
-  #video-preview-container:not(.avatar-mode) {
-    min-height: 140px;
-    max-height: min(338px, 30vh);
-  }
-
   /* It grows to fill the card; the resize handle's inline height wins. */
   #video-preview-container:not(.avatar-mode) ~ #chat-container #text-chat {
     height: 80px;
@@ -807,9 +807,17 @@ video {
     overflow: visible;
   }
 
+  /* The window without the header (49px) and the top of the settings, which
+     shows that there is more below. The chat grows to fill it. */
   .main-content {
+    box-sizing: border-box;
+    min-height: calc(100svh - 109px);
     padding: 16px;
     overflow: visible;
+  }
+
+  #text-chat {
+    height: 100px;
   }
 
   .right-sidebar {
@@ -819,21 +827,54 @@ video {
     overflow: visible;
   }
 
-  #video-preview-container.avatar-mode .input-container,
+  #video-preview-container {
+    margin-bottom: 0; /* The controls below have their own. */
+  }
+
   #video-preview-container.avatar-mode .avatar-output-container {
     flex: 1 1 100%;
     min-width: 0;
-    max-width: none;
+    padding: 8px;
   }
 
-  /* The avatar first; the user's own preview small, below it. */
-  #video-preview-container.avatar-mode .avatar-output-container {
-    order: -1;
+  /* Not shown, but it keeps the heading order for screen readers. */
+  #video-preview-container.avatar-mode h2 {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  /* What the rest of the column leaves, with device names on two lines, so that
+     the message box stays in view. */
+  .avatar-mode #video_player {
+    max-height: clamp(240px, 100svh - 580px, 55svh);
+  }
+
+  /* The user's own preview sits small over the avatar's corner, and only while
+     something is captured: a card of its own pushed the chat out of view. */
+  #video-preview-container.avatar-mode .input-container {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 1;
+    min-width: 0;
+    padding: 0;
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .avatar-mode .input-container:has(#previewPlaceholder:not([hidden])) {
+    visibility: hidden;
   }
 
   #video-preview-container.avatar-mode #video {
-    max-height: 25vh;
-    object-fit: contain;
+    width: auto;
+    max-width: 112px;
+    max-height: 140px;
+    aspect-ratio: auto;
   }
 
   #video-preview-container > div {
@@ -854,6 +895,15 @@ video {
     left: 0;
     right: 0;
     min-width: 0;
+  }
+}
+
+/* The device menus share a row, above the buttons. */
+@media (max-width: 600px) {
+  .media-controls md-outlined-select {
+    flex-basis: calc(50% - 8px);
+    min-width: 0;
+    max-width: none;
   }
 }
 
