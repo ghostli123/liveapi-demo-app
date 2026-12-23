@@ -402,14 +402,16 @@ const scenarios = {
             navigator.mediaDevices.dispatchEvent(new Event("devicechange"));
         });
         await page.waitForFunction(() => /MacBook/.test(document.getElementById("audioSource").displayText));
-        for (const size of [
+        for (const { minVideo = 300, ...size } of [
             { width: 820, height: 1106 }, // iPads, upright and on their side
             { width: 1024, height: 1292 },
             { width: 1080, height: 735 },
             { width: 1024, height: 768 },
             { width: 1100, height: 800 },
-            { width: 1280, height: 720 },
-            { width: 1920, height: 1080 },
+            { width: 1101, height: 701, minVideo: 500 },
+            { width: 1280, height: 720, minVideo: 500 }, // Laptops
+            { width: 1440, height: 900, minVideo: 580 },
+            { width: 1920, height: 1080, minVideo: 640 },
         ]) {
             await page.setViewportSize(size);
             await page.waitForTimeout(300);
@@ -432,7 +434,7 @@ const scenarios = {
                 };
             });
             const at = `at ${size.width}x${size.height}: ${JSON.stringify(shown)}`;
-            check(shown.video > 300, `the avatar video is too small ${at}`);
+            check(shown.video > minVideo, `the avatar video is too small ${at}`);
             check(Math.max(shown.messageBottom, shown.videoBottom) <= size.height, `the page needs scrolling ${at}`);
             check(shown.covered.length === 0, `the avatar overlaps its neighbors ${at}`);
             check(shown.chat > 250, `the chat is too narrow ${at}`);
@@ -447,7 +449,8 @@ const scenarios = {
             [820, 1106, 400], // iPads, upright and on their side
             [1024, 1292, 600],
             [1024, 768, 290],
-            [1280, 720, 450],
+            [1280, 720, 500],
+            [1440, 900, 600],
             [1920, 1080, 700],
         ]) {
             await page.setViewportSize({ width, height });
@@ -905,8 +908,10 @@ const scenarios = {
         });
         await waitConnected(page);
         const clipped = await page.evaluate(() => {
+            // Not scrollWidth: that counts the buttons' touch targets, which are wider than the buttons.
             const row = document.querySelector(".media-controls");
-            return row.scrollWidth - row.clientWidth;
+            const right = Math.max(...Array.from(row.children, (control) => control.getBoundingClientRect().right));
+            return Math.round(right - row.getBoundingClientRect().right);
         });
         check(clipped <= 0, `the media controls run ${clipped} px out of their row`);
         await say(page, "Hello.", 1000);

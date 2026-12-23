@@ -241,7 +241,7 @@ details .details-content {
 /* Beside "model speaking" both labels would wrap on a phone, growing the row
    while the user talks, and in a wider or low window the buttons or the title
    share that row; the ear icon says it there, the label stays for screen readers. */
-@media (max-width: 800px), (max-height: 700px), (max-width: 1100px) and (max-height: 800px) {
+@media (max-width: 800px), (max-height: 900px) {
   #hearing { padding: 8px 12px; }
   #hearing .icon-text {
     position: absolute;
@@ -732,7 +732,7 @@ video {
 }
 
 /* --- Narrow screens --- */
-@media (max-width: 1400px) {
+@media (max-width: 1599px) {
   /* The navigation is decorative; give its width to the demo. */
   .left-sidebar {
     display: none;
@@ -794,13 +794,24 @@ video {
     object-fit: contain;
   }
 
-  .avatar-mode #video_player {
-    max-height: clamp(240px, 100vh - 360px, 55vh);
-  }
-
   /* It grows to fill the card; the resize handle's inline height wins. */
   .avatar-mode ~ #chat-container #text-chat {
     height: 80px;
+  }
+}
+
+/* The controls go beside the avatar too, which gets their height. */
+@media (min-width: 1101px) {
+  .main-content > .avatar-mode ~ .media-controls {
+    grid-area: 3 / 1;
+  }
+
+  #video-preview-container.avatar-mode .avatar-output-container {
+    grid-area: 3 / 2 / span 3;
+  }
+
+  .avatar-mode #video_player {
+    max-height: max(55vh, min(100vh - 300px, 360px + 28vh));
   }
 }
 
@@ -865,7 +876,7 @@ video {
 }
 
 /* --- Phones, tablets held upright and low windows --- */
-@media (max-width: 800px), (max-height: 700px), (max-width: 1100px) and (max-height: 800px), (max-aspect-ratio: 5/6) {
+@media (max-width: 800px), (max-height: 900px), (max-aspect-ratio: 5/6) {
   /* Not shown, but it keeps the heading order for screen readers. */
   #video-preview-container.avatar-mode h2 {
     position: absolute;
@@ -875,7 +886,9 @@ video {
     overflow: hidden;
     clip-path: inset(50%);
   }
+}
 
+@media (max-width: 800px), (max-height: 700px), (max-width: 1100px) and (max-height: 900px), (max-aspect-ratio: 5/6) {
   /* The user's own preview sits small over the avatar's corner, and only while
      something is captured: a card of its own pushed the chat out of view. */
   #video-preview-container.avatar-mode .input-container {
@@ -927,10 +940,8 @@ video {
   }
 }
 
-/* --- Stacked, and in low windows such as a small laptop's, height is scarce. ---
-   Up to 1100px wide the settings leave so little width that the controls wrap,
-   which takes more height. */
-@media (max-width: 800px), (max-height: 700px), (max-width: 1100px) and (max-height: 800px) {
+/* --- Stacked, and in low windows such as a laptop's, height is scarce. --- */
+@media (max-width: 800px), (max-height: 900px) {
   body {
     --header-height: 49px;
   }
@@ -1081,8 +1092,9 @@ video {
 }
 
 /* The controls and the chat go beside the avatar, or beside the input preview
-   without it. */
-@media (min-width: 801px) and (max-height: 700px), (min-width: 801px) and (max-width: 1100px) and (max-height: 800px),
+   without it. Up to 1100px wide the settings leave little width, so the controls
+   wrap and need the height of a higher window. */
+@media (min-width: 801px) and (max-height: 700px), (min-width: 801px) and (max-width: 1100px) and (max-height: 900px),
   (min-width: 560px) and (max-height: 500px) {
   /* The first column keeps 288px, for two device menus side by side. */
   .main-content,
@@ -1149,9 +1161,20 @@ video {
   }
 }
 
+/* Wide enough for the input preview to keep its card. */
+@media (min-width: 1101px) and (min-height: 701px) and (max-height: 900px) {
+  #video-preview-container.avatar-mode .input-container {
+    padding: 8px;
+  }
+
+  .avatar-mode #video_player {
+    max-height: min(100svh - var(--header-height) - 90px, 360px + 28vh);
+  }
+}
+
 /* High enough for the device menus one above the other, which leaves a narrow
    window more width for the avatar. */
-@media (min-width: 801px) and (max-width: 1100px) and (min-height: 701px) and (max-height: 800px) {
+@media (min-width: 801px) and (max-width: 1100px) and (min-height: 701px) and (max-height: 900px) {
   .main-content:has(> .avatar-mode) {
     grid-template-columns: minmax(240px, 1fr) fit-content(min(50%, 100% - 256px));
   }
