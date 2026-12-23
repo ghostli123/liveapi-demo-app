@@ -57,59 +57,64 @@ details .details-content {
   vertical-align: middle;
 }
 
+/* With .avatar-mode the input preview and the avatar have a card each; without
+   it the input preview is alone. */
 #video-preview-container {
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  border-radius: 12px;
-  background-color: var(--md-sys-color-surface-container);
-  overflow: hidden;
+  display: flex;
   position: relative;
-  margin-top: 24px;
+  margin-top: 16px;
   margin-bottom: 24px;
 }
 
-#video-preview-container.avatar-mode {
-  display: flex;
-  aspect-ratio: auto;
-  gap: 24px;
-  background-color: transparent;
-  overflow: visible;
-}
-
-#video-preview-container > div {
-  display: none;
+#video-preview-container h2 {
+  margin: 0 0 1em;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--gcp-text-secondary);
 }
 
 #video-preview-container.avatar-mode > div {
   flex: 1;
+  min-width: 0;
   background-color: var(--gcp-surface);
   border: 1px solid var(--gcp-border);
   border-radius: 12px;
   padding: 16px;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 12px;
   box-shadow: 0 1px 2px 0 rgba(60,64,67,.30), 0 1px 3px 1px rgba(60,64,67,.15);
 }
 
-/* Solo Input View */
-#video-preview-container:not(.avatar-mode) > .input-container {
-  display: block;
-  width: 100%;
-  height: 100%;
-  padding: 0; /* It would push the video's bottom edge out of the container. */
+#video-preview-container.avatar-mode .input-container {
+  max-width: 400px;
 }
 
-#video-preview-container:not(.avatar-mode) #video {
+/* The preview and the chat share the window's height: neither may squeeze the
+   other out. 338px is 16:9 at the preview's width. */
+#video-preview-container:not(.avatar-mode) {
   width: 100%;
-  height: 100%;
-  aspect-ratio: auto;
-  object-fit: contain; /* The whole frame, as the model gets it. */
-  border-radius: 0;
+  aspect-ratio: 16 / 9;
+  min-height: 140px;
+  max-height: min(338px, 30vh);
+  border-radius: 12px;
+  background-color: var(--md-sys-color-surface-container);
+  overflow: hidden;
 }
 
-#video-preview-container:not(.avatar-mode) h2 {
+#video-preview-container:not(.avatar-mode) h2,
+#video-preview-container:not(.avatar-mode) .avatar-output-container {
   display: none;
+}
+
+#video-preview-container:not(.avatar-mode) .input-container {
+  width: 100%;
+  max-width: 600px;
+  height: 100%;
+  margin: 0 auto;
+  border-radius: 8px;
+  background-color: #000;
 }
 
 #video {
@@ -117,7 +122,20 @@ details .details-content {
   aspect-ratio: 16 / 9;
   border-radius: 8px;
   background-color: #000;
-  object-fit: cover;
+  object-fit: contain; /* The whole frame, as the model gets it. */
+}
+
+#video-preview-container:not(.avatar-mode) #video {
+  height: 100%;
+  border-radius: 0;
+}
+
+/* Show the whole (portrait) avatar, sized to fit the window. */
+#video_player {
+  max-width: 100%;
+  max-height: 55vh;
+  border-radius: 4px;
+  object-fit: contain;
 }
 
 .media-controls {
@@ -398,82 +416,6 @@ body {
   background-color: #FDBAAB;
 }
 
-/* --- Main Container Layout --- */
-/* --- Avatar Mode Layout --- */
-#video-preview-container .avatar-output-container {
-  display: none;
-  /* Hidden by default */
-}
-
-#video-preview-container.avatar-mode .avatar-output-container {
-  display: flex;
-  flex: 2;
-  /* Small enough to sit beside the input preview in the main column. */
-  min-width: 320px;
-}
-
-/* Show the whole (portrait) avatar, sized to fit the window. */
-#video_player {
-  width: auto;
-  height: auto;
-  max-width: 100%;
-  max-height: 55vh;
-  object-fit: contain;
-}
-
-#video-preview-container.avatar-mode {
-  align-items: flex-start;
-}
-
-#video-preview-container.avatar-mode .input-container {
-  flex: 1;
-  max-width: 400px;
-  /* Compact input view in avatar mode */
-}
-
-#video-preview-container:not(.avatar-mode) .input-container {
-  flex: 1;
-  max-width: 600px;
-  /* Centered and bounded in default mode */
-  margin: 0 auto;
-}
-
-#video-preview-container {
-  display: flex;
-  gap: 24px;
-  margin-top: 16px;
-  flex-wrap: wrap;
-  justify-content: center;
-}
-
-#video-preview-container>div {
-  flex: 1;
-  min-width: 300px;
-  background-color: #000;
-  border-radius: 8px;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  color: white;
-}
-
-#video-preview-container h2 {
-  margin: 0 0 1em;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--gcp-text-secondary);
-}
-
-video {
-  width: 100%;
-  max-width: 100%;
-  max-height: 90vh; /* Increased height for portrait images */
-  border-radius: 4px;
-  aspect-ratio: auto;
-  object-fit: cover;
-}
-
 .app-container {
   display: flex;
   flex-grow: 1;
@@ -724,13 +666,6 @@ video {
   display: none;
 }
 
-/* Without the avatar pane, the preview and the chat share the window's height:
-   neither may squeeze the other out. 338px is 16:9 at the preview's width. */
-#video-preview-container:not(.avatar-mode) {
-  min-height: 140px;
-  max-height: min(338px, 30vh);
-}
-
 /* --- Narrow screens --- */
 @media (max-width: 1599px) {
   /* The navigation is decorative; give its width to the demo. */
@@ -767,7 +702,6 @@ video {
 
   #video-preview-container.avatar-mode > div {
     margin-top: 16px;
-    min-width: 0;
   }
 
   .avatar-mode ~ .media-controls {
@@ -781,7 +715,6 @@ video {
   #video-preview-container.avatar-mode .avatar-output-container {
     grid-area: 4 / 2 / span 2;
     align-self: start;
-    min-width: 0;
   }
 
   .main-content > .avatar-mode ~ #chat-container {
@@ -791,7 +724,6 @@ video {
   /* Small enough for a 720 px high window. */
   #video-preview-container.avatar-mode #video {
     max-height: 19vh;
-    object-fit: contain;
   }
 
   /* It grows to fill the card; the resize handle's inline height wins. */
@@ -841,16 +773,6 @@ video {
     overflow: visible;
   }
 
-  #video-preview-container.avatar-mode .avatar-output-container {
-    flex: 1 1 100%;
-    min-width: 0;
-    padding: 8px;
-  }
-
-  #video-preview-container > div {
-    min-width: 0;
-  }
-
   /* Anchored to the icon it would run off the right edge of a phone, so
      anchor it to the status row and span the content width. */
   #model-state {
@@ -896,7 +818,6 @@ video {
     top: 8px;
     right: 8px;
     z-index: 1;
-    min-width: 0;
     padding: 0;
     border-radius: 8px;
     overflow: hidden;
@@ -1130,11 +1051,6 @@ video {
   #video-preview-container.avatar-mode > .avatar-output-container {
     grid-area: 3 / 2 / span 2;
     align-self: start;
-    min-width: 0;
-  }
-
-  #video-preview-container:not(.avatar-mode) > .input-container {
-    min-width: 0;
   }
 
   #video-preview-container.avatar-mode .input-container {
