@@ -262,6 +262,55 @@ test("an avatar image too large or of an unsupported type is refused and the pre
     assert.equal(element("avatarName").textContent, "Avatar: face.jpg");
 });
 
+test("avatar images over 2 MB are scaled down to 1.2 megapixels; a JPEG stays one, others become PNG", async () => {
+    const calls = [];
+    const { context, element } = loadApp({
+        FileReader: FakeFileReader,
+        createImageBitmap: async (blob) => {
+            if (blob.bytes === "bad") throw new Error("The source image could not be decoded.");
+            return { width: blob.width, height: blob.height, close: () => calls.push("closed") };
+        },
+        OffscreenCanvas: class {
+            constructor(width, height) {
+                Object.assign(this, { width, height });
+            }
+            getContext() {
+                return { drawImage: (bitmap, ...rect) => calls.push(rect.join()) };
+            }
+            async convertToBlob({ type }) {
+                return { type, size: 3, bytes: "abc" };
+            }
+        },
+    });
+    const dialogs = recordDialogs(context);
+    const choose = async (name, type, width, height, { size = 2_000_001, bytes = "big" } = {}) => {
+        const file = { name, type, size, bytes, width, height };
+        await context.handleAvatarFileInputChange({ target: { value: name, files: [file] } });
+        const { image, mimeType } = context.AppState.customAvatar;
+        return [Buffer.from(image, "base64").toString(), mimeType, element("avatarName").textContent];
+    };
+    assert.deepEqual(await choose("photo.jpg", "image/jpeg", 3024, 4032), [
+        "abc", "image/jpeg", "Avatar: photo.jpg (scaled to 960x1280)",
+    ]);
+    assert.deepEqual(calls.splice(0), ["0,0,960,1280", "closed"]);
+    assert.deepEqual(await choose("wide.webp", "image/webp", 3840, 2160), [
+        "abc", "image/png", "Avatar: wide.webp (scaled to 1478x831)",
+    ]);
+    // Never enlarged: a big file of few pixels is only encoded again.
+    assert.deepEqual(await choose("few.png", "image/png", 704, 1280), [
+        "abc", "image/png", "Avatar: few.png (scaled to 704x1280)",
+    ]);
+    calls.length = 0;
+    assert.deepEqual(await choose("small.webp", "image/webp", 3840, 2160, { size: 2_000_000 }), [
+        "big", "image/webp", "Avatar: small.webp",
+    ]);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(dialogs, []);
+    // A file that isn't an image keeps the avatar chosen before.
+    assert.deepEqual(await choose("bad.png", "image/png", 0, 0, { bytes: "bad" }), ["big", "image/webp", "Avatar: small.webp"]);
+    assert.deepEqual(dialogs, ['Could not use "bad.png" as the avatar: The source image could not be decoded.']);
+});
+
 test("the sample avatar is a file in the repo, small enough to send in every setup message on a slow link", async () => {
     const { context } = loadApp({
         FileReader: FakeFileReader,

@@ -20,7 +20,7 @@
 // scenario that passes with some of its checks left out prints "PASS*" and
 // says which.
 
-/* global window, document, customElements, getComputedStyle, MutationObserver, AppState, handleSessionResumptionReconnect,
+/* global window, document, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, AppState, handleSessionResumptionReconnect,
    addMessageToChat, axe -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox } = require("playwright-core");
 const fs = require("fs");
@@ -442,6 +442,49 @@ const scenarios = {
             check(shown.cutOff < 1, `the preview's bottom edge is cut off ${at}`);
             check(shown.messageBottom <= size.height, `the page needs scrolling ${at}`);
         }
+    },
+
+    async "a large avatar image is scaled down and keeps its transparency"(browser, run) {
+        const page = await run.newPage(browser);
+        // Noise doesn't compress: 6 MB, more than the Live API takes. Its left half is transparent.
+        const png = await page.evaluate(async () => {
+            const canvas = new OffscreenCanvas(1440, 2560);
+            const context = canvas.getContext("2d");
+            const image = context.createImageData(canvas.width, canvas.height);
+            for (let i = 0; i < image.data.length; i++) image.data[i] = i % 4 === 3 ? 255 : Math.random() * 256;
+            context.putImageData(image, 0, 0);
+            context.clearRect(0, 0, canvas.width / 2, canvas.height);
+            const bytes = new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer());
+            let binary = "";
+            for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+            return btoa(binary);
+        });
+        const buffer = Buffer.from(png, "base64");
+        check(buffer.length > 5e6, `the test image is only ${buffer.length} bytes`);
+        await page.setInputFiles("#avatarFileInput", { name: "big.png", mimeType: "image/png", buffer });
+        await page.waitForFunction(() => AppState.customAvatar.image, null, { timeout: 15000 });
+        const sent = await page.evaluate(async () => {
+            const { image, mimeType } = AppState.customAvatar;
+            const bytes = Uint8Array.from(atob(image), (c) => c.charCodeAt(0));
+            const bitmap = await createImageBitmap(new Blob([bytes], { type: mimeType }));
+            const context = new OffscreenCanvas(bitmap.width, bitmap.height).getContext("2d");
+            context.drawImage(bitmap, 0, 0);
+            const alphaAt = (x) => context.getImageData(Math.floor(bitmap.width * x), 700, 1, 1).data[3];
+            return {
+                bytes: bytes.length,
+                mimeType,
+                size: `${bitmap.width}x${bitmap.height}`,
+                alpha: [alphaAt(0.25), alphaAt(0.75)],
+                label: document.getElementById("avatarName").textContent,
+            };
+        });
+        check(
+            sent.bytes < 5e6 && sent.mimeType === "image/png" && sent.size === "831x1478" &&
+                sent.alpha[0] === 0 && sent.alpha[1] === 255 &&
+                sent.label === "Avatar: big.png (scaled to 831x1478)",
+            JSON.stringify(sent)
+        );
+        checkNoErrors(page);
     },
 
     async "every icon is in the app's icon fonts"(browser, run) {

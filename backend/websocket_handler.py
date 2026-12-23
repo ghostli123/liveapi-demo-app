@@ -18,7 +18,7 @@ import get_credentials
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 # Most bytes of browser messages held while the upstream connection opens,
 # when nothing pushes back on the browser yet. The setup message is the only
-# large one: at most ~46 MB, with a 20 MB avatar image and a 5-minute voice
+# large one: at most ~26 MB, with a 5 MB avatar image and a 5-minute voice
 # sample in base64. A browser that sends more is closed with 1009.
 MAX_PENDING_CLIENT_BYTES = 64 * 1024 * 1024
 # Charged per held message on top of its length. A tiny message costs ~60

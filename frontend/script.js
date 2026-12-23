@@ -689,13 +689,20 @@ const MIN_VOICE_SAMPLE_S = 10;
 // The voice sample and avatar image travel base64-encoded in the setup message,
 // which the backend caps at 64 MB (MAX_CLIENT_MESSAGE_BYTES in main.py). These
 // limits keep both together well under it: 5 min of 24 kHz 16-bit WAV is
-// 19 MB as base64, a 20 MB image 27 MB.
+// 19 MB as base64, an image at most 7 MB once scaled down (see below).
 const MAX_VOICE_SAMPLE_S = 300;
 // Checked before a voice file is read, so a huge file is refused without
 // decoding it all into memory first. 5 min of uncompressed 96 kHz 24-bit
 // stereo WAV is 173 MB.
 const MAX_VOICE_FILE_BYTES = 200 * 1024 * 1024;
 const MAX_AVATAR_IMAGE_BYTES = 20 * 1024 * 1024;
+// Larger avatar images are scaled down before they are sent. The Live API asks
+// for less than 5 MB, and every Connect and resume uploads the image within
+// SETUP_TIMEOUT_MS: 2 MB takes 21 s at 1 Mbit/s.
+const MAX_UNSCALED_AVATAR_BYTES = 2_000_000;
+// 831x1478 at 9:16, above the 704x1280 the Live API asks for at least. Even a
+// PNG that doesn't compress is under 5 MB at this size (4 bytes per pixel).
+const SCALED_AVATAR_PIXELS = 1280 * 960;
 // Function declarations are posted to /api/post_endpoint, where aiohttp's
 // default client_max_size is 1 MiB. Capping the file at 512 KB leaves headroom
 // for the JSON envelope and rejects oversized files at pick time rather than
@@ -802,6 +809,24 @@ function selectBrandedVoice() {
 }
 
 // --- Custom avatar image ---
+/**
+ * Scales an image down to SCALED_AVATAR_PIXELS. A JPEG stays one; other types
+ * become PNG, which keeps transparency.
+ * @param {Blob} blob
+ * @param {string} mimeType
+ */
+async function scaleAvatarImage(blob, mimeType) {
+    const bitmap = await createImageBitmap(blob);
+    const scale = Math.min(1, Math.sqrt(SCALED_AVATAR_PIXELS / (bitmap.width * bitmap.height)));
+    const canvas = new OffscreenCanvas(Math.round(bitmap.width * scale), Math.round(bitmap.height * scale));
+    const context = /** @type {OffscreenCanvasRenderingContext2D} */ (canvas.getContext("2d"));
+    context.imageSmoothingQuality = "high";
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const type = mimeType === "image/jpeg" ? mimeType : "image/png";
+    return { blob: await canvas.convertToBlob({ type, quality: 0.95 }), size: `${canvas.width}x${canvas.height}` };
+}
+
 /** Sets the avatar image, unless a later avatar choice than `attempt` was made meanwhile. */
 async function setAvatarImage(blob, name, attempt) {
     const mimeType = typeof blob.type === "string" ? blob.type.split(";", 1)[0].trim().toLowerCase() : "";
@@ -816,13 +841,14 @@ async function setAvatarImage(blob, name, attempt) {
             `it is ${formatMegabytes(blob.size)}; images are limited to ${formatMegabytes(MAX_AVATAR_IMAGE_BYTES)}.`
         );
     }
-    const base64 = await blobToBase64(blob);
+    const scaled = blob.size > MAX_UNSCALED_AVATAR_BYTES ? await scaleAvatarImage(blob, mimeType) : null;
+    const base64 = await blobToBase64(scaled ? scaled.blob : blob);
     if (attempt !== AppState.avatarAttempt) return;
     if (!base64) {
         throw new Error("the image is empty.");
     }
-    AppState.customAvatar = { image: base64, mimeType };
-    AppUI.setText("avatarName", `Avatar: ${name}`);
+    AppState.customAvatar = { image: base64, mimeType: scaled ? scaled.blob.type : mimeType };
+    AppUI.setText("avatarName", `Avatar: ${name}${scaled ? ` (scaled to ${scaled.size})` : ""}`);
     AppUI.setHidden("avatarStockLink", false);
 }
 
