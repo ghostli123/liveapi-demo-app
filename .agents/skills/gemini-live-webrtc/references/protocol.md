@@ -7,7 +7,8 @@
 2. The client opens the `BidiGenerateContent` WebSocket and sends `setup` with
    `rtc_setup.offer_sdp`.
 3. The server replies with `setupComplete`, which carries `sessionId` and
-   `rtcSetupComplete.answerSdp`. The client applies the answer with
+   `rtcSetupComplete.answerSdp`. The client adds a foundation to the answer's
+   candidates, which Firefox needs, and applies it with
    `setRemoteDescription()`.
 4. Audio and video flow over the peer connection. Everything else flows over
    the WebSocket.
@@ -154,5 +155,6 @@ decoding of `inlineData` audio, and the playback queue. Keep: `setup`,
 
 Any standards-compliant WebRTC stack works, such as libwebrtc on mobile. The
 same rules apply: add all transceivers before the offer, wait for ICE
-gathering, send the SDP unchanged, and close both connections together. The
-browser is the validated client.
+gathering, send the offer unchanged, add a foundation to the answer's
+candidates, and close both connections together. The browser is the validated
+client.

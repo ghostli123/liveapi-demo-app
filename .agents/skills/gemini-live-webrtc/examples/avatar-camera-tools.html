@@ -97,7 +97,9 @@ async function connect() {
 
     if (msg.setupComplete) {
       log("[setup] session", msg.setupComplete.sessionId, resumptionHandle ? "(resumed)" : "");
-      await peer.setRemoteDescription({ type: "answer", sdp: msg.setupComplete.rtcSetupComplete.answerSdp });
+      // The answer's candidates have no foundation, and Firefox ignores them without one.
+      const answer = msg.setupComplete.rtcSetupComplete.answerSdp.replace(/^a=candidate: /gm, "a=candidate:0 ");
+      await peer.setRemoteDescription({ type: "answer", sdp: answer });
       // The avatar's audio and video tracks don't share a stream, so combine them.
       const video = document.getElementById("avatar");
       video.srcObject = new MediaStream([recvAudio.receiver.track, recvVideo.receiver.track]);

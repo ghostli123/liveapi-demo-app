@@ -70,7 +70,9 @@ blocks playback.
        ? event.data : await event.data.text();
      const msg = JSON.parse(text);
      if (msg.setupComplete) {
-       const answer = msg.setupComplete.rtcSetupComplete.answerSdp;
+       // Firefox ignores the answer's candidates unless they have a foundation.
+       const answer = msg.setupComplete.rtcSetupComplete.answerSdp
+         .replace(/^a=candidate: /gm, "a=candidate:0 ");
        await pc.setRemoteDescription({ type: "answer", sdp: answer });
        player.srcObject = new MediaStream([modelAudio.receiver.track]);
        await player.play();
@@ -113,7 +115,10 @@ resumption, read `references/protocol.md`. Complete, working pages are in
 - Don't add transceivers, create a new offer, or renegotiate after `setup`. To
   switch from camera to screen, call `replaceTrack()` on the existing sender.
 - Send `pc.localDescription.sdp` exactly as the browser produced it. Don't edit
-  the SDP or change its `\r\n` line endings.
+  the offer or change its `\r\n` line endings.
+- Make one edit to the answer, as in step 2: its candidates have an empty
+  foundation (`a=candidate: 1 udp ...`). Chrome accepts them, but Firefox drops
+  them and never connects.
 - A peer connection can't be reused. To resume or reconnect, close both
   connections and repeat steps 1 to 3 with a new peer connection and offer.
 - Write client message fields in snake_case as shown; server messages use
@@ -128,7 +133,8 @@ resumption, read `references/protocol.md`. Complete, working pages are in
 | Close code 1008, `Publisher model ... was not found` | Use `gemini-3.8-live` with the `us` or `eu` endpoint, and the same location in the model name. |
 | Close code 1011 right after `setup` | The offer couldn't be parsed. Send `pc.localDescription.sdp` unchanged. |
 | `ws_proxy.py` answers HTTP 403, `invalid Origin header` | The page isn't served from localhost. Start the proxy with `ORIGINS` set to the page's origin, such as `ORIGINS=https://demo.example.com`. |
-| `connectionState` becomes `failed` | Outbound UDP and TCP port 19305 are blocked. Allow them, or fall back to WebSocket media. |
+| `connectionState` becomes `failed` in Firefox but not in Chrome | The answer was applied without adding a foundation to its candidates. See step 2. |
+| `connectionState` becomes `failed` in every browser | Outbound UDP and TCP port 19305 are blocked. Allow them, or fall back to WebSocket media. |
 | Connected but silent | Playback wasn't started from a user gesture, or the remote track isn't attached to a playing media element. |
 | Close code 1008, `Request had invalid authentication credentials` or `Request is missing required authentication credential` | The access token is missing, invalid, or expired (tokens last about an hour). Mint a fresh one for an account with the Vertex AI User role. |
 

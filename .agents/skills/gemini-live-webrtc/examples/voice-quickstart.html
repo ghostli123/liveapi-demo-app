@@ -62,7 +62,9 @@ async function start() {
     const msg = JSON.parse(text);
     if (msg.setupComplete) {
       log(`[setup] session ${msg.setupComplete.sessionId}`);
-      await peer.setRemoteDescription({ type: "answer", sdp: msg.setupComplete.rtcSetupComplete.answerSdp });
+      // The answer's candidates have no foundation, and Firefox ignores them without one.
+      const answer = msg.setupComplete.rtcSetupComplete.answerSdp.replace(/^a=candidate: /gm, "a=candidate:0 ");
+      await peer.setRemoteDescription({ type: "answer", sdp: answer });
       const player = document.getElementById("player");
       player.srcObject = new MediaStream([modelAudio.receiver.track]);
       await player.play();
