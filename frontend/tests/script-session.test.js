@@ -196,8 +196,8 @@ test("a throw before api.resume() during resumption ends the session instead of 
     assert.equal(disconnected, 1);
     assert.equal(element("connecting").hidden, true);
     assert.equal(element("disconnected").hidden, false);
-    assert.equal(element("connectBtn").disabled, false);
-    assert.equal(element("disconnectBtn").disabled, true);
+    assert.equal(element("connectBtn").softDisabled, false);
+    assert.equal(element("disconnectBtn").softDisabled, true);
     assert.equal(dialogText(), "Could not resume the session: MediaSource failed");
     assert.ok(
         chat.some(
@@ -243,7 +243,7 @@ test("onErrorMessage and onIdleTimeout end the session even if showModal throws"
         assert.throws(() => api[callback]("session ended"), /dialog broken/);
         assert.equal(disconnected, 1, `${callback} should disconnect before showModal`);
         assert.equal(element("disconnected").hidden, false, `${callback} should show disconnected`);
-        assert.equal(element("connectBtn").disabled, false, `${callback} should re-enable Connect`);
+        assert.equal(element("connectBtn").softDisabled, false, `${callback} should re-enable Connect`);
         assert.ok(
             chat.some(([cls, text]) => cls.includes(expectedClass) && text === "session ended"),
             `${callback} should log message in chat before showModal`

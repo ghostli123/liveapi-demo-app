@@ -599,7 +599,7 @@ const scenarios = {
             "no error for the GoAway that wasn't resumed"
         );
         check(/code 1001/.test(await dialog(page)), `dialog: ${await dialog(page)}`);
-        check(!(await page.evaluate(() => document.getElementById("connectBtn").disabled)), "Connect is disabled");
+        check(!(await page.evaluate(() => document.getElementById("connectBtn").softDisabled)), "Connect is disabled");
         checkNoErrors(page);
     },
 
@@ -688,6 +688,41 @@ const scenarios = {
         checkNoErrors(page);
     },
 
+    async "the keyboard focus stays on the controls it uses"(browser, run) {
+        const page = await run.newPage(browser);
+        // An icon button has no ID; the span around it does.
+        const focused = () => page.evaluate(() => document.activeElement?.closest("[id]")?.id || "nothing");
+        const pressEnter = async (expected) => {
+            const before = await focused();
+            await page.keyboard.press("Enter");
+            await page.waitForTimeout(300);
+            const after = await focused();
+            check(after === expected, `Enter on ${before} moved the focus to ${after}, expected ${expected}`);
+        };
+        await choose(page, "envApiHost", ENVIRONMENT);
+        await choose(page, "liveApiModel", MODEL);
+        await choose(page, "transportMode", "websocket");
+        await page.focus("#connectBtn");
+        await pressEnter("connectBtn");
+        await waitConnected(page);
+        const sessionId = await page.evaluate(() => AppState.geminiLiveApi.sessionId);
+        await pressEnter("connectBtn"); // Disabled now, so this does nothing.
+        for (const [off, on] of [["micOffBtn", "micBtn"], ["cameraOffBtn", "cameraBtn"]]) {
+            await page.focus(`#${off} md-filled-icon-button`);
+            await pressEnter(on);
+            await pressEnter(off);
+        }
+        check(
+            (await page.evaluate(() => AppState.geminiLiveApi.sessionId)) === sessionId,
+            "Enter on the disabled Connect started another session"
+        );
+        await page.focus("#disconnectBtn");
+        await pressEnter("disconnectBtn");
+        check(await page.evaluate(() => !document.getElementById("disconnected").hidden), "still connected");
+        check((await dialog(page)) === null, `dialog: ${await dialog(page)}`);
+        checkNoErrors(page);
+    },
+
     async "an idle session ends with a reason"(browser, run) {
         const page = await run.newPage(browser);
         // Shortens the server's --idle_timeout_s (default 15 minutes) to 5 s.
@@ -709,7 +744,7 @@ const scenarios = {
             (await dialog(page)) === "Disconnected after 5 seconds without activity.",
             `dialog: ${await dialog(page)}`
         );
-        check(!(await page.evaluate(() => document.getElementById("connectBtn").disabled)), "Connect is disabled");
+        check(!(await page.evaluate(() => document.getElementById("connectBtn").softDisabled)), "Connect is disabled");
         checkNoErrors(page);
     },
 

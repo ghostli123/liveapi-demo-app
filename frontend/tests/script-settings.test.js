@@ -1,7 +1,7 @@
 // script.js: Saved settings, environment and model choices, and the settings controls.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { fakeElement, fakeStorage, loadApp } = require("./script-helpers");
+const { fakeElement, fakeStorage, loadApp, loadSession } = require("./script-helpers");
 
 test("disabling a Material select also sets aria-disabled, so axe treats it as inactive", () => {
     const { context, element } = loadApp();
@@ -18,6 +18,28 @@ test("disabling a Material select also sets aria-disabled, so axe treats it as i
     context.AppUI.setSelectDisabled("s2stTargetLanguage", false);
     assert.equal(element("s2stTargetLanguage").attributes["aria-disabled"], "false");
     context.AppUI.setSelectDisabled("missing", true); // No element: no throw.
+});
+
+test("a control that hides itself passes on the keyboard focus, and only if it has it", () => {
+    const { context, element, document } = loadSession();
+    context.micOffBtnClick(); // Not focused, e.g. "Start speaking" turning the mic on.
+    assert.equal(document.activeElement, null);
+    for (const [hides, takesFocus, act] of [
+        ["micBtn", "micOffBtn", context.micBtnClick],
+        ["micOffBtn", "micBtn", context.micOffBtnClick],
+        ["fcRemove", "fcUploadBtn", context.removeFunctionDeclarations],
+        ["avatarStockLink", "avatarSampleLink", context.useStockAvatar],
+    ]) {
+        element(hides).focus();
+        act();
+        assert.equal(element(hides).hidden, true);
+        assert.equal(document.activeElement, element(takesFocus), `after ${hides}`);
+    }
+    // The mic is on again; one that stops by itself leaves the focus alone.
+    element("text-message").focus();
+    context.AppState.liveAudioInputManager.onMicrophoneEnded();
+    assert.equal(element("micBtn").hidden, true);
+    assert.equal(document.activeElement, element("text-message"));
 });
 
 test("the metrics icon toggles its panel from the keyboard and closes on Escape or focus leaving", () => {

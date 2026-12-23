@@ -62,6 +62,19 @@ const AppUI = {
         const el = this.getControl(id);
         if (el) el.softDisabled = disabled;
     },
+    /** Shows one element in place of another, which passes on the keyboard focus if it has it. */
+    swap(hideId, showId) {
+        this.setHidden(showId, false);
+        this.passFocus(hideId, showId);
+        this.setHidden(hideId, true);
+    },
+    /** Hiding the focused element would send the next Tab to the top of the page. */
+    passFocus(fromId, toId) {
+        const from = this.getElement(fromId);
+        const to = this.getElement(toId);
+        if (!from || !to || !from.contains(document.activeElement)) return;
+        /** @type {HTMLElement} */ (to.querySelector("md-filled-icon-button") || to).focus();
+    },
     /**
      * Disables a Material select and says so in aria-disabled, which axe
      * reads (it doesn't count a custom element's `disabled`), so the dimmed
@@ -841,6 +854,7 @@ function useStockAvatar() {
     AppState.avatarAttempt++;
     AppState.customAvatar = { image: "", mimeType: "image/png" };
     AppUI.setText("avatarName", "Avatar: Piper (stock)");
+    AppUI.passFocus("avatarStockLink", "avatarSampleLink");
     AppUI.setHidden("avatarStockLink", true);
 }
 
@@ -917,6 +931,7 @@ function removeFunctionDeclarations() {
     AppState.fcAttempt++;
     AppState.functionCallDefinition = null;
     AppUI.setText("fcFileName", "");
+    AppUI.passFocus("fcRemove", "fcUploadBtn");
     AppUI.setHidden("fcRemove", true);
 }
 
@@ -1524,13 +1539,13 @@ function isCameraOn() {
 }
 
 function showMicState(on) {
-    AppUI.setHidden("micBtn", !on);
-    AppUI.setHidden("micOffBtn", on);
+    if (on) AppUI.swap("micOffBtn", "micBtn");
+    else AppUI.swap("micBtn", "micOffBtn");
 }
 
 function showCameraState(on) {
-    AppUI.setHidden("cameraBtn", !on);
-    AppUI.setHidden("cameraOffBtn", on);
+    if (on) AppUI.swap("cameraOffBtn", "cameraBtn");
+    else AppUI.swap("cameraBtn", "cameraOffBtn");
 }
 
 /**
@@ -1949,8 +1964,8 @@ function setAppStatus(status) {
     switch (status) {
         case "disconnected":
             AppUI.setHidden("disconnected", false);
-            AppUI.setDisabled("connectBtn", false);
-            AppUI.setDisabled("disconnectBtn", true);
+            AppUI.setSoftDisabled("connectBtn", false);
+            AppUI.setSoftDisabled("disconnectBtn", true);
 
             if (AppState.liveVideoOutputManager) {
                 const recordings = AppState.liveVideoOutputManager.getRecordings();
@@ -1977,17 +1992,17 @@ function setAppStatus(status) {
             break;
         case "connecting":
             AppUI.setHidden("connecting", false);
-            AppUI.setDisabled("connectBtn", true);
+            AppUI.setSoftDisabled("connectBtn", true);
             // Disconnect cancels a connect that is taking too long.
-            AppUI.setDisabled("disconnectBtn", false);
+            AppUI.setSoftDisabled("disconnectBtn", false);
             // It shows during a resume, when no turn can start yet.
             AppUI.setSoftDisabled("turnBtn", true);
             break;
         case "connected":
             AppUI.setHidden("connected", false);
             AppUI.setSoftDisabled("turnBtn", false);
-            AppUI.setDisabled("connectBtn", true);
-            AppUI.setDisabled("disconnectBtn", false);
+            AppUI.setSoftDisabled("connectBtn", true);
+            AppUI.setSoftDisabled("disconnectBtn", false);
             break;
         case "speaking":
             AppUI.setHidden("speaking", false);
@@ -2033,7 +2048,7 @@ function setMediaButtonsEnabled(enabled) {
         const element = AppUI.getElement(id);
         /** @type {FormControl | null} */
         const iconBtn = element && element.querySelector("md-filled-icon-button");
-        if (iconBtn) iconBtn.disabled = !enabled;
+        if (iconBtn) iconBtn.softDisabled = !enabled;
     }
 }
 

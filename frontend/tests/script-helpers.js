@@ -91,6 +91,9 @@ function fakeElement(id) {
         replaceChildren() {},
         appendChild() {},
         focus() {},
+        contains(other) {
+            return other === this;
+        },
         querySelector: () => null,
     };
 }
@@ -141,6 +144,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "handleModelChange",
         "newUserMessage",
         "turnBtnClick",
+        "micBtnClick",
         "micOffBtnClick",
         "handleFunctionCallRequest",
         "handleSessionResumptionReconnect",

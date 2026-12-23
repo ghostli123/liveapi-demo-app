@@ -109,17 +109,17 @@
         <md-outlined-select id="audioSource" label="Microphone"></md-outlined-select>
         <span id="micBtn" hidden><md-filled-icon-button
             aria-label="Turn microphone off" title="Turn microphone off"><md-icon>mic</md-icon></md-filled-icon-button></span>
-        <span id="micOffBtn"><md-filled-icon-button disabled
+        <span id="micOffBtn"><md-filled-icon-button soft-disabled
             aria-label="Turn microphone on" title="Turn microphone on"><md-icon>mic_off</md-icon></md-filled-icon-button></span>
         <div id="micLevel" class="mic-level" hidden title="Microphone level"><div id="micLevelBar"></div></div>
         <span id="cameraBtn" hidden><md-filled-icon-button
             aria-label="Turn camera off" title="Turn camera off"><md-icon>videocam</md-icon></md-filled-icon-button></span>
-        <span id="cameraOffBtn"><md-filled-icon-button disabled
+        <span id="cameraOffBtn"><md-filled-icon-button soft-disabled
             aria-label="Turn camera on" title="Turn camera on"><md-icon>videocam_off</md-icon></md-filled-icon-button></span>
         <!-- Material buttons ignore the hidden attribute, so hide a wrapper. -->
         <span id="turnBtnWrap" hidden><md-filled-tonal-button id="turnBtn"
           title="Automatic speech detection is off: mark where your turn starts and ends">Start speaking</md-filled-tonal-button></span>
-        <span id="screenBtn"><md-filled-icon-button disabled
+        <span id="screenBtn"><md-filled-icon-button soft-disabled
             aria-label="Share screen" title="Share screen"><md-icon>present_to_all</md-icon></md-filled-icon-button></span>
       </div>
 
@@ -194,7 +194,7 @@
         </md-outlined-select>
         <div class="button-group">
           <md-filled-button id="connectBtn">Connect</md-filled-button>
-          <md-outlined-button id="disconnectBtn" disabled>Disconnect</md-outlined-button>
+          <md-outlined-button id="disconnectBtn" soft-disabled>Disconnect</md-outlined-button>
         </div>
       </div>
 
