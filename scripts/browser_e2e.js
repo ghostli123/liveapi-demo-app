@@ -354,25 +354,64 @@ const scenarios = {
             for (let i = 0; i < 60; i++) addMessageToChat(`Line ${i}`, "model");
         });
         await page.waitForTimeout(300);
-        // The avatar video takes the room as a line arrives, so the line's
+        // The input preview takes the room as a line arrives, so the line's
         // scroll event comes after the chat has shrunk.
         await page.evaluate(() => {
             addMessageToChat("The newest line", "model");
-            document.getElementById("video_player").style.height = "500px";
+            document.querySelector(".input-container").style.height = "400px";
         });
         await page.waitForTimeout(300);
         const short = await chat();
-        check(short.height < tall.height, "a taller avatar video didn't shrink the chat");
+        check(short.height < tall.height, "a taller input preview didn't shrink the chat");
         check(short.hidden < 24, `the newest line is ${short.hidden} px below the chat's view`);
         // The resize handle sets an inline height.
         await page.evaluate(() => {
-            document.getElementById("video_player").style.height = "";
+            document.querySelector(".input-container").style.height = "";
             document.getElementById("text-chat").style.height = "120px";
         });
         await page.waitForTimeout(300);
         const dragged = await chat();
         check(dragged.height < 150, `the chat is ${dragged.height} px high after being dragged to 120 px`);
         check(dragged.hidden < 24, "the newest line went out of view after dragging the chat's handle");
+    },
+
+    async "the chat stays in view beside a portrait avatar"(browser, run) {
+        const page = await run.newPage(browser);
+        // Stands in for the avatar video, at the size the API sends.
+        await page.evaluate(async () => {
+            const canvas = document.createElement("canvas");
+            canvas.width = 704;
+            canvas.height = 1280;
+            const context = canvas.getContext("2d");
+            setInterval(() => context.fillRect(0, 0, canvas.width, canvas.height), 50);
+            const video = document.getElementById("video_player");
+            video.muted = true;
+            video.srcObject = canvas.captureStream(20);
+            await video.play();
+        });
+        for (const size of [
+            { width: 1100, height: 800 },
+            { width: 1280, height: 720 },
+            { width: 1920, height: 1080 },
+        ]) {
+            await page.setViewportSize(size);
+            await page.waitForTimeout(300);
+            const shown = await page.evaluate(() => {
+                const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+                return {
+                    video: box("#video_player").height,
+                    videoBottom: box("#video_player").bottom,
+                    avatarLeft: box(".avatar-output-container").left,
+                    previewRight: box(".input-container").right,
+                    chatRight: box("#chat-container").right,
+                    messageBottom: box(".text-input-area").bottom,
+                };
+            });
+            const at = `at ${size.width}x${size.height}: ${JSON.stringify(shown)}`;
+            check(shown.video > 300, `the avatar video is too small ${at}`);
+            check(Math.max(shown.messageBottom, shown.videoBottom) <= size.height, `the page needs scrolling ${at}`);
+            check(Math.max(shown.previewRight, shown.chatRight) <= shown.avatarLeft, `the avatar is covered ${at}`);
+        }
     },
 
     async "every icon is in the app's icon fonts"(browser, run) {
