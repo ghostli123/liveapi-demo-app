@@ -124,7 +124,7 @@
       </div>
 
       <div id="chat-container" style="margin-top: 18px; flex-grow: 1;">
-        <div id="text-chat" aria-live="polite"></div>
+        <div id="text-chat" role="log" aria-label="Chat messages" aria-live="polite" tabindex="0"></div>
         <div class="text-input-area">
           <md-outlined-text-field id="text-message" label="Send a text message"></md-outlined-text-field>
           <md-icon-button id="sendMessageBtn" aria-label="Send message" title="Send message"><md-icon>send</md-icon></md-icon-button>

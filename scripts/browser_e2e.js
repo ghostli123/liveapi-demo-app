@@ -20,8 +20,8 @@
 // scenario that passes with some of its checks left out prints "PASS*" and
 // says which.
 
-/* global window, document, customElements, getComputedStyle, MutationObserver, AppState, handleSessionResumptionReconnect, axe -- used in
-   page.evaluate() callbacks, which run in the app page */
+/* global window, document, customElements, getComputedStyle, MutationObserver, AppState, handleSessionResumptionReconnect,
+   addMessageToChat, axe -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox } = require("playwright-core");
 const fs = require("fs");
 const path = require("path");
@@ -320,7 +320,17 @@ const scenarios = {
         await connect(page, { transport: "websocket" });
         await waitConnected(page);
         await say(page, "Say hello in one short sentence.", 4000);
-        await audit("connected");
+        // Enough lines, of every kind, that the chat scrolls: it has to be
+        // reachable from the keyboard then.
+        const scrolls = await page.evaluate(() => {
+            const kinds = ["user", "model", "system", "error"];
+            for (let i = 0; i < 40; i++) addMessageToChat(`Line ${i}`, kinds[i % kinds.length]);
+            const textChat = document.getElementById("text-chat");
+            return textChat.scrollHeight > textChat.clientHeight;
+        });
+        check(scrolls, "40 lines didn't make the chat scroll");
+        check((await page.getByRole("log", { name: "Chat messages" }).count()) === 1, "the chat has no role or name");
+        await audit("connected, with a long chat");
         await endSession(page);
     },
 
