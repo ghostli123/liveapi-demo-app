@@ -63,8 +63,8 @@ class SessionManager:
     in an asynchronous environment.
     """
 
-    # How long an abandoned session ID stays refused. It covers the
-    # frontend's connect retries (4 tries of up to 15 s, 6 s of backoff).
+    # How long an abandoned session ID stays refused. It outlasts the
+    # frontend's connect retries, which take about a minute at most.
     ABANDONED_ID_TTL_S = 120
     # Most abandoned IDs remembered; the oldest are forgotten first.
     MAX_ABANDONED_IDS = 10_000
