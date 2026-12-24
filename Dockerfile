@@ -4,7 +4,6 @@ FROM mirror.gcr.io/library/python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PROJECT_ID=live-api-webrtc-testing \
     PORT=8080
 
 WORKDIR /app
@@ -31,6 +30,8 @@ EXPOSE 8080
 # cleanly instead of being killed when the grace period ends. Outside Cloud Run
 # the server binds 127.0.0.1, which `docker run -p` can't reach; publish the
 # port as `-p 127.0.0.1:8080:8080` to keep it off the network.
+# Without $PROJECT_ID the flag is empty, and the server uses
+# $GOOGLE_CLOUD_PROJECT or its default.
 # "$@" is any arguments after the image name, or from `gcloud run deploy
 # --args`: more server flags. The last item is the shell's $0, not an argument.
 ENTRYPOINT ["/bin/sh", "-c", "exec python main.py --project_id=\"$PROJECT_ID\" --host=0.0.0.0 \"$@\"", "main.py"]

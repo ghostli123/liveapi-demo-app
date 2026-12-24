@@ -55,7 +55,7 @@ Requires Python 3.11 or later.
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--project_id` | `$GOOGLE_CLOUD_PROJECT`, then `live-api-webrtc-testing` | Project used for Live API sessions and the function-call simulator. |
+| `--project_id` | `$GOOGLE_CLOUD_PROJECT`, then `live-api-webrtc-testing` | Project used for Live API sessions and the function-call simulator. The Docker image takes it from `$PROJECT_ID` first, as in the [Cloud Run command](#deploy-to-cloud-run). |
 | `--allowed_host_suffixes` | `.googleapis.com` | Upstream hosts the proxy may connect to. The proxy sends its access token to these hosts, so keep the list tight. Each entry is a domain matching itself and its subdomains (`example.com` and `.example.com` both match `live.example.com`, not `evilexample.com`). Upstream redirects aren't followed, so the token can't reach a host outside the list. |
 | `--allowed_hosts` | none | Extra host names browsers may use to reach the server, such as a custom domain or the public host of a proxy that rewrites `Host`. localhost, IP addresses, this machine's names, and `*.run.app` on Cloud Run are always allowed. Entries are host names with an optional port (`demo.example.com:8443`); the server refuses to start on anything else, such as a URL. For pages on a listed host, an entry with a port admits only pages on that port (an origin without a port uses its scheme's default, 443 for `https`); an entry without a port admits the host on any port. `*` accepts any `Host` header, which turns off DNS-rebinding protection; pages served from another host are still refused unless that host is listed by name. |
 | `--fr_simulator_model` | `gemini-3-flash-preview` | Model that simulates function responses. |
