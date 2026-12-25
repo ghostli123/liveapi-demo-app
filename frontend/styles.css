@@ -1032,6 +1032,40 @@ body {
 /* Without the header it goes beside the status, which has room for it only as
    icons; the labels stay for screen readers. */
 @media (max-width: 559px) and (max-height: 600px) {
+  /* The avatar's frame and the device menus give up their padding before the
+     avatar and the chat shrink. */
+  .main-content {
+    --other-height: 373px;
+    --avatar-height: clamp(96px, 100svh - var(--other-height), 55svh);
+  }
+
+  #video-preview-container.avatar-mode .avatar-output-container {
+    padding: 0;
+  }
+
+  .avatar-mode #video_player {
+    max-height: var(--avatar-height);
+  }
+
+  #video-preview-container.avatar-mode #video {
+    max-height: min(140px, var(--avatar-height) - 16px);
+  }
+
+  #video-preview-container:not(.avatar-mode) {
+    min-height: 112px;
+    max-height: clamp(112px, 100svh - 360px, 30vh);
+  }
+
+  .media-controls {
+    --md-outlined-field-top-space: 8px;
+    --md-outlined-field-bottom-space: 8px;
+  }
+
+  .main-content #text-chat {
+    height: clamp(56px, 100svh - 408px, 72px);
+    min-height: 56px;
+  }
+
   body:has(#disconnected[hidden]) #model-state {
     justify-content: flex-end;
   }

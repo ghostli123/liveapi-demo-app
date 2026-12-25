@@ -515,7 +515,9 @@ const scenarios = {
             { width: 820, height: 1106 },
             { width: 430, height: 739 }, // With the browser's bars
             { width: 390, height: 664 },
-            { width: 360, height: 600, minVideo: 190 },
+            { width: 360, height: 600, minVideo: 220 },
+            { width: 360, height: 512, minVideo: 130 }, // A 640 px high phone with the browser's bars
+            { width: 360, height: 480, minVideo: 100 },
             { width: 667, height: 375 }, // Held sideways
             { width: 844, height: 390 },
             { width: 820, height: 600 },
@@ -661,6 +663,7 @@ const scenarios = {
             { width: 1440, height: 900 },
             { width: 2560, height: 1440 },
             { width: 390, height: 664 },
+            { width: 360, height: 512 },
             { width: 844, height: 390 },
             { width: 1366, height: 625 },
         ]) {
