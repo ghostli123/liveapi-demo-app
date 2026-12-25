@@ -36,6 +36,11 @@ for (const arg of process.argv.slice(2)) {
         console.error(`unknown argument ${arg}; flags: ${FLAGS.map((f) => `--${f}`).join(" ")}`);
         process.exit(2);
     }
+    // So would "--server 18731" or "--server=$UNSET".
+    if (name === "mock" ? value !== undefined : !value) {
+        console.error(name === "mock" ? "--mock takes no value" : `--${name} needs a value: --${name}=...`);
+        process.exit(2);
+    }
     args[name] = value;
 }
 const SERVER = (args.server || "http://localhost:8080").replace(/\/$/, "");
