@@ -144,6 +144,44 @@ async function connect(page, { transport, modality = "VIDEO", model = MODEL, bef
 const waitConnected = (page) =>
     page.waitForFunction(() => !document.getElementById("connected").hidden, null, { timeout: 30000 });
 
+async function startSession(page, options) {
+    await connect(page, options);
+    await waitConnected(page);
+}
+
+const getSessionId = (page) => page.evaluate(() => AppState.geminiLiveApi.sessionId);
+
+// The server sends the first handle after a turn; a session can't resume without one.
+const waitForHandle = (page) =>
+    page.waitForFunction(() => AppState.geminiLiveApi.latestResumptionHandle, null, { timeout: 15000 });
+
+async function waitForNewSession(page, oldId, timeout = 15000) {
+    try {
+        await page.waitForFunction(
+            (old) => AppState.geminiLiveApi.sessionId !== old && AppState.geminiLiveApi.isSetupComplete,
+            oldId,
+            { timeout }
+        );
+    } catch (error) {
+        throw new Error(`the session wasn't resumed on a new connection: ${error.message}`, { cause: error });
+    }
+}
+
+// Edits the server's replies to session requests before the page gets them.
+async function editControlReplies(page, edit) {
+    await page.route("**/api/control", async (route) => {
+        const response = await route.fetch();
+        const json = await response.json();
+        edit(json);
+        await route.fulfill({ response, json });
+    });
+}
+
+async function resize(page, { width, height }) {
+    await page.setViewportSize({ width, height });
+    await page.waitForTimeout(300); // Let the layout settle.
+}
+
 async function say(page, text, waitMs = 9000) {
     await page.fill("#text-message input", text).catch(() =>
         page.evaluate((t) => (document.getElementById("text-message").value = t), text)
@@ -169,6 +207,7 @@ async function reply(page, text, waitMs) {
         .map((l) => l.text)
         .join(" ");
 }
+
 const dialog = (page) =>
     page.evaluate(() => (document.getElementById("dialog").open ? document.getElementById("dialogMessage").textContent : null));
 
@@ -184,6 +223,17 @@ async function endSession(page) {
     await page.waitForTimeout(1000);
     check((await dialog(page)) === null, `disconnect showed: ${await dialog(page)}`);
     checkNoErrors(page);
+}
+
+// Checks that the session went on after a lost connection, then ends it.
+async function checkResumedAfterLoss(page) {
+    check(
+        (await chat(page)).some((l) => l.text === "Lost the connection to the server. Resuming the session..."),
+        "the chat doesn't say why the session resumes"
+    );
+    const answer = await reply(page, "Hello again.", 2000);
+    check(answer.length > 0, "no reply after the resume");
+    await endSession(page);
 }
 
 // Runs axe-core in the page and returns its WCAG 2.1 A/AA and best-practice
@@ -235,6 +285,20 @@ class Skip extends Error {}
 const skip = (reason) => {
     throw new Skip(reason);
 };
+
+// Runs test on a page in a Chrome whose microphone plays the --speech file.
+async function withSpeech(run, test) {
+    if (MOCK) skip("the mock ignores audio");
+    if (!args.speech) skip("pass --speech=file.wav");
+    // Firefox's fake microphone plays a tone; only Chrome's takes a file.
+    if (BROWSER !== "chromium") skip("--speech needs Chrome");
+    const browser = await launch([`--use-file-for-fake-audio-capture=${path.resolve(args.speech)}%noloop`]);
+    try {
+        await test(await run.newPage(browser));
+    } finally {
+        await browser.close();
+    }
+}
 
 // Stands in for the avatar video, at the size the API sends.
 async function showAvatar(page, width = 704, height = 1280) {
@@ -303,11 +367,9 @@ const scenarios = {
         // phone width the page scrolls as a whole, so axe sees all of them.
         const audit = async (state) => {
             await auditAt(state);
-            await page.setViewportSize({ width: 412, height: 915 });
-            await page.waitForTimeout(300);
+            await resize(page, { width: 412, height: 915 });
             await auditAt(`${state} at phone width`);
-            await page.setViewportSize(desktop);
-            await page.waitForTimeout(300);
+            await resize(page, desktop);
         };
         await page.waitForTimeout(1000); // Let the Material components render.
         await audit("idle");
@@ -362,8 +424,7 @@ const scenarios = {
             "the message dialog didn't return the focus"
         );
         await page.evaluate(() => (document.getElementById("text-message").value = ""));
-        await connect(page, { transport: "websocket" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket" });
         await say(page, "Say hello in one short sentence.", 4000);
         // Enough lines, of every kind, that the chat scrolls: it has to be
         // reachable from the keyboard then.
@@ -443,8 +504,7 @@ const scenarios = {
             { width: 1440, height: 900, minVideo: 580 },
             { width: 1920, height: 1080, minVideo: 640 },
         ]) {
-            await page.setViewportSize(size);
-            await page.waitForTimeout(300);
+            await resize(page, size);
             const shown = await page.evaluate(() => {
                 const box = (selector) => document.querySelector(selector).getBoundingClientRect();
                 const avatar = box(".avatar-output-container");
@@ -489,8 +549,7 @@ const scenarios = {
             [1536, 776, 650, 650],
             [1920, 1080, 700, 700],
         ]) {
-            await page.setViewportSize({ width, height });
-            await page.waitForTimeout(300);
+            await resize(page, { width, height });
             const shown = await page.evaluate(() => {
                 const box = (selector) => document.querySelector(selector).getBoundingClientRect();
                 const [avatar, chat] = [box(".avatar-output-container"), box("#chat-container")];
@@ -511,8 +570,7 @@ const scenarios = {
 
     async "on phones, upright tablets and in low windows the chat stays in view, with the camera's picture over the avatar"(browser, run) {
         const page = await run.newPage(browser);
-        await connect(page, { transport: "websocket", modality: "AUDIO" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
         await showAvatar(page); // Connecting resets the video.
         const layout = () =>
             page.evaluate(() => {
@@ -558,8 +616,7 @@ const scenarios = {
                 await page.waitForFunction(() => document.getElementById("video").videoWidth > 0);
             }
             for (const size of sizes) {
-                await page.setViewportSize(size);
-                await page.waitForTimeout(300);
+                await resize(page, size);
                 const shown = await layout();
                 const at = `at ${size.width}x${size.height}, camera ${camera}: ${JSON.stringify(shown)}`;
                 const [minVideo, minChat] = size.height > 820 ? [240, 100] : [200, 72];
@@ -573,7 +630,6 @@ const scenarios = {
         }
         await page.click("#cameraBtn md-filled-icon-button");
         await endSession(page);
-        checkNoErrors(page);
     },
 
     async "Connect and Disconnect are in view without scrolling, and cover nothing in use"(browser, run) {
@@ -616,8 +672,7 @@ const scenarios = {
             check(shown.top >= 0 && shown.bottom <= size.height && shown.onTop, `Connect is out of view ${at}`);
             check(shown.covers.length === 0, `Connect covers something ${at}`);
         }
-        await connect(page, { transport: "websocket", modality: "AUDIO" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
         for (const size of sizes) {
             await page.setViewportSize(size);
             const shown = await look("disconnectBtn", "connected");
@@ -626,7 +681,6 @@ const scenarios = {
             check(shown.top >= 0 && shown.bottom <= size.height && shown.onTop, `Disconnect is out of view ${at}`);
         }
         await endSession(page);
-        checkNoErrors(page);
     },
 
     async "the branded-voice dialog fits small windows, or scrolls"(browser, run) {
@@ -638,8 +692,7 @@ const scenarios = {
             { width: 412, height: 839 },
             { width: 320, height: 480 },
         ]) {
-            await page.setViewportSize(size);
-            await page.waitForTimeout(300);
+            await resize(page, size);
             const outside = await page.evaluate(({ width, height }) => {
                 const dialog = document.querySelector("#brandedVoiceModal .modal-content");
                 const isOutside = (selector) => {
@@ -693,8 +746,7 @@ const scenarios = {
             { width: 844, height: 390 },
             { width: 1366, height: 625 },
         ]) {
-            await page.setViewportSize(size);
-            await page.waitForTimeout(300);
+            await resize(page, size);
             const shown = await page.evaluate(() => {
                 const box = (selector) => document.querySelector(selector).getBoundingClientRect();
                 return {
@@ -807,8 +859,7 @@ const scenarios = {
 
     async "text turn over WebSocket with avatar video"(browser, run) {
         const page = await run.newPage(browser);
-        await connect(page, { transport: "websocket" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket" });
         // The chat is a live region: a screen reader reads what's added to it.
         await page.evaluate(() => {
             window.announced = "";
@@ -837,8 +888,7 @@ const scenarios = {
 
     async "text turn over WebRTC"(browser, run) {
         const page = await run.newPage(browser);
-        await connect(page, { transport: "webrtc" });
-        await waitConnected(page);
+        await startSession(page, { transport: "webrtc" });
         await say(page, "Say hello in one short sentence.");
         check((await modelLines(page)).length > 0, "no model reply");
         const state = await page.evaluate(() => ({
@@ -866,10 +916,9 @@ const scenarios = {
 
     async "resumption keeps the conversation"(browser, run) {
         const page = await run.newPage(browser);
-        await connect(page, { transport: "websocket", modality: "AUDIO" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
         await say(page, "My favorite fruit is mango. Just say OK.", 6000);
-        await page.waitForFunction(() => AppState.geminiLiveApi.latestResumptionHandle, null, { timeout: 15000 });
+        await waitForHandle(page);
         await page.evaluate(() => handleSessionResumptionReconnect()); // As on GoAway.
         await waitConnected(page);
         await page.waitForTimeout(1000);
@@ -889,13 +938,12 @@ const scenarios = {
                     : route.continue()
             );
         }
-        await connect(page, {
+        await startSession(page, {
             transport: "websocket",
             modality: "AUDIO",
             before: `AppState.functionCallDefinition = ${JSON.stringify(FC_DEFINITION)};
                      document.getElementById("enableGoogleSearch").checked = false;`,
         });
-        await waitConnected(page);
         await say(
             page,
             "Call create_appointment now: client Jane Doe, client id JD-42, type haircut, " +
@@ -938,22 +986,13 @@ const scenarios = {
             };
         });
         const wakeLocks = () => page.evaluate(() => window.wakeLocks.map((lock) => (lock.released ? "released" : "held")).join());
-        await connect(page, { transport: "websocket", modality: "AUDIO" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
         await say(page, "My favorite fruit is mango.", 1000);
-        await page.waitForFunction(() => AppState.geminiLiveApi.latestResumptionHandle, null, { timeout: 15000 });
-        const sessionId = await page.evaluate(() => AppState.geminiLiveApi.sessionId);
+        await waitForHandle(page);
+        const sessionId = await getSessionId(page);
         // The mock sends goAway, then closes the connection 1 s later.
         await say(page, "/goaway 1", 0);
-        await page
-            .waitForFunction(
-                (old) => AppState.geminiLiveApi.sessionId !== old && AppState.geminiLiveApi.isSetupComplete,
-                sessionId,
-                { timeout: 15000 }
-            )
-            .catch(() => {
-                throw new Error("no new connection after GoAway");
-            });
+        await waitForNewSession(page, sessionId);
         await page.waitForTimeout(2000); // Past the old connection's close.
         check((await wakeLocks()) === "held", `wake locks after the resume: ${(await wakeLocks()) || "none"}`);
         const answer = await reply(page, "What is my favorite fruit?", 2000);
@@ -966,13 +1005,12 @@ const scenarios = {
     async "input during a GoAway resume waits for the new session"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
-        await connect(page, {
+        await startSession(page, {
             transport: "websocket",
             modality: "AUDIO",
             // Shows "Start speaking", which sends activity_start/activity_end.
             before: () => (document.getElementById("disableDetection").checked = true),
         });
-        await waitConnected(page);
         const clipped = await page.evaluate(() => {
             // Not scrollWidth: that counts the buttons' touch targets, which are wider than the buttons.
             const row = document.querySelector(".media-controls");
@@ -981,7 +1019,7 @@ const scenarios = {
         });
         check(clipped <= 0, `the media controls run ${clipped} px out of their row`);
         await say(page, "Hello.", 1000);
-        await page.waitForFunction(() => AppState.geminiLiveApi.latestResumptionHandle, null, { timeout: 15000 });
+        await waitForHandle(page);
         // Press "Start speaking" and send text right after resume() drops the
         // old connection, before the new one is set up.
         await page.evaluate(() => {
@@ -1038,27 +1076,19 @@ const scenarios = {
     async "repeated GoAways stop resuming after the limit"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
-        await connect(page, { transport: "websocket", modality: "AUDIO" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
         await say(page, "Hello.", 1000);
-        await page.waitForFunction(() => AppState.geminiLiveApi.latestResumptionHandle, null, { timeout: 15000 });
+        await waitForHandle(page);
         const sessionIds = [];
         for (let i = 0; i < 4; i++) {
-            sessionIds.push(await page.evaluate(() => AppState.geminiLiveApi.sessionId));
+            sessionIds.push(await getSessionId(page));
             // The last connection isn't resumed, so let the mock close it soon.
             await say(page, i < 3 ? "/goaway 30" : "/goaway 1", 0);
             if (i === 3) break;
-            await page.waitForFunction(
-                (old) => AppState.geminiLiveApi.sessionId !== old && AppState.geminiLiveApi.isSetupComplete,
-                sessionIds[i],
-                { timeout: 15000 }
-            );
+            await waitForNewSession(page, sessionIds[i]);
         }
         await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 15000 });
-        check(
-            (await page.evaluate(() => AppState.geminiLiveApi.sessionId)) === sessionIds[3],
-            "the fourth GoAway in a minute resumed"
-        );
+        check((await getSessionId(page)) === sessionIds[3], "the fourth GoAway in a minute resumed");
         const lines = await chat(page);
         check(
             lines.some((l) => l.kind.includes("chat-error") && /won't be resumed/.test(l.text)),
@@ -1072,10 +1102,9 @@ const scenarios = {
     async "a dropped connection resumes the session"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
-        await connect(page, { transport: "websocket", modality: "AUDIO" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
         await say(page, "Hello.", 1000);
-        await page.waitForFunction(() => AppState.geminiLiveApi.latestResumptionHandle, null, { timeout: 15000 });
+        await waitForHandle(page);
         // A page can't drop its own TCP connection, so report the close a
         // browser gives for one: code 1006, no reason.
         const oldId = await page.evaluate(() => {
@@ -1085,20 +1114,8 @@ const scenarios = {
             onclose.call(webSocket, new CloseEvent("close", { code: 1006 }));
             return sessionId;
         });
-        await page.waitForFunction(
-            (old) => AppState.geminiLiveApi.sessionId !== old && AppState.geminiLiveApi.isSetupComplete,
-            oldId,
-            { timeout: 15000 }
-        );
-        const lines = await chat(page);
-        check(
-            lines.some((l) => l.text === "Lost the connection to the server. Resuming the session..."),
-            "the chat doesn't say why the session resumes"
-        );
-        const answer = await reply(page, "Hello again.", 2000);
-        check(answer.length > 0, "no reply after the resume");
-        await endSession(page);
-        checkNoErrors(page);
+        await waitForNewSession(page, oldId);
+        await checkResumedAfterLoss(page);
     },
 
     async "a connection that goes silent resumes the session"(browser, run) {
@@ -1108,30 +1125,14 @@ const scenarios = {
         // often than the server sends one, so the quiet after a reply looks
         // like a dead link.
         let connects = 0;
-        await page.route("**/api/control", async (route) => {
-            const response = await route.fetch();
-            const json = await response.json();
+        await editControlReplies(page, (json) => {
             if ("heartbeat_s" in json && connects++ === 0) json.heartbeat_s = 2;
-            await route.fulfill({ response, json });
         });
-        await connect(page, { transport: "websocket", modality: "AUDIO" });
-        await waitConnected(page);
-        const sessionId = await page.evaluate(() => AppState.geminiLiveApi.sessionId);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        const sessionId = await getSessionId(page);
         await say(page, "Hello.", 0);
-        await page.waitForFunction(
-            (oldId) => AppState.geminiLiveApi.sessionId !== oldId && AppState.geminiLiveApi.isSetupComplete,
-            sessionId,
-            { timeout: 30000 }
-        );
-        const lines = await chat(page);
-        check(
-            lines.some((l) => l.text === "Lost the connection to the server. Resuming the session..."),
-            "the chat doesn't say why the session resumes"
-        );
-        const answer = await reply(page, "Hello again.", 2000);
-        check(answer.length > 0, "no reply after the resume");
-        await endSession(page);
-        checkNoErrors(page);
+        await waitForNewSession(page, sessionId, 30000);
+        await checkResumedAfterLoss(page);
     },
 
     async "the camera keeps sending frames"(browser, run) {
@@ -1143,15 +1144,13 @@ const scenarios = {
                 if (String(payload).includes('"frame_received"')) received++;
             })
         );
-        await connect(page, { transport: "websocket", modality: "AUDIO" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
         await page.click("#cameraOffBtn md-filled-icon-button");
         const deadline = Date.now() + 20000;
         while (received < 4 && Date.now() < deadline) await page.waitForTimeout(200);
         check(received >= 4, `the server acknowledged ${received} camera frames in 20 s`);
         await page.click("#cameraBtn md-filled-icon-button");
         await endSession(page);
-        checkNoErrors(page);
     },
 
     async "the keyboard focus stays on the controls it uses"(browser, run) {
@@ -1171,7 +1170,7 @@ const scenarios = {
         await page.focus("#connectBtn");
         await pressEnter("connectBtn");
         await waitConnected(page);
-        const sessionId = await page.evaluate(() => AppState.geminiLiveApi.sessionId);
+        const sessionId = await getSessionId(page);
         await pressEnter("connectBtn"); // Disabled now, so this does nothing.
         // The browser's screen picker can't be answered from here.
         await page.evaluate(() => {
@@ -1188,10 +1187,7 @@ const scenarios = {
             await pressEnter(off);
         }
         check(await page.evaluate(() => !AppState.liveScreenManager.stream), "Stop sharing left the share on");
-        check(
-            (await page.evaluate(() => AppState.geminiLiveApi.sessionId)) === sessionId,
-            "Enter on the disabled Connect started another session"
-        );
+        check((await getSessionId(page)) === sessionId, "Enter on the disabled Connect started another session");
         await page.focus("#disconnectBtn");
         await pressEnter("disconnectBtn");
         check(await page.evaluate(() => !document.getElementById("disconnected").hidden), "still connected");
@@ -1202,14 +1198,10 @@ const scenarios = {
     async "an idle session ends with a reason"(browser, run) {
         const page = await run.newPage(browser);
         // Shortens the server's --idle_timeout_s (default 15 minutes) to 5 s.
-        await page.route("**/api/control", async (route) => {
-            const response = await route.fetch();
-            const json = await response.json();
+        await editControlReplies(page, (json) => {
             if ("idle_timeout_s" in json) json.idle_timeout_s = 5;
-            await route.fulfill({ response, json });
         });
-        await connect(page, { transport: "websocket", modality: "AUDIO" });
-        await waitConnected(page);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
         await say(page, "Say hi.", 0);
         const saidAt = Date.now();
         await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 30000 });
@@ -1225,15 +1217,8 @@ const scenarios = {
     },
 
     async "voice turn from the microphone"(browser, run) {
-        if (MOCK) skip("the mock ignores audio");
-        if (!args.speech) skip("pass --speech=file.wav");
-        // Firefox's fake microphone plays a tone; only Chrome's takes a file.
-        if (BROWSER !== "chromium") skip("--speech needs Chrome");
-        const voiceBrowser = await launch([`--use-file-for-fake-audio-capture=${path.resolve(args.speech)}%noloop`]);
-        try {
-            const page = await run.newPage(voiceBrowser);
-            await connect(page, { transport: "webrtc", modality: "AUDIO" });
-            await waitConnected(page);
+        await withSpeech(run, async (page) => {
+            await startSession(page, { transport: "webrtc", modality: "AUDIO" });
             // "hearing you" follows the server's voice activity frames.
             await page.evaluate(() => {
                 const badge = document.getElementById("hearing");
@@ -1257,23 +1242,15 @@ const scenarios = {
             // Timed from the server's voiceActivity ACTIVITY_END, not a transcript.
             const latency = await page.evaluate(() => document.getElementById("response-latency").textContent);
             check(/^[\d,]+ ms after end of speech/.test(latency), `response latency: ${latency}`);
-        } finally {
-            await voiceBrowser.close();
-        }
+        });
     },
 
     // With automatic activity detection the server waits for quiet audio to end
     // the turn; Mic off mid-sentence must tell it the audio stopped
     // (audio_stream_end), or the words before it get no answer.
     async "Mic off mid-sentence over WebSocket still gets an answer"(browser, run) {
-        if (MOCK) skip("the mock ignores audio");
-        if (!args.speech) skip("pass --speech=file.wav");
-        if (BROWSER !== "chromium") skip("--speech needs Chrome");
-        const voiceBrowser = await launch([`--use-file-for-fake-audio-capture=${path.resolve(args.speech)}%noloop`]);
-        try {
-            const page = await run.newPage(voiceBrowser);
-            await connect(page, { transport: "websocket", modality: "AUDIO" });
-            await waitConnected(page);
+        await withSpeech(run, async (page) => {
+            await startSession(page, { transport: "websocket", modality: "AUDIO" });
             await page.click("#micOffBtn md-filled-icon-button");
             await page.waitForTimeout(4000);
             await page.click("#micBtn md-filled-icon-button");
@@ -1281,9 +1258,7 @@ const scenarios = {
             const lines = await chat(page);
             check(lines.some((l) => l.kind.includes("chat-user")), "no input transcript");
             check(lines.some((l) => l.kind.includes("chat-model")), "no model reply");
-        } finally {
-            await voiceBrowser.close();
-        }
+        });
     },
 };
 
