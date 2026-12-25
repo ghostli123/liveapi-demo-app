@@ -1,6 +1,6 @@
 // @ts-check
 /* global G3RtcWebRtcManager -- from live-media-manager.js (see index.html) */
-/* exported GeminiLiveAPI, randomId */
+/* exported GeminiLiveAPI, randomId, errorReason */
 
 /**
  * One event from a Gemini Live API server message. A single server message can
@@ -232,25 +232,13 @@ function httpErrorDetail(receivedData, statusText) {
 }
 
 /**
- * Extracts a non-empty human-readable reason from a caught error or rejection
- * value (mirrors `errorReason()` in `script.js`).
+ * What to tell the user about a caught error. Some browser errors have only a
+ * name (e.g. Chrome's OverconstrainedError).
  * @param {*} error
  * @returns {string}
  */
-function formatErrorReason(error) {
-    if (error && typeof error === "object") {
-        if (typeof error.message === "string" && error.message.trim()) return error.message.trim();
-        if (typeof error.name === "string" && error.name.trim()) return error.name.trim();
-    }
-    if (error !== null && error !== undefined) {
-        try {
-            const text = String(error).trim();
-            if (text && text !== "[object Object]") return text;
-        } catch {
-            // E.g. Object.create(null) or a throwing toString().
-        }
-    }
-    return "unknown error";
+function errorReason(error) {
+    return error?.message || error?.name || "unknown error";
 }
 
 /**
@@ -632,7 +620,7 @@ class GeminiLiveAPI {
                 return false;
             }
             this._teardownSession({ abandonConnecting: false });
-            this.onErrorMessage(formatErrorReason(error));
+            this.onErrorMessage(errorReason(error));
             throw error;
         } finally {
             if (this.prepareController === controller) {
@@ -722,7 +710,7 @@ class GeminiLiveAPI {
         } catch (error) {
             this.abandonSession(sessionId);
             this._teardownSession({ abandonConnecting: false });
-            this.onErrorMessage(`Could not open the WebSocket connection: ${formatErrorReason(error)}`);
+            this.onErrorMessage(`Could not open the WebSocket connection: ${errorReason(error)}`);
             throw error;
         }
     }
@@ -939,7 +927,7 @@ class GeminiLiveAPI {
                 this.abandonSession(sessionId);
             }
             const action = resuming ? "resume" : "start";
-            throw new Error(`Could not ${action} the session: ${formatErrorReason(error)}`, { cause: error });
+            throw new Error(`Could not ${action} the session: ${errorReason(error)}`, { cause: error });
         }
     }
 
@@ -968,7 +956,7 @@ class GeminiLiveAPI {
             if (!signal?.aborted) {
                 console.error("Error in setupFuncDeclarationToService:", error);
             }
-            throw new Error(`Could not set up function declarations: ${formatErrorReason(error)}`, {
+            throw new Error(`Could not set up function declarations: ${errorReason(error)}`, {
                 cause: error,
             });
         }
@@ -1094,7 +1082,7 @@ class GeminiLiveAPI {
                         // fallBackToWebSocketMedia() already closed webRtcManager.
                         this._teardownSession({ closeWebRtc: false });
                         this.onErrorMessage(
-                            `Could not switch media to the WebSocket: ${formatErrorReason(error)}`
+                            `Could not switch media to the WebSocket: ${errorReason(error)}`
                         );
                         return; // The session has ended; drop the rest.
                     }
@@ -1127,7 +1115,7 @@ class GeminiLiveAPI {
                         );
                         this._teardownSession();
                         this.onErrorMessage(
-                            `WebRTC answer negotiation failed: ${formatErrorReason(err)}`
+                            `WebRTC answer negotiation failed: ${errorReason(err)}`
                         );
                     });
             }
@@ -1145,7 +1133,7 @@ class GeminiLiveAPI {
                 } catch (error) {
                     console.error("Error starting the connection:", error);
                     this._teardownSession();
-                    this.onErrorMessage(`Could not start the session: ${formatErrorReason(error)}`);
+                    this.onErrorMessage(`Could not start the session: ${errorReason(error)}`);
                     return; // The session has ended; drop the rest.
                 }
             }
@@ -1251,7 +1239,7 @@ class GeminiLiveAPI {
                     if (this.webRtcManager) {
                         this.webRtcManager.close({ markClosed: this.transportMode === "webrtc" });
                     }
-                    this.onErrorMessage(`Could not resume the session: ${formatErrorReason(error)}`);
+                    this.onErrorMessage(`Could not resume the session: ${errorReason(error)}`);
                 }
                 return;
             }
@@ -1290,7 +1278,7 @@ class GeminiLiveAPI {
                 if (this.webSocket !== webSocket) return; // Cancelled meanwhile.
                 console.error("Failed during initial setup:", err);
                 this._teardownSession();
-                this.onErrorMessage(`Setup failed: ${formatErrorReason(err)}`);
+                this.onErrorMessage(`Setup failed: ${errorReason(err)}`);
             }
         };
 
@@ -1940,7 +1928,7 @@ class GeminiLiveAPI {
                 if (!isCurrent()) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
-                console.warn(`POST ${url} failed (${formatErrorReason(error)}); retrying...`);
+                console.warn(`POST ${url} failed (${errorReason(error)}); retrying...`);
                 await /** @type {Promise<void>} */ (
                     new Promise((resolve) => {
                         if (signal?.aborted) {

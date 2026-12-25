@@ -398,9 +398,6 @@ test("camera and screen errors without a message name the error", async () => {
     cameraError = namedError("NotReadableError");
     await context.startCameraCapture();
     assert.equal(dialogText(), "Could not start the camera: NotReadableError");
-    cameraError = "no camera"; // Not an Error at all.
-    await context.startCameraCapture();
-    assert.equal(dialogText(), "Could not start the camera: no camera");
 
     screenError = namedError("NotReadableError");
     await context.startScreenCapture();

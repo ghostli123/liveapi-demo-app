@@ -8,6 +8,7 @@ const intervalHelpers = (({ parseIntervalMs, AUDIO_INTERVAL_MS, VIDEO_INTERVAL_M
     AUDIO_INTERVAL_MS,
     VIDEO_INTERVAL_MS,
 }))(loadScript("live-media-manager.js", ["parseIntervalMs", "AUDIO_INTERVAL_MS", "VIDEO_INTERVAL_MS"]));
+const { errorReason } = loadScript("gemini-live-api.js", ["errorReason"]);
 
 // Stand-ins for the classes gemini-live-api.js and live-media-manager.js
 // define; they record what script.js does with them.
@@ -194,6 +195,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         LiveVideoManager: class extends FakeFrameSource {},
         LiveScreenManager: class extends FakeFrameSource {},
         ...intervalHelpers,
+        errorReason,
         ...globals,
     });
     return { context, element: getElementById, document };

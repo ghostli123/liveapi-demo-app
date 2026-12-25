@@ -11,6 +11,25 @@ const PLAYER_CRASH_RESET_MS = 60000;
 // call), in 24 kHz samples (1 s). Older audio would play late once it resumes.
 const MAX_SUSPENDED_SAMPLES = 24000;
 
+/**
+ * @param {string} base64
+ * @returns {ArrayBuffer}
+ */
+function base64ToArrayBuffer(base64) {
+    const binaryString = window.atob(base64);
+    const bytes = new Uint8Array(binaryString.length);
+    for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+    }
+    return bytes.buffer;
+}
+
+/** @param {AudioContext | null} audioContext */
+function closeAudioContext(audioContext) {
+    if (!audioContext || audioContext.state === "closed") return;
+    audioContext.close().catch(() => {}); // Rejects if it is already closing.
+}
+
 class LiveAudioOutputManager {
     constructor() {
         this.audioContext = null;
@@ -47,16 +66,7 @@ class LiveAudioOutputManager {
      * Chunks play in the order this is called.
      */
     playAudioChunk(base64AudioChunk) {
-        if (typeof base64AudioChunk !== "string") return;
-        let float32Data;
-        try {
-            const arrayBuffer =
-                LiveAudioOutputManager.base64ToArrayBuffer(base64AudioChunk);
-            float32Data = LiveAudioOutputManager.convertPCM16LEToFloat32(arrayBuffer);
-        } catch (error) {
-            console.error("Error decoding audio chunk:", error);
-            return;
-        }
+        const float32Data = LiveAudioOutputManager.convertPCM16LEToFloat32(base64ToArrayBuffer(base64AudioChunk));
         const ready = this.initializeAudioContext();
         const generation = this.generation;
         ready
@@ -143,32 +153,10 @@ class LiveAudioOutputManager {
         this.crashReported = false;
         if (workletNode) {
             workletNode.onprocessorerror = null;
-            if (audioContext && audioContext.state !== "closed") {
-                try {
-                    workletNode.port.postMessage("clear");
-                } catch {
-                    // Best effort; the context is closing below.
-                }
-            }
-            if (typeof workletNode.disconnect === "function") {
-                try {
-                    workletNode.disconnect();
-                } catch (error) {
-                    console.error("Error disconnecting audio output node:", error);
-                }
-            }
+            workletNode.port.postMessage("clear");
+            workletNode.disconnect();
         }
-        this._closeAudioContext(audioContext);
-    }
-
-    /** @param {AudioContext | null} audioContext */
-    _closeAudioContext(audioContext) {
-        if (!audioContext || audioContext.state === "closed") return;
-        try {
-            audioContext.close()?.catch(() => {});
-        } catch (error) {
-            console.error("Error closing audio output context:", error);
-        }
+        closeAudioContext(audioContext);
     }
 
     /**
@@ -177,9 +165,8 @@ class LiveAudioOutputManager {
      */
     resume() {
         // A new Connect retries a player that failed to start right away, and
-        // abandons an in-flight worklet load or externally closed context from
-        // a prior connection so it starts cleanly.
-        if (this.audioContext?.state === "closed" || (this.ready && !this.workletNode)) {
+        // abandons a worklet load still in flight from a prior connection.
+        if (this.ready && !this.workletNode) {
             this.close();
         } else {
             this.failed = null;
@@ -194,13 +181,9 @@ class LiveAudioOutputManager {
         // Failures are logged where they happen; Connect goes on without sound.
         this.initializeAudioContext().catch(() => {});
         if (this.audioContext?.state === "suspended") {
-            try {
-                this.audioContext.resume()?.catch((error) => {
-                    console.warn("Could not resume audio playback:", error);
-                });
-            } catch (error) {
+            this.audioContext.resume().catch((error) => {
                 console.warn("Could not resume audio playback:", error);
-            }
+            });
         }
     }
 
@@ -213,9 +196,6 @@ class LiveAudioOutputManager {
      * the worklet; the first call after that, or a resume(), starts over.
      */
     initializeAudioContext() {
-        if (this.audioContext?.state === "closed") {
-            this.close();
-        }
         if (this.ready) return this.ready;
         if (this.failed && performance.now() < this.retryAt) return this.failed;
         const generation = this.generation;
@@ -240,7 +220,7 @@ class LiveAudioOutputManager {
             : Promise.reject(new Error("AudioWorklet is unavailable: the page needs HTTPS or localhost"));
         const ready = loaded.then(() => {
             if (this.generation !== generation) {
-                this._closeAudioContext(audioContext);
+                closeAudioContext(audioContext);
                 throw new Error("Audio player initialization superseded");
             }
             const workletNode = new AudioWorkletNode(audioContext, "pcm-processor", {
@@ -261,7 +241,7 @@ class LiveAudioOutputManager {
         });
         ready.catch((error) => {
             if (this.generation !== generation) {
-                this._closeAudioContext(audioContext);
+                closeAudioContext(audioContext);
                 return;
             }
             console.error("Could not load the audio player:", error);
@@ -271,7 +251,7 @@ class LiveAudioOutputManager {
             this.audioContext = null;
             this.ready = null;
             this.backOff(ready);
-            this._closeAudioContext(audioContext);
+            closeAudioContext(audioContext);
         });
         this.audioContext = audioContext;
         this.ready = ready;
@@ -297,7 +277,7 @@ class LiveAudioOutputManager {
         this.audioContext = null;
         this.ready = null;
         this.workletNode = null;
-        this._closeAudioContext(audioContext);
+        closeAudioContext(audioContext);
         if (performance.now() - this.startedAt >= PLAYER_CRASH_RESET_MS) this.crashDelayMs = 0;
         this.crashDelayMs = Math.min(30000, this.crashDelayMs * 2 || 1000);
         const failed = Promise.reject(new Error("The audio player stopped"));
@@ -323,18 +303,6 @@ class LiveAudioOutputManager {
         this.retryDelayMs = Math.min(30000, this.retryDelayMs * 2 || 1000);
         this.retryAt = performance.now() + this.retryDelayMs;
         this.failed = failed;
-    }
-
-    static base64ToArrayBuffer(base64) {
-        if (typeof base64 !== "string") {
-            throw new TypeError("Base64 data must be a string");
-        }
-        const binaryString = window.atob(base64);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) {
-            bytes[i] = binaryString.charCodeAt(i);
-        }
-        return bytes.buffer;
     }
 
     static convertPCM16LEToFloat32(pcmData) {
@@ -449,7 +417,7 @@ class LiveAudioInputManager {
             stream = await navigator.mediaDevices.getUserMedia(constraints);
         } catch (error) {
             if (this.audioContext === audioContext) this.audioContext = null;
-            this._closeAudioContext(audioContext);
+            closeAudioContext(audioContext);
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
             if (generation !== this.generation) return;
@@ -458,7 +426,7 @@ class LiveAudioInputManager {
         if (generation !== this.generation) {
             stopStreamTracks(stream);
             if (this.audioContext === audioContext) this.audioContext = null;
-            this._closeAudioContext(audioContext);
+            closeAudioContext(audioContext);
             return;
         }
         // Held before the worklet module loads, so a disconnectMicrophone()
@@ -546,16 +514,6 @@ class LiveAudioInputManager {
         this.newAudioRecording(base64);
     }
 
-    /** @param {AudioContext | null} audioContext */
-    _closeAudioContext(audioContext) {
-        if (!audioContext || audioContext.state === "closed") return;
-        try {
-            audioContext.close()?.catch(() => {});
-        } catch (error) {
-            console.error("Error closing microphone audio context", error);
-        }
-    }
-
     disconnectMicrophone() {
         this.generation++;
         const stream = this.stream;
@@ -569,30 +527,14 @@ class LiveAudioInputManager {
         clearInterval(this.interval);
         this.interval = null;
 
-        if (stream) {
-            try {
-                for (const track of stream.getTracks()) {
-                    try {
-                        track.stop();
-                    } catch (error) {
-                        console.error("Error stopping microphone track", error);
-                    }
-                }
-            } catch (error) {
-                console.error("Error disconnecting microphone stream", error);
-            }
-        }
+        stopStreamTracks(stream);
         if (processor) {
             // Messages the worklet posted before this are still queued; without
             // a handler they don't land in the next connection's pcmData.
-            if (processor.port) processor.port.onmessage = null;
-            try {
-                processor.disconnect();
-            } catch (error) {
-                console.error("Error disconnecting microphone processor", error);
-            }
+            processor.port.onmessage = null;
+            processor.disconnect();
         }
-        this._closeAudioContext(audioContext);
+        closeAudioContext(audioContext);
     }
 }
 
@@ -602,29 +544,23 @@ class MicLevelMeter {
         this.onLevel = onLevel;
         this.context = null;
         this.frame = null;
-        this.stopping = false;
-        this.generation = 0;
     }
 
     /** Throws if the browser refuses the audio context or the stream; nothing is left running then. */
     start(stream) {
-        const generation = ++this.generation;
         this.stop();
-        if (!stream || this.generation !== generation) return;
         try {
             this.context = new (window.AudioContext || window.webkitAudioContext)();
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
             if (this.context.state === "suspended") {
-                this.context.resume()?.catch(() => {});
+                this.context.resume().catch(() => {});
             }
             const analyser = this.context.createAnalyser();
             analyser.fftSize = 512;
             this.context.createMediaStreamSource(stream).connect(analyser);
-            const context = this.context;
             const samples = new Float32Array(analyser.fftSize);
             const tick = () => {
-                if (this.context !== context) return;
                 analyser.getFloatTimeDomainData(samples);
                 let sum = 0;
                 for (const sample of samples) sum += sample * sample;
@@ -632,19 +568,11 @@ class MicLevelMeter {
                 // and a linear scale pins loud microphones at the top.
                 const dbfs = 10 * Math.log10(sum / samples.length + 1e-12);
                 this.onLevel(Math.min(1, Math.max(0, (dbfs + 60) / 60)));
-                if (this.context === context) {
-                    this.frame = requestAnimationFrame(tick);
-                }
+                this.frame = requestAnimationFrame(tick);
             };
             tick();
         } catch (error) {
-            if (this.generation === generation) {
-                try {
-                    this.stop();
-                } catch {
-                    // Keep the original start() error if onLevel(0) also throws.
-                }
-            }
+            this.stop();
             throw error;
         }
     }
@@ -652,24 +580,9 @@ class MicLevelMeter {
     stop() {
         cancelAnimationFrame(this.frame);
         this.frame = null;
-        if (this.context) {
-            const context = this.context;
-            this.context = null;
-            if (context.state !== "closed") {
-                try {
-                    context.close()?.catch(() => {});
-                } catch {
-                    // Best effort; the meter is already stopped.
-                }
-            }
-        }
-        if (this.stopping) return;
-        this.stopping = true;
-        try {
-            this.onLevel(0);
-        } finally {
-            this.stopping = false;
-        }
+        closeAudioContext(this.context);
+        this.context = null;
+        this.onLevel(0);
     }
 }
 
@@ -1047,11 +960,7 @@ class LiveVideoOutputManager {
     }
 
     playVideoChunk(base64Chunk, mimeType = "") {
-        if (typeof base64Chunk !== "string") return;
-        const mime =
-            typeof mimeType === "string"
-                ? mimeType.split(";", 1)[0].trim().toLowerCase()
-                : "";
+        const mime = mimeType.split(";", 1)[0].trim().toLowerCase();
         if (
             mime === "video/jpeg2000" ||
             mime === "video/jpeg" ||
@@ -1076,13 +985,7 @@ class LiveVideoOutputManager {
             }
             return;
         }
-        let arrayBuffer;
-        try {
-            arrayBuffer = LiveVideoOutputManager.base64ToArrayBuffer(base64Chunk);
-        } catch (error) {
-            console.error("Error decoding video chunk:", error);
-            return;
-        }
+        const arrayBuffer = base64ToArrayBuffer(base64Chunk);
         // Recording is the user's choice and doesn't need the player.
         if (this.recordingEnabled && !this.recordingLimitReached) this.recordChunk(arrayBuffer);
         if (this.playbackFailed) return;
@@ -1315,18 +1218,6 @@ class LiveVideoOutputManager {
         this.initialized = false;
         this.playbackFailed = false;
         this.unplayableDetail = null;
-    }
-
-    static base64ToArrayBuffer(base64) {
-        if (typeof base64 !== "string") {
-            throw new TypeError("Base64 data must be a string");
-        }
-        const binaryString = window.atob(base64);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) {
-            bytes[i] = binaryString.charCodeAt(i);
-        }
-        return bytes.buffer;
     }
 }
 

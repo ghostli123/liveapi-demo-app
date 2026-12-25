@@ -3,14 +3,10 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
     FakeGeminiLiveAPI,
-    FakeFrameSource,
     loadApp,
     flush,
     loadSession,
     reconnect,
-    loadFunctionCalls,
-    plainJson,
-    recordDialogs,
 } = require("./script-helpers");
 
 test("the managers exist once the script has loaded, wired to the session", () => {
@@ -251,116 +247,16 @@ test("onErrorMessage and onIdleTimeout end the session even if showModal throws"
     }
 });
 
-test("showUsage formats finite counts and ignores malformed usage payloads", () => {
+test("showUsage shows the token counts, and 0 for one the server leaves out", () => {
     const { context, element } = loadSession();
-    const usageText = () => element("usage-tokens").textContent;
-
-    context.handleReceiveResponse({ type: "USAGE", data: { promptTokenCount: 1200, totalTokenCount: 3450 } });
-    assert.equal(usageText(), `${(1200).toLocaleString()} in / ${(3450).toLocaleString()} total`);
-
-    context.handleReceiveResponse({ type: "USAGE", data: { prompt_token_count: 10, total_token_count: 25 } });
-    assert.equal(usageText(), "10 in / 25 total");
-
-    for (const bad of [null, undefined, "bad", 42, [1, 2]]) {
-        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "USAGE", data: bad }));
-        assert.equal(usageText(), "10 in / 25 total");
-    }
-
-    assert.doesNotThrow(() =>
-        context.handleReceiveResponse({
-            type: "USAGE",
-            data: { promptTokenCount: { toLocaleString: 123 }, totalTokenCount: 5 },
-        })
+    const usageText = (data) => {
+        context.handleReceiveResponse({ type: "USAGE", data });
+        return element("usage-tokens").textContent;
+    };
+    assert.equal(
+        usageText({ promptTokenCount: 1200, totalTokenCount: 3450 }),
+        `${(1200).toLocaleString()} in / ${(3450).toLocaleString()} total`
     );
-    assert.equal(usageText(), "0 in / 5 total");
-
-    assert.doesNotThrow(() =>
-        context.handleReceiveResponse({
-            type: "USAGE",
-            data: { promptTokenCount: Number.NaN, totalTokenCount: Number.POSITIVE_INFINITY },
-        })
-    );
-    assert.equal(usageText(), "0 in / 0 total");
-
-    assert.doesNotThrow(() =>
-        context.handleReceiveResponse({
-            type: "USAGE",
-            data: { promptTokenCount: "100", totalTokenCount: null },
-        })
-    );
-    assert.equal(usageText(), "0 in / 0 total");
-});
-
-test("resumption, simulator, screen, and recording start errors handle null and empty-message rejections", async () => {
-    // handleSessionResumptionReconnect: empty-message DOMException and null throw before api.resume().
-    for (const [thrown, expected] of [
-        [{ name: "InvalidStateError", message: "" }, "Could not resume the session: InvalidStateError"],
-        [null, "Could not resume the session: unknown error"],
-    ]) {
-        const app = loadSession();
-        const { context, api, dialogText } = app;
-        api.transportMode = "websocket";
-        api.latestResumptionHandle = "h1";
-        api.resume = async () => {
-            throw new Error("should not reach resume");
-        };
-        reconnect(app);
-        context.AppState.liveVideoOutputManager.initMediaSource = () => {
-            throw thrown;
-        };
-        await context.handleSessionResumptionReconnect();
-        assert.equal(dialogText(), expected);
-    }
-
-    // simulateFunctionResponse: empty-message DOMException, blank/plain objects, null/undefined, and throwing toString.
-    for (const [reason, expected] of [
-        [{ name: "AbortError", message: "  " }, "AbortError"],
-        [{ name: "  ", message: "  " }, "unknown error"],
-        [{}, "unknown error"],
-        [null, "unknown error"],
-        [undefined, "unknown error"],
-        [Object.create(null), "unknown error"],
-        [{ toString() { throw new Error("nope"); } }, "unknown error"],
-        [{ toString() { return "  custom failure  "; } }, "custom failure"],
-        ["", "unknown error"],
-        ["   ", "unknown error"],
-    ]) {
-        const { context, api, posts, chat } = loadFunctionCalls();
-        const done = context.handleFunctionCallRequest([{ id: "c1", name: "failEdge", args: {} }]);
-        posts[0].reject(reason);
-        await done;
-        assert.deepEqual(plainJson(api.sent), [
-            {
-                toolResponse: {
-                    functionResponses: [{ id: "c1", name: "failEdge", response: { error: expected } }],
-                },
-            },
-        ]);
-        assert.ok(chat.includes(`Function failEdge failed: ${expected}`));
-    }
-
-    // startScreenCapture & handleRecordClick: null rejections don't crash on .name check.
-    const { context } = loadApp({
-        navigator: {
-            mediaDevices: {
-                getUserMedia: async () => {
-                    throw null;
-                },
-            },
-        },
-        LiveScreenManager: class extends FakeFrameSource {
-            async startCapture() {
-                throw null;
-            }
-        },
-    });
-    const dialogs = recordDialogs(context);
-    context.AppState.liveScreenManager = new context.LiveScreenManager();
-    await context.startScreenCapture();
-    assert.deepEqual(dialogs.splice(0), ["Could not share the screen: unknown error"]);
-
-    context.openModal();
-    context.AppUI.getElement("newVoiceName").value = "Kai";
-    await context.handleRecordClick();
-    assert.deepEqual(dialogs.splice(0), ["Could not start recording: unknown error"]);
+    assert.equal(usageText({ prompt_token_count: 10, total_token_count: 25 }), "10 in / 25 total");
+    assert.equal(usageText({ totalTokenCount: 5 }), "0 in / 5 total");
 });

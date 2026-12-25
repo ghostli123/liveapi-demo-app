@@ -295,7 +295,7 @@ test("a microphone whose track already ended when granted is reported, not sent"
  *   createMediaStreamSource?: () => { connect: (dest: unknown) => void },
  *   onWorkletNode?: () => void,
  *   onConnect?: () => void,
- *   onClose?: () => unknown,
+ *   onClose?: () => Promise<void>,
  * }} [options]
  */
 function audioInputWithPendingMic({
@@ -325,7 +325,7 @@ function audioInputWithPendingMic({
         }
         close() {
             this.closeCalls++;
-            const result = onClose ? onClose() : undefined;
+            const result = onClose ? onClose() : Promise.resolve();
             this.state = "closed";
             return result;
         }
@@ -617,83 +617,6 @@ test("disconnectMicrophone() closes the pre-prompt AudioContext immediately befo
     assert.equal(contexts[3].state, "running");
     assert.equal(manager.audioContext, contexts[3]);
     manager.disconnectMicrophone();
-});
-
-test("a synchronously throwing AudioContext.close() in LiveAudioInputManager does not mask errors or reject superseded connects", async () => {
-    const { manager, requests, contexts } = audioInputWithPendingMic({
-        onClose: () => {
-            throw new Error("sync close failure");
-        },
-    });
-
-    // 1. getUserMedia rejection still surfaces the original error and clears audioContext.
-    const denied = manager.connectMicrophone();
-    requests[0].deny("NotAllowedError");
-    await assert.rejects(denied, { name: "NotAllowedError" });
-    assert.equal(manager.audioContext, null);
-    assert.equal(contexts[0].closeCalls, 1);
-
-    // 2. Superseded getUserMedia resolution settles quietly and stops the track.
-    const supersededGrant = manager.connectMicrophone();
-    manager.disconnectMicrophone();
-    assert.equal(manager.audioContext, null);
-    requests[1].grant();
-    await supersededGrant;
-    assert.equal(requests[1].track.readyState, "ended");
-
-    // 3. Superseded getUserMedia rejection settles quietly.
-    const supersededDeny = manager.connectMicrophone();
-    manager.disconnectMicrophone();
-    assert.equal(manager.audioContext, null);
-    requests[2].deny("NotAllowedError");
-    await supersededDeny;
-});
-
-test("disconnectMicrophone() still closes the audio context and cleans up if processor.disconnect() or track.stop() throws", async () => {
-    const { manager, requests, contexts, intervals } = audioInputWithPendingMic();
-    const first = manager.connectMicrophone();
-    requests[0].grant();
-    await first;
-    const oldPort = manager.processor.port;
-    manager.processor.disconnect = () => {
-        throw new Error("InvalidStateError");
-    };
-    manager.disconnectMicrophone();
-    assert.equal(requests[0].track.readyState, "ended");
-    assert.equal(oldPort.onmessage, null);
-    assert.equal(contexts[0].state, "closed");
-    assert.equal(manager.stream, null);
-    assert.equal(manager.processor, null);
-    assert.equal(manager.audioContext, null);
-    assert.equal(intervals.size, 0);
-
-    // A throwing track.stop() must still stop remaining tracks, disconnect the processor, and close the context.
-    const second = manager.connectMicrophone();
-    requests[1].grant();
-    await second;
-    let secondTrackStopped = false;
-    let processorDisconnected = false;
-    const throwingTrack = {
-        stop() {
-            throw new Error("track stop failed");
-        },
-    };
-    const otherTrack = {
-        stop() {
-            secondTrackStopped = true;
-        },
-    };
-    manager.stream = { getTracks: () => [throwingTrack, otherTrack] };
-    const port2 = manager.processor.port;
-    manager.processor.disconnect = () => {
-        processorDisconnected = true;
-    };
-    manager.disconnectMicrophone();
-    assert.equal(secondTrackStopped, true);
-    assert.equal(port2.onmessage, null);
-    assert.equal(processorDisconnected, true);
-    assert.equal(contexts[1].state, "closed");
-    assert.equal(intervals.size, 0);
 });
 
 test("a WebSocket microphone refused after it was superseded doesn't throw or touch the newer one", async () => {
@@ -1674,18 +1597,6 @@ test("a full buffer while playing trims behind the playhead and leaves it alone"
     assert.equal(manager.chunkQueue.length, 1);
 });
 
-test("playVideoChunk handles null or non-string mimeType without throwing", () => {
-    const { manager, fake } = videoOutputWithFakeMediaSource();
-    manager.initMediaSource();
-    fake.mediaSources[0].open();
-    const sourceBuffer = fake.mediaSources[0].sourceBuffer;
-    assert.doesNotThrow(() => manager.playVideoChunk(VIDEO_CHUNK, null));
-    sourceBuffer.finishUpdate();
-    assert.doesNotThrow(() => manager.playVideoChunk(VIDEO_CHUNK, undefined));
-    sourceBuffer.finishUpdate();
-    assert.equal(sourceBuffer.appended.length, 2);
-});
-
 test("playVideoChunk routes JPEG and image MIME types case-insensitively and with parameters", () => {
     const { manager, fake, errors, elementsById } = videoOutputWithFakeMediaSource();
     manager.initMediaSource();
@@ -1713,53 +1624,6 @@ test("playVideoChunk routes JPEG and image MIME types case-insensitively and wit
     // Parameterized MP4 video still routes to the MSE SourceBuffer.
     manager.playVideoChunk(VIDEO_CHUNK, "Video/MP4; codecs=avc1");
     assert.equal(sourceBuffer.appended.length, 1);
-});
-
-test("playVideoChunk catches invalid base64 without throwing or breaking later chunks", () => {
-    const { manager, fake, errors } = videoOutputWithFakeMediaSource();
-    manager.recordingEnabled = true;
-    manager.initMediaSource();
-    fake.mediaSources[0].open();
-    const sourceBuffer = fake.mediaSources[0].sourceBuffer;
-    assert.doesNotThrow(() => manager.playVideoChunk("***not base64***", "video/mp4"));
-    assert.doesNotThrow(() => manager.playVideoChunk(undefined, "video/mp4"));
-    assert.equal(sourceBuffer.appended.length, 0);
-    assert.equal(manager.chunkQueue.length, 0);
-    assert.equal(manager.queuedBytes, 0);
-    assert.equal(manager.recordedChunks.length, 0);
-    assert.equal(manager.playbackFailed, false);
-    assert.deepEqual(errors, []);
-
-    manager.playVideoChunk(VIDEO_CHUNK, "video/mp4");
-    assert.equal(sourceBuffer.appended.length, 1);
-    assert.equal(manager.recordedChunks.length, 1);
-});
-
-test("playVideoChunk drops non-string chunks without coercing null or numbers to base64", () => {
-    const { manager, fake, video, elementsById, errors } = videoOutputWithFakeMediaSource();
-    manager.recordingEnabled = true;
-    manager.initMediaSource();
-    fake.mediaSources[0].open();
-    const sourceBuffer = fake.mediaSources[0].sourceBuffer;
-
-    // atob(null) / atob(1234) / atob(true) coerce to valid 4-char base64 strings if unguarded.
-    for (const bad of [null, undefined, 1234, true, {}]) {
-        assert.doesNotThrow(() => manager.playVideoChunk(bad, "video/mp4"));
-        assert.doesNotThrow(() => manager.playVideoChunk(bad, "image/jpeg"));
-    }
-    assert.equal(sourceBuffer.appended.length, 0);
-    assert.equal(manager.chunkQueue.length, 0);
-    assert.equal(manager.queuedBytes, 0);
-    assert.equal(manager.recordedChunks.length, 0);
-    assert.equal(manager.playbackFailed, false);
-    assert.equal(video.style.display, "block");
-    assert.equal(elementsById.avatar_frame_img, undefined);
-    assert.deepEqual(errors, []);
-
-    const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
-        window: { atob },
-    });
-    assert.throws(() => LiveVideoOutputManager.base64ToArrayBuffer(null), /Base64 data must be a string/);
 });
 
 test("chunkQueue is capped before sourceopen and reports playback failure once", () => {
@@ -2468,138 +2332,45 @@ test("a muted player stays silent across a restart, until it is unmuted", async 
     assert.equal(fake.contexts[1].gainNode.gain.value, 1);
 });
 
-test("close() still closes the playback context if node disconnect() throws", async () => {
-    const { manager, fake } = audioOutputWithFakeContexts();
-    manager.resume();
-    await settle();
-    manager.workletNode.disconnect = () => {
-        throw new Error("InvalidStateError");
-    };
-    manager.close();
-    assert.equal(fake.contexts[0].state, "closed");
-    assert.equal(manager.audioContext, null);
-    assert.equal(manager.workletNode, null);
-    assert.ok(fake.errors.includes("Error disconnecting audio output node:"));
-});
-
-test("resume() handles audioContext.close() returning undefined or throwing synchronously", async () => {
-    const { manager, fake } = audioOutputWithFakeContexts({ holdAddModule: true });
-    manager.resume();
-    assert.equal(fake.contexts.length, 1);
-    let closedFirst = 0;
-    fake.contexts[0].close = () => {
-        closedFirst++;
-        return undefined;
-    };
-    assert.doesNotThrow(() => manager.resume());
-    assert.equal(closedFirst, 1);
-    assert.equal(fake.contexts.length, 2);
-
-    fake.contexts[1].close = () => {
-        throw new Error("InvalidStateError");
-    };
-    assert.doesNotThrow(() => manager.resume());
-    assert.equal(fake.contexts.length, 3);
-    assert.ok(fake.errors.includes("Error closing audio output context:"));
-    fake.pendingLoads[2].resolve();
-    await settle();
-    assert.equal(manager.workletNode.context, fake.contexts[2]);
-});
-
-test("resume() rebuilds the playback context when audioContext was closed externally", async () => {
-    const { manager, fake } = audioOutputWithFakeContexts();
-    manager.resume();
-    await settle();
-    const firstNode = manager.workletNode;
-    assert.ok(firstNode);
-    assert.equal(fake.contexts.length, 1);
-
-    // Externally close the AudioContext without calling manager.close().
-    fake.contexts[0].state = "closed";
-    manager.resume();
-    await settle();
-    assert.equal(firstNode.disconnected, true);
-    assert.equal(firstNode.onprocessorerror, null);
-    assert.equal(fake.contexts.length, 2);
-    assert.equal(manager.audioContext, fake.contexts[1]);
-    assert.equal(manager.audioContext.state, "running");
-    assert.equal(manager.workletNode.context, fake.contexts[1]);
-
-    manager.playAudioChunk(AUDIO_CHUNK);
-    await settle();
-    assert.equal(firstNode.posted.length, 0);
-    assert.equal(manager.workletNode.posted.length, 1);
-});
-
-test("initializeAudioContext and playAudioChunk rebuild when audioContext was closed externally", async () => {
-    const { manager, fake } = audioOutputWithFakeContexts();
-    manager.playAudioChunk(AUDIO_CHUNK);
-    await settle();
-    const firstNode = manager.workletNode;
-    assert.ok(firstNode);
-    assert.equal(fake.contexts.length, 1);
-    assert.equal(firstNode.posted.length, 1);
-
-    // Externally close the AudioContext mid-session without calling manager.close() or resume().
-    fake.contexts[0].state = "closed";
-    manager.playAudioChunk(AUDIO_CHUNK);
-    await settle();
-    assert.equal(firstNode.disconnected, true);
-    assert.equal(firstNode.onprocessorerror, null);
-    assert.equal(fake.contexts.length, 2);
-    assert.equal(manager.audioContext, fake.contexts[1]);
-    assert.equal(manager.audioContext.state, "running");
-    assert.equal(manager.workletNode.context, fake.contexts[1]);
-    assert.equal(firstNode.posted.length, 1);
-    assert.equal(manager.workletNode.posted.length, 1);
-
-    // Also rebuilds if the context closed externally while addModule() was still pending.
-    const { manager: pending, fake: pendingFake } = audioOutputWithFakeContexts({ holdAddModule: true });
-    pending.initializeAudioContext().catch(() => {});
-    assert.equal(pendingFake.contexts.length, 1);
-    pendingFake.contexts[0].state = "closed";
-    const rebuilt = pending.initializeAudioContext();
-    assert.equal(pendingFake.contexts.length, 2);
-    pendingFake.pendingLoads[0].resolve();
-    pendingFake.pendingLoads[1].resolve();
-    const node = await rebuilt;
-    assert.equal(node.context, pendingFake.contexts[1]);
-    assert.equal(pending.workletNode, node);
-});
-
-test("resumeContext() handles audioContext.resume() returning undefined or throwing synchronously", async () => {
-    const { manager: m1, fake: f1 } = audioOutputWithFakeContexts();
-    m1.initializeAudioContext();
-    await settle();
-    f1.contexts[0].state = "suspended";
-    f1.contexts[0].resume = () => undefined;
-    assert.doesNotThrow(() => m1.resume());
-    assert.doesNotThrow(() => m1.playAudioChunk(AUDIO_CHUNK));
-    await settle();
-
-    const { manager: m2, fake: f2 } = audioOutputWithFakeContexts();
-    m2.initializeAudioContext();
-    await settle();
-    f2.contexts[0].state = "suspended";
-    f2.contexts[0].resume = () => {
-        throw new Error("sync resume error");
-    };
-    assert.doesNotThrow(() => m2.resume());
-    assert.ok(f2.warnings.includes("Could not resume audio playback:"));
-});
-
-test("playAudioChunk drops non-string chunks without coercing numbers or null to PCM", () => {
-    const { manager, fake } = audioOutputWithFakeContexts();
-    for (const bad of [null, undefined, 12345678, true, {}]) {
-        assert.doesNotThrow(() => manager.playAudioChunk(bad));
+test("the mic level meter shows the level until it is stopped, and restarts on another stream", () => {
+    const contexts = [];
+    const frames = new Map();
+    let nextFrame = 1;
+    class FakeAudioContext {
+        constructor() {
+            this.state = "running";
+            contexts.push(this);
+        }
+        createAnalyser() {
+            return { getFloatTimeDomainData: (samples) => samples.fill(0.1) }; // -20 dBFS
+        }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        async close() {
+            this.state = "closed";
+        }
     }
-    assert.equal(fake.contexts.length, 0);
-    assert.deepEqual(fake.errors, []);
-
-    const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
-        window: { atob },
+    const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+        window: { AudioContext: FakeAudioContext },
+        requestAnimationFrame: (callback) => {
+            frames.set(nextFrame, callback);
+            return nextFrame++;
+        },
+        cancelAnimationFrame: (id) => frames.delete(id),
     });
-    assert.throws(() => LiveAudioOutputManager.base64ToArrayBuffer(null), /Base64 data must be a string/);
+    let level;
+    const meter = new MicLevelMeter((value) => (level = value));
+    meter.start({});
+    assert.equal(level.toFixed(2), "0.67");
+    assert.equal(frames.size, 1);
+    meter.start({}); // The mic was switched.
+    assert.deepEqual(contexts.map((context) => context.state), ["closed", "running"]);
+    assert.equal(frames.size, 1);
+    meter.stop();
+    assert.equal(contexts[1].state, "closed");
+    assert.equal(frames.size, 0);
+    assert.equal(level, 0);
 });
 
 test("a mic level meter the browser refuses throws and leaves nothing running", () => {
@@ -2643,254 +2414,6 @@ test("a mic level meter the browser refuses throws and leaves nothing running", 
     assert.throws(() => meter.start({}), /no audio device/);
     assert.equal(meter.context, null);
     meter.stop(); // Turning the mic off afterwards is still fine.
-});
-
-test("MicLevelMeter.stop() called re-entrantly from onLevel does not recurse or leak animation frames", () => {
-    let nextId = 1;
-    let queued = [];
-    const contexts = [];
-    class FakeAudioContext {
-        constructor() {
-            this.state = "running";
-            this.closed = 0;
-            contexts.push(this);
-        }
-        createAnalyser() {
-            return {
-                fftSize: 512,
-                getFloatTimeDomainData(arr) {
-                    arr.fill(0.1);
-                },
-            };
-        }
-        createMediaStreamSource() {
-            return { connect() {} };
-        }
-        close() {
-            this.closed++;
-            this.state = "closed";
-            return undefined;
-        }
-    }
-    const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
-        window: { AudioContext: FakeAudioContext },
-        requestAnimationFrame: (fn) => {
-            const id = nextId++;
-            queued.push({ id, fn });
-            return id;
-        },
-        cancelAnimationFrame: (id) => {
-            queued = queued.filter((entry) => entry.id !== id);
-        },
-    });
-
-    // Direct re-entrant stop() from onLevel(0) terminates cleanly.
-    const seen = [];
-    const directMeter = new MicLevelMeter((level) => {
-        seen.push(level);
-        directMeter.stop();
-    });
-    assert.doesNotThrow(() => directMeter.stop());
-    assert.deepEqual(seen, [0]);
-
-    // stop() invoked from onLevel(level) inside tick() does not reschedule rAF.
-    let stopOnSound = false;
-    const levels = [];
-    const meter = new MicLevelMeter((level) => {
-        levels.push(level);
-        if (stopOnSound && level > 0) meter.stop();
-    });
-    meter.start({});
-    assert.equal(queued.length, 1);
-    assert.equal(levels.length, 2); // stop() -> 0, initial tick() -> >0
-
-    stopOnSound = true;
-    const firstFrame = queued.shift();
-    firstFrame.fn();
-    assert.equal(meter.context, null);
-    assert.equal(meter.frame, null);
-    assert.equal(contexts[0].closed, 1);
-    assert.equal(queued.length, 0);
-    assert.equal(levels.at(-1), 0);
-
-    // Restarting with a new stream from inside onLevel keeps only the new rAF loop.
-    stopOnSound = false;
-    let restarted = false;
-    const restartMeter = new MicLevelMeter((level) => {
-        if (!restarted && level > 0) {
-            restarted = true;
-            restartMeter.start({});
-        }
-    });
-    restartMeter.start({});
-    assert.equal(queued.length, 1);
-    assert.equal(contexts.length, 3);
-    assert.equal(contexts[1].closed, 1);
-    assert.equal(contexts[2].closed, 0);
-    assert.equal(restartMeter.frame, queued[0].id);
-    restartMeter.stop();
-    assert.equal(queued.length, 0);
-});
-
-test("MicLevelMeter.start() closes its AudioContext if onLevel throws on the initial tick", () => {
-    const contexts = [];
-    let queued = [];
-    let nextId = 1;
-    class FakeAudioContext {
-        constructor() {
-            this.state = "running";
-            this.closed = 0;
-            contexts.push(this);
-        }
-        createAnalyser() {
-            return {
-                fftSize: 512,
-                getFloatTimeDomainData(arr) {
-                    arr.fill(0.5);
-                },
-            };
-        }
-        createMediaStreamSource() {
-            return { connect() {} };
-        }
-        close() {
-            this.closed++;
-            this.state = "closed";
-            return Promise.resolve();
-        }
-    }
-    const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
-        window: { AudioContext: FakeAudioContext },
-        requestAnimationFrame: (fn) => {
-            const id = nextId++;
-            queued.push({ id, fn });
-            return id;
-        },
-        cancelAnimationFrame: (id) => {
-            queued = queued.filter((entry) => entry.id !== id);
-        },
-    });
-
-    const levels = [];
-    const meter = new MicLevelMeter((level) => {
-        levels.push(level);
-        if (level > 0) throw new Error("boom in onLevel");
-    });
-    assert.throws(() => meter.start({}), /boom in onLevel/);
-    assert.equal(contexts.length, 1);
-    assert.equal(contexts[0].closed, 1);
-    assert.equal(contexts[0].state, "closed");
-    assert.equal(meter.context, null);
-    assert.equal(meter.frame, null);
-    assert.equal(queued.length, 0);
-    assert.equal(levels.at(-1), 0);
-
-    // Even if rollback's onLevel(0) also throws, context is closed and the original error propagates.
-    let calls = 0;
-    const meter2 = new MicLevelMeter(() => {
-        calls++;
-        if (calls === 2) throw new Error("initial tick boom");
-        if (calls === 3) throw new Error("rollback zero boom");
-    });
-    assert.throws(() => meter2.start({}), /initial tick boom/);
-    assert.equal(contexts.length, 2);
-    assert.equal(contexts[1].closed, 1);
-    assert.equal(meter2.context, null);
-    assert.equal(meter2.stopping, false);
-});
-
-test("MicLevelMeter.start() does not leak an AudioContext when onLevel(0) re-entrantly calls start()", () => {
-    const contexts = [];
-    let queued = [];
-    let nextId = 1;
-    class FakeAudioContext {
-        constructor() {
-            this.state = "running";
-            this.closed = 0;
-            contexts.push(this);
-        }
-        createAnalyser() {
-            return {
-                fftSize: 512,
-                getFloatTimeDomainData(arr) {
-                    arr.fill(0.2);
-                },
-            };
-        }
-        createMediaStreamSource(stream) {
-            this.stream = stream;
-            return { connect() {} };
-        }
-        close() {
-            this.closed++;
-            this.state = "closed";
-            return Promise.resolve();
-        }
-    }
-    const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
-        window: { AudioContext: FakeAudioContext },
-        requestAnimationFrame: (fn) => {
-            const id = nextId++;
-            queued.push({ id, fn });
-            return id;
-        },
-        cancelAnimationFrame: (id) => {
-            queued = queued.filter((entry) => entry.id !== id);
-        },
-    });
-
-    // Re-entrant start(streamB) inside start(streamA)'s initial stop() -> onLevel(0) wins without leaking.
-    const streamA = { id: "A" };
-    const streamB = { id: "B" };
-    let reentered = false;
-    const meter = new MicLevelMeter((level) => {
-        if (!reentered && level === 0) {
-            reentered = true;
-            meter.start(streamB);
-        }
-    });
-    meter.start(streamA);
-    assert.equal(contexts.length, 1);
-    assert.equal(contexts[0].stream, streamB);
-    assert.equal(meter.context, contexts[0]);
-    assert.equal(queued.length, 1);
-    meter.stop();
-    assert.equal(contexts[0].closed, 1);
-    assert.equal(meter.context, null);
-    assert.equal(queued.length, 0);
-
-    // Re-entrant start(null) inside onLevel(0) cancels the outer start(streamA).
-    let cancelled = false;
-    const cancelMeter = new MicLevelMeter((level) => {
-        if (!cancelled && level === 0) {
-            cancelled = true;
-            cancelMeter.start(null);
-        }
-    });
-    cancelMeter.start(streamA);
-    assert.equal(contexts.length, 1);
-    assert.equal(cancelMeter.context, null);
-    assert.equal(queued.length, 0);
-
-    // Re-entrant start(streamB) inside initial tick's onLevel followed by a throw preserves streamB.
-    let switched = false;
-    const throwMeter = new MicLevelMeter((level) => {
-        if (!switched && level > 0) {
-            switched = true;
-            throwMeter.start(streamB);
-            throw new Error("after switch");
-        }
-    });
-    assert.throws(() => throwMeter.start(streamA), /after switch/);
-    assert.equal(contexts.length, 3);
-    assert.equal(contexts[1].stream, streamA);
-    assert.equal(contexts[1].closed, 1);
-    assert.equal(contexts[2].stream, streamB);
-    assert.equal(contexts[2].closed, 0);
-    assert.equal(throwMeter.context, contexts[2]);
-    throwMeter.stop();
-    assert.equal(contexts[2].closed, 1);
-    assert.equal(queued.length, 0);
 });
 
 test("recordChunk sends the buffered samples as base64 16-bit little-endian PCM", () => {

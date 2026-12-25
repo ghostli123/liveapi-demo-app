@@ -7,7 +7,7 @@
 
 /* global GeminiLiveAPI, LiveAudioOutputManager, LiveVideoOutputManager, LiveAudioInputManager,
    MicLevelMeter, LiveVideoManager, LiveScreenManager, getAvatarVideoElement, parseIntervalMs,
-   AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS -- from
+   AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS, errorReason -- from
    gemini-live-api.js and live-media-manager.js, loaded before this script (see index.html) */
 
 // --- Application Configuration ---
@@ -294,12 +294,9 @@ const SETTINGS_KEY = "liveapi-demo-settings";
 function loadSavedSettings() {
     let saved = {};
     try {
-        const parsed = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "null");
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            saved = parsed;
-        }
+        saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}");
     } catch {
-        // Missing or corrupt; start from the page defaults.
+        // Corrupt, or storage is blocked; start from the page defaults.
     }
     // One-time migration from the cookies earlier versions used.
     for (const id of ["systemInstructions", "location"]) {
@@ -717,23 +714,6 @@ const MAX_FC_FILE_BYTES = 512 * 1024;
 const AVATAR_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const BrandedVoices = new Map(); // voice-dropdown value -> base64 WAV
 
-/** Extracts a non-empty human-readable reason from a caught error or rejection value. */
-function errorReason(error) {
-    if (error && typeof error === "object") {
-        if (typeof error.message === "string" && error.message.trim()) return error.message.trim();
-        if (typeof error.name === "string" && error.name.trim()) return error.name.trim();
-    }
-    if (error !== null && error !== undefined) {
-        try {
-            const text = String(error).trim();
-            if (text && text !== "[object Object]") return text;
-        } catch {
-            // E.g. Object.create(null) or a throwing toString().
-        }
-    }
-    return "unknown error";
-}
-
 function blobToBase64(blob) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -823,7 +803,7 @@ async function scaleAvatarImage(blob, mimeType) {
 
 /** Sets the avatar image, unless a later avatar choice than `attempt` was made meanwhile. */
 async function setAvatarImage(blob, name, attempt) {
-    const mimeType = typeof blob.type === "string" ? blob.type.split(";", 1)[0].trim().toLowerCase() : "";
+    const mimeType = blob.type.split(";", 1)[0].trim().toLowerCase();
     if (!AVATAR_IMAGE_TYPES.has(mimeType)) {
         throw new Error("use a PNG, JPEG or WebP image.");
     }
@@ -1219,11 +1199,9 @@ function stopConnectionTimer() {
 }
 
 function showUsage(usage) {
-    if (!usage || typeof usage !== "object" || Array.isArray(usage)) return;
-    const rawPrompt = usage.promptTokenCount ?? usage.prompt_token_count;
-    const rawTotal = usage.totalTokenCount ?? usage.total_token_count;
-    const prompt = typeof rawPrompt === "number" && Number.isFinite(rawPrompt) ? rawPrompt : 0;
-    const total = typeof rawTotal === "number" && Number.isFinite(rawTotal) ? rawTotal : 0;
+    // The server leaves out counts that are 0.
+    const prompt = usage.promptTokenCount ?? usage.prompt_token_count ?? 0;
+    const total = usage.totalTokenCount ?? usage.total_token_count ?? 0;
     AppUI.setText("usage-tokens", `${prompt.toLocaleString()} in / ${total.toLocaleString()} total`);
 }
 
@@ -1291,17 +1269,15 @@ function abortPendingFunctionCalls(reason) {
 
 /** Handles a toolCallCancellation: the calls with these IDs get no response. */
 function cancelFunctionCalls(ids) {
-    if (!Array.isArray(ids)) return;
-    const validIds = ids.filter((id) => typeof id === "string" && id.length > 0);
-    if (!validIds.length) return;
-    for (const id of validIds) {
+    if (!ids.length) return;
+    for (const id of ids) {
         const call = pendingFunctionCalls.get(id);
         if (call) {
             call.cancelled = true;
             call.controller.abort("cancelled");
         }
     }
-    newSystemMessage("Function calls cancelled: " + validIds.join(", "));
+    newSystemMessage("Function calls cancelled: " + ids.join(", "));
 }
 
 /**
@@ -1348,17 +1324,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
 }
 
 async function handleFunctionCallRequest(functionCalls) {
-    if (!Array.isArray(functionCalls)) return;
-    const validCalls = functionCalls.filter(
-        (call) =>
-            call &&
-            typeof call === "object" &&
-            !Array.isArray(call) &&
-            typeof call.name === "string" &&
-            call.name.trim().length > 0
-    );
-    if (!validCalls.length) return;
-    console.log("Function call requested: ", validCalls);
+    console.log("Function call requested: ", functionCalls);
     const api = AppState.geminiLiveApi;
     const webSocket = api.webSocket;
     const sessionId = api.sessionId;
@@ -1373,37 +1339,28 @@ async function handleFunctionCallRequest(functionCalls) {
     // Sequential, since the simulator is one chat session per connection.
     const responses = [];
     try {
-        for (const funcCall of validCalls) {
-            let argsText;
-            try {
-                argsText = JSON.stringify(funcCall.args || {});
-            } catch {
-                argsText = "{}";
-            }
-            newSystemMessage(`Function call: ${funcCall.name}(${argsText})`);
+        for (const funcCall of functionCalls) {
+            newSystemMessage(`Function call: ${funcCall.name}(${JSON.stringify(funcCall.args || {})})`);
             const call = { controller: new AbortController(), cancelled: false };
             calls.push(call);
             activeFunctionCalls.add(call.controller);
-            if (typeof funcCall.id === "string" && funcCall.id.length > 0) {
+            if (funcCall.id) {
                 pendingFunctionCalls.set(funcCall.id, call);
             }
         }
-        for (const [i, funcCall] of validCalls.entries()) {
+        for (const [i, funcCall] of functionCalls.entries()) {
             if (api.webSocket !== webSocket) break;
             if (calls[i].cancelled || calls[i].controller.signal.aborted) continue; // Cancelled before it started.
             const response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
             if (!response) continue;
             if (schedulingVal) response.scheduling = schedulingVal;
-            const id = typeof funcCall.id === "string" ? funcCall.id : undefined;
-            responses.push({ call: calls[i], item: { id, name: funcCall.name, response } });
+            responses.push({ call: calls[i], item: { id: funcCall.id, name: funcCall.name, response } });
         }
     } finally {
         for (const [i, call] of calls.entries()) {
-            const funcCall = validCalls[i];
+            const { id } = functionCalls[i];
             activeFunctionCalls.delete(call.controller);
-            if (typeof funcCall.id === "string" && pendingFunctionCalls.get(funcCall.id) === call) {
-                pendingFunctionCalls.delete(funcCall.id);
-            }
+            if (pendingFunctionCalls.get(id) === call) pendingFunctionCalls.delete(id);
         }
     }
     // Calls cancelled while a later one ran aren't answered either.
@@ -1602,7 +1559,7 @@ function showCameraState(on) {
  */
 function deviceErrorReason(err) {
     if (window.isSecureContext === false) return INSECURE_PAGE_REASON;
-    if (err && err.name === "OverconstrainedError") return "the selected device isn't available";
+    if (err.name === "OverconstrainedError") return "the selected device isn't available";
     return errorReason(err);
 }
 
@@ -1848,7 +1805,7 @@ async function startScreenCapture() {
         if (!(await screen.startCapture({ sendFrames: !webRtcManagerIfActive() }))) return;
     } catch (err) {
         // NotAllowedError means the user closed the picker.
-        if (!err || err.name !== "NotAllowedError") {
+        if (err.name !== "NotAllowedError") {
             AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
         }
         return;
@@ -2490,7 +2447,7 @@ async function handleRecordClick() {
             if (stream) stream.getTracks().forEach((track) => track.stop());
             if (attempt !== AppState.recordingAttempt) return;
             AppUI.showModal(
-                error && error.name === "NotAllowedError"
+                error.name === "NotAllowedError"
                     ? "Could not access the microphone. Please check your browser permissions."
                     : `Could not start recording: ${deviceErrorReason(error)}`
             );

@@ -541,92 +541,6 @@ test("tool files load by name; empty or whitespace-only names are refused and ke
     }
 });
 
-test("cancelFunctionCalls filters non-string IDs and ignores empty or non-array payloads", async () => {
-    const { context, api, posts, chat } = loadFunctionCalls();
-    const done = context.handleFunctionCallRequest([{ id: "c1", name: "slow", args: {} }]);
-    assert.equal(posts.length, 1);
-    const initialChatCount = chat.length;
-
-    for (const bad of [null, undefined, "c1", {}, [], [{ toString: null }, null, 123, ""]]) {
-        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: bad }));
-    }
-    assert.equal(posts[0].signal.aborted, false);
-    assert.equal(chat.length, initialChatCount);
-
-    assert.doesNotThrow(() =>
-        context.handleReceiveResponse({
-            type: "FUNCTION_CALL_CANCELLATION",
-            data: [{ toString: null }, null, 123, "", "c1"],
-        })
-    );
-    assert.equal(posts[0].signal.aborted, true);
-    assert.equal(chat[chat.length - 1], "Function calls cancelled: c1");
-    await done;
-    assert.equal(api.sent.length, 0);
-});
-
-test("handleFunctionCallRequest ignores malformed entries and runs valid ones without rejecting", async () => {
-    const { context, api, posts, chat } = loadFunctionCalls();
-    const unhandled = [];
-    const onUnhandled = (reason) => unhandled.push(reason);
-    process.on("unhandledRejection", onUnhandled);
-    try {
-        for (const bad of [
-            null,
-            undefined,
-            "fn",
-            {},
-            [],
-            [
-                null,
-                [],
-                { id: "c0" },
-                { id: "c1", name: "" },
-                { id: "c2", name: "   " },
-                { id: "c3", name: 123 },
-                { id: "c4", name: { toString: null }, args: {} },
-            ],
-        ]) {
-            assert.doesNotThrow(() => context.handleReceiveResponse({ type: "FUNCTION_CALL", data: bad }));
-        }
-        await settle();
-        assert.equal(posts.length, 0);
-        assert.equal(chat.length, 0);
-
-        const circular = {};
-        circular.self = circular;
-        const done = context.handleFunctionCallRequest([
-            { id: "bad", name: { toString: null }, args: {} },
-            { id: "c1", name: "ok", args: { a: 1 } },
-            { id: { toString: null }, name: "badId", args: circular },
-        ]);
-        assert.equal(posts.length, 1);
-        assert.equal(posts[0].name, "ok");
-        posts[0].resolve({ response: "first" });
-        await settle();
-        assert.equal(posts.length, 2);
-        assert.equal(posts[1].name, "badId");
-        posts[1].resolve({ response: "second" });
-        await done;
-
-        assert.deepEqual(plainJson(api.sent), [
-            {
-                toolResponse: {
-                    functionResponses: [
-                        { id: "c1", name: "ok", response: { result: { response: "first" } } },
-                        { name: "badId", response: { result: { response: "second" } } },
-                    ],
-                },
-            },
-        ]);
-        assert.ok(chat.includes('Function call: ok({"a":1})'));
-        assert.ok(chat.includes("Function call: badId({})"));
-    } finally {
-        process.off("unhandledRejection", onUnhandled);
-    }
-    assert.deepEqual(unhandled, []);
-});
-
 test("handleReceiveResponse catches unexpected rejections from handleFunctionCallRequest and cleans up", async () => {
     const { context, api, posts, errors, element, controllers } = loadFunctionCalls();
     const unhandled = [];
@@ -677,19 +591,4 @@ test("handleReceiveResponse catches unexpected rejections from handleFunctionCal
         process.off("unhandledRejection", onUnhandled);
     }
     assert.deepEqual(unhandled, []);
-});
-
-test("simulateFunctionResponse handles non-Error rejections without throwing", async () => {
-    const { context, api, posts, chat } = loadFunctionCalls();
-    const done = context.handleFunctionCallRequest([{ id: "c1", name: "failNonError", args: {} }]);
-    posts[0].reject("plain failure");
-    await done;
-    assert.deepEqual(plainJson(api.sent), [
-        {
-            toolResponse: {
-                functionResponses: [{ id: "c1", name: "failNonError", response: { error: "plain failure" } }],
-            },
-        },
-    ]);
-    assert.ok(chat.includes("Function failNonError failed: plain failure"));
 });

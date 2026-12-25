@@ -404,9 +404,9 @@ test("empty avatar images are refused and parameterized or uppercase MIME types 
     assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "YWJj", mimeType: "image/webp" });
     assert.equal(element("avatarName").textContent, "Avatar: pic.webp");
 
-    // Non-string MIME type is cleanly rejected with the unsupported-type message.
+    // A file whose type the browser can't tell is rejected with the unsupported-type message.
     await context.handleAvatarFileInputChange({
-        target: { value: "notype.png", files: [{ name: "notype.png", type: null, size: 3, bytes: "abc" }] },
+        target: { value: "notype.png", files: [{ name: "notype.png", type: "", size: 3, bytes: "abc" }] },
     });
     assert.deepEqual(dialogs.splice(0), [
         'Could not use "notype.png" as the avatar: use a PNG, JPEG or WebP image.',
@@ -1074,148 +1074,33 @@ test("a recording decode error preserves the voice name, keeps focus on the erro
     }
 });
 
-test("upload and recording error dialogs handle null and empty-message rejections without throwing", async () => {
-    const unhandled = [];
-    const onUnhandled = (reason) => unhandled.push(reason);
-    process.on("unhandledRejection", onUnhandled);
-
-    try {
-        let readerError = null;
-        let readerSyncThrow = false;
-        class FailingFileReader {
-            readAsDataURL() {
-                if (readerSyncThrow) throw null;
-                this.error = readerError;
-                queueMicrotask(() => {
-                    this.onerror?.();
-                    this.onloadend?.();
-                });
-            }
-        }
-        let fetchImpl = async () => {
-            throw null;
-        };
-        let decodeRejection = null;
-        class RejectDecodeOfflineAudioContext {
+test("a recording that can't be decoded is reported and can be repeated", async () => {
+    let decodeError;
+    const devices = fakeRecordingDevices();
+    const { context, element } = loadApp({
+        ...devices.globals,
+        OfflineAudioContext: class {
             async decodeAudioData() {
-                throw decodeRejection;
+                throw decodeError;
             }
-        }
-        let fcDeclImpl = () => {
-            throw null;
-        };
-        const devices = fakeRecordingDevices();
-        const { context, element } = loadApp({
-            ...devices.globals,
-            FileReader: FailingFileReader,
-            OfflineAudioContext: RejectDecodeOfflineAudioContext,
-            Blob,
-            fetch: (...args) => fetchImpl(...args),
-            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
-                static toFunctionDeclarations = (json) => fcDeclImpl(json);
-            },
-        });
-        const dialogs = recordDialogs(context);
-
-        // 1. handleAvatarFileInputChange: FileReader.onerror with null error, empty-message DOMException, and sync null throw.
-        const avatarFile = { name: "face.png", type: "image/png", size: 12 };
-        readerError = null;
-        await context.handleAvatarFileInputChange({ target: { value: "face.png", files: [avatarFile] } });
-        assert.deepEqual(dialogs.splice(0), ['Could not use "face.png" as the avatar: could not read the file.']);
-
-        readerError = { name: "NotReadableError", message: "" };
-        await context.handleAvatarFileInputChange({ target: { value: "face.png", files: [avatarFile] } });
-        assert.deepEqual(dialogs.splice(0), ['Could not use "face.png" as the avatar: NotReadableError']);
-
-        readerSyncThrow = true;
-        await context.handleAvatarFileInputChange({ target: { value: "face.png", files: [avatarFile] } });
-        assert.deepEqual(dialogs.splice(0), ['Could not use "face.png" as the avatar: unknown error']);
-        readerSyncThrow = false;
-
-        // 2. useSampleAvatar: null fetch rejection, empty-message blob() rejection, and null FileReader error.
-        fetchImpl = async () => {
-            throw null;
-        };
-        await context.useSampleAvatar();
-        assert.deepEqual(dialogs.splice(0), ["Could not load the sample avatar image: unknown error"]);
-
-        fetchImpl = async () => ({
-            ok: true,
-            blob: async () => {
-                throw { name: "AbortError", message: "   " };
-            },
-        });
-        await context.useSampleAvatar();
-        assert.deepEqual(dialogs.splice(0), ["Could not load the sample avatar image: AbortError"]);
-
-        readerError = null;
-        fetchImpl = async () => ({
-            ok: true,
-            blob: async () => ({ type: "image/png", size: 8 }),
-        });
-        await context.useSampleAvatar();
-        assert.deepEqual(dialogs.splice(0), ["Could not load the sample avatar image: could not read the file."]);
-
-        // 3. handleAudioFileInputChange: Safari-style null decodeAudioData() rejection and empty-message EncodingError.
-        const voiceFile = { name: "a.wav", size: 64, arrayBuffer: async () => new ArrayBuffer(64) };
-        decodeRejection = null;
-        await context.handleAudioFileInputChange({ target: { value: "a.wav", files: [voiceFile] } });
-        assert.deepEqual(dialogs.splice(0), ['Could not use "a.wav" as a voice sample: unknown error']);
-
-        decodeRejection = { name: "EncodingError", message: "" };
-        await context.handleAudioFileInputChange({ target: { value: "a.wav", files: [voiceFile] } });
-        assert.deepEqual(dialogs.splice(0), ['Could not use "a.wav" as a voice sample: EncodingError']);
-
-        // 4. handleFcFileInputChange: null / whitespace-message file.text() rejection and null / empty-message parse error.
-        const rejectText = (reason) => ({
-            name: "tools.json",
-            size: 16,
-            text: async () => {
-                throw reason;
-            },
-        });
-        await context.handleFcFileInputChange({ target: { value: "tools.json", files: [rejectText(null)] } });
-        assert.deepEqual(dialogs.splice(0), ['Could not use "tools.json": the file can\'t be read (unknown error)']);
-
-        await context.handleFcFileInputChange({
-            target: { value: "tools.json", files: [rejectText({ name: "NotReadableError", message: "   " })] },
-        });
-        assert.deepEqual(dialogs.splice(0), [
-            'Could not use "tools.json": the file can\'t be read (NotReadableError)',
-        ]);
-
-        const okText = { name: "tools.json", size: 16, text: async () => "{}" };
-        fcDeclImpl = () => {
-            throw null;
-        };
-        await context.handleFcFileInputChange({ target: { value: "tools.json", files: [okText] } });
-        assert.deepEqual(dialogs.splice(0), ['Could not use "tools.json": unknown error']);
-
-        fcDeclImpl = () => {
-            throw { name: "SyntaxError", message: "" };
-        };
-        await context.handleFcFileInputChange({ target: { value: "tools.json", files: [okText] } });
-        assert.deepEqual(dialogs.splice(0), ['Could not use "tools.json": SyntaxError']);
-
-        // 5. recorder.onstop: null and empty-message decodeAudioData() rejections still show dialog and reset button.
-        for (const [reason, expected] of [
-            [null, "Could not process the recording: unknown error"],
-            [{ name: "EncodingError", message: "" }, "Could not process the recording: EncodingError"],
-        ]) {
-            decodeRejection = reason;
-            context.openModal();
-            element("newVoiceName").value = "Kai";
-            const click = context.handleRecordClick();
-            devices.prompts.at(-1).grant();
-            await click;
-            devices.recorders.at(-1).stop();
-            await flush();
-            assert.deepEqual(dialogs.splice(0), [expected]);
-            assert.equal(element("recordButton").disabled, false);
-            assert.equal(element("newVoiceName").value, "Kai");
-        }
-    } finally {
-        process.off("unhandledRejection", onUnhandled);
+        },
+        Blob,
+    });
+    const dialogs = recordDialogs(context);
+    for (const [error, reason] of [
+        [new Error("Unable to decode audio data"), "Unable to decode audio data"],
+        [null, "unknown error"], // Older Safari.
+    ]) {
+        decodeError = error;
+        context.openModal();
+        element("newVoiceName").value = "Kai";
+        const click = context.handleRecordClick();
+        devices.prompts.at(-1).grant();
+        await click;
+        devices.recorders.at(-1).stop();
+        await flush();
+        assert.deepEqual(dialogs.splice(0), [`Could not process the recording: ${reason}`]);
+        assert.equal(element("recordButton").disabled, false);
+        assert.equal(element("newVoiceName").value, "Kai");
     }
-    assert.deepEqual(unhandled, []);
 });
