@@ -706,6 +706,11 @@ const MIN_VOICE_SAMPLE_S = 10;
 // Connect and resume uploads within SETUP_TIMEOUT_MS. The Live API asks for a
 // sample of 10 to 20 s; 20 s is 1.3 MB as base64, 10 s of upload at 1 Mbit/s.
 const MAX_VOICE_SAMPLE_S = 20;
+// 50 ms of audio with an RMS level up to -60 dBFS counts as silence. Quiet speech
+// is around -50, and a muted microphone gives zeros or close to them.
+const SILENCE_WINDOW_S = 0.05;
+const SILENCE_RMS = 0.001;
+const VOICE_LEAD_IN_S = 0.2; // Kept before the first sound, so a soft start isn't cut.
 // Checked before a voice file is read, so a huge file is refused without
 // decoding it all into memory first. Longer recordings are fine, since only
 // their start is used: 5 min of 96 kHz 24-bit stereo WAV is 173 MB.
@@ -736,10 +741,29 @@ function blobToBase64(blob) {
 }
 
 /**
- * Converts any audio the browser can decode to a 24 kHz mono WAV sample, cut to
- * its first MAX_VOICE_SAMPLE_S. `originalS` is how long the audio was.
+ * Returns when the first sound in the audio starts, or -1 if it is all silence.
+ * @param {AudioBuffer} audio
+ */
+function firstSoundS(audio) {
+    const channels = Array.from({ length: audio.numberOfChannels }, (_, i) => audio.getChannelData(i));
+    const size = Math.round(SILENCE_WINDOW_S * audio.sampleRate);
+    for (let start = 0; start < audio.length; start += size) {
+        const end = Math.min(start + size, audio.length);
+        for (const samples of channels) {
+            let sum = 0;
+            for (let i = start; i < end; i++) sum += samples[i] * samples[i];
+            if (sum > SILENCE_RMS ** 2 * (end - start)) return start / audio.sampleRate;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Converts any audio the browser can decode to a 24 kHz mono WAV sample of at
+ * most MAX_VOICE_SAMPLE_S. Longer audio is cut to its start, not counting the
+ * first `skippedS` of silence. `originalS` is how long the audio was.
  * @param {ArrayBuffer} audioData
- * @returns {Promise<{base64: string, durationS: number, originalS: number}>}
+ * @returns {Promise<{base64: string, durationS: number, originalS: number, skippedS: number}>}
  */
 async function toVoiceSample(audioData) {
     // Offline contexts can decode too, and need no closing; Chrome limits how
@@ -750,7 +774,13 @@ async function toVoiceSample(audioData) {
     if (!Number.isFinite(decoded.duration) || decoded.duration <= 0) {
         throw new Error("it contains no audio.");
     }
-    const durationS = Math.min(decoded.duration, MAX_VOICE_SAMPLE_S);
+    const soundS = firstSoundS(decoded);
+    if (soundS < 0) {
+        throw new Error("it contains only silence.");
+    }
+    // Audio that fits is sent whole: the Live API asks for at least 10 s.
+    const skippedS = decoded.duration > MAX_VOICE_SAMPLE_S ? Math.max(0, soundS - VOICE_LEAD_IN_S) : 0;
+    const durationS = Math.min(decoded.duration - skippedS, MAX_VOICE_SAMPLE_S);
     const offline = new OfflineAudioContext(
         1, // Mixing to a mono destination downmixes stereo input.
         Math.ceil(durationS * VOICE_SAMPLE_RATE), // Rendering stops here, cutting longer audio.
@@ -759,9 +789,9 @@ async function toVoiceSample(audioData) {
     const source = offline.createBufferSource();
     source.buffer = decoded;
     source.connect(offline.destination);
-    source.start();
+    source.start(0, skippedS);
     const rendered = await offline.startRendering();
-    return { base64: await blobToBase64(bufferToWave(rendered)), durationS, originalS: decoded.duration };
+    return { base64: await blobToBase64(bufferToWave(rendered)), durationS, originalS: decoded.duration, skippedS };
 }
 
 /** Rounds up, so a size over a limit never reads as equal to it. */
@@ -886,17 +916,22 @@ async function handleAudioFileInputChange(event) {
                 `it is ${formatMegabytes(file.size)}; files are limited to ${formatMegabytes(MAX_VOICE_FILE_BYTES)}.`
             );
         }
-        const { base64, durationS, originalS } = await toVoiceSample(await file.arrayBuffer());
+        const { base64, durationS, originalS, skippedS } = await toVoiceSample(await file.arrayBuffer());
         if (attempt !== AppState.voiceAttempt) return;
         addBrandedVoice(file.name, base64);
         AppUI.setText("fileName", `File: ${file.name} (${durationS.toFixed(1)} s)`);
+        let cutNote = "";
+        if (skippedS > 0) {
+            cutNote = `The ${durationS.toFixed(1)} s after the silence at its start are used as the sample. `;
+        } else if (originalS > durationS) {
+            cutNote = `Only its first ${MAX_VOICE_SAMPLE_S} s are used as the sample. `;
+        }
         AppUI.showModal(
             durationS < MIN_VOICE_SAMPLE_S
-                ? `"${file.name}" is ${durationS.toFixed(1)} s long. It is selected, but a ` +
+                ? `"${file.name}" is ${durationS.toFixed(1)} s long` +
+                  `${skippedS > 0 ? " without the silence at its start" : ""}. It is selected, but a ` +
                   `sample of at least ${MIN_VOICE_SAMPLE_S} s gives a more faithful voice.`
-                : `Branded voice "${file.name}" is selected. ` +
-                  (originalS > durationS ? `Only its first ${MAX_VOICE_SAMPLE_S} s are used as the sample. ` : "") +
-                  "It applies from the next connection."
+                : `Branded voice "${file.name}" is selected. ${cutNote}It applies from the next connection.`
         );
     } catch (error) {
         console.error("Could not read voice sample:", error);

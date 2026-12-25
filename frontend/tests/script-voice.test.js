@@ -219,21 +219,30 @@ class FakeFileReader {
     }
 }
 
-/** An OfflineAudioContext whose decoded audio lasts `durationS`. */
-function fakeOfflineAudioContext(durationS) {
+/** An OfflineAudioContext whose decoded audio lasts `durationS`: silence for `silentS`, then samples of `level`. */
+function fakeOfflineAudioContext(durationS, silentS = 0, level = 0.5) {
+    const decoded = new Float32Array(Math.round(durationS * 24000)).fill(level, Math.round(silentS * 24000));
+    let offset = 0;
     return class {
         constructor(channels, length, sampleRate) {
             this.length = length;
             this.sampleRate = sampleRate;
         }
         async decodeAudioData() {
-            return { duration: durationS };
+            return {
+                duration: durationS,
+                length: decoded.length,
+                sampleRate: 24000,
+                numberOfChannels: 1,
+                getChannelData: () => decoded,
+            };
         }
         createBufferSource() {
-            return { connect() {}, start() {} };
+            return { connect() {}, start: (...args) => (offset = Math.round((args[1] || 0) * 24000)) };
         }
         async startRendering() {
             const samples = new Float32Array(this.length);
+            samples.set(decoded.subarray(offset, offset + this.length));
             return { numberOfChannels: 1, length: this.length, sampleRate: this.sampleRate, getChannelData: () => samples };
         }
     };
@@ -257,6 +266,55 @@ test("a voice file is cut to the 20 s the Live API asks for, and the dialog says
         const wav = Buffer.from(context.AppState.customVoiceBase64, "base64");
         assert.equal(wav.length, 44 + sampleS * 24000 * 2);
     }
+});
+
+test("silence at the start of a long voice file is skipped, and the dialog says so", async () => {
+    const used = (seconds) => `Branded voice "a.wav" is selected. The ${seconds} s after the silence at its start are used as the sample. It applies from the next connection.`;
+    const whole = 'Branded voice "a.wav" is selected. It applies from the next connection.';
+    for (const [durationS, silentS, level, sampleS, leadInS, message] of [
+        [36, 21, 0.5, 15.2, 0.2, used("15.2")],
+        [60, 21, 0.003, 20, 0.2, used("20.0")], // Quiet speech, -50 dBFS.
+        [23, 21, 0.5, 2.2, 0.2, '"a.wav" is 2.2 s long without the silence at its start. It is selected, but a sample of at least 10 s gives a more faithful voice.'],
+        [15, 8, 0.5, 15, 8, whole], // Fits, so it is sent whole.
+    ]) {
+        const { context, element } = loadApp({
+            OfflineAudioContext: fakeOfflineAudioContext(durationS, silentS, level),
+            FileReader: FakeFileReader,
+        });
+        await context.handleAudioFileInputChange({ target: { files: [{ name: "a.wav", arrayBuffer: async () => new ArrayBuffer(8) }] } });
+        assert.equal(element("dialogMessage").textContent, message);
+        const wav = Buffer.from(context.AppState.customVoiceBase64, "base64");
+        const samples = Array.from({ length: (wav.length - 44) / 2 }, (_, i) => wav.readInt16LE(44 + 2 * i));
+        assert.ok(Math.abs(samples.length / 24000 - sampleS) < 0.001, `${samples.length / 24000} s`);
+        assert.ok(Math.abs(samples.findIndex((sample) => sample !== 0) / 24000 - leadInS) < 0.001);
+    }
+});
+
+test("a voice file or recording that is all silence is refused", async () => {
+    const devices = fakeRecordingDevices();
+    const { context, element } = loadApp({
+        ...devices.globals,
+        OfflineAudioContext: fakeOfflineAudioContext(12, 0, 0.0001), // A muted microphone's noise, -80 dBFS.
+        FileReader: FakeFileReader,
+        Blob,
+    });
+    const dialogs = recordDialogs(context);
+    await context.handleAudioFileInputChange({ target: { files: [{ name: "a.wav", arrayBuffer: async () => new ArrayBuffer(8) }] } });
+
+    context.openModal();
+    element("newVoiceName").value = "Kai";
+    const click = context.handleRecordClick();
+    devices.prompts[0].grant();
+    await click;
+    context.stopRecording();
+    await flush();
+    await flush();
+    assert.deepEqual(dialogs, [
+        'Could not use "a.wav" as a voice sample: it contains only silence.',
+        "Could not process the recording: it contains only silence.",
+    ]);
+    assert.equal(context.AppState.customVoiceBase64, "");
+    assert.equal(element("newVoiceName").value, "Kai"); // Kept for another take.
 });
 
 test("an avatar image too large or of an unsupported type is refused and the previous avatar kept", async () => {
