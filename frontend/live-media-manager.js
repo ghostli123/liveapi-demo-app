@@ -1674,19 +1674,11 @@ class G3RtcWebRtcManager {
             this.detachVideoStream();
         }
         if (this.dataChannel) {
-            try {
-                this.dataChannel.close();
-            } catch {
-                // Closing is best effort; the channel is dropped either way.
-            }
+            this.dataChannel.close();
             this.dataChannel = null;
         }
         if (this.pc) {
-            try {
-                this.pc.close();
-            } catch {
-                // Closing is best effort; the connection is dropped either way.
-            }
+            this.pc.close();
             this.pc = null;
         }
         this.audioSender = null;

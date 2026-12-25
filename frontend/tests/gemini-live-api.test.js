@@ -13,6 +13,10 @@ class FakeWebSocket {
     send(data) {
         this.sent.push(JSON.parse(data));
     }
+    close() {
+        this.readyState = FakeWebSocket.CLOSED;
+        queueMicrotask(() => this.onclose?.({ code: 1000, reason: "" }));
+    }
 }
 
 // Timeouts are recorded rather than run, so tests can fire them on demand.
@@ -293,61 +297,13 @@ test("tools put behavior on each function declaration, only for NON_BLOCKING", (
     assert.equal(tools[1].behavior, undefined);
 });
 
-test("empty functionCallDefinition omits function_declarations and skips fc_definition POST", async () => {
+test("function declarations go in the setup message and to the simulator, or nowhere without a tools file", async () => {
     const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
-    api.setFunctionCall([]);
+    api.setFunctionCall(null);
     assert.equal(api._buildToolsConfig(), null);
 
     api.googleSearchEnabled = true;
     assert.deepEqual(plain(api._buildToolsConfig()), [{ googleSearch: {} }]);
-
-    let posted = 0;
-    api.sendPostRequest = async () => {
-        posted++;
-        return {};
-    };
-    await api.setupFuncDeclarationToService("s1");
-    assert.equal(posted, 0);
-});
-
-test("malformed entries in functionCallDefinition are filtered from tools config and fc_definition POST", async () => {
-    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
-    const namedArray = Object.assign([], { name: "arr" });
-    const nullProto = Object.assign(Object.create(null), { name: "null_proto" });
-    const namedFn = function named() {};
-    const valid = { name: "ok", description: "runs ok" };
-    const invalidEntries = [
-        null,
-        undefined,
-        123,
-        "str",
-        true,
-        [],
-        namedArray,
-        namedFn,
-        {},
-        { name: "" },
-        { name: "   " },
-        { name: 123 },
-        { name: null },
-        { name: { toString: () => "coerced" } },
-    ];
-
-    api.setFunctionCall([valid, ...invalidEntries, nullProto]);
-    api.toolBehavior = "BLOCKING";
-    assert.deepEqual(plain(api._buildToolsConfig()), [
-        { function_declarations: [{ name: "ok", description: "runs ok" }, { name: "null_proto" }] },
-    ]);
-
-    api.toolBehavior = "NON_BLOCKING";
-    assert.deepEqual(plain(api._buildToolsConfig()), [
-        {
-            function_declarations: [
-                { name: "ok", description: "runs ok", behavior: "NON_BLOCKING" },
-                { name: "null_proto", behavior: "NON_BLOCKING" },
-            ],
-        },
-    ]);
 
     const posted = [];
     api.sendPostRequest = async (_url, body) => {
@@ -355,40 +311,14 @@ test("malformed entries in functionCallDefinition are filtered from tools config
         return {};
     };
     await api.setupFuncDeclarationToService("s1");
-    assert.deepEqual(plain(posted), [
-        {
-            objective: "fc_definition",
-            session_id: "s1",
-            functionDefinition: [{ name: "ok", description: "runs ok" }, { name: "null_proto" }],
-        },
-    ]);
+    assert.equal(posted.length, 0);
 
-    // A single valid declaration object is normalized into a one-element list.
-    posted.length = 0;
-    api.setFunctionCall({ name: "solo" });
-    api.toolBehavior = "BLOCKING";
-    assert.deepEqual(plain(api._buildToolsConfig()), [{ function_declarations: [{ name: "solo" }] }]);
+    api.setFunctionCall([{ name: "f" }]);
+    assert.deepEqual(plain(api._buildToolsConfig()), [{ googleSearch: {} }, { function_declarations: [{ name: "f" }] }]);
     await api.setupFuncDeclarationToService("s1");
     assert.deepEqual(plain(posted), [
-        { objective: "fc_definition", session_id: "s1", functionDefinition: [{ name: "solo" }] },
+        { objective: "fc_definition", session_id: "s1", functionDefinition: [{ name: "f" }] },
     ]);
-
-    // When no valid declarations remain, omit tools (or keep only googleSearch) and skip POST.
-    posted.length = 0;
-    for (const bad of [invalidEntries, 123, "foo", true, {}, { name: "   " }, namedArray, namedFn]) {
-        api.setFunctionCall(bad);
-        api.googleSearchEnabled = false;
-        api.toolBehavior = "BLOCKING";
-        assert.equal(api._buildToolsConfig(), null);
-        api.toolBehavior = "NON_BLOCKING";
-        assert.equal(api._buildToolsConfig(), null);
-
-        api.googleSearchEnabled = true;
-        assert.deepEqual(plain(api._buildToolsConfig()), [{ googleSearch: {} }]);
-
-        await api.setupFuncDeclarationToService("s1");
-    }
-    assert.equal(posted.length, 0);
 });
 
 test("realtime input is dropped until the server confirms setup", () => {
@@ -559,7 +489,6 @@ test("onConnectionStarted runs after a WebSocket fallback", () => {
 function connectingApi() {
     const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
     api.transportMode = "websocket";
-    api.webRtcManager = null;
     api.onReceiveResponse = () => {};
     api.errors = [];
     api.reconnects = 0;
@@ -1502,105 +1431,17 @@ test("an HTTP error still reports the server's error text", async () => {
     await assert.rejects(api.sendPostRequest("/api/control", {}), { message: "HTTP 503: Too many sessions", status: 503 });
 });
 
-test("fetchJson() normalizes nested, non-string, and blank HTTP error fields", async () => {
-    const cases = {
-        nestedMessage: {
-            reply: {
-                status: 500,
-                statusText: "Internal Server Error",
-                type: "application/json",
-                text: '{"error": {"message": "  Backend failed  ", "status": "INTERNAL"}}',
-            },
-            message: "HTTP 500: Backend failed",
-        },
-        nestedStatus: {
-            reply: {
-                status: 429,
-                statusText: "Too Many Requests",
-                type: "application/json",
-                text: '{"error": {"message": "   ", "status": " RESOURCE_EXHAUSTED "}}',
-            },
-            message: "HTTP 429: RESOURCE_EXHAUSTED",
-        },
-        nestedNonString: {
-            reply: {
-                status: 500,
-                statusText: "Internal Server Error",
-                type: "application/json",
-                text: '{"error": {"code": 500, "message": null, "status": 42}}',
-            },
-            message: "HTTP 500: Internal Server Error",
-        },
-        trimmedError: {
-            reply: {
-                status: 400,
-                statusText: "Bad Request",
-                type: "application/json",
-                text: '{"error": "  bad field  "}',
-            },
-            message: "HTTP 400: bad field",
-        },
-        whitespaceError: {
-            reply: {
-                status: 502,
-                statusText: "  Bad Gateway  ",
-                type: "application/json",
-                text: '{"error": "   "}',
-            },
-            message: "HTTP 502: Bad Gateway",
-        },
-        whitespaceBoth: {
-            reply: {
-                status: 502,
-                statusText: "   ",
-                type: "application/json",
-                text: '{"error": "   "}',
-            },
-            message: "HTTP 502",
-        },
-        numericError: {
-            reply: {
-                status: 500,
-                statusText: "Internal Server Error",
-                type: "application/json",
-                text: '{"error": 123}',
-            },
-            message: "HTTP 500: Internal Server Error",
-        },
-        arrayError: {
-            reply: {
-                status: 500,
-                statusText: "Internal Server Error",
-                type: "application/json",
-                text: '{"error": ["a", "b"]}',
-            },
-            message: "HTTP 500: Internal Server Error",
-        },
-        nonObjectBody: {
-            reply: {
-                status: 502,
-                statusText: "Bad Gateway",
-                type: "application/json",
-                text: '["raw"]',
-            },
-            message: "HTTP 502: Bad Gateway",
-        },
-        nonJsonBlankStatus: {
-            reply: {
-                status: 504,
-                statusText: "  ",
-                type: "text/plain",
-                text: "not json",
-            },
-            message: "HTTP 504",
-        },
-    };
-    const { api } = apiWithFetch((body) => cases[body.kind].reply);
-    for (const [kind, expected] of Object.entries(cases)) {
-        await assert.rejects(api.sendPostRequest("/api/control", { kind }), {
-            message: expected.message,
-            status: expected.reply.status,
-        });
+test("an HTTP error from a proxy reports the status text, if there is any", async () => {
+    const html = { type: "text/html", text: "<h1>502 Bad Gateway</h1>" };
+    const cases = [
+        [{ ...html, status: 502, statusText: "Bad Gateway" }, "HTTP 502: Bad Gateway"],
+        [{ ...html, status: 502, statusText: "" }, "HTTP 502"], // HTTP/2 has no status text.
+        [{ type: "application/json", text: '{"message": "nope"}', status: 404, statusText: "Not Found" }, "HTTP 404: Not Found"],
+        [{ type: "application/json", text: '{"error": {"code": 500}}', status: 500, statusText: "Server Error" }, "HTTP 500: Server Error"],
+    ];
+    for (const [reply, message] of cases) {
+        const { api } = apiWithFetch(() => reply);
+        await assert.rejects(api.sendPostRequest("/api/control", {}), { message, status: reply.status });
     }
 });
 
@@ -1870,13 +1711,6 @@ test("realtime input config sends only what the user chose", () => {
         automatic_activity_detection: { end_of_speech_sensitivity: "END_SENSITIVITY_LOW", disabled: true },
         activity_handling: "NO_INTERRUPTION",
     });
-
-    api.setVad(false, false, undefined, undefined);
-    assert.equal(api._buildRealtimeInputConfig(), null);
-
-    api.startSensitivity = undefined;
-    api.endSensitivity = null;
-    assert.equal(api._buildRealtimeInputConfig(), null);
 });
 
 test("describeClose explains how the server ended the session", () => {
@@ -2096,6 +1930,7 @@ test("idle and resume-limit times follow the monotonic clock, not the wall clock
         WebSocket: FakeWebSocket,
         setTimeout: (fn, ms) => recorded.push({ fn, ms }),
         clearTimeout: () => {},
+        document: { getElementById: () => null },
         performance: { now: () => clock.now },
         Date: { now: () => clock.wallNow },
     });
@@ -2234,169 +2069,6 @@ test("a resume that turns the idle timeout on or changes it re-arms the timer", 
     assert.deepEqual(plain(api.idleMessages), ["Disconnected after 20 seconds without activity."]);
 });
 
-test("a sync throw in setupWebSocketToService() during connect() releases the session and reports an error", async () => {
-    // 1. Relative proxyUrl throws TypeError in new URL().
-    const api = new GeminiLiveAPI("/ws", "/api/control", "/api/post_endpoint");
-    const bodies = [];
-    const errors = [];
-    api.sendPostRequest = (url, body) => {
-        bodies.push(body);
-        return Promise.resolve({ project_id: "p", idle_timeout_s: 120 });
-    };
-    api.onErrorMessage = (message) => {
-        errors.push(message);
-        api.disconnect();
-    };
-    await api.connect();
-    assert.deepEqual(
-        plain(bodies.map((b) => [b.command, b.session_id])),
-        [
-            ["connect", bodies[0].session_id],
-            ["disconnect", bodies[0].session_id],
-        ]
-    );
-    assert.equal(errors.length, 1);
-    assert.match(errors[0], /^Could not open the WebSocket connection:/);
-    assert.equal(api.webSocket, null);
-    assert.equal(api.idleTimer, null);
-
-    // 2. new WebSocket() throwing SecurityError after prepare().
-    function ThrowingWebSocket() {
-        throw new DOMException("Insecure WebSocket blocked", "SecurityError");
-    }
-    ThrowingWebSocket.CONNECTING = 0;
-    ThrowingWebSocket.OPEN = 1;
-    ThrowingWebSocket.CLOSING = 2;
-    ThrowingWebSocket.CLOSED = 3;
-    const { GeminiLiveAPI: SecureAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
-        WebSocket: ThrowingWebSocket,
-        setTimeout: () => 1,
-        clearTimeout: () => {},
-        document: { getElementById: () => null },
-    });
-    const secApi = new SecureAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
-    const secBodies = [];
-    const secErrors = [];
-    secApi.sendPostRequest = (url, body) => {
-        secBodies.push(body);
-        return Promise.resolve({ project_id: "p", idle_timeout_s: 120 });
-    };
-    secApi.onErrorMessage = (message) => {
-        secErrors.push(message);
-        secApi.disconnect();
-    };
-    await secApi.connect();
-    assert.deepEqual(
-        plain(secBodies.map((b) => [b.command, b.session_id])),
-        [
-            ["connect", secBodies[0].session_id],
-            ["disconnect", secBodies[0].session_id],
-        ]
-    );
-    assert.deepEqual(secErrors, ["Could not open the WebSocket connection: Insecure WebSocket blocked"]);
-    assert.equal(secApi.webSocket, null);
-    assert.equal(secApi.idleTimer, null);
-});
-
-test("a sync throw in setupWebSocketToService() during resume() releases the session, clears timers/WebRTC, and reports an error", async () => {
-    const api = await idleApi(120);
-    const oldTimer = timers[api.idleTimer - 1];
-    api.webSocket.close = () => {};
-    api.webSocket.readyState = FakeWebSocket.CLOSED;
-    api.setupWebSocketToService = GeminiLiveAPI.prototype.setupWebSocketToService;
-    api.proxyUrl = "/ws"; // Throws TypeError in new URL() after prepare().
-    api.transportMode = "webrtc";
-    const rtcCloses = [];
-    api.webRtcManager = { close: (opts) => rtcCloses.push(opts) };
-    const bodies = [];
-    const errors = [];
-    api.sendPostRequest = (url, body) => {
-        bodies.push(body);
-        return Promise.resolve({ project_id: "p", idle_timeout_s: 120 });
-    };
-    api.onErrorMessage = (message) => errors.push(message);
-
-    await assert.rejects(() => api.resume("h"), /Invalid URL/i);
-    assert.deepEqual(
-        plain(bodies.map((b) => [b.command, b.session_id])),
-        [
-            ["connect", bodies[0].session_id],
-            ["disconnect", bodies[0].session_id],
-        ]
-    );
-    assert.equal(errors.length, 1);
-    assert.match(errors[0], /^Could not open the WebSocket connection:/);
-    assert.equal(oldTimer.cleared, true);
-    assert.equal(api.idleTimer, null);
-    assert.equal(api.webSocket, null);
-    assert.deepEqual(plain(rtcCloses), [
-        { keepLocalMedia: true, markClosed: true },
-        { markClosed: true },
-    ]);
-});
-
-test("a throw after WebSocket construction in setupWebSocketToService() closes the partial socket without double-abandoning", async () => {
-    const localTimers = [];
-    const createdSockets = [];
-    class HalfBrokenWebSocket {
-        constructor(url) {
-            this.url = url;
-            this.readyState = HalfBrokenWebSocket.CONNECTING;
-            this.closedWith = null;
-            // Omit `send` so webSocket.send.bind(webSocket) throws after this.webSocket and setupTimer are set.
-            createdSockets.push(this);
-        }
-        close(code) {
-            this.closedWith = code;
-        }
-    }
-    HalfBrokenWebSocket.CONNECTING = 0;
-    HalfBrokenWebSocket.OPEN = 1;
-    HalfBrokenWebSocket.CLOSING = 2;
-    HalfBrokenWebSocket.CLOSED = 3;
-
-    const { GeminiLiveAPI: BrokenAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
-        WebSocket: HalfBrokenWebSocket,
-        setTimeout: (fn, ms) => {
-            const entry = { fn, ms, cleared: false };
-            localTimers.push(entry);
-            return localTimers.length;
-        },
-        clearTimeout: (id) => {
-            if (localTimers[id - 1]) localTimers[id - 1].cleared = true;
-        },
-        document: { getElementById: () => null },
-    });
-    const api = new BrokenAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
-    const bodies = [];
-    const errors = [];
-    api.sendPostRequest = (url, body) => {
-        bodies.push(body);
-        return Promise.resolve({ project_id: "p", idle_timeout_s: 0 });
-    };
-    api.onErrorMessage = (message) => {
-        errors.push(message);
-        api.disconnect();
-    };
-
-    await api.connect();
-    assert.equal(createdSockets.length, 1);
-    assert.equal(createdSockets[0].closedWith, 1000);
-    assert.equal(createdSockets[0].onclose, null);
-    assert.equal(api.webSocket, null);
-    assert.equal(api.setupTimer, null);
-    assert.equal(localTimers[0].cleared, true);
-    assert.deepEqual(
-        plain(bodies.map((b) => [b.command, b.session_id])),
-        [
-            ["connect", bodies[0].session_id],
-            ["disconnect", bodies[0].session_id],
-        ]
-    );
-    assert.equal(errors.length, 1);
-    assert.match(errors[0], /^Could not open the WebSocket connection:/);
-});
-
 test("disconnect() while a resume waits on a stalled old WebSocket releases the new session immediately", async () => {
     const api = connectedApi();
     const oldWebSocket = api.webSocket;
@@ -2417,35 +2089,6 @@ test("disconnect() while a resume waits on a stalled old WebSocket releases the 
     assert.equal(opened, 0);
     assert.deepEqual(plain(bodies.map((b) => b.command)), ["connect", "disconnect"]);
     assert.equal(bodies[1].session_id, bodies[0].session_id);
-});
-
-test("resume() finishes cleanly if oldWebSocket.close() throws synchronously", async () => {
-    const api = connectedApi();
-    const oldWebSocket = api.webSocket;
-    oldWebSocket.close = () => {
-        throw new Error("close failed");
-    };
-    const bodies = [];
-    let resolveConnect;
-    api.sendPostRequest = (url, body) => {
-        bodies.push(body);
-        if (body.command === "connect") {
-            return new Promise((resolve) => (resolveConnect = resolve));
-        }
-        return Promise.resolve({});
-    };
-    let opened = 0;
-    api.setupWebSocketToService = () => opened++;
-
-    const resuming = api.resume("h");
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(bodies.length, 1);
-    assert.equal(bodies[0].command, "connect");
-    resolveConnect({ project_id: "p", idle_timeout_s: 0 });
-    await resuming;
-
-    assert.equal(opened, 1);
-    assert.equal(bodies.length, 1);
 });
 
 test("prepare() failure during resume() clears idleTimer even if onErrorMessage does not call disconnect()", async () => {

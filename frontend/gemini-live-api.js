@@ -206,34 +206,9 @@ function randomId() {
 }
 
 /**
- * Extracts a trimmed error detail from a failed JSON response body, falling
- * back to `statusText`. Handles string `error` values and nested
- * `{ error: { message, status } }` objects, ignoring blank or non-string fields.
- * @param {*} receivedData
- * @param {*} statusText
- * @returns {string}
- */
-function httpErrorDetail(receivedData, statusText) {
-    if (receivedData && typeof receivedData === "object" && !Array.isArray(receivedData)) {
-        const err = receivedData.error;
-        if (typeof err === "string" && err.trim()) {
-            return err.trim();
-        }
-        if (err && typeof err === "object" && !Array.isArray(err)) {
-            if (typeof err.message === "string" && err.message.trim()) {
-                return err.message.trim();
-            }
-            if (typeof err.status === "string" && err.status.trim()) {
-                return err.status.trim();
-            }
-        }
-    }
-    return typeof statusText === "string" ? statusText.trim() : "";
-}
-
-/**
  * What to tell the user about a caught error. Some browser errors have only a
- * name (e.g. Chrome's OverconstrainedError).
+ * name (e.g. Chrome's OverconstrainedError), and older Safari versions reject
+ * decodeAudioData() with null.
  * @param {*} error
  * @returns {string}
  */
@@ -293,7 +268,7 @@ class GeminiLiveAPI {
         this.s2stTargetLanguage = "";
 
         // Function Calling / Tools Settings
-        this.functionCallDefinition = null;
+        this.functionCallDefinition = /** @type {Object[] | null} */ (null);
         this.toolBehavior = "BLOCKING";
         this.fcScheduling = "WHEN_IDLE";
 
@@ -318,19 +293,14 @@ class GeminiLiveAPI {
         // Internal State
         this.webSocket = null;
         this.transportMode = "webrtc";
-        this.webRtcManager =
-            typeof G3RtcWebRtcManager !== "undefined"
-                ? new G3RtcWebRtcManager()
-                : null;
-        if (this.webRtcManager) {
-            this.webRtcManager.onConnectionFailed = () => {
-                this.disconnect();
-                this.onErrorMessage(
-                    "The WebRTC connection failed. UDP may be blocked on this network; " +
-                    "try the WebSocket transport."
-                );
-            };
-        }
+        this.webRtcManager = new G3RtcWebRtcManager();
+        this.webRtcManager.onConnectionFailed = () => {
+            this.disconnect();
+            this.onErrorMessage(
+                "The WebRTC connection failed. UDP may be blocked on this network; " +
+                "try the WebSocket transport."
+            );
+        };
 
         // Real-time bandwidth usage statistics
         this.intervalMs = 2000; // Update interval in milliseconds (2 seconds)
@@ -469,8 +439,9 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Sets the function call / tool definition schema for the session.
-     * @param {Object} fcDefinition - Function calling definitions.
+     * Sets the session's function declarations.
+     * @param {Object[] | null} fcDefinition - From toFunctionDeclarations(), each
+     *     with a name (the page refuses other files); null for none.
      */
     setFunctionCall(fcDefinition) {
         this.functionCallDefinition = fcDefinition;
@@ -536,11 +507,11 @@ class GeminiLiveAPI {
      * @param {string} startSen - Speech start sensitivity ('low', 'high', or empty).
      * @param {string} endSen - Speech end sensitivity ('low', 'high', or empty).
      */
-    setVad(disableInterruption, disableDetection, startSen = "", endSen = "") {
+    setVad(disableInterruption, disableDetection, startSen, endSen) {
         this.disableInterruption = disableInterruption;
         this.disableDetection = disableDetection;
-        this.startSensitivity = typeof startSen === "string" ? startSen : "";
-        this.endSensitivity = typeof endSen === "string" ? endSen : "";
+        this.startSensitivity = startSen;
+        this.endSensitivity = endSen;
     }
 
     /**
@@ -659,8 +630,7 @@ class GeminiLiveAPI {
 
     /**
      * Tears down local session resources (timers, bandwidth meter, WebRTC, and
-     * WebSocket) so standalone callers whose `onErrorMessage` does not call
-     * `disconnect()` cannot leak them.
+     * WebSocket).
      * @param {{abandonConnecting?: boolean, closeWebRtc?: boolean, markClosed?: boolean}} [options]
      */
     _teardownSession({
@@ -671,7 +641,7 @@ class GeminiLiveAPI {
         this.clearSetupTimer();
         this.stopUpdateBandwidthUsage();
         this.clearIdleTimer();
-        if (closeWebRtc && this.webRtcManager) {
+        if (closeWebRtc) {
             this.webRtcManager.close({ markClosed });
         }
         const webSocket = this.webSocket;
@@ -689,29 +659,7 @@ class GeminiLiveAPI {
             if (abandonConnecting && webSocket.readyState === WebSocket.CONNECTING) {
                 this.abandonSession(this.sessionId);
             }
-            try {
-                webSocket.close(1000);
-            } catch {
-                // Best-effort cleanup of a half-initialized or broken socket.
-            }
-        }
-    }
-
-    /**
-     * Opens the WebSocket for an already-prepared session. If creating or
-     * wiring the socket throws synchronously, abandons the backend session
-     * record, clears any partial connection state, and reports the error
-     * before rethrowing.
-     * @param {string} sessionId
-     */
-    openPreparedWebSocket(sessionId) {
-        try {
-            this.setupWebSocketToService();
-        } catch (error) {
-            this.abandonSession(sessionId);
-            this._teardownSession({ abandonConnecting: false });
-            this.onErrorMessage(`Could not open the WebSocket connection: ${errorReason(error)}`);
-            throw error;
+            webSocket.close(1000);
         }
     }
 
@@ -726,15 +674,14 @@ class GeminiLiveAPI {
         this._teardownSession({ markClosed: false });
         // A fresh ID per connection, so cleanup of the previous connection on
         // the backend can't remove this one.
-        const sessionId = randomId();
-        this.sessionId = sessionId;
+        this.sessionId = randomId();
         this.latestResumptionHandle = "";
         const attempt = ++this.connectAttempt;
         this.autoResumeTimes = [];
         try {
             if (!(await this.prepare(attempt))) return; // Cancelled by disconnect().
             console.log("connect(): Preparation successful. Starting WebSocket connection...");
-            this.openPreparedWebSocket(sessionId);
+            this.setupWebSocketToService();
             this.startIdleTimer();
         } catch (error) {
             console.error("connect(): Connection sequence failed.", error);
@@ -782,7 +729,7 @@ class GeminiLiveAPI {
      * Replaces the current connection with one that resumes the session from
      * `handle`, e.g. after a GoAway. The old connection is closed quietly.
      * @param {string} handle - Session resumption handle.
-     * @returns {Promise<void>} Rejects if the new session could not be prepared or opened.
+     * @returns {Promise<void>} Rejects if the new session could not be prepared.
      */
     async resume(handle) {
         const oldSessionId = this.sessionId;
@@ -791,15 +738,13 @@ class GeminiLiveAPI {
         this.isSetupComplete = false;
         this.clearSetupTimer();
         this.stopUpdateBandwidthUsage();
-        if (this.webRtcManager) {
-            // Drop the old peer connection now (while keeping local mic/camera
-            // for renegotiation) so its stats polling and ICE failure can't
-            // overwrite metrics or abort the resume while prepare() runs.
-            this.webRtcManager.close({
-                keepLocalMedia: true,
-                markClosed: this.transportMode === "webrtc",
-            });
-        }
+        // Drop the old peer connection now (while keeping local mic/camera
+        // for renegotiation) so its stats polling and ICE failure can't
+        // overwrite metrics or abort the resume while prepare() runs.
+        this.webRtcManager.close({
+            keepLocalMedia: true,
+            markClosed: this.transportMode === "webrtc",
+        });
         this.setResumption(true, handle);
         // A new session ID keeps the backend from mixing up the two connections.
         const sessionId = randomId();
@@ -834,11 +779,7 @@ class GeminiLiveAPI {
                 if (oldWebSocket.readyState === WebSocket.CLOSED) {
                     done();
                 } else {
-                    try {
-                        oldWebSocket.close(1000);
-                    } catch {
-                        done();
-                    }
+                    oldWebSocket.close(1000);
                 }
             }))
             : Promise.resolve();
@@ -863,7 +804,7 @@ class GeminiLiveAPI {
             this.abandonSession(sessionId);
             return;
         }
-        this.openPreparedWebSocket(sessionId);
+        this.setupWebSocketToService();
         // The same conversation goes on, so its last activity still counts;
         // re-arm because the server's idle_timeout_s may have changed.
         this.startIdleTimer({ keepActivity: true });
@@ -918,10 +859,10 @@ class GeminiLiveAPI {
                 signal,
             });
         } catch (error) {
-            if (!error?.cancelled) {
+            if (!error.cancelled) {
                 console.error("Error in initBackendService:", error);
             }
-            if (error?.timeouts > 0 || error?.abortedInFlight) {
+            if (error.timeouts > 0 || error.abortedInFlight) {
                 // The server may still create the record for an attempt we
                 // gave up on, even if a later one failed another way.
                 this.abandonSession(sessionId);
@@ -938,14 +879,13 @@ class GeminiLiveAPI {
      * @returns {Promise<void>}
      */
     async setupFuncDeclarationToService(sessionId = this.sessionId, signal = undefined) {
-        const declarations = this._functionDeclarations();
-        if (!declarations.length) {
+        if (!this.functionCallDefinition) {
             return;
         }
         const funcDeclarationMessage = {
             objective: "fc_definition",
             session_id: sessionId,
-            functionDefinition: declarations,
+            functionDefinition: this.functionCallDefinition,
         };
         try {
             await this.sendPostRequest(this.frUrl, funcDeclarationMessage, {
@@ -1099,8 +1039,7 @@ class GeminiLiveAPI {
             if (
                 message.type === "SETUP COMPLETE" &&
                 this.transportMode === "webrtc" &&
-                message.answerSdp &&
-                this.webRtcManager
+                message.answerSdp
             ) {
                 console.log(
                     "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
@@ -1148,9 +1087,7 @@ class GeminiLiveAPI {
     fallBackToWebSocketMedia() {
         console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
         this.transportMode = "websocket";
-        if (this.webRtcManager) {
-            this.webRtcManager.close();
-        }
+        this.webRtcManager.close();
         this.updateBandwidthUsage();
         this.onTransportFallback();
     }
@@ -1224,21 +1161,17 @@ class GeminiLiveAPI {
             if (!resumable) {
                 this.clearIdleTimer();
             }
-            if (this.webRtcManager) {
-                this.webRtcManager.close({
-                    keepLocalMedia: resumable,
-                    markClosed: this.transportMode === "webrtc",
-                });
-            }
+            this.webRtcManager.close({
+                keepLocalMedia: resumable,
+                markClosed: this.transportMode === "webrtc",
+            });
             if (resumable) {
                 try {
                     this.onReconnectNeeded(event.code);
                 } catch (error) {
                     console.error("Error resuming the session:", error);
                     this.clearIdleTimer();
-                    if (this.webRtcManager) {
-                        this.webRtcManager.close({ markClosed: this.transportMode === "webrtc" });
-                    }
+                    this.webRtcManager.close({ markClosed: this.transportMode === "webrtc" });
                     this.onErrorMessage(`Could not resume the session: ${errorReason(error)}`);
                 }
                 return;
@@ -1352,11 +1285,9 @@ class GeminiLiveAPI {
         this.bytesIn = 0;
         this.bytesOut = 0;
         this.history = [];
-        if (typeof document !== "undefined") {
-            for (const id of ["upload-speed", "download-speed"]) {
-                const element = document.getElementById(id);
-                if (element) element.textContent = "0.00";
-            }
+        for (const id of ["upload-speed", "download-speed"]) {
+            const element = document.getElementById(id);
+            if (element) element.textContent = "0.00";
         }
     }
 
@@ -1398,7 +1329,7 @@ class GeminiLiveAPI {
             },
         };
         const avatarConfig = this._buildAvatarConfig();
-        if (avatarConfig && Object.keys(avatarConfig).length > 0) {
+        if (avatarConfig) {
             sessionSetupMessage.setup.avatar_config = avatarConfig;
         }
 
@@ -1409,7 +1340,7 @@ class GeminiLiveAPI {
             sessionSetupMessage.setup.output_audio_transcription = {};
         }
 
-        if (this.transportMode === "webrtc" && this.webRtcManager) {
+        if (this.transportMode === "webrtc") {
             const wantsVideo = this.responseModalities.includes("VIDEO");
             console.log(
                 `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
@@ -1514,29 +1445,6 @@ class GeminiLiveAPI {
         return config;
     }
 
-    /**
-     * Normalizes `this.functionCallDefinition` into a list of valid
-     * declarations (non-array objects with a non-empty string `name`),
-     * returning `[]` when unset, empty, or none are valid.
-     * @returns {Object[]}
-     */
-    _functionDeclarations() {
-        if (!this.functionCallDefinition) {
-            return [];
-        }
-        const entries = Array.isArray(this.functionCallDefinition)
-            ? this.functionCallDefinition
-            : [this.functionCallDefinition];
-        return entries.filter(
-            (entry) =>
-                Boolean(entry) &&
-                typeof entry === "object" &&
-                !Array.isArray(entry) &&
-                typeof entry.name === "string" &&
-                entry.name.trim().length > 0
-        );
-    }
-
     _buildToolsConfig() {
         /** @type {Object[] | null} */
         let fcDef = null;
@@ -1545,8 +1453,8 @@ class GeminiLiveAPI {
             fcDef = [{ googleSearch: {} }];
         }
 
-        const declarations = this._functionDeclarations();
-        if (declarations.length) {
+        const declarations = this.functionCallDefinition;
+        if (declarations) {
             if (!fcDef) {
                 fcDef = [];
             }
@@ -1563,7 +1471,7 @@ class GeminiLiveAPI {
     }
 
     _buildSystemInstructionConfig() {
-        if (!this.systemInstructions || !this.systemInstructions.trim()) {
+        if (!this.systemInstructions.trim()) {
             return null;
         }
         return {
@@ -1578,7 +1486,7 @@ class GeminiLiveAPI {
         const config = {};
         // A handle pasted into Advanced Settings can carry a trailing newline
         // or space; send only the handle itself.
-        const handle = typeof this.resumptionHandle === "string" ? this.resumptionHandle.trim() : "";
+        const handle = this.resumptionHandle.trim();
         if (handle) {
             config.handle = handle;
         }
@@ -1597,22 +1505,6 @@ class GeminiLiveAPI {
             return null;
         }
 
-        const getStartSensitivity = (sens) => {
-            switch (sens?.toLowerCase()) {
-                case "low": return "START_SENSITIVITY_LOW";
-                case "high": return "START_SENSITIVITY_HIGH";
-                default: return "START_SENSITIVITY_UNSPECIFIED";
-            }
-        };
-
-        const getEndSensitivity = (sens) => {
-            switch (sens?.toLowerCase()) {
-                case "low": return "END_SENSITIVITY_LOW";
-                case "high": return "END_SENSITIVITY_HIGH";
-                default: return "END_SENSITIVITY_UNSPECIFIED";
-            }
-        };
-
         const config = {};
 
         if (hasDetectionConfig) {
@@ -1620,11 +1512,11 @@ class GeminiLiveAPI {
             config.automatic_activity_detection = {};
             if (this.startSensitivity) {
                 config.automatic_activity_detection.start_of_speech_sensitivity =
-                    getStartSensitivity(this.startSensitivity);
+                    `START_SENSITIVITY_${this.startSensitivity.toUpperCase()}`;
             }
             if (this.endSensitivity) {
                 config.automatic_activity_detection.end_of_speech_sensitivity =
-                    getEndSensitivity(this.endSensitivity);
+                    `END_SENSITIVITY_${this.endSensitivity.toUpperCase()}`;
             }
             if (this.disableDetection) {
                 config.automatic_activity_detection.disabled = true;
@@ -1809,7 +1701,8 @@ class GeminiLiveAPI {
             // Not JSON; fall through to the status check.
         }
         if (!response.ok) {
-            const detail = httpErrorDetail(receivedData, response.statusText);
+            // The backend's errors are {"error": "<text>"}; a proxy's are usually HTML.
+            const detail = typeof receivedData?.error === "string" ? receivedData.error : response.statusText;
             throw Object.assign(
                 new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ""}`),
                 { status: response.status }
@@ -1854,7 +1747,7 @@ class GeminiLiveAPI {
                     const timeoutMs = triesMs[started++];
                     if (started < triesMs.length) timer = setTimeout(start, TRY_INTERVAL_MS);
                     this.sendPostRequest(url, data, { signal: controller.signal, timeoutMs }).then(resolve, (error) => {
-                        if (!error?.timeout) {
+                        if (!error.timeout) {
                             reject(Object.assign(error, { unanswered: started - 1 }));
                         } else if (++timeouts === triesMs.length) {
                             reject(Object.assign(error, { unanswered: timeouts }));
@@ -1905,23 +1798,23 @@ class GeminiLiveAPI {
                 const left = triesMs.slice(Math.min(timeouts, triesMs.length - 1));
                 return await this.postOverlapping(url, data, left, signal);
             } catch (error) {
-                if (error?.cancelled) {
+                if (error.cancelled) {
                     throw Object.assign(error, { timeouts });
                 }
                 // fetch() rejects with a TypeError when the server is
                 // unreachable; a proxy in front of it answers 502-504.
-                timeouts += error?.unanswered ?? 0;
+                timeouts += error.unanswered ?? 0;
                 if (signal?.aborted) {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
-                    const abortedInFlight = !error?.timeout && !error?.status && !(error instanceof TypeError);
+                    const abortedInFlight = !error.timeout && !error.status && !(error instanceof TypeError);
                     throw Object.assign(new Error("cancelled"), {
                         cancelled: true,
                         abortedInFlight,
                         timeouts,
                     });
                 }
-                const transient = error instanceof TypeError || [502, 503, 504].includes(error?.status);
+                const transient = error instanceof TypeError || [502, 503, 504].includes(error.status);
                 if (!transient || attempt >= attempts) {
                     throw Object.assign(error, { timeouts });
                 }

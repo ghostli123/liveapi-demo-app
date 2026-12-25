@@ -6,6 +6,15 @@ const vm = require("node:vm");
 
 const quietConsole = { log() {}, warn() {}, error() {}, debug() {} };
 
+// Stands in for live-media-manager.js's, which gemini-live-api.js expects.
+class FakeWebRtcManager {
+    close() {}
+    async initiateSession() {
+        return "offer";
+    }
+    async completeSession() {}
+}
+
 function loadScript(file, exportNames, globals = {}) {
     const context = vm.createContext({
         console: quietConsole,
@@ -14,6 +23,7 @@ function loadScript(file, exportNames, globals = {}) {
         URL,
         Blob,
         AbortController,
+        G3RtcWebRtcManager: FakeWebRtcManager,
         ...globals,
     });
     const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8");
