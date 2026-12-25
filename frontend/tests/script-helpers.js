@@ -139,7 +139,11 @@ function loadApp(globals = {}, { radios = [] } = {}) {
     };
     const document = {
         getElementById,
-        addEventListener() {},
+        visibilityState: "visible",
+        listeners: {},
+        addEventListener(type, listener) {
+            (this.listeners[type] ||= []).push(listener);
+        },
         querySelector: () => null,
         querySelectorAll: () => radios,
         createElement: () => fakeElement(""),

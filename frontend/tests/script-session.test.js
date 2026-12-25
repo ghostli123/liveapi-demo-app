@@ -147,6 +147,94 @@ test("connection age stops when a GoAway resume drops the connection and restart
     assert.equal(intervals.size, 1);
 });
 
+/** A session in a browser with this `wakeLock`; `connect()` clicks Connect and lets the server confirm setup. */
+function loadWakeLockSession(wakeLock) {
+    const app = loadSession({
+        navigator: { wakeLock },
+        getAvatarVideoElement: () => null,
+        // connectBtnClick configures the session through many setters.
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                return new Proxy(this, { get: (target, name) => (name in target ? target[name] : () => {}) });
+            }
+        },
+    });
+    app.context.AppState.liveAudioOutputManager.resume = () => {};
+    app.element("location").value = "us";
+    const connect = () => {
+        app.context.connectBtnClick();
+        app.api.onConnectionStarted();
+    };
+    const setVisibility = (state) => {
+        app.document.visibilityState = state;
+        for (const listener of app.document.listeners.visibilitychange) listener();
+    };
+    return { ...app, connect, setVisibility };
+}
+
+test("the screen stays on from Connect to the session's end, also after the page was hidden", async () => {
+    const locks = [];
+    const app = loadWakeLockSession({
+        async request(type) {
+            const lock = { type, held: true, release: async () => (lock.held = false) };
+            locks.push(lock);
+            return lock;
+        },
+    });
+    const held = () => locks.filter((lock) => lock.held).map((lock) => lock.type);
+
+    app.setVisibility("visible");
+    await flush();
+    assert.equal(locks.length, 0); // No session yet.
+
+    app.connect();
+    app.api.onConnectionStarted(); // A resume.
+    await flush();
+    assert.deepEqual(held(), ["screen"]);
+    assert.equal(locks.length, 1);
+
+    locks[0].held = false; // What the browser does to a hidden page.
+    app.setVisibility("hidden");
+    await flush();
+    assert.deepEqual(held(), []);
+    app.setVisibility("visible");
+    await flush();
+    assert.deepEqual(held(), ["screen"]);
+
+    reconnect(app); // Disconnect
+    await flush();
+    app.setVisibility("visible");
+    await flush();
+    assert.deepEqual(held(), []);
+    assert.equal(locks.length, 2);
+});
+
+test("a wake lock granted after the session ended is released", async () => {
+    const grant = Promise.withResolvers();
+    const app = loadWakeLockSession({ request: () => grant.promise });
+    app.connect();
+    reconnect(app);
+    let released = 0;
+    grant.resolve({ release: async () => released++ });
+    await flush();
+    assert.equal(released, 1);
+});
+
+test("a session runs without a wake lock where the browser refuses it or has none", async () => {
+    const refuse = { request: () => Promise.reject(new Error("NotAllowedError")) };
+    for (const wakeLock of [refuse, undefined]) {
+        const app = loadWakeLockSession(wakeLock);
+        app.connect();
+        app.setVisibility("visible");
+        await flush(); // An unhandled rejection would fail the test.
+        assert.equal(app.element("connected").hidden, false);
+        assert.equal(app.dialogText(), undefined);
+        reconnect(app);
+        await flush();
+    }
+});
+
 test("a session's last handle moves from the field into the chat when it ends", () => {
     const app = loadSession();
     const chat = [];

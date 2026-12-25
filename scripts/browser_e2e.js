@@ -926,6 +926,17 @@ const scenarios = {
     async "GoAway resumes the session"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
+        // The screen stays on from Connect to Disconnect.
+        await page.evaluate(() => {
+            window.wakeLocks = [];
+            const request = navigator.wakeLock.request.bind(navigator.wakeLock);
+            navigator.wakeLock.request = async (type) => {
+                const lock = await request(type);
+                window.wakeLocks.push(lock);
+                return lock;
+            };
+        });
+        const wakeLocks = () => page.evaluate(() => window.wakeLocks.map((lock) => (lock.released ? "released" : "held")).join());
         await connect(page, { transport: "websocket", modality: "AUDIO" });
         await waitConnected(page);
         await say(page, "My favorite fruit is mango.", 1000);
@@ -943,10 +954,12 @@ const scenarios = {
                 throw new Error("no new connection after GoAway");
             });
         await page.waitForTimeout(2000); // Past the old connection's close.
+        check((await wakeLocks()) === "held", `wake locks after the resume: ${(await wakeLocks()) || "none"}`);
         const answer = await reply(page, "What is my favorite fruit?", 2000);
         check(/mango/i.test(answer), `reply after resume: ${answer || "none"}`);
         check((await dialog(page)) === null, `GoAway showed: ${await dialog(page)}`);
         await endSession(page);
+        check((await wakeLocks()) === "released", `wake locks after Disconnect: ${await wakeLocks()}`);
     },
 
     async "input during a GoAway resume waits for the new session"(browser, run) {

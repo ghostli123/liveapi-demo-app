@@ -198,6 +198,11 @@ function initApplicationManagers() {
         });
     }
 
+    // The browser drops the wake lock when the page is hidden.
+    document.addEventListener("visibilitychange", () => {
+        if (wakeLock && document.visibilityState === "visible") keepScreenOn();
+    });
+
     AppState.geminiLiveApi.onReceiveResponse = handleReceiveResponse;
     AppState.geminiLiveApi.onTransportFallback = () => {
         AppState.liveVideoOutputManager.initMediaSource();
@@ -1263,6 +1268,23 @@ function stopConnectionTimer() {
     connectionTimer = null;
 }
 
+// Keeps a phone from locking its screen, which suspends the page, in a voice
+// session without touches. Set from the first connection to the session's end;
+// the promise gives undefined if the browser refuses (e.g. on a low battery).
+/** @type {Promise<WakeLockSentinel | undefined> | null | undefined} */
+let wakeLock = null;
+
+function keepScreenOn() {
+    letScreenSleep();
+    // Not in every browser, nor on a page opened over plain HTTP.
+    wakeLock = navigator.wakeLock?.request("screen").catch(() => undefined);
+}
+
+function letScreenSleep() {
+    wakeLock?.then((lock) => lock?.release());
+    wakeLock = null;
+}
+
 function showUsage(usage) {
     // The server leaves out counts that are 0.
     const prompt = usage.promptTokenCount ?? usage.prompt_token_count ?? 0;
@@ -2178,6 +2200,7 @@ function endSession() {
     showScreenState(false);
     setMediaButtonsEnabled(false);
     stopConnectionTimer();
+    letScreenSleep();
     AppUI.setText("connection-age", "--");
     AppUI.setHidden("turnBtnWrap", true);
     setUserTurnActive(false); // stopAudioInput() already cancelled any pending turn start.
@@ -2294,6 +2317,7 @@ function connectBtnClick() {
         setMediaButtonsEnabled(true);
         AppUI.setHidden("turnBtnWrap", !AppState.geminiLiveApi.disableDetection);
         setAppStatus("connected");
+        if (!wakeLock) keepScreenOn(); // A resume keeps the one it has.
     };
     AppState.geminiLiveApi.connect();
 }
