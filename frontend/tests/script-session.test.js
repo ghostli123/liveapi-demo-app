@@ -39,6 +39,20 @@ test("the managers exist once the script has loaded, wired to the session", () =
     assert.equal(element("previewPlaceholder").hidden, true);
 });
 
+test("the layout follows the avatar's shape, and keeps it while a resume empties the video", () => {
+    const { element } = loadApp();
+    const [video, container] = [element("video_player"), element("video-preview-container")];
+    const landscapeAt = (videoWidth, videoHeight) => {
+        Object.assign(video, { videoWidth, videoHeight });
+        for (const listener of video.listeners.resize) listener();
+        return container.classList.contains("landscape");
+    };
+    assert.equal(landscapeAt(704, 1280), false);
+    assert.equal(landscapeAt(1280, 704), true);
+    assert.equal(landscapeAt(0, 0), true);
+    assert.equal(landscapeAt(704, 1280), false);
+});
+
 test("connection changes are announced once each; model turns aren't", () => {
     const { context, element } = loadApp({
         LiveVideoOutputManager: class {

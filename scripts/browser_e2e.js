@@ -444,28 +444,32 @@ const scenarios = {
     async "a landscape avatar gets most of the width, and the chat stays in view"(browser, run) {
         const page = await run.newPage(browser);
         await showAvatar(page, 1280, 704);
-        for (const [width, height, minVideo] of [
+        for (const [width, height, minVideo, minChat = 250] of [
             [768, 1024, 700],
             [820, 1106, 400], // iPads, upright and on their side
             [1024, 1292, 600],
             [1024, 768, 290],
-            [1280, 720, 500],
-            [1440, 900, 600],
-            [1920, 1080, 700],
+            [1280, 720, 500, 500], // From here on the chat is below the avatar.
+            [1440, 900, 600, 600],
+            [1536, 776, 650, 650],
+            [1920, 1080, 700, 700],
         ]) {
             await page.setViewportSize({ width, height });
             await page.waitForTimeout(300);
             const shown = await page.evaluate(() => {
                 const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+                const [avatar, chat] = [box(".avatar-output-container"), box("#chat-container")];
                 return {
                     video: box("#video_player").width,
                     chat: box("#text-chat").width,
+                    clear: chat.top >= avatar.bottom || chat.right <= avatar.left,
                     messageBottom: box(".text-input-area").bottom,
                 };
             });
             const at = `at ${width}x${height}: ${JSON.stringify(shown)}`;
             check(shown.video >= minVideo, `the avatar video is too narrow ${at}`);
-            check(shown.chat > 250, `the chat is too narrow ${at}`);
+            check(shown.chat > minChat, `the chat is too narrow ${at}`);
+            check(shown.clear, `the avatar overlaps the chat ${at}`);
             check(shown.messageBottom <= height, `the message box is below the window ${at}`);
         }
     },

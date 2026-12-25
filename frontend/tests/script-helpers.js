@@ -85,6 +85,9 @@ function fakeElement(id) {
             remove(name) {
                 this.names.delete(name);
             },
+            toggle(name, on) {
+                this[on ? "add" : "remove"](name);
+            },
             contains(name) {
                 return this.names.has(name);
             },

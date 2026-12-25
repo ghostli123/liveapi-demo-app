@@ -247,6 +247,16 @@ function initApplicationManagers() {
     videoElement.addEventListener("loadedmetadata", () => AppUI.setHidden("previewPlaceholder", true));
     videoElement.addEventListener("emptied", () => AppUI.setHidden("previewPlaceholder", false));
 
+    // The layout depends on the avatar's shape. A resume empties the video for a
+    // moment, so the last shape stays until there is a new one.
+    const avatarVideo = /** @type {HTMLVideoElement | null} */ (AppUI.getElement("video_player"));
+    avatarVideo?.addEventListener("resize", () => {
+        const { videoWidth, videoHeight } = avatarVideo;
+        if (videoWidth) {
+            AppUI.getElement("video-preview-container")?.classList.toggle("landscape", videoWidth > videoHeight);
+        }
+    });
+
     AppState.liveVideoManager.onNewFrame = (b64Image) => {
         AppState.geminiLiveApi.sendImageMessage(b64Image);
     };
