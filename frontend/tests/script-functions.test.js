@@ -92,6 +92,34 @@ test("an answered call clears its timeout", async () => {
     });
 });
 
+test("the chat shows the simulated results that are sent, on one line and cut to 300 characters", async () => {
+    const { context, api, posts, chat } = loadFunctionCalls();
+    const done = context.handleFunctionCallRequest([
+        { id: "c1", name: "book" },
+        { id: "c2", name: "cancelled" },
+        { id: "c3", name: "broken" },
+        { id: "c4", name: "long" },
+    ]);
+    const pretty = '{\n  "id": "APT-1",\n  "ok": true\n}\n';
+    posts[0].resolve({ response: pretty });
+    await settle();
+    posts[1].resolve({ response: "unused" });
+    await settle();
+    posts[2].reject(new Error("HTTP 502: no answer"));
+    await settle();
+    context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c2"] });
+    posts[3].resolve({ response: "x".repeat(301) });
+    await done;
+    assert.deepEqual(
+        chat.filter((line) => line.startsWith("Simulated result")),
+        ['Simulated result of book: { "id": "APT-1", "ok": true }', `Simulated result of long: ${"x".repeat(300)}…`]
+    );
+    // The model gets the whole response, as the simulator wrote it.
+    const sent = plainJson(api.sent[0].toolResponse.functionResponses);
+    assert.equal(sent[0].response.result.response, pretty);
+    assert.equal(sent[2].response.result.response.length, 301);
+});
+
 test("endSession() aborts in-flight function-simulator calls, clears timers, and posts no failure", async () => {
     const { context, api, posts, timers, chat, errors } = loadFunctionCalls();
     const done = context.handleFunctionCallRequest([

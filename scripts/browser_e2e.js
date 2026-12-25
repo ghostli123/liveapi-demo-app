@@ -864,6 +864,8 @@ const scenarios = {
         const lines = await chat(page);
         check(lines.some((l) => l.text.startsWith("Function call: create_appointment")), "no function call");
         check(!lines.some((l) => l.kind.includes("chat-error")), "function call failed");
+        const result = lines.find((l) => l.text.startsWith("Simulated result of create_appointment: "));
+        check(result && (!MOCK || result.text.includes("APT-1234")), `simulated result: ${result?.text || "none"}`);
         const replies = await modelLines(page);
         check(replies.length > 0, "no reply after the function response");
         // The mock's reply quotes the function response it got.

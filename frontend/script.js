@@ -1243,6 +1243,8 @@ async function handleSessionResumptionReconnect() {
 
 // The simulator is a Gemini call; with BLOCKING tools the model waits for it.
 const FUNCTION_RESPONSE_TIMEOUT_MS = 30000;
+// How much of a simulated response the chat shows; the model gets all of it.
+const FUNCTION_RESULT_CHARS = 300;
 
 // Function calls waiting for or running their simulation: keyed by call ID so
 // toolCallCancellation can stop specific calls, plus every active controller
@@ -1385,6 +1387,12 @@ async function handleFunctionCallRequest(functionCalls) {
         return;
     }
     if (!functionResponses.length) return; // All cancelled.
+    for (const { name, response } of functionResponses) {
+        if (response.error) continue; // simulateFunctionResponse() has shown it.
+        const text = response.result.response.trim().replace(/\s+/g, " "); // Often pretty-printed JSON.
+        const shown = text.length > FUNCTION_RESULT_CHARS ? `${text.slice(0, FUNCTION_RESULT_CHARS)}…` : text;
+        newSystemMessage(`Simulated result of ${name}: ${shown}`);
+    }
     AppState.geminiLiveApi.sendMessage({ toolResponse: { functionResponses } });
 }
 
