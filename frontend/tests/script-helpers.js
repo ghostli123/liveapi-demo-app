@@ -15,7 +15,7 @@ const { errorReason } = loadScript("gemini-live-api.js", ["errorReason"]);
 class FakeGeminiLiveAPI {
     constructor(...args) {
         this.args = args;
-        this.webRtcManager = null;
+        this.webRtcManager = { micStream: null, videoTrack: null, stopMicrophone() {} };
         this.sent = [];
     }
     sendAudioMessage(data) {

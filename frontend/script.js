@@ -226,9 +226,7 @@ function initApplicationManagers() {
     AppState.liveAudioOutputManager.onPlayerError = (message) => {
         if (AppUI.isHidden("disconnected")) newErrorMessage(message);
     };
-    if (AppState.geminiLiveApi.webRtcManager) {
-        AppState.geminiLiveApi.webRtcManager.onAutoplayBlocked = showAutoplayBlocked;
-    }
+    AppState.geminiLiveApi.webRtcManager.onAutoplayBlocked = showAutoplayBlocked;
 
     const micLevelBar = AppUI.getElement("micLevelBar");
     AppState.micLevelMeter.onLevel = (level) => {
@@ -267,9 +265,7 @@ function initApplicationManagers() {
 
     AppState.liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
     AppState.liveAudioInputManager.onMicrophoneFailed = () => microphoneEnded(MIC_FAILED_MESSAGE);
-    if (AppState.geminiLiveApi.webRtcManager) {
-        AppState.geminiLiveApi.webRtcManager.onMicrophoneEnded = () => microphoneEnded();
-    }
+    AppState.geminiLiveApi.webRtcManager.onMicrophoneEnded = () => microphoneEnded();
     AppState.liveVideoManager.onEnded = (track) => {
         stopSendingVideoTrack(track);
         showCameraState(false);
@@ -972,7 +968,7 @@ function getSelectedResponseModality() {
 
 // --- Live API Response Coordinator ---
 function isWebRtcTransport() {
-    return AppState.geminiLiveApi && AppState.geminiLiveApi.transportMode === "webrtc";
+    return AppState.geminiLiveApi.transportMode === "webrtc";
 }
 
 function handleReceiveResponse(messageResponse) {
@@ -1004,20 +1000,13 @@ function handleReceiveResponse(messageResponse) {
             if (isWebRtcTransport()) {
                 break;
             }
-            if (AppState.liveAudioOutputManager) {
-                AppState.liveAudioOutputManager.playAudioChunk(messageResponse.data);
-            }
+            AppState.liveAudioOutputManager.playAudioChunk(messageResponse.data);
             break;
         case "VIDEO":
             if (isWebRtcTransport()) {
                 break;
             }
-            if (AppState.liveVideoOutputManager) {
-                AppState.liveVideoOutputManager.playVideoChunk(
-                    messageResponse.data,
-                    messageResponse.mimeType || ""
-                );
-            }
+            AppState.liveVideoOutputManager.playVideoChunk(messageResponse.data, messageResponse.mimeType || "");
             break;
         case "TEXT":
             markModelResponse();
@@ -1070,9 +1059,7 @@ function handleReceiveResponse(messageResponse) {
             endModelResponse();
             break;
         case "INTERRUPT":
-            if (AppState.liveAudioOutputManager) {
-                AppState.liveAudioOutputManager.clear();
-            }
+            AppState.liveAudioOutputManager.clear();
             endModelResponse();
             closeTranscriptLine("output");
             setModelSpeaking(false);
@@ -1223,8 +1210,6 @@ function showUsage(usage) {
 
 async function handleSessionResumptionReconnect() {
     const api = AppState.geminiLiveApi;
-    if (!api) return;
-
     try {
         abortPendingFunctionCalls("replaced");
         setAppStatus("connecting");
@@ -1239,7 +1224,7 @@ async function handleSessionResumptionReconnect() {
         AppState.wsAudioStreamActive = false; // The new connection has no audio stream yet.
         showHearingUser(false); // Nor the speech: its ACTIVITY_END won't come.
         resetLatencyTurn();
-        if (api.transportMode !== "webrtc" && AppState.liveVideoOutputManager) {
+        if (api.transportMode !== "webrtc") {
             // The new connection streams a new MP4, which needs a fresh MediaSource.
             AppState.liveVideoOutputManager.initMediaSource();
         }
@@ -1635,8 +1620,8 @@ async function startAudioInput() {
  * needs no new permission prompt to come back.
  */
 function muteMicWhileRecording() {
-    const webRtcManager = AppState.geminiLiveApi.webRtcManager;
-    for (const stream of [AppState.liveAudioInputManager.stream, webRtcManager && webRtcManager.micStream]) {
+    const { webRtcManager } = AppState.geminiLiveApi;
+    for (const stream of [AppState.liveAudioInputManager.stream, webRtcManager.micStream]) {
         if (!stream) continue;
         for (const track of stream.getAudioTracks()) track.enabled = !AppState.isRecording;
     }
@@ -1664,7 +1649,7 @@ function startMicLevelMeter(stream) {
 // track stop, and with detection off endUserTurn()'s activity_end does this.
 function endAudioStream() {
     const api = AppState.geminiLiveApi;
-    if (!api || !api.isSetupComplete || api.disableDetection || isWebRtcTransport() || !isMicOn()) return;
+    if (!api.isSetupComplete || api.disableDetection || isWebRtcTransport() || !isMicOn()) return;
     if (!AppState.wsAudioStreamActive && !AppState.liveAudioInputManager.processor) return;
     AppState.liveAudioInputManager.recordChunk();
     api.sendAudioStreamEnd();
@@ -1680,15 +1665,8 @@ function stopAudioInput() {
     AppUI.setHidden("micLevel", true);
     // Over WebRTC a stopped track sends nothing, so ACTIVITY_END may never come.
     showHearingUser(false);
-    if (
-        AppState.geminiLiveApi &&
-        AppState.geminiLiveApi.webRtcManager
-    ) {
-        AppState.geminiLiveApi.webRtcManager.stopMicrophone();
-    }
-    if (AppState.liveAudioInputManager) {
-        AppState.liveAudioInputManager.disconnectMicrophone();
-    }
+    AppState.geminiLiveApi.webRtcManager.stopMicrophone();
+    AppState.liveAudioInputManager.disconnectMicrophone();
 }
 
 function micBtnClick() {
@@ -1875,8 +1853,8 @@ function sendFramesIfWebSocket(source) {
 // so the session (and a renegotiated one after resumption) doesn't keep it.
 function stopSendingVideoTrack(track) {
     AppState.videoAttempt++;
-    const webRtcManager = AppState.geminiLiveApi.webRtcManager;
-    if (webRtcManager && webRtcManager.videoTrack === track) {
+    const { webRtcManager } = AppState.geminiLiveApi;
+    if (webRtcManager.videoTrack === track) {
         webRtcManager.detachVideoStream();
     }
 }
@@ -2015,6 +1993,30 @@ function announceConnectionStatus(status) {
     AppUI.setText("connection-announcer", text);
 }
 
+/** Downloads the avatar video of the session that ended, if it was recorded. */
+function saveAvatarRecordings() {
+    const recordings = AppState.liveVideoOutputManager.getRecordings();
+    const stamp = Date.now();
+    if (recordings.length === 1) {
+        downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
+    } else if (recordings.length > 1) {
+        // Several automatic downloads trigger the browser's
+        // "download multiple files" prompt; offer links instead.
+        // Not newSystemMessage: collapsing into an earlier such
+        // line would replace its text, links included.
+        const line = addMessageToChat("Saved avatar video:", "system");
+        recordings.forEach((blob, i) => {
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(blob);
+            link.download = `received_video_${stamp}_part${i + 1}.mp4`;
+            link.textContent = `part ${i + 1}`;
+            if (line) line.append(" ", link);
+            ChatState.savedVideoLinks.push(link);
+        });
+    }
+    AppState.liveVideoOutputManager.clearRecordedChunks();
+}
+
 function setAppStatus(status) {
     announceConnectionStatus(status);
     AppUI.setHidden("disconnected", true);
@@ -2028,28 +2030,7 @@ function setAppStatus(status) {
             AppUI.setSoftDisabled("connectBtn", false);
             AppUI.setSoftDisabled("disconnectBtn", true);
 
-            if (AppState.liveVideoOutputManager) {
-                const recordings = AppState.liveVideoOutputManager.getRecordings();
-                const stamp = Date.now();
-                if (recordings.length === 1) {
-                    downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
-                } else if (recordings.length > 1) {
-                    // Several automatic downloads trigger the browser's
-                    // "download multiple files" prompt; offer links instead.
-                    // Not newSystemMessage: collapsing into an earlier such
-                    // line would replace its text, links included.
-                    const line = addMessageToChat("Saved avatar video:", "system");
-                    recordings.forEach((blob, i) => {
-                        const link = document.createElement("a");
-                        link.href = URL.createObjectURL(blob);
-                        link.download = `received_video_${stamp}_part${i + 1}.mp4`;
-                        link.textContent = `part ${i + 1}`;
-                        if (line) line.append(" ", link);
-                        ChatState.savedVideoLinks.push(link);
-                    });
-                }
-                AppState.liveVideoOutputManager.clearRecordedChunks();
-            }
+            saveAvatarRecordings();
             break;
         case "connecting":
             AppUI.setHidden("connecting", false);
