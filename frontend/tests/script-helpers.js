@@ -69,7 +69,13 @@ class FakeFrameSource {
 
 /** A MediaStream stand-in holding `track`; its device ID is unknown. */
 function fakeStream(track, id = "") {
-    return { id, getVideoTracks: () => [track], getTracks: () => [{ getSettings: () => ({}) }] };
+    const micTrack = { muted: false, addEventListener() {} };
+    return {
+        id,
+        getAudioTracks: () => [micTrack],
+        getVideoTracks: () => [track],
+        getTracks: () => [{ getSettings: () => ({}) }],
+    };
 }
 
 function fakeElement(id) {

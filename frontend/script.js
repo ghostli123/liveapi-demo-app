@@ -1485,6 +1485,9 @@ const ChatState = {
     // The chat line each transcript stream is appending to, if any.
     /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
     transcriptLines: { input: null, output: null },
+    // Shown while the microphone is on but muted outside the page.
+    /** @type {HTMLElement | null} */
+    micMutedLine: null,
     // The last session's "Saved avatar video" links. Each blob URL keeps its
     // MP4 in memory until revoked, so the next Connect releases them.
     /** @type {HTMLAnchorElement[]} */
@@ -1687,7 +1690,9 @@ async function startAudioInput() {
         // E.g. a resume during a take fell back to WebSocket media.
         if (AppState.isRecording) muteMicWhileRecording();
         if (isMicOn()) {
-            startMicLevelMeter(webRtcManager ? webRtcManager.micStream : AppState.liveAudioInputManager.stream);
+            const stream = webRtcManager ? webRtcManager.micStream : AppState.liveAudioInputManager.stream;
+            startMicLevelMeter(stream);
+            watchMicMuted(stream);
         }
         // Device names are only visible once the user has granted access.
         refreshDeviceLists();
@@ -1734,6 +1739,26 @@ function startMicLevelMeter(stream) {
     AppUI.setHidden("micLevel", false);
 }
 
+/**
+ * Says so in the chat for as long as the system or the browser mutes the
+ * microphone (a mute key, the sound settings, Safari's mic button): the track
+ * stays live and sends silence. Firefox doesn't report the system's mute.
+ * @param {MediaStream | null} stream
+ */
+function watchMicMuted(stream) {
+    const track = stream?.getAudioTracks()[0];
+    if (!track) return;
+    const update = () => showMicMuted(track.muted);
+    track.addEventListener("mute", update);
+    track.addEventListener("unmute", update);
+    update();
+}
+
+function showMicMuted(muted) {
+    ChatState.micMutedLine?.remove();
+    ChatState.micMutedLine = muted ? addMessageToChat(MIC_MUTED_MESSAGE) : null;
+}
+
 // With automatic activity detection the server ends a spoken turn after a
 // stretch of quiet audio, so when WebSocket media stops mid-sentence it keeps
 // waiting and the last words get no answer. audio_stream_end tells it the audio
@@ -1755,6 +1780,7 @@ function stopAudioInput() {
     AppState.wsAudioStreamActive = false;
     AppState.micLevelMeter.stop();
     AppUI.setHidden("micLevel", true);
+    showMicMuted(false);
     // Over WebRTC a stopped track sends nothing, so ACTIVITY_END may never come.
     showHearingUser(false);
     AppState.geminiLiveApi.webRtcManager.stopMicrophone();
@@ -1777,6 +1803,9 @@ const MIC_ENDED_MESSAGE =
     "Turn the mic back on to keep talking.";
 const MIC_FAILED_MESSAGE =
     "The microphone stopped: the browser's audio processing for it failed. Turn the mic back on to keep talking.";
+const MIC_MUTED_MESSAGE =
+    "The microphone is muted by the system or the browser, so the model can't hear you. " +
+    "Unmute it there to keep talking.";
 const CAMERA_ENDED_MESSAGE =
     "The camera stopped: it was unplugged or the browser's access to it was turned off. " +
     "Turn the camera back on to keep sharing video.";

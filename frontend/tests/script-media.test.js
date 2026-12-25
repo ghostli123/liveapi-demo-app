@@ -56,6 +56,57 @@ test("a failed capture worklet turns the mic off and says why; a failed player i
     assert.deepEqual(chat, ["The audio player stopped."]);
 });
 
+test("the chat says so for as long as the system mutes the microphone", async () => {
+    for (const transport of ["websocket", "webrtc"]) {
+        const { context, element, document, api } = loadSession();
+        /** @type {string[]} */
+        const chat = [];
+        document.createElement = () => {
+            const line = { ...fakeElement("p"), textContent: "" };
+            line.remove = () => chat.splice(chat.indexOf(line.textContent), 1);
+            return line;
+        };
+        element("text-chat").appendChild = (line) => chat.push(line.textContent);
+        const { AppState } = context;
+        api.transportMode = transport;
+        let track;
+        const startWith = (muted) => {
+            const listeners = {};
+            track = {
+                muted,
+                getSettings: () => ({}),
+                addEventListener: (type, listener) => (listeners[type] = listener),
+                mute(on) {
+                    this.muted = on;
+                    listeners[on ? "mute" : "unmute"]?.();
+                },
+            };
+            const stream = { getAudioTracks: () => [track], getTracks: () => [track] };
+            AppState.liveAudioInputManager.stream = transport === "websocket" ? stream : null;
+            AppState.liveAudioInputManager.updateAudioInterval = async () => {};
+            api.webRtcManager = { micStream: transport === "webrtc" ? stream : null, startMicrophone: async () => {}, stopMicrophone() {} };
+            context.micOffBtnClick();
+            return flush();
+        };
+        const shown = () => chat.filter((text) => text.startsWith("The microphone is muted by the system")).length;
+
+        await startWith(false);
+        assert.equal(shown(), 0, transport);
+        track.mute(true);
+        assert.equal(shown(), 1, transport);
+        track.mute(false);
+        assert.equal(shown(), 0, transport);
+        track.mute(true);
+        context.micBtnClick();
+        assert.equal(shown(), 0, `${transport}, mic off`);
+
+        await startWith(true); // Muted before the mic was turned on.
+        assert.equal(shown(), 1, transport);
+        await startWith(false); // Another microphone.
+        assert.equal(shown(), 0, `${transport}, switched`);
+    }
+});
+
 test("endSession() closes the audio output manager and suppresses post-disconnect player errors", () => {
     const app = loadSession();
     const { context, element, api } = app;
