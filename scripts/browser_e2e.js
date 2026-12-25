@@ -453,7 +453,9 @@ const scenarios = {
             [768, 1024, 700],
             [820, 1106, 400], // iPads, upright and on their side
             [1024, 1292, 600],
-            [1024, 768, 290],
+            [820, 700, 400, 400], // Here too it is above the controls and the chat.
+            [960, 950, 500, 500], // Half of a full HD screen.
+            [1024, 768, 500, 500],
             [1366, 625, 550], // Low laptop windows; in this one the chat is beside the avatar.
             [1280, 660, 500, 500], // From here on it is below.
             [1280, 720, 500, 500],
