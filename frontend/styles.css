@@ -1374,3 +1374,9 @@ body {
   font-size: 12px;
   color: var(--gcp-text-secondary);
 }
+
+/* Both show file names, which can be long and have no spaces. */
+.file-note,
+#dialogMessage {
+  overflow-wrap: anywhere;
+}

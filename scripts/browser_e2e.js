@@ -705,7 +705,8 @@ const scenarios = {
         });
         const buffer = Buffer.from(png, "base64");
         check(buffer.length > 5e6, `the test image is only ${buffer.length} bytes`);
-        await page.setInputFiles("#avatarFileInput", { name: "big.png", mimeType: "image/png", buffer });
+        const name = `${"long_name_without_spaces_".repeat(4)}.png`;
+        await page.setInputFiles("#avatarFileInput", { name, mimeType: "image/png", buffer });
         await page.waitForFunction(() => AppState.customAvatar.image, null, { timeout: 15000 });
         const sent = await page.evaluate(async () => {
             const { image, mimeType } = AppState.customAvatar;
@@ -725,9 +726,14 @@ const scenarios = {
         check(
             sent.bytes < 5e6 && sent.mimeType === "image/png" && sent.size === "831x1478" &&
                 sent.alpha[0] === 0 && sent.alpha[1] === 255 &&
-                sent.label === "Avatar: big.png (scaled to 831x1478)",
+                sent.label === `Avatar: ${name} (scaled to 831x1478)`,
             JSON.stringify(sent)
         );
+        const overflow = await page.evaluate(() => {
+            const note = document.getElementById("avatarName");
+            return note.scrollWidth - note.clientWidth;
+        });
+        check(overflow <= 0, `the file name runs ${overflow} px out of its card`);
         checkNoErrors(page);
     },
 
