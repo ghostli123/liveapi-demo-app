@@ -4048,7 +4048,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(resp.status == 403, status == 403, origin)
 
-    def test_allowed_hosts_entries_are_normalized(self):
+    async def test_allowed_hosts_entries_are_normalized(self):
         with flagsaver.flagsaver(
             allowed_hosts=[" Demo.Example.com. ", "proxy.example:8443", ""]
         ):
@@ -4056,9 +4056,9 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 main.explicitly_allowed_hosts(),
                 frozenset({"demo.example.com", "proxy.example"}),
             )
-            self.assertTrue(main.is_allowed_host("demo.example.com"))
-            self.assertTrue(main.is_allowed_host("proxy.example"))
-            self.assertFalse(main.is_allowed_host(""))
+            self.assertTrue(await main._is_allowed_host("demo.example.com"))
+            self.assertTrue(await main._is_allowed_host("proxy.example"))
+            self.assertFalse(await main._is_allowed_host(""))
 
     def test_invalid_allowed_hosts_entries_are_rejected(self):
         for entry in [
@@ -4163,7 +4163,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(expected_err, result.stderr)
                 self.assertNotIn("Serving on", result.stderr)
 
-    def test_is_allowed_host(self):
+    async def test_is_allowed_host(self):
         for host in [
             "localhost",
             "localhost.",
@@ -4173,7 +4173,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             "app.localhost",
             "app.localhost.",
         ]:
-            self.assertTrue(main.is_allowed_host(host), host)
+            self.assertTrue(await main._is_allowed_host(host), host)
         for host in [
             "evil.example",
             "",
@@ -4192,12 +4192,12 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             "\x0blocalhost",
             "\u00a0",
         ]:
-            self.assertFalse(main.is_allowed_host(host), host)
+            self.assertFalse(await main._is_allowed_host(host), host)
         with mock.patch.dict("os.environ", {"K_SERVICE": "demo"}):
-            self.assertTrue(main.is_allowed_host("demo-abc123-uc.a.run.app"))
-            self.assertTrue(main.is_allowed_host("demo-abc123-uc.a.run.app."))
+            self.assertTrue(await main._is_allowed_host("demo-abc123-uc.a.run.app"))
+            self.assertTrue(await main._is_allowed_host("demo-abc123-uc.a.run.app."))
             for host in [".run.app", "demo..run.app", "demo-abc123-uc.a.run.app.."]:
-                self.assertFalse(main.is_allowed_host(host), host)
+                self.assertFalse(await main._is_allowed_host(host), host)
         with flagsaver.flagsaver(allowed_hosts=["*"]):
             for host in [
                 ".",
@@ -4209,7 +4209,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 "localhost\x1f",
                 "LOCALHOST\u00a0",
             ]:
-                self.assertFalse(main.is_allowed_host(host), host)
+                self.assertFalse(await main._is_allowed_host(host), host)
 
     async def test_gethostname_oserror_does_not_500_in_reject_cross_origin(self):
         main._machine_hostnames.cache_clear()
@@ -4228,8 +4228,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 headers={"Host": "unknown.example"},
             )
             self.assertEqual(resp.status, 403)
-            self.assertFalse(main.is_allowed_host("unknown.example"))
-            self.assertTrue(main.is_allowed_host("localhost"))
+            self.assertFalse(await main._is_allowed_host("unknown.example"))
+            self.assertTrue(await main._is_allowed_host("localhost"))
 
     async def test_slow_getfqdn_does_not_stall_event_loop_or_duplicate_lookups(self):
         main._machine_hostnames.cache_clear()
@@ -5152,6 +5152,29 @@ class FlagValidatorTest(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("invalid GOOGLE_CLOUD_PROJECT", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("Serving on", result.stderr)
+
+    def test_server_refuses_to_start_with_stray_arguments(self):
+        script = os.path.join(os.path.dirname(main.__file__), "main.py")
+        for args, stray in [
+            (
+                ["--allowed_hosts=a.example", "b.example", "--max_sessions=1"],
+                "b.example",
+            ),
+            (["--debug", "false"], "false"),
+            (["", "--", "--max_sessions=1"], "--max_sessions=1"),
+        ]:
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, script, *args],
+                    env={**os.environ, "PORT": "0"},
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"unexpected argument {stray!r}", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertNotIn("Serving on", result.stderr)
 

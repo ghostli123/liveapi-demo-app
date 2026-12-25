@@ -1335,21 +1335,11 @@ def _check_allowed_host_fast(hostname: str) -> bool | None:
     return None
 
 
-def is_allowed_host(hostname: str | None) -> bool:
+async def _is_allowed_host(hostname: str | None) -> bool:
     """Whether browsers may reach this server under `hostname`.
 
     Checking Host defeats DNS rebinding: a page on evil.example whose DNS
     points at this server sends Host: evil.example, which isn't allowed.
-    """
-    normalized = _normalize_hostname(hostname)
-    fast = _check_allowed_host_fast(normalized)
-    if fast is not None:
-        return fast
-    return normalized in _machine_hostnames()
-
-
-async def _is_allowed_host(hostname: str | None) -> bool:
-    """Async counterpart to is_allowed_host() for request middleware.
 
     Resolves socket.getfqdn() in a worker thread when needed so a slow reverse
     DNS resolver cannot stall the event loop.
@@ -1683,7 +1673,12 @@ async def main_async():
 
 def serve(argv) -> None:
     """Runs the server until SIGINT or SIGTERM, then exits the process."""
-    del argv  # Unused.
+    # absl hands over what isn't a flag: the second host of
+    # "--allowed_hosts=a b", or the "false" of "--debug false", which turns
+    # debug on. Blank ones (a quoted empty shell variable) lose nothing.
+    for arg in argv[1:]:
+        if arg:
+            sys.exit(f"unexpected argument {arg!r}; write options as --name=value")
     try:
         listen_port()
         project_id()
