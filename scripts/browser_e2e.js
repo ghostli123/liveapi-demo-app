@@ -534,11 +534,12 @@ const scenarios = {
         checkNoErrors(page);
     },
 
-    async "Connect is in view without scrolling, and covers nothing in use"(browser, run) {
+    async "Connect and Disconnect are in view without scrolling, and cover nothing in use"(browser, run) {
         const page = await run.newPage(browser);
         const sizes = [
-            { width: 360, height: 640, disconnectBelow: true },
-            { width: 390, height: 664, disconnectBelow: true },
+            { width: 320, height: 480 },
+            { width: 360, height: 640 },
+            { width: 390, height: 664 },
             { width: 412, height: 839 },
             { width: 560, height: 820 },
             { width: 667, height: 375 }, // Held sideways
@@ -579,7 +580,7 @@ const scenarios = {
             const shown = await look("disconnectBtn", "connected");
             const at = `at ${size.width}x${size.height}: ${JSON.stringify(shown)}`;
             check(shown.covers.length === 0 && !shown.coversMessage, `Disconnect covers something in use ${at}`);
-            check(size.disconnectBelow || (shown.bottom <= size.height && shown.onTop), `Disconnect is out of view ${at}`);
+            check(shown.top >= 0 && shown.bottom <= size.height && shown.onTop, `Disconnect is out of view ${at}`);
         }
         await endSession(page);
         checkNoErrors(page);

@@ -994,12 +994,50 @@ body {
 }
 
 /* Here they would cover the message box, which is of no use until a session
-   starts; from then on they are in the settings. */
+   starts; from then on Connect is in the settings, and Disconnect takes the
+   place of the header's decorative icons. */
 @media (max-width: 559px) and (max-height: 820px) {
   body:has(#disconnected[hidden]) .connection-buttons {
     position: static;
     padding: 0;
     border: none;
+  }
+
+  body:has(#disconnected[hidden]) .header-right {
+    visibility: hidden;
+  }
+
+  body:has(#disconnected[hidden]) #disconnectBtn {
+    position: absolute;
+    top: 4px;
+    right: 16px;
+  }
+}
+
+/* Without the header it goes beside the status, which has room for it only as
+   icons; the labels stay for screen readers. */
+@media (max-width: 559px) and (max-height: 560px) {
+  body:has(#disconnected[hidden]) #model-state {
+    justify-content: flex-end;
+  }
+
+  body:has(#disconnected[hidden]) #disconnectBtn {
+    top: 12px;
+    left: 16px;
+    right: auto;
+  }
+
+  body:has(#disconnected[hidden]) .state {
+    padding: 8px 12px;
+  }
+
+  body:has(#disconnected[hidden]) .state .icon-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 
