@@ -62,9 +62,7 @@ def _parse_goaway_seconds(args: list[str]) -> float | None:
         seconds = float(args[0])
     except ValueError:
         return None
-    if not math.isfinite(seconds) or seconds < 0 or math.copysign(1.0, seconds) < 0:
-        return None
-    return seconds
+    return seconds if 0 <= seconds < math.inf else None
 
 
 def _parse_close_args(args: list[str]) -> tuple[int, str] | None:
@@ -78,11 +76,7 @@ def _parse_close_args(args: list[str]) -> tuple[int, str] | None:
     if code not in VALID_STANDARD_CLOSE_CODES and not (3000 <= code < 5000):
         return None
     reason = args[1] if len(args) > 1 else ""
-    try:
-        encoded_reason = reason.encode("utf-8")
-    except UnicodeEncodeError:
-        return None
-    if len(encoded_reason) > MAX_CLOSE_REASON_BYTES:
+    if len(reason.encode("utf-8")) > MAX_CLOSE_REASON_BYTES:
         return None
     return code, reason
 
@@ -105,23 +99,13 @@ def _field(obj: dict, camel: str, snake: str):
 
 
 def declared_functions(setup: dict) -> list[str]:
-    names: list[str] = []
-    tools = setup.get("tools")
-    if not isinstance(tools, list):
-        return names
-    for tool in tools:
-        if not isinstance(tool, dict):
-            continue
-        declarations = _field(tool, "functionDeclarations", "function_declarations")
-        if not isinstance(declarations, list):
-            continue
-        for declaration in declarations:
-            if not isinstance(declaration, dict):
-                continue
-            name = declaration.get("name")
-            if isinstance(name, str) and name.strip():
-                names.append(name)
-    return names
+    # The page only accepts declarations with a name; a googleSearch tool has none.
+    return [
+        declaration["name"]
+        for tool in setup.get("tools", [])
+        for declaration in _field(tool, "functionDeclarations", "function_declarations")
+        or []
+    ]
 
 
 class MockLiveApi:
@@ -157,32 +141,18 @@ class MockLiveApi:
 
     async def handler(self, connection) -> None:
         try:
-            first = json.loads(await connection.recv())
-            if not isinstance(first, dict):
-                raise TypeError("first message must be a JSON object")
-            setup = first["setup"]
+            setup = json.loads(await connection.recv())["setup"]
             if not isinstance(setup, dict):
                 raise TypeError("setup must be a JSON object")
-        except (ValueError, KeyError, TypeError, RecursionError):
+        except (ValueError, KeyError, TypeError):
             await connection.close(1007, "The first message must be a setup message")
             return
         except websockets.exceptions.ConnectionClosed:
             return
         self.setups.append(setup)
-        raw_model = setup.get("model")
-        model = (
-            raw_model.rsplit("/", 1)[-1].strip() if isinstance(raw_model, str) else ""
-        )
+        model = setup.get("model", "").rsplit("/", 1)[-1]
         if not model or model.startswith("no-such-"):
-            encoded = f"Publisher model `{model}` was not found".encode(
-                "utf-8", errors="replace"
-            )
-            reason = (
-                encoded.decode("utf-8")
-                if len(encoded) <= MAX_CLOSE_REASON_BYTES
-                else "Publisher model was not found"
-            )
-            await connection.close(1008, reason)
+            await connection.close(1008, f"Publisher model `{model}` was not found")
             return
         session = MockSession(self, connection, setup)
         logging.info("Session started: model %s", model)
@@ -202,25 +172,19 @@ class MockSession:
     def __init__(self, api: MockLiveApi, connection, setup: dict):
         self.api = api
         self.connection = connection
-        config = _field(setup, "generationConfig", "generation_config")
-        if not isinstance(config, dict):
-            config = {}
+        config = _field(setup, "generationConfig", "generation_config") or {}
         modalities = _field(config, "responseModalities", "response_modalities")
         self.text_only = modalities == ["TEXT"]
-        self.transcribe = isinstance(
-            _field(setup, "outputAudioTranscription", "output_audio_transcription"),
-            dict,
+        self.transcribe = (
+            _field(setup, "outputAudioTranscription", "output_audio_transcription")
+            is not None
         )
         self.functions = declared_functions(setup)
         resumption = _field(setup, "sessionResumption", "session_resumption")
-        self.resumable = isinstance(resumption, dict)
-        handle = resumption.get("handle") if isinstance(resumption, dict) else None
+        self.resumable = resumption is not None
         # An unknown handle starts a new conversation.
-        self.history = (
-            list(api.conversations.get(handle, []))
-            if isinstance(handle, str) and handle
-            else []
-        )
+        handle = (resumption or {}).get("handle") or ""
+        self.history = list(api.conversations.get(handle, []))
         self.pending_turn: str | None = None
         self.expiry: asyncio.Task | None = None
 
@@ -234,7 +198,7 @@ class MockSession:
             async for raw in self.connection:
                 try:
                     message = json.loads(raw)
-                except (ValueError, TypeError, RecursionError):
+                except ValueError:
                     await self.connection.close(1007, "Messages must be JSON objects")
                     return
                 if not isinstance(message, dict):
@@ -242,35 +206,18 @@ class MockSession:
                     return
                 content = _field(message, "clientContent", "client_content")
                 tool_response = _field(message, "toolResponse", "tool_response")
-                if isinstance(content, dict) and content:
+                if content:
                     await self.on_text_turn(content)
-                elif (
-                    isinstance(tool_response, dict)
-                    and tool_response
-                    and self.pending_turn is not None
-                ):
+                elif tool_response and self.pending_turn is not None:
                     await self.on_tool_response(tool_response)
                 # Realtime audio and video are accepted and ignored.
         finally:
             await self._cancel_expiry()
 
     async def on_text_turn(self, content: dict) -> None:
-        turns = content.get("turns")
-        texts: list[str] = []
-        if isinstance(turns, list):
-            for turn in turns:
-                if not isinstance(turn, dict):
-                    continue
-                parts = turn.get("parts")
-                if not isinstance(parts, list):
-                    continue
-                for part in parts:
-                    if not isinstance(part, dict):
-                        continue
-                    part_text = part.get("text")
-                    if isinstance(part_text, str):
-                        texts.append(part_text)
-        text = " ".join(texts).strip()
+        text = " ".join(
+            part["text"] for turn in content["turns"] for part in turn["parts"]
+        ).strip()
         if text.startswith("/"):
             await self.on_command(text)
             return
@@ -291,16 +238,9 @@ class MockSession:
 
     async def on_tool_response(self, tool_response: dict) -> None:
         responses = _field(tool_response, "functionResponses", "function_responses")
-        entries = (
-            [
-                f"{r.get('name')} returned {json.dumps(r.get('response'))}"
-                for r in responses
-                if isinstance(r, dict)
-            ]
-            if isinstance(responses, list)
-            else []
+        results = "; ".join(
+            f"{r['name']} returned {json.dumps(r['response'])}" for r in responses or []
         )
-        results = "; ".join(entries)
         text, self.pending_turn = self.pending_turn or "", None
         await self.reply(text, results)
 
