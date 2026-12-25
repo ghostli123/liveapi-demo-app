@@ -1249,8 +1249,10 @@ body {
 }
 
 /* In a window this narrow for its height, a landscape avatar is larger above the
-   controls and the chat than beside them. */
-@media (min-width: 801px) and (max-width: 1200px) and (min-height: 640px) and (min-aspect-ratio: 5/6) and (max-aspect-ratio: 8/5) {
+   controls and the chat than beside them. A wider one has to be higher for it, or
+   the chat would lose most of its height. */
+@media (min-width: 801px) and (max-width: 1200px) and (min-height: 640px) and (min-aspect-ratio: 5/6) and (max-aspect-ratio: 8/5),
+  (min-width: 1201px) and (min-aspect-ratio: 5/6) and (max-aspect-ratio: 6/5) {
   .main-content:has(> .avatar-mode.landscape),
   #video-preview-container.avatar-mode.landscape {
     display: flex;
@@ -1304,6 +1306,13 @@ body {
     flex-basis: calc(50% - 8px);
     min-width: 0;
     max-width: none;
+  }
+}
+
+@media (min-width: 1201px) and (min-aspect-ratio: 5/6) and (max-aspect-ratio: 6/5) {
+  #video-preview-container.avatar-mode.landscape #video {
+    max-width: 200px;
+    max-height: 200px;
   }
 }
 

@@ -484,6 +484,7 @@ const scenarios = {
             [1366, 625, 550], // Low laptop windows; in this one the chat is beside the avatar.
             [1280, 660, 500, 500], // From here on it is below.
             [1280, 720, 500, 500],
+            [1280, 1310, 750, 750], // Half of a 2560x1440 screen: above the chat again.
             [1440, 900, 600, 600],
             [1536, 776, 650, 650],
             [1920, 1080, 700, 700],
