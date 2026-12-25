@@ -1401,6 +1401,22 @@ def _is_same_origin(host: str, host_port: int | None, origin: str) -> bool:
     return origin_host == host and origin_port == effective_host_port
 
 
+def _origin_refusal(origin: str) -> str:
+    """The error for a page on a refused `origin`.
+
+    Other sites' pages can't read it. The app's own page shows it: that one is
+    refused when a proxy rewrites Host, as `gcloud run services proxy` does, so
+    the error names the flag that admits it.
+    """
+    if _parse_origin(origin) is None:
+        return "Cross-origin request rejected"
+    address = urllib.parse.urlsplit(origin).netloc
+    return (
+        f"Pages from {origin} are not allowed; start the server with "
+        f"--allowed_hosts={address}"
+    )
+
+
 @web.middleware
 async def reject_cross_origin(request: web.Request, handler):
     """Rejects API and WebSocket requests that other websites' pages make.
@@ -1428,9 +1444,9 @@ async def reject_cross_origin(request: web.Request, handler):
             logging.warning(
                 "Rejected %s %r for host %r", request.method, request.path, host
             )
-            return web.Response(
-                text=f"Host {host!r} is not allowed; start the server with --allowed_hosts={host}",
-                status=403,
+            return _json_error(
+                f"Host {host!r} is not allowed; start the server with --allowed_hosts={host}",
+                403,
             )
         origins = request.headers.getall("Origin", ())
         if len(origins) > 1:
@@ -1440,7 +1456,7 @@ async def reject_cross_origin(request: web.Request, handler):
                 request.path,
                 origins,
             )
-            return web.Response(text="Cross-origin request rejected", status=403)
+            return _json_error("Cross-origin request rejected", 403)
         if origins:
             origin = origins[0]
             # Only a same-origin match or an explicit --allowed_hosts entry: the
@@ -1455,7 +1471,7 @@ async def reject_cross_origin(request: web.Request, handler):
                     request.path,
                     origin,
                 )
-                return web.Response(text="Cross-origin request rejected", status=403)
+                return _json_error(_origin_refusal(origin), 403)
     return await handler(request)
 
 

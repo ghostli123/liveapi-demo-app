@@ -3565,8 +3565,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 status, text = await send_raw(method, path, header_list)
                 self.assertEqual(status, 403, (method, path, header_list))
                 self.assertEqual(
-                    text,
-                    "Cross-origin request rejected",
+                    json.loads(text),
+                    {"error": "Cross-origin request rejected"},
                     (method, path, header_list),
                 )
 
@@ -3580,7 +3580,9 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 ],
             )
             self.assertEqual(status, 403)
-            self.assertEqual(text, "Cross-origin request rejected")
+            self.assertEqual(
+                json.loads(text), {"error": "Cross-origin request rejected"}
+            )
 
         self.assertIsNone(await main.SESSION_MANAGER.search_item("s7-dup"))
 
@@ -3643,9 +3645,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             headers = {"Host": host, "Origin": origin}
             resp = await self.client.post("/api/control", json=body, headers=headers)
             self.assertEqual(resp.status, 403, headers)
-            self.assertEqual(
-                await resp.text(), "Cross-origin request rejected", headers
-            )
+            self.assertIn("error", await resp.json(), headers)
             resp = await self.client.get("/ws?session_id=s7n", headers=headers)
             self.assertEqual(resp.status, 403, headers)
 
@@ -3906,6 +3906,36 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 headers={"Origin": "https://demo.example.com"},
             )
             self.assertEqual(resp.status, 200)
+
+    async def test_refusals_name_the_flag_that_admits_the_page(self):
+        # The page shows a JSON reply's "error"; other bodies read "Forbidden".
+        body = {
+            "command": "connect",
+            "session_id": "s13p",
+            "endpoint": "autopush-common",
+            "location": "us-central1",
+        }
+        for headers, entry in [
+            # `gcloud run services proxy` rewrites Host and keeps the Origin.
+            ({"Origin": "http://localhost:8080"}, "localhost:8080"),
+            ({"Origin": "http://[::1]:8080"}, "[::1]:8080"),
+            (
+                {"Host": "demo.example.com", "Origin": "https://demo.example.com"},
+                "demo.example.com",
+            ),
+        ]:
+            with self.subTest(headers=headers):
+                resp = await self.client.post(
+                    "/api/control", json=body, headers=headers
+                )
+                self.assertEqual(resp.status, 403)
+                error = (await resp.json())["error"]
+                self.assertTrue(error.endswith(f" --allowed_hosts={entry}"), error)
+                with flagsaver.flagsaver(allowed_hosts=[entry]):
+                    resp = await self.client.post(
+                        "/api/control", json=body, headers=headers
+                    )
+                self.assertEqual(resp.status, 200)
 
     async def test_null_origin_rejected_even_with_blank_allowed_host(self):
         body = {
