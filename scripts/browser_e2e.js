@@ -857,6 +857,39 @@ const scenarios = {
         check(reduced === 0, `${reduced} status animations still run with prefers-reduced-motion: reduce`);
     },
 
+    async "the mic level and the recording dialog show in forced colors"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.emulateMedia({ forcedColors: "active" });
+        // Chrome can match the media query before it replaces the colors.
+        await page.waitForFunction(() => {
+            const probe = document.body.appendChild(document.createElement("div"));
+            probe.style.color = "rgb(1, 2, 3)";
+            const { color } = getComputedStyle(probe);
+            probe.remove();
+            return color !== "rgb(1, 2, 3)";
+        });
+        const styles = await page.evaluate(() => {
+            const style = (selector) => getComputedStyle(document.querySelector(selector));
+            const button = document.getElementById("recordButton");
+            const enabled = getComputedStyle(button).color;
+            button.setAttribute("aria-disabled", "true");
+            return {
+                page: style("body").backgroundColor,
+                bar: style("#micLevelBar").backgroundColor,
+                meter: style("#micLevel").outlineStyle,
+                dialog: style(".modal-content").borderTopWidth,
+                button: style("#recordButton").borderTopWidth,
+                enabled,
+                disabled: style("#recordButton").color,
+            };
+        });
+        check(styles.bar !== styles.page, `the mic level has the page's color, ${styles.bar}`);
+        check(styles.meter === "solid", "the mic level meter has no outline");
+        check(styles.dialog === "1px", "the recording dialog has no border");
+        check(styles.button === "1px", "the record button has no border");
+        check(styles.disabled !== styles.enabled, "an unavailable Stop looks like an available one");
+    },
+
     async "text turn over WebSocket with avatar video"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket" });

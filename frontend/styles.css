@@ -1389,3 +1389,29 @@ body {
 #dialogMessage {
   overflow-wrap: anywhere;
 }
+
+/* Windows High Contrast replaces background colors with the page's: what only
+   they show needs a border or a system color. */
+@media (forced-colors: active) {
+  .mic-level {
+    outline: 1px solid CanvasText;
+  }
+
+  #micLevelBar {
+    background-color: Highlight;
+  }
+
+  .modal-content {
+    border: 1px solid CanvasText;
+  }
+
+  #recordButton {
+    border: 1px solid ButtonText;
+  }
+
+  #recordButton:disabled,
+  #recordButton[aria-disabled="true"] {
+    border-color: GrayText;
+    color: GrayText;
+  }
+}
