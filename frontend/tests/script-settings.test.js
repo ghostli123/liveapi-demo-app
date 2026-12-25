@@ -204,6 +204,16 @@ test("an unknown saved response type keeps the page's default selected", async (
     );
 });
 
+test("menus that depend on a control the browser restored by itself match it", async () => {
+    const { context, element } = loadApp();
+    element("toolBehavior").value = "NON_BLOCKING";
+    element("enableS2ST").checked = true;
+    element("fcScheduling").disabled = element("s2stTargetLanguage").disabled = true; // As in index.html.
+    await context.restoreSettings();
+    assert.equal(element("fcScheduling").disabled, false);
+    assert.equal(element("s2stTargetLanguage").disabled, false);
+});
+
 test("a malformed old settings cookie is skipped and deleted; restore goes on", async () => {
     const storage = fakeStorage();
     const app = loadApp({ localStorage: storage });

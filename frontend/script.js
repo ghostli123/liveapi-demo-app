@@ -375,6 +375,10 @@ async function restoreSettings() {
         element.addEventListener("input", saveSettings);
         element.addEventListener("change", saveSettings);
     }
+    // Firefox on a reload and Chrome on Back restore the other controls themselves,
+    // without change events.
+    toggleSchedulingDisable();
+    toggleTargetLanguageDisable();
     // The default or restored transport counts as the user's choice, so leaving
     // a WebSocket-only environment returns to it without a change event.
     const transportSelect = AppUI.getControl("transportMode");
@@ -459,11 +463,7 @@ function initDOMEventListeners() {
         ["#avatarStockLink", "click", useStockAvatar],
         ["#audioInterval", "change", (event) => showIntervalUsed(event.target, AUDIO_INTERVAL_MS)],
         ["#videoInterval", "change", (event) => showIntervalUsed(event.target, VIDEO_INTERVAL_MS)],
-        [
-            "#enableS2ST",
-            "change",
-            (event) => AppUI.setSelectDisabled("s2stTargetLanguage", !event.target.checked),
-        ],
+        ["#enableS2ST", "change", toggleTargetLanguageDisable],
     ];
     for (const [selector, type, handler] of listeners) {
         const element = document.querySelector(selector);
@@ -2629,6 +2629,10 @@ function downloadBlob(blob, filename) {
 
 function toggleSchedulingDisable() {
     AppUI.setSelectDisabled("fcScheduling", AppUI.getValue("toolBehavior") === "BLOCKING");
+}
+
+function toggleTargetLanguageDisable() {
+    AppUI.setSelectDisabled("s2stTargetLanguage", !AppUI.getChecked("enableS2ST"));
 }
 
 function toggleAvatarMode() {
