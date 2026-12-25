@@ -98,9 +98,12 @@ test("text with no session asks the user to connect", () => {
     const { context, element, api, dialogText } = loadSession();
     element("disconnected").hidden = false;
     element("text-message").value = "hello";
+    element("dialog").show = () => {};
     context.newUserMessage();
     assert.deepEqual(api.sent, []);
     assert.equal(dialogText(), "Connect before sending a message.");
+    // Read out when the dialog opens, with the focus on its OK button.
+    assert.equal(element("dialog").ariaLabel, "Connect before sending a message.");
 });
 
 test("connection age stops when a GoAway resume drops the connection and restarts with the new one", () => {

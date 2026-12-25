@@ -112,6 +112,7 @@ const AppUI = {
             dialogMessage.textContent = message; // Secure against XSS
         }
         if (dialog && typeof dialog.show === "function") {
+            dialog.ariaLabel = message; // The focus goes to OK, so screen readers would read only that.
             dialog.show();
         }
     },

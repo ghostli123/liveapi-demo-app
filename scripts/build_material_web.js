@@ -10,6 +10,7 @@ const COMPONENTS = [
     "button/filled-button",
     "button/filled-tonal-button",
     "button/outlined-button",
+    "button/text-button",
     "checkbox/checkbox",
     "dialog/dialog",
     "icon/icon",

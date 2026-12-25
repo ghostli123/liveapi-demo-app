@@ -510,8 +510,11 @@
   </div>
 
   <md-dialog id="dialog" close>
-    <div slot="content">
+    <form slot="content" id="dialogForm" method="dialog">
       <span id="dialogMessage">A dialog that is opened by default.</span>
+    </form>
+    <div slot="actions">
+      <md-text-button id="dialogOkBtn" form="dialogForm" autofocus>OK</md-text-button>
     </div>
   </md-dialog>
 

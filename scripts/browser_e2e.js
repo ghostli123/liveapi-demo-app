@@ -196,7 +196,14 @@ async function accessibilityViolations(page) {
         const tags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"];
         // No preload: fetching the font stylesheets breaks the page's connect-src.
         const result = await axe.run(document, { preload: false, runOnly: { type: "tag", values: tags } });
-        return result.violations.map((v) => `${v.id} (${v.nodes.map((n) => n.target.join(" ")).join(", ")})`);
+        return result.violations.flatMap(({ id, nodes }) => {
+            // md-dialog passes its label on to the <dialog> inside it, but axe still
+            // reads it on the host, as text outside any landmark.
+            const targets = nodes
+                .map((n) => n.target.join(" "))
+                .filter((target) => id !== "region" || target !== "#dialog");
+            return targets.length ? [`${id} (${targets.join(", ")})`] : [];
+        });
     });
     return violations;
 }
@@ -337,6 +344,24 @@ const scenarios = {
             await page.evaluate(() => document.activeElement?.id === "createVoiceBtn"),
             "Escape didn't close the dialog and return focus"
         );
+        // Enter opens the message dialog, and must not also press its OK button.
+        await page.evaluate(() => {
+            const box = document.getElementById("text-message");
+            box.value = "Sent before connecting.";
+            box.focus();
+        });
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(1000);
+        check(/Connect before/.test(await dialog(page)), `Enter without a session showed: ${await dialog(page)}`);
+        await audit("message dialog");
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(1000);
+        check((await dialog(page)) === null, "Enter didn't close the message dialog");
+        check(
+            await page.evaluate(() => document.activeElement?.id === "text-message"),
+            "the message dialog didn't return the focus"
+        );
+        await page.evaluate(() => (document.getElementById("text-message").value = ""));
         await connect(page, { transport: "websocket" });
         await waitConnected(page);
         await say(page, "Say hello in one short sentence.", 4000);
