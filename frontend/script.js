@@ -266,7 +266,10 @@ function initApplicationManagers() {
         AppUI.showModal(CAMERA_ENDED_MESSAGE);
     };
     // The user ended the share with the browser's "Stop sharing" button.
-    AppState.liveScreenManager.onEnded = stopSendingVideoTrack;
+    AppState.liveScreenManager.onEnded = (track) => {
+        stopSendingVideoTrack(track);
+        showScreenState(false);
+    };
 }
 
 initApplicationManagers();
@@ -436,6 +439,7 @@ function initDOMEventListeners() {
         ["#cameraOffBtn md-filled-icon-button", "click", cameraOffBtnClick],
         ["#turnBtn", "click", turnBtnClick],
         ["#screenBtn md-filled-icon-button", "click", screenShareBtnClick],
+        ["#stopScreenBtn md-filled-icon-button", "click", stopScreenBtnClick],
         ["#sendMessageBtn", "click", newUserMessage],
         ["#connectBtn", "click", connectBtnClick],
         ["#disconnectBtn", "click", disconnectBtnClick],
@@ -1552,6 +1556,12 @@ function showCameraState(on) {
     else AppUI.swap("cameraBtn", "cameraOffBtn");
 }
 
+function showScreenState(on) {
+    if (on) AppUI.swap("screenBtn", "stopScreenBtn");
+    // With no share on, "Share screen" may be hidden for good (see the load handler).
+    else if (!AppUI.isHidden("stopScreenBtn")) AppUI.swap("stopScreenBtn", "screenBtn");
+}
+
 /**
  * Why a getUserMedia/getDisplayMedia call failed, for an error dialog. Chrome's
  * OverconstrainedError has an empty message; the only exact constraint the app
@@ -1766,6 +1776,7 @@ function showIntervalUsed(field, limits) {
 async function startCameraCapture() {
     const attempt = ++AppState.videoAttempt;
     AppState.liveScreenManager.stopCapture();
+    showScreenState(false);
     const camera = AppState.liveVideoManager;
     camera.stopWebcam();
     camera.deviceId = AppUI.getValue("cameraSource") || null;
@@ -1818,6 +1829,7 @@ async function startScreenCapture() {
     // The camera and the screen share the preview, so only one runs at a time.
     AppState.liveVideoManager.stopWebcam();
     showCameraState(false);
+    showScreenState(true);
     // Re-check after the picker: media may have fallen back to WebSocket while
     // it was open, so don't attach to a closed manager.
     const webRtcManager = webRtcManagerIfActive();
@@ -1829,6 +1841,7 @@ async function startScreenCapture() {
             console.error("Failed to attach screen share:", err);
             AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
             screen.stopCapture();
+            showScreenState(false);
             // The camera stopped above may still sit on the WebRTC sender.
             const activeWebRtc = webRtcManagerIfActive();
             if (activeWebRtc) {
@@ -1875,6 +1888,16 @@ function cameraOffBtnClick() {
 
 function screenShareBtnClick() {
     startScreenCapture();
+}
+
+function stopScreenBtnClick() {
+    AppState.videoAttempt++;
+    const webRtcManager = webRtcManagerIfActive();
+    if (webRtcManager) {
+        webRtcManager.detachVideoStream();
+    }
+    AppState.liveScreenManager.stopCapture();
+    showScreenState(false);
 }
 
 function newCameraSelected() {
@@ -2091,6 +2114,7 @@ function endSession() {
     AppState.liveScreenManager.stopCapture();
     showMicState(false);
     showCameraState(false);
+    showScreenState(false);
     setMediaButtonsEnabled(false);
     stopConnectionTimer();
     AppUI.setText("connection-age", "--");

@@ -1110,11 +1110,21 @@ const scenarios = {
         await waitConnected(page);
         const sessionId = await page.evaluate(() => AppState.geminiLiveApi.sessionId);
         await pressEnter("connectBtn"); // Disabled now, so this does nothing.
-        for (const [off, on] of [["micOffBtn", "micBtn"], ["cameraOffBtn", "cameraBtn"]]) {
+        // The browser's screen picker can't be answered from here.
+        await page.evaluate(() => {
+            navigator.mediaDevices.getDisplayMedia = async () => {
+                const canvas = document.createElement("canvas");
+                canvas.getContext("2d");
+                return canvas.captureStream();
+            };
+        });
+        const buttons = [["micOffBtn", "micBtn"], ["cameraOffBtn", "cameraBtn"], ["screenBtn", "stopScreenBtn"]];
+        for (const [off, on] of buttons) {
             await page.focus(`#${off} md-filled-icon-button`);
             await pressEnter(on);
             await pressEnter(off);
         }
+        check(await page.evaluate(() => !AppState.liveScreenManager.stream), "Stop sharing left the share on");
         check(
             (await page.evaluate(() => AppState.geminiLiveApi.sessionId)) === sessionId,
             "Enter on the disabled Connect started another session"

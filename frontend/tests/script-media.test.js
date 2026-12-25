@@ -706,8 +706,12 @@ test("a camera that stops on its own stops the WebRTC video and says why; Stop s
     webRtc.videoTrack = screen;
     context.AppState.liveScreenManager.onEnded({ kind: "video" }); // Not the one being sent.
     assert.deepEqual(webRtc.detached, [camera]);
+    element("screenBtn").hidden = true;
+    element("stopScreenBtn").hidden = false;
     context.AppState.liveScreenManager.onEnded(screen);
     assert.deepEqual(webRtc.detached, [camera, screen]);
+    assert.equal(element("screenBtn").hidden, false);
+    assert.equal(element("stopScreenBtn").hidden, true);
     assert.equal(dialogText(), undefined); // The user ended the share themselves.
 });
 
@@ -883,7 +887,72 @@ test("startScreenCapture handles attachVideoStream failures by stopping the shar
     assert.equal(element("cameraBtn").hidden, true);
     assert.deepEqual(webRtc.detached, [tracks.camera]);
     assert.equal(webRtc.videoTrack, null);
+    assert.equal(element("screenBtn").hidden, false);
+    assert.equal(element("stopScreenBtn").hidden, true);
     assert.equal(dialogText(), "Could not share the screen: sender rejected track");
+});
+
+test("Stop sharing replaces Share screen while a share is on, and stops the WebRTC video", async () => {
+    let attached = Promise.resolve();
+    const { context, element, webRtc, dialogText } = loadWithWebRtcManager({
+        navigator: {},
+        requestAnimationFrame: () => 0,
+        LiveVideoManager: class extends FakeFrameSource {
+            stopWebcam() {}
+            async startWebcam() {
+                this.stream = fakeStream({ kind: "video" });
+            }
+        },
+        LiveScreenManager: class extends FakeFrameSource {
+            stopCapture() {
+                this.stream = null;
+            }
+            async startCapture() {
+                this.stream = fakeStream({ kind: "video" });
+                return true;
+            }
+        },
+    });
+    context.AppState.geminiLiveApi.transportMode = "webrtc";
+    webRtc.attachVideoStream = (stream) => {
+        webRtc.videoTrack = stream.getVideoTracks()[0];
+        return attached;
+    };
+    const screen = context.AppState.liveScreenManager;
+    const shown = () => ["screenBtn", "stopScreenBtn"].filter((id) => !element(id).hidden).join();
+    element("stopScreenBtn").hidden = true;
+
+    await context.startScreenCapture();
+    assert.equal(shown(), "stopScreenBtn");
+    const track = webRtc.videoTrack;
+    context.stopScreenBtnClick();
+    assert.equal(shown(), "screenBtn");
+    assert.equal(screen.stream, null);
+    assert.deepEqual(webRtc.detached, [track]);
+
+    // Stopped while the track is still being attached: the attach's late failure says nothing.
+    let failAttach;
+    attached = new Promise((resolve, reject) => (failAttach = reject));
+    const start = context.startScreenCapture();
+    await flush();
+    context.stopScreenBtnClick();
+    failAttach(new Error("InvalidStateError: track stopped"));
+    await start;
+    assert.equal(shown(), "screenBtn");
+    assert.equal(webRtc.videoTrack, null);
+    assert.equal(dialogText(), undefined);
+
+    // The camera takes over from a share.
+    attached = Promise.resolve();
+    await context.startScreenCapture();
+    assert.equal(shown(), "stopScreenBtn");
+    await context.startCameraCapture();
+    assert.equal(shown(), "screenBtn");
+
+    // A phone that can't share: starting the camera doesn't bring the button back.
+    element("screenBtn").hidden = true;
+    await context.startCameraCapture();
+    assert.equal(shown(), "");
 });
 
 test("superseded startCameraCapture and startScreenCapture attachVideoStream failures do not detach the active video source", async () => {

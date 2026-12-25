@@ -165,6 +165,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "initDOMEventListeners",
         "startCameraCapture",
         "startScreenCapture",
+        "stopScreenBtnClick",
         "setAppStatus",
         "connectBtnClick",
         "handleAudioFileInputChange",

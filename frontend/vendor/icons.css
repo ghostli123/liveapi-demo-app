@@ -24,7 +24,7 @@
   -webkit-font-smoothing: antialiased;
 }
 
-/* Icons: cloud_done, cloud_off, graphic_eq, hearing, hourglass_empty, mic, mic_off, present_to_all, send, videocam, videocam_off */
+/* Icons: cancel_presentation, cloud_done, cloud_off, graphic_eq, hearing, hourglass_empty, mic, mic_off, present_to_all, send, videocam, videocam_off */
 @font-face {
   font-family: 'Material Symbols Outlined';
   font-style: normal;
