@@ -502,6 +502,7 @@ const scenarios = {
             { width: 820, height: 1106 },
             { width: 430, height: 739 }, // With the browser's bars
             { width: 390, height: 664 },
+            { width: 360, height: 600, minVideo: 190 },
             { width: 667, height: 375 }, // Held sideways
             { width: 844, height: 390 },
             { width: 820, height: 600 },
@@ -522,7 +523,7 @@ const scenarios = {
                 const at = `at ${size.width}x${size.height}, camera ${camera}: ${JSON.stringify(shown)}`;
                 const [minVideo, minChat] = size.height > 820 ? [240, 100] : [200, 72];
                 check(shown.messageBottom <= size.height, `the message box is below the window ${at}`);
-                check(shown.video >= minVideo && shown.chat >= minChat, `the avatar or the chat is squashed ${at}`);
+                check(shown.video >= (size.minVideo ?? minVideo) && shown.chat >= minChat, `the avatar or the chat is squashed ${at}`);
                 check(shown.clear, `the avatar covers the controls or the chat ${at}`);
                 check(shown.preview === (camera === "on" ? "visible" : "hidden"), `wrong preview state ${at}`);
                 check(shown.inAvatar, `the preview is outside the avatar's card ${at}`);
@@ -538,6 +539,7 @@ const scenarios = {
         const page = await run.newPage(browser);
         const sizes = [
             { width: 320, height: 480 },
+            { width: 320, height: 568 }, // The smallest iPhone
             { width: 360, height: 640 },
             { width: 390, height: 664 },
             { width: 412, height: 839 },
