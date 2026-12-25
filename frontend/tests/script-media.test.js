@@ -318,6 +318,27 @@ test("a microphone that isn't available says so, though Chrome's error has no me
     assert.equal(dialogText(), "Could not start the microphone: NotReadableError");
 });
 
+test("the screen button is hidden where the browser can't share a screen", () => {
+    const loadPage = (mediaDevices) => {
+        let load = () => {};
+        const { element } = loadApp({
+            window: {
+                location: { protocol: "https:", host: "localhost" },
+                isSecureContext: true,
+                addEventListener: (type, handler) => {
+                    if (type === "load") load = handler;
+                },
+            },
+            navigator: { mediaDevices: { addEventListener() {}, enumerateDevices: async () => [], ...mediaDevices } },
+            requestAnimationFrame: () => 0,
+        });
+        load();
+        return element("screenBtn").hidden;
+    };
+    assert.equal(loadPage({}), true); // E.g. Chrome on Android
+    assert.equal(loadPage({ getDisplayMedia() {} }), false);
+});
+
 test("an insecure page says why at load, and why the camera can't start", async () => {
     // Plain http from another machine: browsers hide navigator.mediaDevices,
     // so getUserMedia fails with a TypeError about undefined.

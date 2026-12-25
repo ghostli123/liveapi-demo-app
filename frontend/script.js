@@ -415,6 +415,8 @@ window.addEventListener("load", () => {
     refreshDeviceLists();
     if (navigator.mediaDevices) {
         navigator.mediaDevices.addEventListener("devicechange", refreshDeviceLists);
+        // Phone browsers mostly can't share a screen.
+        AppUI.setHidden("screenBtn", !navigator.mediaDevices.getDisplayMedia);
     }
     toggleAvatarMode();
 });
