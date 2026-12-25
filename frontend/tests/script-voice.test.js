@@ -501,8 +501,11 @@ test("the last avatar choice wins over a slower earlier one, which shows no dial
 
     // "Use the sample image", then a file picked while the sample downloads.
     const sample = context.useSampleAvatar();
+    assert.equal(element("avatarName").textContent, "Reading the sample image...");
     const file = { name: "face.jpg", type: "image/jpeg", size: 3, bytes: "abc" };
-    await context.handleAvatarFileInputChange({ target: { value: file.name, files: [file] } });
+    const upload = context.handleAvatarFileInputChange({ target: { value: file.name, files: [file] } });
+    assert.equal(element("avatarName").textContent, "Reading face.jpg...");
+    await upload;
     download.resolve({ ok: true, blob: async () => ({ type: "image/png", size: 3, bytes: "png" }) });
     await sample;
     assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "YWJj", mimeType: "image/jpeg" });
@@ -563,6 +566,7 @@ test("a voice file superseded by another file or a dropdown choice while it is r
     const added = [];
     dropdown.appendChild = (option) => added.push(option.textContent);
     const dialogs = recordDialogs(context);
+    const note = () => element("fileName").textContent;
     const pick = (file) => context.handleAudioFileInputChange({ target: { value: file.name, files: [file] } });
     const slowFile = (name) => {
         const read = Promise.withResolvers();
@@ -571,17 +575,21 @@ test("a voice file superseded by another file or a dropdown choice while it is r
 
     const slow = slowFile("slow.wav");
     const first = pick(slow.file);
+    assert.equal(note(), "Reading slow.wav...");
     await pick({ name: "fast.wav", size: 8, arrayBuffer: async () => new ArrayBuffer(8) });
     slow.read.resolve(new ArrayBuffer(8));
     await first;
     assert.deepEqual(added, ["fast.wav"]);
     assert.equal(dropdown.value, "custom-1");
+    assert.equal(note(), "File: fast.wav (12.0 s)");
 
     // A voice picked from the dropdown while a file is read stays selected.
     const later = slowFile("later.wav");
     const second = pick(later.file);
+    assert.equal(note(), "Reading later.wav...");
     dropdown.value = "Puck";
     for (const listener of dropdown.listeners.change) listener({ target: dropdown });
+    assert.equal(note(), "File: fast.wav (12.0 s)");
     later.read.resolve(new ArrayBuffer(8));
     await second;
     assert.deepEqual(added, ["fast.wav"]);
@@ -589,6 +597,17 @@ test("a voice file superseded by another file or a dropdown choice while it is r
     assert.equal(context.AppState.customVoiceBase64, "");
     assert.equal(dialogs.length, 1);
     assert.match(dialogs[0], /^Branded voice "fast.wav" is selected/);
+    assert.equal(note(), "File: fast.wav (12.0 s)");
+
+    // So does the note after a file that can't be read, or a take recorded meanwhile.
+    const bad = slowFile("bad.wav");
+    const third = pick(bad.file);
+    bad.read.reject(new Error("gone"));
+    await third;
+    assert.equal(note(), "File: fast.wav (12.0 s)");
+    pick(slowFile("never.wav").file);
+    context.addBrandedVoice("Kai", "take");
+    assert.equal(note(), "File: fast.wav (12.0 s)");
 });
 
 test("a recording stops itself at the sample limit and is kept, cut to the limit", async () => {

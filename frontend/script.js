@@ -536,6 +536,7 @@ function initDOMEventListeners() {
     if (voiceDropdown) {
         voiceDropdown.addEventListener("change", () => {
             AppState.voiceAttempt++; // A voice file still being read doesn't replace this choice.
+            endReading("fileName");
             selectBrandedVoice();
         });
     }
@@ -730,6 +731,24 @@ const SCALED_AVATAR_PIXELS = 1280 * 960;
 const MAX_FC_FILE_BYTES = 512 * 1024;
 const AVATAR_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const BrandedVoices = new Map(); // voice-dropdown value -> base64 WAV
+const STOCK_AVATAR_NOTE = "Avatar: Piper (stock)";
+// What the voice file's and the avatar's notes say while no file is being read.
+const fileNotes = { fileName: "", avatarName: STOCK_AVATAR_NOTE };
+
+function setFileNote(id, text) {
+    fileNotes[id] = text;
+    AppUI.setText(id, text);
+}
+
+/** Decoding a long voice file or scaling a large image can take seconds. */
+function showReading(id, name) {
+    AppUI.setText(id, `Reading ${name}...`);
+}
+
+/** Puts back the note from before showReading(), for a file that isn't used. */
+function endReading(id) {
+    AppUI.setText(id, fileNotes[id]);
+}
 
 function blobToBase64(blob) {
     return new Promise((resolve, reject) => {
@@ -809,6 +828,7 @@ function addBrandedVoice(name, base64) {
     const dropdown = AppUI.getControl("voice-dropdown");
     if (!dropdown) return;
     AppState.voiceAttempt++; // Supersedes voice files still being read.
+    endReading("fileName");
     const id = `custom-${BrandedVoices.size + 1}`;
     BrandedVoices.set(id, base64);
     const option = document.createElement("option");
@@ -864,7 +884,7 @@ async function setAvatarImage(blob, name, attempt) {
         throw new Error("the image is empty.");
     }
     AppState.customAvatar = { image: base64, mimeType: scaled ? scaled.blob.type : mimeType };
-    AppUI.setText("avatarName", `Avatar: ${name}${scaled ? ` (scaled to ${scaled.size})` : ""}`);
+    setFileNote("avatarName", `Avatar: ${name}${scaled ? ` (scaled to ${scaled.size})` : ""}`);
     AppUI.setHidden("avatarStockLink", false);
 }
 
@@ -873,22 +893,26 @@ async function handleAvatarFileInputChange(event) {
     if (!file) return;
     event.target.value = ""; // So choosing the same file again fires change.
     const attempt = ++AppState.avatarAttempt;
+    showReading("avatarName", file.name);
     try {
         await setAvatarImage(file, file.name, attempt);
     } catch (error) {
         if (attempt !== AppState.avatarAttempt) return;
+        endReading("avatarName");
         AppUI.showModal(`Could not use "${file.name}" as the avatar: ${errorReason(error)}`);
     }
 }
 
 async function useSampleAvatar() {
     const attempt = ++AppState.avatarAttempt;
+    showReading("avatarName", "the sample image");
     try {
         const response = await fetch("/frontend/assets/avatar_image.jpg");
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         await setAvatarImage(await response.blob(), "sample image", attempt);
     } catch (error) {
         if (attempt !== AppState.avatarAttempt) return;
+        endReading("avatarName");
         AppUI.showModal(`Could not load the sample avatar image: ${errorReason(error)}`);
     }
 }
@@ -896,7 +920,7 @@ async function useSampleAvatar() {
 function useStockAvatar() {
     AppState.avatarAttempt++;
     AppState.customAvatar = { image: "", mimeType: "image/png" };
-    AppUI.setText("avatarName", "Avatar: Piper (stock)");
+    setFileNote("avatarName", STOCK_AVATAR_NOTE);
     AppUI.passFocus("avatarStockLink", "avatarSampleLink");
     AppUI.setHidden("avatarStockLink", true);
 }
@@ -906,6 +930,7 @@ async function handleAudioFileInputChange(event) {
     if (!file) return;
     event.target.value = ""; // So choosing the same file again fires change.
     const attempt = ++AppState.voiceAttempt;
+    showReading("fileName", file.name);
 
     try {
         if (file.size === 0) {
@@ -919,7 +944,7 @@ async function handleAudioFileInputChange(event) {
         const { base64, durationS, originalS, skippedS } = await toVoiceSample(await file.arrayBuffer());
         if (attempt !== AppState.voiceAttempt) return;
         addBrandedVoice(file.name, base64);
-        AppUI.setText("fileName", `File: ${file.name} (${durationS.toFixed(1)} s)`);
+        setFileNote("fileName", `File: ${file.name} (${durationS.toFixed(1)} s)`);
         let cutNote = "";
         if (skippedS > 0) {
             cutNote = `The ${durationS.toFixed(1)} s after the silence at its start are used as the sample. `;
@@ -936,6 +961,7 @@ async function handleAudioFileInputChange(event) {
     } catch (error) {
         console.error("Could not read voice sample:", error);
         if (attempt !== AppState.voiceAttempt) return;
+        endReading("fileName");
         AppUI.showModal(`Could not use "${file.name}" as a voice sample: ${errorReason(error)}`);
     }
 }
