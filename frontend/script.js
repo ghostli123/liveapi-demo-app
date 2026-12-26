@@ -403,6 +403,7 @@ async function restoreSettings() {
     showIntervalUsed(AppUI.getControl("audioInterval"), AUDIO_INTERVAL_MS);
     showIntervalUsed(AppUI.getControl("videoInterval"), VIDEO_INTERVAL_MS);
     settingsReplaced(saved.preferredTransport);
+    matchTextDirection("text-message"); // The browser puts a draft back too.
 }
 
 /**

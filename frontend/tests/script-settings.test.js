@@ -214,6 +214,13 @@ test("menus that depend on a control the browser restored by itself match it", a
     assert.equal(element("s2stTargetLanguage").disabled, false);
 });
 
+test("a right-to-left draft the browser restored by itself keeps its direction", async () => {
+    const { context, element } = loadApp();
+    element("text-message").value = "\u0645\u0631\u062d\u0628\u0627"; // "Marhaba".
+    await context.restoreSettings();
+    assert.equal(element("text-message").textDirection, "rtl");
+});
+
 test("settings of every kind come back after a reload, with what depends on them", async () => {
     const storage = fakeStorage();
     const app = await loadWithSettings(storage);
