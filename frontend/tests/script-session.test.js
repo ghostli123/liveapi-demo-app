@@ -94,6 +94,24 @@ test("text typed before the server confirms setup stays in the box", () => {
     assert.deepEqual(chat.text(), ["You: hello"]);
 });
 
+test("Enter sends the text, except with Shift or to confirm a word in an input method", () => {
+    const { context, element, api } = loadSession();
+    api.isSetupComplete = true;
+    context.initDOMEventListeners();
+    const press = (keys) => {
+        const event = { key: "Enter", keyCode: 13, preventDefault() { this.defaultPrevented = true; }, ...keys };
+        for (const listener of element("text-message").listeners.keydown) listener(event);
+        return Boolean(event.defaultPrevented);
+    };
+    element("text-message").value = "\u65e5\u672c";
+    assert.equal(press({ shiftKey: true }), false);
+    assert.equal(press({ isComposing: true, keyCode: 229 }), false); // Chrome and Firefox
+    assert.equal(press({ isComposing: false, keyCode: 229 }), false); // Safari
+    assert.deepEqual(api.sent, []);
+    assert.equal(press({ isComposing: false }), true);
+    assert.deepEqual(api.sent, [["text", "\u65e5\u672c"]]);
+});
+
 test("a text box runs in the direction of its first letter", () => {
     const { context, element } = loadSession();
     const field = element("text-message");

@@ -590,7 +590,11 @@ function initDOMEventListeners() {
     const textMessage = AppUI.getControl("text-message");
     if (textMessage) {
         textMessage.addEventListener("keydown", (event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+            // Enter also confirms a word in an input method (Japanese, Chinese...).
+            // Safari ends the composition before that keydown, so isComposing is
+            // false there and only keyCode 229 tells: https://webkit.org/b/165004
+            const composing = event.isComposing || event.keyCode === 229;
+            if (event.key === "Enter" && !event.shiftKey && !composing) {
                 event.preventDefault();
                 newUserMessage();
             }
