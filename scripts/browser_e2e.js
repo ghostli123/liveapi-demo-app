@@ -890,6 +890,44 @@ const scenarios = {
         check(styles.disabled !== styles.enabled, "an unavailable Stop looks like an available one");
     },
 
+    async "settings survive a reload"(browser, run) {
+        const page = await run.newPage(browser);
+        const restored = () => page.waitForFunction(() => AppState.preferredTransport);
+        // The handle isn't kept, and the environment and the model change each other.
+        const read = () =>
+            page.evaluate(() => {
+                const controls = document.querySelectorAll(
+                    ["md-outlined-select", "md-outlined-text-field", "md-checkbox"].map((name) => `aside ${name}`).join()
+                );
+                return [...controls]
+                    .filter(({ id }) => !["handle", "envApiHost", "liveApiModel"].includes(id))
+                    .map(({ id, localName, checked, value, disabled }) => ({
+                        id,
+                        value: localName === "md-checkbox" ? checked : value,
+                        disabled,
+                    }));
+            });
+        await restored();
+        const before = await read();
+        await page.evaluate((ids) => {
+            for (const id of ids) {
+                const control = document.getElementById(id);
+                if (control.localName === "md-checkbox") control.checked = !control.checked;
+                else if (control.options) control.value = control.options.find((o) => o.value !== control.value).value;
+                else control.value = control.type === "number" ? "150" : "changed";
+                control.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+        }, before.map(({ id }) => id));
+        const set = await read();
+        const unchanged = set.filter(({ value }, i) => value === before[i].value).map(({ id }) => id);
+        check(unchanged.length === 0, `not changed by the test: ${unchanged.join(", ")}`);
+        await page.reload();
+        await restored();
+        const after = await read();
+        const lost = after.filter((control, i) => JSON.stringify(control) !== JSON.stringify(set[i])).map(({ id }) => id);
+        check(lost.length === 0, `different after the reload: ${lost.join(", ")}`);
+    },
+
     async "text turn over WebSocket with avatar video"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket" });

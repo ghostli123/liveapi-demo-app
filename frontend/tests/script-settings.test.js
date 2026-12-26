@@ -214,6 +214,31 @@ test("menus that depend on a control the browser restored by itself match it", a
     assert.equal(element("s2stTargetLanguage").disabled, false);
 });
 
+test("settings of every kind come back after a reload, with what depends on them", async () => {
+    const storage = fakeStorage();
+    const app = await loadWithSettings(storage);
+    app.element("toolBehavior").value = "NON_BLOCKING";
+    app.element("enableS2ST").checked = true;
+    app.element("s2stTargetLanguage").value = "de";
+    app.element("videoBitrate").value = "500000";
+    app.element("resumption").checked = false;
+    // Reloaded while still typing: no change event has put the interval in range.
+    app.element("videoInterval").value = "7";
+    app.element("handle").value = "an-old-session";
+    for (const listener of app.element("videoInterval").listeners.input) listener();
+
+    const { element } = await loadWithSettings(fakeStorage(storage.items));
+    assert.equal(element("toolBehavior").value, "NON_BLOCKING");
+    assert.equal(element("fcScheduling").disabled, false);
+    assert.equal(element("enableS2ST").checked, true);
+    assert.equal(element("s2stTargetLanguage").value, "de");
+    assert.equal(element("s2stTargetLanguage").disabled, false);
+    assert.equal(element("videoBitrate").value, "500000");
+    assert.equal(element("resumption").checked, false);
+    assert.equal(element("videoInterval").value, "100");
+    assert.notEqual(element("handle").value, "an-old-session"); // It belongs to one conversation.
+});
+
 test("a malformed old settings cookie is skipped and deleted; restore goes on", async () => {
     const storage = fakeStorage();
     const app = loadApp({ localStorage: storage });

@@ -289,7 +289,8 @@ initApplicationManagers();
 
 // --- Settings Persistence ---
 // Fields restored on reload, kept in localStorage (not cookies, which went to
-// the server with every request).
+// the server with every request). Every setting in the sidebar except the
+// resumption handle, which belongs to one conversation, and uploaded files.
 const PERSISTED_FIELDS = [
     "transportMode",
     "location",
@@ -298,12 +299,27 @@ const PERSISTED_FIELDS = [
     "voiceName",
     "voiceLocale",
     "systemInstructions",
+    "toolBehavior",
+    "fcScheduling",
+    "s2stTargetLanguage",
+    "audioInterval",
+    "videoInterval",
+    "audioBitrate",
+    "videoBitrate",
+    "startSensitivity",
+    "endSensitivity",
 ];
 const PERSISTED_CHECKBOXES = [
     "enableGoogleSearch",
     "enableAvatarMode",
     "inputTranscript",
     "outputTranscript",
+    "saveAvatarVideo",
+    "enableS2ST",
+    "resumption",
+    "disableInterruption",
+    "disableDetection",
+    "proactiveVideo",
 ];
 const SETTINGS_KEY = "liveapi-demo-settings";
 
@@ -382,10 +398,13 @@ async function restoreSettings() {
         element.addEventListener("input", saveSettings);
         element.addEventListener("change", saveSettings);
     }
-    // Firefox on a reload and Chrome on Back restore the other controls themselves,
-    // without change events.
+    // No change event fires for a value restored above, or by the browser itself
+    // (Firefox on a reload, Chrome on Back).
     toggleSchedulingDisable();
     toggleTargetLanguageDisable();
+    // Saved while it was being typed, an interval can be out of range.
+    showIntervalUsed(AppUI.getControl("audioInterval"), AUDIO_INTERVAL_MS);
+    showIntervalUsed(AppUI.getControl("videoInterval"), VIDEO_INTERVAL_MS);
     matchTextDirection("systemInstructions");
     // The default or restored transport counts as the user's choice, so leaving
     // a WebSocket-only environment returns to it without a change event.
