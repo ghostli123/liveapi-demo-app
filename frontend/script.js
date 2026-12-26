@@ -34,6 +34,7 @@ const AppConfig = {
  *     textDirection?: string,
  *     options?: Iterable<{value: string}>,
  *     updateComplete?: Promise<unknown>,
+ *     formResetCallback: () => void,
  * }} FormControl
  */
 
@@ -398,19 +399,27 @@ async function restoreSettings() {
         element.addEventListener("input", saveSettings);
         element.addEventListener("change", saveSettings);
     }
-    // No change event fires for a value restored above, or by the browser itself
-    // (Firefox on a reload, Chrome on Back).
-    toggleSchedulingDisable();
-    toggleTargetLanguageDisable();
     // Saved while it was being typed, an interval can be out of range.
     showIntervalUsed(AppUI.getControl("audioInterval"), AUDIO_INTERVAL_MS);
     showIntervalUsed(AppUI.getControl("videoInterval"), VIDEO_INTERVAL_MS);
+    settingsReplaced(saved.preferredTransport);
+}
+
+/**
+ * Updates what depends on the settings after all of them were set at once: no
+ * change event fires for a value set by this script, or by the browser itself
+ * (Firefox on a reload, Chrome on Back).
+ * @param {unknown} [preferred] The transport the user last picked, if known.
+ */
+function settingsReplaced(preferred) {
+    toggleAvatarMode();
+    toggleSchedulingDisable();
+    toggleTargetLanguageDisable();
     matchTextDirection("systemInstructions");
     // The default or restored transport counts as the user's choice, so leaving
     // a WebSocket-only environment returns to it without a change event.
     const transportSelect = AppUI.getControl("transportMode");
     if (transportSelect) {
-        const preferred = saved.preferredTransport;
         AppState.preferredTransport =
             typeof preferred === "string" && offersValue(transportSelect, preferred)
                 ? preferred
@@ -421,6 +430,16 @@ async function restoreSettings() {
         syncTransportForEnvironment(restoredEnv);
     }
     saveSettings();
+}
+
+/** Puts every remembered setting back to its default in index.html. */
+function resetSettings() {
+    if (!confirm("Reset all settings to their defaults? This also clears the system instructions.")) return;
+    for (const id of [...PERSISTED_CHECKBOXES, ...PERSISTED_FIELDS]) {
+        AppUI.getControl(id)?.formResetCallback();
+    }
+    for (const radio of getResponseModalityRadios()) radio.formResetCallback();
+    settingsReplaced();
 }
 
 /**
@@ -491,6 +510,7 @@ function initDOMEventListeners() {
         ["#audioInterval", "change", (event) => showIntervalUsed(event.target, AUDIO_INTERVAL_MS)],
         ["#videoInterval", "change", (event) => showIntervalUsed(event.target, VIDEO_INTERVAL_MS)],
         ["#enableS2ST", "change", toggleTargetLanguageDisable],
+        ["#resetSettingsBtn", "click", resetSettings],
         ["#text-message", "input", () => matchTextDirection("text-message")],
         ["#systemInstructions", "input", () => matchTextDirection("systemInstructions")],
     ];
@@ -2196,6 +2216,7 @@ function setAppStatus(status) {
             AppUI.setHidden("disconnected", false);
             AppUI.setSoftDisabled("connectBtn", false);
             AppUI.setSoftDisabled("disconnectBtn", true);
+            AppUI.setSoftDisabled("resetSettingsBtn", false);
 
             saveAvatarRecordings();
             break;
@@ -2204,6 +2225,8 @@ function setAppStatus(status) {
             AppUI.setSoftDisabled("connectBtn", true);
             // Disconnect cancels a connect that is taking too long.
             AppUI.setSoftDisabled("disconnectBtn", false);
+            // The settings describe the session until it ends.
+            AppUI.setSoftDisabled("resetSettingsBtn", true);
             // It shows during a resume, when no turn can start yet.
             AppUI.setSoftDisabled("turnBtn", true);
             break;

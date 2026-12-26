@@ -890,7 +890,7 @@ const scenarios = {
         check(styles.disabled !== styles.enabled, "an unavailable Stop looks like an available one");
     },
 
-    async "settings survive a reload"(browser, run) {
+    async "settings survive a reload, and can be reset"(browser, run) {
         const page = await run.newPage(browser);
         const restored = () => page.waitForFunction(() => AppState.preferredTransport);
         // The handle isn't kept, and the environment and the model change each other.
@@ -909,6 +909,9 @@ const scenarios = {
             });
         await restored();
         const before = await read();
+        const saved = () => page.evaluate(() => localStorage.getItem("liveapi-demo-settings"));
+        await page.evaluate(() => window.saveSettings()); // newPage() cleared them.
+        const defaults = await saved();
         await page.evaluate((ids) => {
             for (const id of ids) {
                 const control = document.getElementById(id);
@@ -926,6 +929,25 @@ const scenarios = {
         const after = await read();
         const lost = after.filter((control, i) => JSON.stringify(control) !== JSON.stringify(set[i])).map(({ id }) => id);
         check(lost.length === 0, `different after the reload: ${lost.join(", ")}`);
+
+        await page.evaluate(() => {
+            document.getElementById("resetSettingsBtn").closest("details").open = true;
+        });
+        const reset = async (answer) => {
+            page.once("dialog", (question) => question[answer]());
+            await page.click("#resetSettingsBtn");
+        };
+        await reset("dismiss");
+        check(JSON.stringify(await read()) === JSON.stringify(set), "a canceled reset changed the settings");
+        await reset("accept");
+        for (const when of ["after the reset", "after the reset and a reload"]) {
+            const now = await read();
+            const kept = now.filter((control, i) => JSON.stringify(control) !== JSON.stringify(before[i])).map(({ id }) => id);
+            check(kept.length === 0, `not the default ${when}: ${kept.join(", ")}`);
+            check((await saved()) === defaults, `other settings were saved ${when}: ${await saved()}`);
+            await page.reload();
+            await restored();
+        }
     },
 
     async "text turn over WebSocket with avatar video"(browser, run) {

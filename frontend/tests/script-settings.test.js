@@ -239,6 +239,82 @@ test("settings of every kind come back after a reload, with what depends on them
     assert.notEqual(element("handle").value, "an-old-session"); // It belongs to one conversation.
 });
 
+test("Reset all settings goes back to the page's defaults, once confirmed", async () => {
+    const storage = fakeStorage();
+    const radios = ["VIDEO", "AUDIO"].map((value) => ({ ...fakeElement(`${value}-radio`), value }));
+    const asked = [];
+    let answer = false;
+    const { context, element, document } = loadApp(
+        { localStorage: storage, confirm: (message) => asked.push(message) && answer },
+        { radios }
+    );
+    document.querySelector = (selector) => (selector.startsWith("#") ? element(selector.slice(1)) : null);
+    // As Material's controls do: back to the attributes in index.html.
+    const control = (id, key, initial) => {
+        const target = radios.find((radio) => radio.id === id) || element(id);
+        target[key] = initial;
+        target.formResetCallback = () => {
+            target[key] = initial;
+        };
+    };
+    for (const id of context.PERSISTED_FIELDS) control(id, "value", "");
+    for (const id of context.PERSISTED_CHECKBOXES) control(id, "checked", false);
+    control("transportMode", "value", "webrtc");
+    control("envApiHost", "value", "prod-us-rep");
+    control("toolBehavior", "value", "BLOCKING");
+    control("audioInterval", "value", "200");
+    control("videoInterval", "value", "400");
+    control("enableAvatarMode", "checked", true);
+    control("VIDEO-radio", "checked", true);
+    control("AUDIO-radio", "checked", false);
+    context.initDOMEventListeners();
+    await context.restoreSettings();
+    const defaults = storage.getItem(SETTINGS_KEY);
+
+    element("envApiHost").value = "prod"; // WebSocket only.
+    context.handleEnvironmentChange();
+    context.AppState.preferredTransport = "websocket";
+    element("toolBehavior").value = "NON_BLOCKING";
+    element("enableS2ST").checked = true;
+    element("enableAvatarMode").checked = false;
+    element("systemInstructions").value = "\u0645\u0631\u062d\u0628\u0627"; // Arabic
+    [radios[0].checked, radios[1].checked] = [false, true];
+    element("handle").value = "a-conversation";
+    context.settingsReplaced("websocket");
+    const changed = storage.getItem(SETTINGS_KEY);
+    assert.notEqual(changed, defaults);
+    assert.equal(element("systemInstructions").textDirection, "rtl");
+
+    const click = () => element("resetSettingsBtn").listeners.click.forEach((listener) => listener());
+    click();
+    assert.equal(asked.length, 1);
+    assert.equal(storage.getItem(SETTINGS_KEY), changed);
+
+    answer = true;
+    click();
+    assert.equal(storage.getItem(SETTINGS_KEY), defaults);
+    assert.equal(context.AppState.preferredTransport, "webrtc");
+    assert.equal(element("fcScheduling").disabled, true);
+    assert.equal(element("s2stTargetLanguage").disabled, true);
+    assert.equal(element("video-preview-container").classList.contains("avatar-mode"), true);
+    assert.equal(element("systemInstructions").textDirection, "");
+    assert.equal(element("handle").value, "a-conversation"); // Not a remembered setting.
+});
+
+test("the settings can't be reset from Connect until the session ends", () => {
+    const { context, element } = loadSession();
+    Object.assign(context.AppState.liveVideoOutputManager, { getRecordings: () => [], clearRecordedChunks() {} });
+    for (const [status, disabled] of [
+        ["connecting", true],
+        ["connected", true],
+        ["speaking", true],
+        ["disconnected", false],
+    ]) {
+        context.setAppStatus(status);
+        assert.equal(element("resetSettingsBtn").softDisabled, disabled, status);
+    }
+});
+
 test("a malformed old settings cookie is skipped and deleted; restore goes on", async () => {
     const storage = fakeStorage();
     const app = loadApp({ localStorage: storage });
