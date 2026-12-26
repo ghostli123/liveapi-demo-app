@@ -7,6 +7,7 @@ const {
     flush,
     loadSession,
     reconnect,
+    recordChat,
 } = require("./script-helpers");
 
 test("the managers exist once the script has loaded, wired to the session", () => {
@@ -77,21 +78,36 @@ test("connection changes are announced once each; model turns aren't", () => {
 
 test("text typed before the server confirms setup stays in the box", () => {
     const { context, element, api, dialogText } = loadSession();
-    const chat = [];
-    element("text-chat").appendChild = (line) => chat.push(line.textContent);
+    const chat = recordChat(element);
     element("text-message").value = "hello";
 
     context.newUserMessage();
     assert.deepEqual(api.sent, []);
     assert.equal(element("text-message").value, "hello");
     assert.equal(dialogText(), "The session is still connecting. Try sending a message again once it's connected.");
-    assert.deepEqual(chat, []);
+    assert.deepEqual(chat.text(), []);
 
     api.isSetupComplete = true;
     context.newUserMessage();
     assert.deepEqual(api.sent, [["text", "hello"]]);
     assert.equal(element("text-message").value, "");
-    assert.deepEqual(chat, ["You: hello"]);
+    assert.deepEqual(chat.text(), ["You: hello"]);
+});
+
+test("a text box runs in the direction of its first letter", () => {
+    const { context, element } = loadSession();
+    const field = element("text-message");
+    for (const [text, direction] of [
+        ["\u0645\u0631\u062d\u0628\u0627 Gemini", "rtl"], // Arabic
+        ["(3) \u05e9\u05dc\u05d5\u05dd", "rtl"], // Hebrew
+        ["Gemini \u0645\u0631\u062d\u0628\u0627", ""],
+        ["\u0663 dogs", ""], // An Arabic digit isn't a letter.
+        ["", ""],
+    ]) {
+        field.value = text;
+        context.matchTextDirection("text-message");
+        assert.equal(field.textDirection, direction, text);
+    }
 });
 
 test("text with no session asks the user to connect", () => {

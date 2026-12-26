@@ -919,6 +919,40 @@ const scenarios = {
         check(ended === "n/a", `WebRTC state after a WebSocket session: ${ended}`);
     },
 
+    async "Arabic text runs right to left"(browser, run) {
+        const page = await run.newPage(browser);
+        await startSession(page, { transport: "websocket" });
+        const text = "\u0645\u0631\u062d\u0628\u0627 \u0628\u0643."; // "Marhaba bik."
+        await page.fill("#text-message input", text);
+        const box = () =>
+            page.evaluate(() => getComputedStyle(document.querySelector("#text-message").shadowRoot.querySelector("input")).direction);
+        check((await box()) === "rtl", "the message box is left to right");
+        await page.press("#text-message", "Enter");
+        const lines = await page.evaluate((text) => {
+            window.handleReceiveResponse({ type: "END_OF_TURN" }); // So that the next line is a new one.
+            for (const data of [text.slice(0, 4), text.slice(4)]) {
+                window.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data });
+            }
+            const left = (node, i) => {
+                const range = document.createRange();
+                range.setStart(node, i);
+                range.setEnd(node, i + 1);
+                return range.getBoundingClientRect().left;
+            };
+            return [".chat-user", ".chat-model"].map((selector) => {
+                const line = [...document.querySelectorAll(selector)].pop();
+                line.normalize();
+                const words = line.lastChild.firstChild ?? line.lastChild;
+                const start = words.data.indexOf(text);
+                return { selector, first: left(words, start), period: left(words, start + text.length - 1) };
+            });
+        }, text);
+        for (const { selector, first, period } of lines) {
+            check(period < first, `${selector}: the period is at ${period}, right of the first letter at ${first}`);
+        }
+        check((await box()) === "ltr", "the emptied message box is still right to left");
+    },
+
     async "text turn over WebRTC"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "webrtc" });

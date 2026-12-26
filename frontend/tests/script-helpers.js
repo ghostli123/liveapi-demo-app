@@ -121,6 +121,24 @@ function fakeElement(id) {
     };
 }
 
+/** Records the lines added to the chat, with the text fragments `added` to each one's <bdi>. */
+function recordChat(element) {
+    const lines = [];
+    element("text-chat").appendChild = (line) => {
+        line.added = [];
+        line.append = (words) => {
+            words.isConnected = true;
+            words.textContent = "";
+            words.append = (text) => {
+                line.added.push(text);
+                words.textContent += text;
+            };
+        };
+        lines.push(line);
+    };
+    return { lines, text: () => lines.map((line) => line.textContent + line.added.join("")) };
+}
+
 /** A localStorage stand-in; `items` survives a reload of the app. */
 function fakeStorage(items = new Map()) {
     return {
@@ -396,4 +414,5 @@ module.exports = {
     loadFunctionCalls,
     plainJson,
     recordDialogs,
+    recordChat,
 };

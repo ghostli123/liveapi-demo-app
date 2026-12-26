@@ -1,7 +1,7 @@
 // script.js: Response latency, "hearing you" and "Start speaking".
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { loadSession, reconnect, sessionWithBufferedAudio } = require("./script-helpers");
+const { loadSession, reconnect, recordChat, sessionWithBufferedAudio } = require("./script-helpers");
 
 /** A session whose clock the test sets, and a way to deliver server events at a time. */
 function loadLatencySession() {
@@ -471,16 +471,7 @@ test("Start speaking over WebRTC flushes nothing ahead of the turn", async () =>
 
 test("a streamed reply adds each fragment to its chat line once", () => {
     const { element, at } = loadLatencySession();
-    const lines = [];
-    element("text-chat").appendChild = (line) => {
-        line.isConnected = true;
-        line.added = [];
-        line.append = (text) => {
-            line.added.push(text);
-            line.textContent += text;
-        };
-        lines.push(line);
-    };
+    const chat = recordChat(element);
     at(0, "INPUT_TRANSCRIPTION", "Tell me about");
     at(100, "INPUT_TRANSCRIPTION", " your dog.");
     at(500, "OUTPUT_TRANSCRIPTION", "I have a dog.");
@@ -489,8 +480,8 @@ test("a streamed reply adds each fragment to its chat line once", () => {
     at(800, "END_OF_TURN");
     at(900, "OUTPUT_TRANSCRIPTION", "Anything else?");
     assert.deepEqual(
-        lines.map((line) => line.textContent),
+        chat.text(),
         ["You: Tell me about your dog.", "Gemini: I have a dog. She is 3.5.", "Gemini: Anything else?"]
     );
-    assert.deepEqual(lines[1].added, ["I have a dog.", " She is 3", ".5."]);
+    assert.deepEqual(chat.lines[1].added, ["I have a dog.", " She is 3", ".5."]);
 });

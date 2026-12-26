@@ -31,6 +31,7 @@ const AppConfig = {
  *     checked: boolean,
  *     disabled: boolean,
  *     softDisabled?: boolean,
+ *     textDirection?: string,
  *     options?: Iterable<{value: string}>,
  *     updateComplete?: Promise<unknown>,
  * }} FormControl
@@ -385,6 +386,7 @@ async function restoreSettings() {
     // without change events.
     toggleSchedulingDisable();
     toggleTargetLanguageDisable();
+    matchTextDirection("systemInstructions");
     // The default or restored transport counts as the user's choice, so leaving
     // a WebSocket-only environment returns to it without a change event.
     const transportSelect = AppUI.getControl("transportMode");
@@ -470,6 +472,8 @@ function initDOMEventListeners() {
         ["#audioInterval", "change", (event) => showIntervalUsed(event.target, AUDIO_INTERVAL_MS)],
         ["#videoInterval", "change", (event) => showIntervalUsed(event.target, VIDEO_INTERVAL_MS)],
         ["#enableS2ST", "change", toggleTargetLanguageDisable],
+        ["#text-message", "input", () => matchTextDirection("text-message")],
+        ["#systemInstructions", "input", () => matchTextDirection("systemInstructions")],
     ];
     for (const [selector, type, handler] of listeners) {
         const element = document.querySelector(selector);
@@ -1482,7 +1486,7 @@ async function handleFunctionCallRequest(functionCalls) {
 
 // --- Chat Interface Helpers ---
 const ChatState = {
-    // The chat line each transcript stream is appending to, if any.
+    // The text of the chat line each transcript stream is appending to, if any.
     /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
     transcriptLines: { input: null, output: null },
     // Shown while the microphone is on but muted outside the page.
@@ -1566,20 +1570,23 @@ function newErrorMessage(message) {
 function appendTranscript(stream, text, { fixSpacing = true } = {}) {
     const textChat = AppUI.getElement("text-chat");
     if (!text || !textChat) return;
-    let line = ChatState.transcriptLines[stream];
-    if (!line || !line.isConnected) {
-        line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
-        ChatState.transcriptLines[stream] = line;
+    let words = ChatState.transcriptLines[stream];
+    if (!words || !words.isConnected) {
+        // <bdi> runs in the direction of its first letter, whatever the label's:
+        // otherwise an Arabic sentence has its period at the wrong end.
+        words = document.createElement("bdi");
+        const line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
+        line?.append(words);
+        ChatState.transcriptLines[stream] = words;
     }
-    if (!line) return;
     const atBottom = textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight < 24;
     // Fragments don't always carry the space after a sentence ("dog.She").
-    if (fixSpacing && /[.!?]$/.test(line.textContent) && /^\p{L}/u.test(text)) {
+    if (fixSpacing && /[.!?]$/.test(words.textContent) && /^\p{L}/u.test(text)) {
         text = " " + text;
     }
     // A new text node, not `textContent +=`: replacing the line's text can make
     // a screen reader read it all again, and drops the user's selection in it.
-    line.append(text);
+    words.append(text);
     if (atBottom) {
         textChat.scrollTop = textChat.scrollHeight;
     }
@@ -1615,10 +1622,20 @@ function newUserMessage() {
     }
     closeTranscriptLine("input");
     closeTranscriptLine("output");
-    addMessageToChat("You: " + val, "user");
+    appendTranscript("input", val, { fixSpacing: false });
+    closeTranscriptLine("input");
     markUserTurnEnd("text", { force: true });
 
     textMessage.value = "";
+    matchTextDirection("text-message");
+}
+
+/** Does what dir="auto" does for a native text box; Material's ignore it. */
+function matchTextDirection(id) {
+    const field = AppUI.getControl(id);
+    if (!field) return;
+    const rightToLeft = /^\P{L}*(?=\p{L})[\p{Script=Arabic}\p{Script=Hebrew}]/u.test(field.value);
+    field.textDirection = rightToLeft ? "rtl" : "";
 }
 
 // --- Audio Input Operations ---
