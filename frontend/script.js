@@ -1598,6 +1598,12 @@ function appendTranscript(stream, text, { fixSpacing = true } = {}) {
         // <bdi> runs in the direction of its first letter, whatever the label's:
         // otherwise an Arabic sentence has its period at the wrong end.
         words = document.createElement("bdi");
+        const api = AppState.geminiLiveApi;
+        if (stream === "output" && api.enableS2ST) {
+            // Tells a screen reader which voice to use. The canonical form of the
+            // menu's "cmn" is "zh", the usual tag for Mandarin voices.
+            words.lang = Intl.getCanonicalLocales(api.s2stTargetLanguage)[0];
+        }
         const line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
         line?.append(words);
         ChatState.transcriptLines[stream] = words;

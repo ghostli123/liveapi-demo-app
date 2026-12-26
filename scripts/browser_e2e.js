@@ -957,8 +957,11 @@ const scenarios = {
         check(ended === "n/a", `WebRTC state after a WebSocket session: ${ended}`);
     },
 
-    async "Arabic text runs right to left"(browser, run) {
+    async "Arabic text runs right to left, and a translation has its language"(browser, run) {
         const page = await run.newPage(browser);
+        await page.evaluate(() => {
+            document.getElementById("enableS2ST").checked = true; // Its default target is Arabic.
+        });
         await startSession(page, { transport: "websocket" });
         const text = "\u0645\u0631\u062d\u0628\u0627 \u0628\u0643."; // "Marhaba bik."
         await page.fill("#text-message input", text);
@@ -982,9 +985,12 @@ const scenarios = {
                 line.normalize();
                 const words = line.lastChild.firstChild ?? line.lastChild;
                 const start = words.data.indexOf(text);
-                return { selector, first: left(words, start), period: left(words, start + text.length - 1) };
+                const { lang } = line.querySelector("bdi");
+                return { selector, lang, first: left(words, start), period: left(words, start + text.length - 1) };
             });
         }, text);
+        const langs = lines.map(({ lang }) => lang).join();
+        check(langs === ",ar", `the languages of the user's and the model's text: "${langs}"`);
         for (const { selector, first, period } of lines) {
             check(period < first, `${selector}: the period is at ${period}, right of the first letter at ${first}`);
         }

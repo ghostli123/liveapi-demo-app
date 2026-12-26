@@ -485,3 +485,18 @@ test("a streamed reply adds each fragment to its chat line once", () => {
     );
     assert.deepEqual(chat.lines[1].added, ["I have a dog.", " She is 3", ".5."]);
 });
+
+test("only a translation's chat lines are marked with its language", () => {
+    for (const [enableS2ST, target, lang] of [
+        [true, "ar", "ar"],
+        [true, "cmn", "zh"],
+        [false, "ar", undefined],
+    ]) {
+        const { context, element, at } = loadLatencySession();
+        Object.assign(context.AppState.geminiLiveApi, { enableS2ST, s2stTargetLanguage: target });
+        const chat = recordChat(element);
+        at(0, "INPUT_TRANSCRIPTION", "Good morning.");
+        at(500, "OUTPUT_TRANSCRIPTION", "...");
+        assert.deepEqual(chat.lines.map((line) => line.words.lang), [undefined, lang]);
+    }
+});

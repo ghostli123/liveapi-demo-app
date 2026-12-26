@@ -129,6 +129,7 @@ function recordChat(element) {
         line.append = (words) => {
             words.isConnected = true;
             words.textContent = "";
+            line.words = words;
             words.append = (text) => {
                 line.added.push(text);
                 words.textContent += text;
