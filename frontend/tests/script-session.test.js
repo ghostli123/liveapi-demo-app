@@ -3,6 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
     FakeGeminiLiveAPI,
+    fakeStorage,
     loadApp,
     flush,
     loadSession,
@@ -298,6 +299,57 @@ test("a session's last handle moves from the field into the chat when it ends", 
 
     reconnect(app); // Ending again (e.g. a late error) doesn't repeat it.
     assert.equal(chat.length, 1);
+});
+
+test("a reload during a session keeps its handle and says so; one after Disconnect doesn't", async () => {
+    const items = new Map();
+    const load = async ({ resumption = true } = {}) => {
+        const app = loadSession({ sessionStorage: fakeStorage(items) });
+        const chat = recordChat(app.element);
+        app.element("resumption").checked = resumption;
+        app.context.document.querySelector = (selector) => app.element(selector.slice(1));
+        app.context.initDOMEventListeners();
+        await app.context.restoreSettings();
+        return { ...app, chat, handle: app.element("handle") };
+    };
+    const first = await load();
+    assert.deepEqual(first.chat.text(), []);
+    first.context.handleReceiveResponse({ type: "RESUMPTION", data: "handle-1" });
+    first.context.handleReceiveResponse({ type: "RESUMPTION", data: "handle-2" });
+
+    const second = await load();
+    assert.equal(second.handle.value, "handle-2");
+    assert.equal(second.chat.lines.length, 1);
+    assert.match(second.chat.text()[0], /^Connect will continue your last conversation\./);
+
+    const off = await load({ resumption: false }); // Connect won't use the handle.
+    assert.equal(off.handle.value, "handle-2");
+    assert.deepEqual(off.chat.text(), []);
+
+    // Firefox closes the WebSocket, which ends the session, before the page is gone.
+    second.api.latestResumptionHandle = "handle-2";
+    reconnect(second);
+    assert.equal(second.handle.value, "");
+    assert.equal((await load()).handle.value, "handle-2");
+
+    for (const listener of second.element("disconnectBtn").listeners.click) listener();
+    const third = await load();
+    assert.ok(!third.handle.value);
+    assert.deepEqual(third.chat.text(), []);
+});
+
+test("a handle the user cleared stays cleared after a reload", async () => {
+    const items = new Map();
+    const app = loadSession({ sessionStorage: fakeStorage(items) });
+    app.context.document.querySelector = (selector) => app.element(selector.slice(1));
+    app.context.initDOMEventListeners();
+    app.context.handleReceiveResponse({ type: "RESUMPTION", data: "handle-1" });
+    app.element("handle").value = "";
+    for (const listener of app.element("handle").listeners.input) listener({ target: app.element("handle") });
+
+    const reloaded = loadSession({ sessionStorage: fakeStorage(items) });
+    await reloaded.context.restoreSettings();
+    assert.ok(!reloaded.element("handle").value);
 });
 
 test("a new handle doesn't turn resumption back on for the next connection", () => {

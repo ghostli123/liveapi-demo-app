@@ -140,7 +140,7 @@ function recordChat(element) {
     return { lines, text: () => lines.map((line) => line.textContent + line.added.join("")) };
 }
 
-/** A localStorage stand-in; `items` survives a reload of the app. */
+/** A localStorage or sessionStorage stand-in; `items` survives a reload of the app. */
 function fakeStorage(items = new Map()) {
     return {
         items,
@@ -220,6 +220,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         window: Object.assign(new EventTarget(), { location: { protocol: "http:", host: "localhost:1234" } }),
         document,
         localStorage: fakeStorage(),
+        sessionStorage: fakeStorage(),
         customElements: { whenDefined: () => Promise.resolve() },
         ResizeObserver: class {
             observe() {}

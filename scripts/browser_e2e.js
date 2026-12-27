@@ -992,13 +992,22 @@ const scenarios = {
         await loaded();
         check(questions.length === 1, "a reload after Disconnect asked");
 
+        const continues = async () => (await chat(page)).some(({ text }) => text.startsWith("Connect will continue"));
+        check(!(await continues()), "the page offers to continue a conversation that was ended");
         await startSession(page, { transport: "websocket", modality: "TEXT" });
+        await say(page, "My favorite color is teal.");
+        await waitForHandle(page);
         answer = "accept";
         await page.reload();
         await loaded();
         check(questions.length === 2, "a reload in the second session didn't ask");
         check(!(await page.evaluate(() => document.getElementById("disconnected").hidden)), "still connected after leaving");
-        checkNoErrors(page);
+        await page.waitForFunction(() => document.getElementById("handle").value, null, { timeout: 5000 });
+        check(await continues(), "the chat doesn't say that Connect continues the conversation");
+        await startSession(page, { transport: "websocket", modality: "TEXT" });
+        const answered = await reply(page, "What is my favorite color?");
+        check(/teal/i.test(answered), `the conversation didn't go on after the reload: ${answered}`);
+        await endSession(page);
     },
 
     async "text turn over WebSocket with avatar video"(browser, run) {

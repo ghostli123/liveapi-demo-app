@@ -292,7 +292,7 @@ initApplicationManagers();
 // --- Settings Persistence ---
 // Fields restored on reload, kept in localStorage (not cookies, which went to
 // the server with every request). Every setting in the sidebar except the
-// resumption handle, which belongs to one conversation, and uploaded files.
+// resumption handle, which only this tab remembers (saveHandle), and uploaded files.
 const PERSISTED_FIELDS = [
     "transportMode",
     "location",
@@ -324,6 +324,7 @@ const PERSISTED_CHECKBOXES = [
     "proactiveVideo",
 ];
 const SETTINGS_KEY = "liveapi-demo-settings";
+const HANDLE_KEY = "liveapi-demo-handle";
 
 function loadSavedSettings() {
     let saved = {};
@@ -404,6 +405,7 @@ async function restoreSettings() {
     showIntervalUsed(AppUI.getControl("audioInterval"), AUDIO_INTERVAL_MS);
     showIntervalUsed(AppUI.getControl("videoInterval"), VIDEO_INTERVAL_MS);
     settingsReplaced(saved.preferredTransport);
+    restoreHandle();
     matchTextDirection("text-message"); // The browser puts a draft back too.
     await growMessageBox();
 }
@@ -433,6 +435,38 @@ function settingsReplaced(preferred) {
         syncTransportForEnvironment(restoredEnv);
     }
     saveSettings();
+}
+
+/**
+ * Remembers the resumption handle field in sessionStorage, so a page that is
+ * reloaded during a session (or that a phone dropped in the background) can
+ * continue the conversation. Other tabs have their own. Only Disconnect
+ * forgets it: Firefox also ends the session, by closing its WebSocket, while
+ * the page is being left.
+ */
+function saveHandle() {
+    try {
+        sessionStorage.setItem(HANDLE_KEY, AppUI.getValue("handle"));
+    } catch (error) {
+        console.warn("Could not save the resumption handle:", error);
+    }
+}
+
+function restoreHandle() {
+    let handle = "";
+    try {
+        handle = sessionStorage.getItem(HANDLE_KEY) ?? "";
+    } catch {
+        // Storage is blocked.
+    }
+    const input = AppUI.getControl("handle");
+    if (!handle || !input) return;
+    input.value = handle;
+    if (!AppUI.getChecked("resumption")) return; // Connect won't use it.
+    newSystemMessage(
+        "Connect will continue your last conversation. To start a new one, first clear Resumption Handle in " +
+        "Advanced Settings."
+    );
 }
 
 /** Puts every remembered setting back to its default in index.html. */
@@ -540,6 +574,7 @@ function initDOMEventListeners() {
         ["#enableS2ST", "change", toggleTargetLanguageDisable],
         ["#resetSettingsBtn", "click", resetSettings],
         [".right-sidebar", "change", settingChanged],
+        ["#handle", "input", saveHandle],
         ["#text-message", "input", () => matchTextDirection("text-message")],
         ["#systemInstructions", "input", () => matchTextDirection("systemInstructions")],
     ];
@@ -1163,6 +1198,7 @@ function handleReceiveResponse(messageResponse) {
             console.log("Resumption handle received: ", messageResponse.data);
             const resumptionHandle = AppUI.getControl("handle");
             if (resumptionHandle) resumptionHandle.value = messageResponse.data;
+            saveHandle();
             break;
         }
         case "GO_AWAY":
@@ -2442,6 +2478,7 @@ function connectBtnClick() {
         AppUI.getChecked("resumption"),
         AppUI.getValue("handle")
     );
+    saveHandle(); // If it's empty now, a reload mustn't bring back an older one.
     AppState.geminiLiveApi.setBitrates(
         AppUI.getValue("audioBitrate"),
         AppUI.getValue("videoBitrate")
@@ -2488,6 +2525,7 @@ function disconnectBtnClick() {
     // Branded voices and function declarations stay for the next connection;
     // their own controls remove them.
     endSession();
+    saveHandle(); // The conversation is over, so a reload doesn't bring it back.
 }
 
 // --- Branded Voice / Reference Voice Modal Operations ---
