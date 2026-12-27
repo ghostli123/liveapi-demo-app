@@ -183,7 +183,7 @@ async function resize(page, { width, height }) {
 }
 
 async function say(page, text, waitMs = 9000) {
-    await page.fill("#text-message input", text).catch(() =>
+    await page.fill("#text-message textarea", text).catch(() =>
         page.evaluate((t) => (document.getElementById("text-message").value = t), text)
     );
     await page.press("#text-message", "Enter");
@@ -1007,9 +1007,9 @@ const scenarios = {
         });
         await startSession(page, { transport: "websocket" });
         const text = "\u0645\u0631\u062d\u0628\u0627 \u0628\u0643."; // "Marhaba bik."
-        await page.fill("#text-message input", text);
+        await page.fill("#text-message textarea", text);
         const box = () =>
-            page.evaluate(() => getComputedStyle(document.querySelector("#text-message").shadowRoot.querySelector("input")).direction);
+            page.evaluate(() => getComputedStyle(document.querySelector("#text-message").shadowRoot.querySelector("textarea")).direction);
         check((await box()) === "rtl", "the message box is left to right");
         await page.press("#text-message", "Enter");
         const lines = await page.evaluate((text) => {
@@ -1304,6 +1304,29 @@ const scenarios = {
         while (received < 4 && Date.now() < deadline) await page.waitForTimeout(200);
         check(received >= 4, `the server acknowledged ${received} camera frames in 20 s`);
         await page.click("#cameraBtn md-filled-icon-button");
+        await endSession(page);
+    },
+
+    async "a message keeps its line breaks, and the box grows with it"(browser, run) {
+        const page = await run.newPage(browser);
+        await startSession(page, { transport: "websocket" });
+        const height = () => page.evaluate(() => document.getElementById("text-message").offsetHeight);
+        const oneLine = await height();
+        await page.fill("#text-message textarea", "First line\n- second line");
+        await page.press("#text-message", "Shift+Enter");
+        await page.keyboard.type("- third line");
+        const threeLines = await height();
+        check(threeLines > oneLine + 40, `the box is ${oneLine} px high with one line, ${threeLines} with three`);
+        await page.press("#text-message", "Enter");
+        await page.waitForTimeout(500);
+        const sent = (await chat(page)).filter((l) => /chat-user/.test(l.kind)).map((l) => l.text);
+        check(sent.join() === "You: First line\n- second line\n- third line", `the chat shows: ${JSON.stringify(sent)}`);
+        const lineHeight = await page.evaluate(() => document.querySelector(".chat-user").offsetHeight);
+        check(lineHeight > 50, `the message is ${lineHeight} px high in the chat, too low for three lines`);
+        check((await height()) === oneLine, `the emptied box is ${await height()} px high, not ${oneLine}`);
+        await page.fill("#text-message textarea", "line\n".repeat(30));
+        const full = await height();
+        check(full <= oneLine + 4 * 24 + 1, `30 lines made the box ${full} px high`);
         await endSession(page);
     },
 

@@ -405,6 +405,7 @@ async function restoreSettings() {
     showIntervalUsed(AppUI.getControl("videoInterval"), VIDEO_INTERVAL_MS);
     settingsReplaced(saved.preferredTransport);
     matchTextDirection("text-message"); // The browser puts a draft back too.
+    await growMessageBox();
 }
 
 /**
@@ -1596,7 +1597,7 @@ function addMessageToChat(text, kind = "system") {
     return line;
 }
 
-/** Downloads the chat log as a text file, one message per line. */
+/** Downloads the chat log as a text file, each message starting on a new line. */
 function saveChat() {
     const lines = [...document.querySelectorAll("#text-chat > .chat-line")].map((line) => `${line.textContent}\n`);
     downloadBlob(new Blob(lines, { type: "text/plain;charset=utf-8" }), `chat_${Date.now()}.txt`);
@@ -1714,6 +1715,19 @@ function newUserMessage() {
 
     textMessage.value = "";
     matchTextDirection("text-message");
+}
+
+/**
+ * Lets the message box grow with its text, up to five lines. The textarea is in
+ * a shadow root, out of styles.css's reach. Browsers without field-sizing
+ * (Safari before 26.2, Firefox before 152) keep one line, which scrolls.
+ */
+async function growMessageBox() {
+    const field = AppUI.getControl("text-message");
+    await field?.updateComplete;
+    const style = field?.shadowRoot?.querySelector("textarea")?.style;
+    style?.setProperty("field-sizing", "content");
+    style?.setProperty("max-height", "min(5lh, 25vh)");
 }
 
 /** Does what dir="auto" does for a native text box; Material's ignore it. */

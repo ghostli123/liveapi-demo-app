@@ -129,9 +129,8 @@
       <div id="chat-container" style="margin-top: 18px; flex-grow: 1;">
         <div id="text-chat" role="log" aria-label="Chat messages" aria-live="polite" tabindex="0"></div>
         <div class="text-input-area">
-          <md-outlined-text-field id="text-message" label="Send a text message"></md-outlined-text-field>
+          <md-outlined-text-field id="text-message" type="textarea" rows="1" label="Send a text message"></md-outlined-text-field>
           <md-icon-button id="sendMessageBtn" aria-label="Send message" title="Send message"><md-icon>send</md-icon></md-icon-button>
-          <!-- After Send: Chrome for Android takes a control between the box and Send for the next field, and Enter wouldn't send. -->
           <md-icon-button id="saveChatBtn" soft-disabled aria-label="Save chat" title="Save chat"><md-icon>download</md-icon></md-icon-button>
         </div>
       </div>

@@ -234,6 +234,8 @@ details .details-content {
 
 #text-message {
     flex-grow: 1;
+    min-width: 185px; /* Room for its label. */
+    resize: none; /* It grows with its text: see growMessageBox. */
 }
 
 /* Status Styles */
