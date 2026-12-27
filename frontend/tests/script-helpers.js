@@ -192,6 +192,8 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "handleEnvironmentChange",
         "handleModelChange",
         "newUserMessage",
+        "addMessageToChat",
+        "saveChat",
         "turnBtnClick",
         "micBtnClick",
         "micOffBtnClick",

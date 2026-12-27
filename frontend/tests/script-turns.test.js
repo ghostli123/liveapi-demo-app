@@ -1,7 +1,7 @@
 // script.js: Response latency, "hearing you" and "Start speaking".
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { loadSession, reconnect, recordChat, sessionWithBufferedAudio } = require("./script-helpers");
+const { loadApp, loadSession, reconnect, recordChat, sessionWithBufferedAudio } = require("./script-helpers");
 
 /** A session whose clock the test sets, and a way to deliver server events at a time. */
 function loadLatencySession() {
@@ -499,4 +499,31 @@ test("only a translation's chat lines are marked with its language", () => {
         at(500, "OUTPUT_TRANSCRIPTION", "...");
         assert.deepEqual(chat.lines.map((line) => line.words.lang), [undefined, lang]);
     }
+});
+
+test("Save chat is available from the first message and saves every line", () => {
+    const blobs = [];
+    const { context, element, document } = loadApp({
+        Blob: class {
+            constructor(parts) {
+                blobs.push(parts.join(""));
+            }
+        },
+        URL: { createObjectURL: () => "blob:chat", revokeObjectURL() {} },
+    });
+    context.window.URL = context.URL;
+    element("saveChatBtn").softDisabled = true;
+    const lines = [];
+    element("text-chat").appendChild = (line) => lines.push(line);
+    context.addMessageToChat("You: Hi.\nBye.", "user");
+    assert.equal(element("saveChatBtn").softDisabled, false);
+    context.addMessageToChat("Disconnected.", "system");
+
+    const links = [];
+    document.body = { appendChild: (link) => links.push(link), removeChild() {} };
+    document.createElement = () => ({ style: {}, click() {} });
+    document.querySelectorAll = (selector) => (selector === "#text-chat > .chat-line" ? lines : []);
+    context.saveChat();
+    assert.deepEqual(blobs, ["You: Hi.\nBye.\nDisconnected.\n"]);
+    assert.match(links[0].download, /^chat_\d+\.txt$/);
 });

@@ -1307,6 +1307,24 @@ const scenarios = {
         await endSession(page);
     },
 
+    async "Save chat downloads the messages as text"(browser, run) {
+        const page = await run.newPage(browser);
+        const disabled = () => page.evaluate(() => document.getElementById("saveChatBtn").softDisabled);
+        check(await disabled(), "Save chat is available with nothing to save");
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        await say(page, "Is \u0645\u0631\u062d\u0628\u0627 a greeting?", MOCK ? 1000 : 9000);
+        await endSession(page);
+        check(!(await disabled()), "Save chat is disabled after a conversation");
+        const [download] = await Promise.all([page.waitForEvent("download"), page.click("#saveChatBtn")]);
+        const name = download.suggestedFilename();
+        check(/^chat_\d+\.txt$/.test(name), `the file is called ${name}`);
+        const saved = fs.readFileSync(await download.path(), "utf8");
+        check(/^You: Is \u0645\u0631\u062d\u0628\u0627 a greeting\?\nGemini: /m.test(saved), `the file says: ${saved}`);
+        const shown = (await chat(page)).map((l) => `${l.text}\n`).join("");
+        check(saved === shown, `the file says: ${saved}, but the chat: ${shown}`);
+        checkNoErrors(page);
+    },
+
     async "the keyboard focus stays on the controls it uses"(browser, run) {
         const page = await run.newPage(browser);
         // An icon button has no ID; the span around it does.

@@ -523,6 +523,7 @@ function initDOMEventListeners() {
         ["#screenBtn md-filled-icon-button", "click", screenShareBtnClick],
         ["#stopScreenBtn md-filled-icon-button", "click", stopScreenBtnClick],
         ["#sendMessageBtn", "click", newUserMessage],
+        ["#saveChatBtn", "click", saveChat],
         ["#connectBtn", "click", connectBtnClick],
         ["#disconnectBtn", "click", disconnectBtnClick],
         ["#audioUploadBtn", "click", clickToOpen("audioFileInput")],
@@ -1588,10 +1589,17 @@ function addMessageToChat(text, kind = "system") {
     line.className = `chat-line chat-${kind}`;
     line.textContent = text; // Secure against XSS
     textChat.appendChild(line);
+    AppUI.setSoftDisabled("saveChatBtn", false);
     if (atBottom) {
         textChat.scrollTop = textChat.scrollHeight;
     }
     return line;
+}
+
+/** Downloads the chat log as a text file, one message per line. */
+function saveChat() {
+    const lines = [...document.querySelectorAll("#text-chat > .chat-line")].map((line) => `${line.textContent}\n`);
+    downloadBlob(new Blob(lines, { type: "text/plain;charset=utf-8" }), `chat_${Date.now()}.txt`);
 }
 
 /**
