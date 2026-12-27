@@ -950,6 +950,27 @@ const scenarios = {
         }
     },
 
+    async "a setting changed during a session says when it applies"(browser, run) {
+        const page = await run.newPage(browser);
+        const notes = async () =>
+            (await chat(page)).filter(({ text }) => text.includes("applies from the next connection")).length;
+        const pickVoice = async (name) => {
+            await page.click("#voiceName");
+            await page.click(`#voiceName md-select-option[value="${name}"]`);
+            await page.waitForFunction((name) => document.getElementById("voiceName").value === name, name);
+        };
+        await pickVoice("kore");
+        for (const session of ["first", "second"]) {
+            await startSession(page, { transport: "websocket", modality: "TEXT" });
+            await page.click("#enableAvatarMode"); // This one acts at once.
+            check((await notes()) === (session === "first" ? 0 : 1), `a note too early in the ${session} session`);
+            await page.click("#saveAvatarVideo");
+            await pickVoice(session === "first" ? "puck" : "kore");
+            check((await notes()) === (session === "first" ? 1 : 2), `not one note in the ${session} session`);
+            await endSession(page);
+        }
+    },
+
     async "text turn over WebSocket with avatar video"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket" });

@@ -1,7 +1,7 @@
 // script.js: Saved settings, environment and model choices, and the settings controls.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { fakeElement, fakeStorage, loadApp, loadSession } = require("./script-helpers");
+const { fakeElement, fakeStorage, loadApp, loadSession, recordChat } = require("./script-helpers");
 
 test("disabling a Material select also sets aria-disabled, so axe treats it as inactive", () => {
     const { context, element } = loadApp();
@@ -306,6 +306,36 @@ test("Reset all settings goes back to the page's defaults, once confirmed", asyn
     assert.equal(element("video-preview-container").classList.contains("avatar-mode"), true);
     assert.equal(element("systemInstructions").textDirection, "");
     assert.equal(element("handle").value, "a-conversation"); // Not a remembered setting.
+});
+
+test("the first setting changed during a session says that it applies from the next connection", () => {
+    const { context, element, document } = loadSession();
+    const sidebar = fakeElement("");
+    document.querySelector = (selector) => (selector === ".right-sidebar" ? sidebar : null);
+    context.initDOMEventListeners();
+    const chat = recordChat(element);
+    const linesAfter = (act) => {
+        const before = chat.lines.length;
+        act();
+        return chat.text().slice(before);
+    };
+    const change = (id) => () => sidebar.listeners.change.forEach((listener) => listener({ target: element(id) }));
+
+    element("disconnected").hidden = false;
+    assert.deepEqual(linesAfter(change("voiceName")), []); // No session: Connect will use it.
+    element("disconnected").hidden = true;
+    // They act at once or at the next mic or camera start, or say themselves when they apply.
+    for (const id of ["enableAvatarMode", "audioInterval", "videoInterval", "handle", "fcFileInput"]) {
+        assert.deepEqual(linesAfter(change(id)), [], id);
+    }
+    const [line, ...more] = linesAfter(change("saveAvatarVideo"));
+    assert.match(line, /applies from the next connection/);
+    assert.deepEqual(more, []);
+    assert.deepEqual(linesAfter(change("resumption")), []); // Once is enough.
+    assert.deepEqual(linesAfter(context.removeFunctionDeclarations), []);
+
+    context.AppState.settingNoteShown = false; // As at Connect.
+    assert.deepEqual(linesAfter(context.removeFunctionDeclarations), [line]);
 });
 
 test("the settings can't be reset from Connect until the session ends", () => {

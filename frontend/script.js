@@ -176,6 +176,7 @@ const AppState = {
     deviceListAttempt: 0, // Device-list refresh (page load, device change, mic or camera grant)
     micAttempt: 0, // Microphone start, switch, stop, or session end
     videoAttempt: 0, // Camera/screen capture start, switch, stop, track end, or session end
+    settingNoteShown: false, // The chat has said when changed settings apply, in this session
 };
 
 // --- Manager Callbacks ---
@@ -443,6 +444,30 @@ function resetSettings() {
     settingsReplaced();
 }
 
+// Controls in the sidebar that act during a session, or say themselves when they apply.
+const NOT_FOR_NEXT_CONNECTION = new Set([
+    "enableAvatarMode",
+    "audioInterval",
+    "videoInterval",
+    "handle",
+    "audioFileInput",
+    "fcFileInput",
+    "avatarFileInput",
+]);
+
+function settingChanged(event) {
+    if (!NOT_FOR_NEXT_CONNECTION.has(event.target.id)) noteNextConnection();
+}
+
+/** Says, once in a session, that it doesn't use a setting changed since Connect. */
+function noteNextConnection() {
+    if (AppState.settingNoteShown || !AppUI.isHidden("disconnected")) return;
+    AppState.settingNoteShown = true;
+    newSystemMessage(
+        "That setting applies from the next connection: a session keeps the settings it was connected with."
+    );
+}
+
 /**
  * True if `element` accepts `value`: any value for a text field, a listed one for a select.
  * @param {FormControl} element
@@ -512,6 +537,7 @@ function initDOMEventListeners() {
         ["#videoInterval", "change", (event) => showIntervalUsed(event.target, VIDEO_INTERVAL_MS)],
         ["#enableS2ST", "change", toggleTargetLanguageDisable],
         ["#resetSettingsBtn", "click", resetSettings],
+        [".right-sidebar", "change", settingChanged],
         ["#text-message", "input", () => matchTextDirection("text-message")],
         ["#systemInstructions", "input", () => matchTextDirection("systemInstructions")],
     ];
@@ -1063,6 +1089,7 @@ function removeFunctionDeclarations() {
     AppUI.setText("fcFileName", "");
     AppUI.passFocus("fcRemove", "fcUploadBtn");
     AppUI.setHidden("fcRemove", true);
+    noteNextConnection();
 }
 
 /** @returns {NodeListOf<FormControl>} */
@@ -1151,8 +1178,9 @@ function handleReceiveResponse(messageResponse) {
                     break;
                 default:
                     newSystemMessage(
-                        "The server will close this connection soon. Enable session resumption " +
-                        "to continue the conversation on a new connection."
+                        "The server will close this connection soon, which ends the session. One can " +
+                        "continue on a new connection only if session resumption was on at Connect and " +
+                        "the server has sent a handle."
                     );
             }
             break;
@@ -2325,6 +2353,7 @@ function endSession() {
 function connectBtnClick() {
     setAppStatus("connecting");
     console.log("Connecting...");
+    AppState.settingNoteShown = false;
     releaseSavedVideoLinks();
     // Runs inside the click, so the browser's autoplay policy allows audio.
     // Safari also needs play() on the video element during the click, or it
