@@ -269,6 +269,21 @@ test("a session runs without a wake lock where the browser refuses it or has non
     }
 });
 
+test("the browser asks before the page is left only during a session", () => {
+    const app = loadWakeLockSession();
+    const asks = () => !app.context.window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+
+    assert.equal(asks(), false);
+    app.context.connectBtnClick();
+    assert.equal(asks(), false); // Nothing to lose yet.
+    app.api.onConnectionStarted();
+    assert.equal(asks(), true);
+    app.api.onConnectionStarted(); // A resume.
+    assert.equal(asks(), true);
+    reconnect(app); // Disconnect
+    assert.equal(asks(), false);
+});
+
 test("a session's last handle moves from the field into the chat when it ends", () => {
     const app = loadSession();
     const chat = [];

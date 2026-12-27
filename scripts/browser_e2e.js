@@ -971,6 +971,36 @@ const scenarios = {
         }
     },
 
+    async "a reload during a session asks first"(browser, run) {
+        const page = await run.newPage(browser);
+        const questions = [];
+        let answer = "dismiss";
+        page.on("dialog", (question) => {
+            questions.push(question.type());
+            question[answer]();
+        });
+        const loaded = () => page.waitForFunction(() => customElements.get("md-outlined-select") && window.AppState);
+        await startSession(page, { transport: "websocket", modality: "TEXT" });
+        const sessionId = await getSessionId(page);
+        await page.evaluate(() => window.location.reload());
+        await page.waitForTimeout(1000);
+        check(questions.join() === "beforeunload", `a reload in a session asked: ${questions.join() || "nothing"}`);
+        const kept = (await reply(page, "Are you still there?")).length > 0 && (await getSessionId(page)) === sessionId;
+        check(kept, "the session didn't go on after staying");
+        await endSession(page);
+        await page.reload();
+        await loaded();
+        check(questions.length === 1, "a reload after Disconnect asked");
+
+        await startSession(page, { transport: "websocket", modality: "TEXT" });
+        answer = "accept";
+        await page.reload();
+        await loaded();
+        check(questions.length === 2, "a reload in the second session didn't ask");
+        check(!(await page.evaluate(() => document.getElementById("disconnected").hidden)), "still connected after leaving");
+        checkNoErrors(page);
+    },
+
     async "text turn over WebSocket with avatar video"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket" });

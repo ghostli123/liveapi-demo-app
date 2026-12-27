@@ -217,7 +217,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "refreshDeviceLists",
     ];
     const context = loadScript("script.js", exportNames, {
-        window: { location: { protocol: "http:", host: "localhost:1234" }, addEventListener() {} },
+        window: Object.assign(new EventTarget(), { location: { protocol: "http:", host: "localhost:1234" } }),
         document,
         localStorage: fakeStorage(),
         customElements: { whenDefined: () => Promise.resolve() },

@@ -1363,6 +1363,16 @@ function letScreenSleep() {
     wakeLock = null;
 }
 
+/**
+ * Makes the browser ask before a reload or a closed tab ends the session. Only
+ * listened for during one: the browser asks whenever this runs.
+ * @param {BeforeUnloadEvent} event
+ */
+function askBeforeLeaving(event) {
+    event.preventDefault();
+    event.returnValue = true; // For Chrome before 119.
+}
+
 function showUsage(usage) {
     // The server leaves out counts that are 0.
     const prompt = usage.promptTokenCount ?? usage.prompt_token_count ?? 0;
@@ -2350,6 +2360,7 @@ function endSession() {
     setMediaButtonsEnabled(false);
     stopConnectionTimer();
     letScreenSleep();
+    window.removeEventListener("beforeunload", askBeforeLeaving);
     AppUI.setText("connection-age", "--");
     AppUI.setHidden("turnBtnWrap", true);
     setUserTurnActive(false); // stopAudioInput() already cancelled any pending turn start.
@@ -2468,6 +2479,7 @@ function connectBtnClick() {
         AppUI.setHidden("turnBtnWrap", !AppState.geminiLiveApi.disableDetection);
         setAppStatus("connected");
         if (!wakeLock) keepScreenOn(); // A resume keeps the one it has.
+        window.addEventListener("beforeunload", askBeforeLeaving);
     };
     AppState.geminiLiveApi.connect();
 }
