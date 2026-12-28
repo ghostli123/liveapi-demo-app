@@ -285,20 +285,53 @@ test("the browser asks before the page is left only during a session", () => {
     assert.equal(asks(), false);
 });
 
-test("a session's last handle moves from the field into the chat when it ends", () => {
+/** A `loadSession()` app with `handle` in the field, its chat, and Disconnect. */
+function loadSessionWithHandle(handle) {
     const app = loadSession();
-    const chat = [];
-    app.element("text-chat").appendChild = (line) => chat.push(line.textContent);
-    app.api.latestResumptionHandle = "server-handle";
-    app.element("handle").value = "server-handle"; // RESUMPTION writes it there too.
+    app.element("resumption").checked = true;
+    app.element("handle").value = handle;
+    const chat = recordChat(app.element);
     reconnect(app);
-    assert.equal(app.element("handle").value, "");
-    assert.deepEqual(chat, [
-        "To resume this conversation later, enter this handle in Advanced Settings: server-handle",
-    ]);
+    app.context.document.querySelector = (selector) => app.element(selector.slice(1));
+    app.context.initDOMEventListeners();
+    const disconnect = () => app.element("disconnectBtn").listeners.click.forEach((listener) => listener());
+    return { ...app, chat, disconnect };
+}
 
-    reconnect(app); // Ending again (e.g. a late error) doesn't repeat it.
-    assert.equal(chat.length, 1);
+test("Disconnect moves the session's last handle from the field into the chat", () => {
+    const moved = ["To resume this conversation later, enter this handle in Advanced Settings: server-handle"];
+    const app = loadSessionWithHandle("server-handle"); // RESUMPTION writes it there too.
+    app.api.latestResumptionHandle = "server-handle";
+    app.disconnect();
+    assert.equal(app.element("handle").value, "");
+    assert.deepEqual(app.chat.text(), moved);
+
+    // A session that continued a conversation and has no handle of its own yet.
+    const continued = loadSessionWithHandle("server-handle");
+    Object.assign(continued.api, { enableSessionResumption: true, resumptionHandle: "server-handle" });
+    continued.disconnect();
+    assert.equal(continued.element("handle").value, "");
+    assert.deepEqual(continued.chat.text(), moved);
+});
+
+test("a session that ends by itself keeps its handle, and the chat says that Connect continues it", () => {
+    for (const callback of ["onErrorMessage", "onIdleTimeout"]) {
+        const app = loadSessionWithHandle("server-handle");
+        app.api.latestResumptionHandle = "server-handle";
+        app.api[callback]("It ended.");
+        assert.equal(app.element("handle").value, "server-handle");
+        const [reason, next, ...more] = app.chat.text();
+        assert.equal(reason, "It ended.");
+        assert.match(next, /^Connect will continue your last conversation\. To start a new one, first clear /);
+        assert.deepEqual(more, []);
+    }
+
+    const none = loadSessionWithHandle("");
+    none.api.onErrorMessage("It ended.");
+    const off = loadSessionWithHandle("server-handle");
+    off.element("resumption").checked = false; // Connect won't use the handle.
+    off.api.onErrorMessage("It ended.");
+    for (const { chat } of [none, off]) assert.deepEqual(chat.text(), ["It ended."]);
 });
 
 test("a reload during a session keeps its handle and says so; one after Disconnect doesn't", async () => {
@@ -329,7 +362,6 @@ test("a reload during a session keeps its handle and says so; one after Disconne
     // Firefox closes the WebSocket, which ends the session, before the page is gone.
     second.api.latestResumptionHandle = "handle-2";
     reconnect(second);
-    assert.equal(second.handle.value, "");
     assert.equal((await load()).handle.value, "handle-2");
 
     for (const listener of second.element("disconnectBtn").listeners.click) listener();
@@ -360,16 +392,14 @@ test("a new handle doesn't turn resumption back on for the next connection", () 
     assert.equal(element("handle").value, "server-handle");
 });
 
-test("a pasted handle stays in the field when Connect fails or is cancelled", () => {
-    const app = loadSession();
-    const chat = [];
-    app.element("text-chat").appendChild = (line) => chat.push(line.textContent);
+test("a pasted handle stays in the field when Connect is cancelled", () => {
+    const app = loadSessionWithHandle("pasted-handle");
+    Object.assign(app.api, { enableSessionResumption: true, resumptionHandle: "pasted-handle", isSetupComplete: false });
     // connect() clears the last session's handle; this one never got one.
     app.api.latestResumptionHandle = "";
-    app.element("handle").value = "pasted-handle";
-    reconnect(app);
+    app.disconnect();
     assert.equal(app.element("handle").value, "pasted-handle");
-    assert.deepEqual(chat, []);
+    assert.deepEqual(app.chat.text(), []);
 });
 
 test("a throw before api.resume() during resumption ends the session instead of sticking in connecting", async () => {

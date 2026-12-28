@@ -1010,6 +1010,30 @@ const scenarios = {
         await endSession(page);
     },
 
+    async "Connect continues a session that ended by itself, not one ended with Disconnect"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        const start = () => startSession(page, { transport: "websocket", modality: "TEXT" });
+        const knowsColor = async () => /teal/i.test(await reply(page, "What is my favorite color?", 2000));
+        await start();
+        await say(page, "My favorite color is teal.", 2000);
+        await waitForHandle(page);
+        for (const ending of ["the first session", "the continued one"]) {
+            await say(page, "/close 1011 Internal", 0);
+            await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 10000 });
+            const last = (await chat(page)).pop().text;
+            check(last.startsWith("Connect will continue"), `the last line after ${ending} ended: ${last}`);
+            await page.evaluate(() => document.getElementById("dialog").close());
+            await page.waitForTimeout(1000);
+            await start();
+            check(await knowsColor(), `the conversation didn't go on after ${ending} ended`);
+        }
+        await endSession(page);
+        await start();
+        check(!(await knowsColor()), "the conversation went on after Disconnect");
+        await endSession(page);
+    },
+
     async "text turn over WebSocket with avatar video"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket" });

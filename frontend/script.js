@@ -184,12 +184,14 @@ function initApplicationManagers() {
     AppState.geminiLiveApi.onErrorMessage = (message) => {
         endSession();
         newErrorMessage(message);
+        sayConnectContinues();
         AppUI.showModal(message);
     };
 
     AppState.geminiLiveApi.onIdleTimeout = (message) => {
         endSession();
         newSystemMessage(message);
+        sayConnectContinues();
         AppUI.showModal(message);
     };
     // Using the page counts as activity for the idle timeout. Capture, so
@@ -441,8 +443,7 @@ function settingsReplaced(preferred) {
  * Remembers the resumption handle field in sessionStorage, so a page that is
  * reloaded during a session (or that a phone dropped in the background) can
  * continue the conversation. Other tabs have their own. Only Disconnect
- * forgets it: Firefox also ends the session, by closing its WebSocket, while
- * the page is being left.
+ * forgets it.
  */
 function saveHandle() {
     try {
@@ -462,7 +463,12 @@ function restoreHandle() {
     const input = AppUI.getControl("handle");
     if (!handle || !input) return;
     input.value = handle;
-    if (!AppUI.getChecked("resumption")) return; // Connect won't use it.
+    sayConnectContinues();
+}
+
+/** Says in the chat that the next Connect continues a conversation, if it does. */
+function sayConnectContinues() {
+    if (!AppUI.getChecked("resumption") || !AppUI.getValue("handle")) return;
     newSystemMessage(
         "Connect will continue your last conversation. To start a new one, first clear Resumption Handle in " +
         "Advanced Settings."
@@ -2381,7 +2387,11 @@ function setMediaButtonsEnabled(enabled) {
     }
 }
 
-/** Tears down media and UI state when a session ends, for whatever reason. */
+/**
+ * Tears down media and UI state when a session ends, for whatever reason. The
+ * resumption handle stays in its field, so Connect continues a conversation
+ * that an error or the idle timeout ended; Disconnect takes it out.
+ */
 function endSession() {
     endSessionCount++;
     AppState.geminiLiveApi.disconnect();
@@ -2403,17 +2413,6 @@ function endSession() {
     closeTranscriptLine("input");
     closeTranscriptLine("output");
     AppState.liveAudioOutputManager.close();
-    // The next Connect starts a new conversation unless the user pastes a
-    // handle back in, so keep the last one where they can find it. Only a
-    // handle the server sent this session counts: after a Connect that failed
-    // or was cancelled, the field still holds what the user pasted.
-    const handle = AppState.geminiLiveApi.latestResumptionHandle;
-    const handleInput = AppUI.getControl("handle");
-    if (handle && handleInput) {
-        newSystemMessage(`To resume this conversation later, enter this handle in Advanced Settings: ${handle}`);
-        handleInput.value = "";
-        AppState.geminiLiveApi.latestResumptionHandle = ""; // Posted once.
-    }
     // Before resetPlayer(), which discards the recorded video this saves.
     setAppStatus("disconnected");
     AppState.liveVideoOutputManager.resetPlayer();
@@ -2524,7 +2523,19 @@ function connectBtnClick() {
 function disconnectBtnClick() {
     // Branded voices and function declarations stay for the next connection;
     // their own controls remove them.
+    const api = AppState.geminiLiveApi;
+    // A session that continued a conversation may not have a newer handle yet.
+    // A Connect that is cancelled before its setup leaves the field as it was.
+    const continued = api.isSetupComplete && api.enableSessionResumption ? api.resumptionHandle : "";
+    const handle = api.latestResumptionHandle || continued;
     endSession();
+    // The next Connect starts a new conversation unless the user pastes the
+    // handle back in, so keep it where they can find it.
+    const handleInput = AppUI.getControl("handle");
+    if (handle && handleInput) {
+        newSystemMessage(`To resume this conversation later, enter this handle in Advanced Settings: ${handle}`);
+        handleInput.value = "";
+    }
     saveHandle(); // The conversation is over, so a reload doesn't bring it back.
 }
 
