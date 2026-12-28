@@ -893,7 +893,8 @@ const scenarios = {
     async "settings survive a reload, and can be reset"(browser, run) {
         const page = await run.newPage(browser);
         const restored = () => page.waitForFunction(() => AppState.preferredTransport);
-        // The handle and the speaker aren't kept, and the environment and the model change each other.
+        // The handle isn't kept, the speaker has a scenario of its own, and the environment and the model
+        // change each other.
         const read = () =>
             page.evaluate(() => {
                 const controls = document.querySelectorAll(
@@ -999,6 +1000,70 @@ const scenarios = {
             !(await chat(page)).some(({ text }) => text.includes("applies from the next connection")),
             "the chat says that the speaker applies later"
         );
+    },
+
+    async "the picked microphone and speaker come back after a reload"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.addInitScript(() => {
+            const { mediaDevices } = navigator;
+            const getUserMedia = mediaDevices.getUserMedia.bind(mediaDevices);
+            mediaDevices.getUserMedia = (constraints) => {
+                /** @type {any} */ (window).askedFor = constraints;
+                return getUserMedia(constraints);
+            };
+        });
+        const reload = async () => {
+            await page.reload();
+            await page.waitForFunction(() => AppState.preferredTransport); // The settings are restored.
+        };
+        await reload();
+        const micOn = async () => {
+            await startSession(page, { transport: "websocket", modality: "AUDIO" });
+            await page.click("#micOffBtn md-filled-icon-button");
+            await page.waitForFunction(
+                () => !document.getElementById("micBtn").hidden && document.getElementById("audioSource").value
+            );
+        };
+        const menus = () =>
+            page.evaluate(() => ["audioSource", "speaker"].map((id) => document.getElementById(id).value));
+        await micOn();
+        // Firefox has one fake microphone, and no Speaker menu.
+        const menuIds = BROWSER === "firefox" ? ["audioSource"] : ["audioSource", "speaker"];
+        await page.evaluate((menuIds) => {
+            for (const id of menuIds) {
+                const menu = document.getElementById(id);
+                menu.value = menu.options[menu.options.length - 1].value;
+                menu.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+        }, menuIds);
+        const picked = await menus();
+        await endSession(page);
+        await reload();
+        await micOn();
+        check(JSON.stringify(await menus()) === JSON.stringify(picked), `picked ${picked}, now ${await menus()}`);
+        // Firefox doesn't list its devices before the first request.
+        const asked = await page.evaluate(() => /** @type {any} */ (window).askedFor.audio.deviceId);
+        const expected = { [BROWSER === "firefox" ? "ideal" : "exact"]: picked[0] };
+        check(JSON.stringify(asked) === JSON.stringify(expected), `asked for ${JSON.stringify(asked)}`);
+        if (BROWSER !== "firefox") {
+            const sinkId = await page.evaluate(
+                () => /** @type {any} */ (AppState.liveAudioOutputManager.audioContext).sinkId
+            );
+            check(sinkId === picked[1], `the model plays on "${sinkId}"`);
+        }
+        await endSession(page);
+
+        await page.evaluate(() => {
+            document.getElementById("resetSettingsBtn").closest("details").open = true;
+        });
+        page.once("dialog", (question) => question.accept());
+        await page.click("#resetSettingsBtn");
+        await page.waitForFunction((menuIds) => menuIds.every((id) => {
+            const { options, value } = document.getElementById(id);
+            return value === options[0].value;
+        }), menuIds);
+        const saved = await page.evaluate(() => localStorage.getItem("liveapi-demo-settings"));
+        check(JSON.stringify(JSON.parse(saved).devices) === "{}", `the reset kept a device: ${saved}`);
     },
 
     async "a reload during a session asks first"(browser, run) {

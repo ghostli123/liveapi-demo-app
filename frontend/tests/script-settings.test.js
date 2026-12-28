@@ -264,7 +264,7 @@ test("Reset all settings goes back to the page's defaults, once confirmed", asyn
             target[key] = initial;
         };
     };
-    for (const id of context.PERSISTED_FIELDS) control(id, "value", "");
+    for (const id of [...context.PERSISTED_FIELDS, ...context.DEVICE_MENUS]) control(id, "value", "");
     for (const id of context.PERSISTED_CHECKBOXES) control(id, "checked", false);
     control("transportMode", "value", "webrtc");
     control("envApiHost", "value", "prod-us-rep");
@@ -287,6 +287,9 @@ test("Reset all settings goes back to the page's defaults, once confirmed", asyn
     element("systemInstructions").value = "\u0645\u0631\u062d\u0628\u0627"; // Arabic
     [radios[0].checked, radios[1].checked] = [false, true];
     element("handle").value = "a-conversation";
+    element("micBtn").hidden = true; // The mic is off.
+    element("audioSource").value = "headset";
+    for (const listener of element("audioSource").listeners.change) listener();
     context.settingsReplaced("websocket");
     const changed = storage.getItem(SETTINGS_KEY);
     assert.notEqual(changed, defaults);
@@ -300,6 +303,7 @@ test("Reset all settings goes back to the page's defaults, once confirmed", asyn
     answer = true;
     click();
     assert.equal(storage.getItem(SETTINGS_KEY), defaults);
+    assert.equal(element("audioSource").value, "");
     assert.equal(context.AppState.preferredTransport, "webrtc");
     assert.equal(element("fcScheduling").disabled, true);
     assert.equal(element("s2stTargetLanguage").disabled, true);

@@ -6,6 +6,7 @@ const {
     FakeGeminiLiveAPI,
     FakeFrameSource,
     fakeElement,
+    fakeStorage,
     fakeStream,
     loadApp,
     flush,
@@ -522,7 +523,7 @@ test("switching to a microphone whose level meter fails hides the old one's mete
         requestAnimationFrame: () => 0,
         LiveAudioInputManager: class {
             async updateAudioInterval() {
-                this.stream = fakeStream(null, this.deviceId);
+                this.stream = fakeStream(null, this.deviceId?.exact);
             }
             recordChunk() {}
         },
@@ -1417,6 +1418,86 @@ test("the device menus show the camera and microphone in use, not the first in t
     AppState.geminiLiveApi.transportMode = "webrtc";
     AppState.geminiLiveApi.webRtcManager = { micStream: capture("mic-3") };
     assert.deepEqual(await shown(), ["cam-2", "mic-3"]);
+});
+
+test("the picked microphone, camera and speaker come back after a reload, if they are still there", async () => {
+    const MENUS = ["audioSource", "cameraSource", "speaker"];
+    const listed = (...ids) =>
+        ["audioinput", "videoinput", "audiooutput"].flatMap((kind) =>
+            ids.map((id) => ({ kind, deviceId: id && `${kind}-${id}`, label: id }))
+        );
+    let devices = listed("first", "second");
+    const storage = fakeStorage();
+    const load = async () => {
+        const { context, element, document } = loadApp({
+            localStorage: storage,
+            window: {
+                location: { protocol: "http:", host: "localhost:1234" },
+                addEventListener() {},
+                AudioContext: class {
+                    setSinkId() {}
+                },
+            },
+            navigator: { mediaDevices: { enumerateDevices: async () => devices } },
+        });
+        element("video_player").setSinkId = async () => {};
+        document.createElement = () => fakeElement("");
+        for (const id of MENUS) element(id).value = "";
+        const restored = context.restoreSettings();
+        await context.refreshDeviceLists();
+        await restored;
+        const { AppState } = context;
+        AppState.geminiLiveApi.transportMode = "webrtc";
+        const asked = [];
+        Object.assign(AppState.geminiLiveApi.webRtcManager, {
+            startMicrophone: async (deviceId) => asked.push(deviceId),
+            attachVideoStream: async () => {},
+            detachVideoStream() {},
+        });
+        AppState.liveVideoManager.stopWebcam = () => {};
+        AppState.liveScreenManager.stopCapture = () => {};
+        AppState.liveVideoManager.startWebcam = async () => asked.push(AppState.liveVideoManager.deviceId);
+        return {
+            context,
+            element,
+            shown: () => MENUS.map((id) => element(id).value),
+            async start() {
+                asked.length = 0;
+                context.micOffBtnClick();
+                context.startCameraCapture();
+                await flush();
+                return plainJson(asked);
+            },
+        };
+    };
+    const firsts = ["audioinput-first", "videoinput-first", "audiooutput-first"];
+    const picks = ["audioinput-second", "videoinput-second", "audiooutput-second"];
+
+    let page = await load();
+    assert.deepEqual(page.shown(), firsts);
+    MENUS.forEach((id, i) => {
+        page.element(id).value = picks[i];
+        for (const listener of page.element(id).listeners.change) listener();
+    });
+
+    page = await load();
+    assert.deepEqual(page.shown(), picks);
+    assert.equal(page.context.AppState.liveAudioOutputManager.sinkId, "audiooutput-second");
+    assert.deepEqual(await page.start(), [{ exact: "audioinput-second" }, { exact: "videoinput-second" }]);
+
+    devices = listed(""); // Firefox lists no IDs until the page has used a device.
+    page = await load();
+    assert.deepEqual(await page.start(), [{ ideal: "audioinput-second" }, { ideal: "videoinput-second" }]);
+    devices = listed("first", "second");
+    await page.context.refreshDeviceLists();
+    assert.deepEqual(page.shown(), picks);
+
+    devices = listed("first"); // Unplugged since.
+    page = await load();
+    assert.deepEqual(page.shown(), firsts);
+    assert.notEqual(page.context.AppState.liveAudioOutputManager.sinkId, "audiooutput-second");
+    devices = listed("first", "second"); // And back on the next visit.
+    assert.deepEqual((await load()).shown(), picks);
 });
 
 test("the Speaker menu switches the audio player and the video element, and follows a speaker that goes away", async () => {

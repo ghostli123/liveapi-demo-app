@@ -360,7 +360,7 @@ function audioInputWithPendingMic({
 
 /** Switches a LiveAudioInputManager to another device the way script.js's startAudioInput does. */
 function switchMicrophone(manager, deviceId) {
-    manager.deviceId = deviceId;
+    manager.deviceId = { exact: deviceId };
     return manager.updateAudioInterval("1000"); // Disconnects, then connects.
 }
 

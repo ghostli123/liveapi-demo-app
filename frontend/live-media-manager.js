@@ -377,7 +377,8 @@ class LiveAudioInputManager {
         this.pcmData = [];
         this.generation = 0;
 
-        this.deviceId = null;
+        /** @type {ConstrainDOMStringParameters | null} */
+        this.deviceId = null; // null for the default.
 
         this.interval = null;
         this.stream = null;
@@ -420,7 +421,7 @@ class LiveAudioInputManager {
         };
 
         if (this.deviceId) {
-            constraints.audio.deviceId = { exact: this.deviceId };
+            constraints.audio.deviceId = this.deviceId;
         }
 
         let stream;
@@ -700,7 +701,8 @@ class LiveFrameSource {
 class LiveVideoManager extends LiveFrameSource {
     constructor(previewVideoElement, previewCanvasElement) {
         super(previewVideoElement, previewCanvasElement);
-        this.deviceId = null;
+        /** @type {ConstrainDOMStringParameters | null} */
+        this.deviceId = null; // null for the default.
         this.generation = 0;
     }
 
@@ -720,7 +722,7 @@ class LiveVideoManager extends LiveFrameSource {
         let stream;
         try {
             stream = await navigator.mediaDevices.getUserMedia({
-                video: this.deviceId ? { deviceId: { exact: this.deviceId } } : true,
+                video: this.deviceId ? { deviceId: this.deviceId } : true,
             });
         } catch (error) {
             // Abandoned (e.g. by a device change); the caller would stop the newer camera.
@@ -1469,7 +1471,7 @@ class G3RtcWebRtcManager {
         }
     }
 
-    /** @param {string | null} [deviceId] - The microphone to use; null for the default. */
+    /** @param {ConstrainDOMStringParameters | null} [deviceId] - The microphone to use; null for the default. */
     async startMicrophone(deviceId = null) {
         this.stopMicrophone();
         const generation = this.micGeneration;
@@ -1478,7 +1480,7 @@ class G3RtcWebRtcManager {
             sampleRate: 16000,
         };
         if (deviceId) {
-            audioConstraints.deviceId = { exact: deviceId };
+            audioConstraints.deviceId = deviceId;
         }
         let stream;
         try {

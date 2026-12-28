@@ -193,6 +193,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "settingsReplaced",
         "PERSISTED_FIELDS",
         "PERSISTED_CHECKBOXES",
+        "DEVICE_MENUS",
         "handleEnvironmentChange",
         "handleModelChange",
         "newUserMessage",

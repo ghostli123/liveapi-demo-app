@@ -173,6 +173,8 @@ const AppState = {
     avatarAttempt: 0, // Avatar file, sample image or stock avatar
     voiceAttempt: 0, // Voice file, recorded take or voice picked from the dropdown
     fcAttempt: 0, // Function declarations file or Remove
+    /** @type {Record<string, string>} */
+    pickedDevices: {}, // The device ID last picked in each of DEVICE_MENUS, on this visit or an earlier one
     deviceListAttempt: 0, // Device-list refresh (page load, device change, mic or camera grant)
     micAttempt: 0, // Microphone start, switch, stop, or session end
     videoAttempt: 0, // Camera/screen capture start, switch, stop, track end, or session end
@@ -295,7 +297,7 @@ initApplicationManagers();
 // Fields restored on reload, kept in localStorage (not cookies, which went to
 // the server with every request). Every setting in the sidebar except the
 // resumption handle, which only this tab remembers (saveHandle), uploaded files,
-// and the speaker, which may be gone by then, like the microphone and the camera.
+// and the speaker, which is in DEVICE_MENUS.
 const PERSISTED_FIELDS = [
     "transportMode",
     "location",
@@ -326,6 +328,9 @@ const PERSISTED_CHECKBOXES = [
     "disableDetection",
     "proactiveVideo",
 ];
+// Remembered as AppState.pickedDevices: the browser lists the devices later, and
+// the picked one may be gone by then.
+const DEVICE_MENUS = ["audioSource", "cameraSource", "speaker"];
 const SETTINGS_KEY = "liveapi-demo-settings";
 const HANDLE_KEY = "liveapi-demo-handle";
 
@@ -362,6 +367,7 @@ function saveSettings() {
         if (element) settings[id] = element.checked;
     }
     settings.responseModality = getSelectedResponseModality();
+    settings.devices = AppState.pickedDevices;
     // Kept apart from transportMode, which a WebSocket-only environment overrides.
     if (AppState.preferredTransport) settings.preferredTransport = AppState.preferredTransport;
     try {
@@ -373,6 +379,7 @@ function saveSettings() {
 
 async function restoreSettings() {
     const saved = loadSavedSettings();
+    AppState.pickedDevices = saved.devices ?? {}; // Before the first device list arrives.
     await Promise.all(
         ["md-outlined-select", "md-outlined-text-field", "md-checkbox", "md-radio"].map((name) =>
             customElements.whenDefined(name)
@@ -403,6 +410,12 @@ async function restoreSettings() {
         }
         element.addEventListener("input", saveSettings);
         element.addEventListener("change", saveSettings);
+    }
+    for (const id of DEVICE_MENUS) {
+        AppUI.getControl(id)?.addEventListener("change", () => {
+            AppState.pickedDevices[id] = AppUI.getValue(id);
+            saveSettings();
+        });
     }
     // Saved while it was being typed, an interval can be out of range.
     showIntervalUsed(AppUI.getControl("audioInterval"), AUDIO_INTERVAL_MS);
@@ -479,10 +492,12 @@ function sayConnectContinues() {
 /** Puts every remembered setting back to its default in index.html. */
 function resetSettings() {
     if (!confirm("Reset all settings to their defaults? This also clears the system instructions.")) return;
-    for (const id of [...PERSISTED_CHECKBOXES, ...PERSISTED_FIELDS]) {
+    for (const id of [...PERSISTED_CHECKBOXES, ...PERSISTED_FIELDS, ...DEVICE_MENUS]) {
         AppUI.getControl(id)?.formResetCallback();
     }
     for (const radio of getResponseModalityRadios()) radio.formResetCallback();
+    AppState.pickedDevices = {};
+    refreshDeviceLists(); // Shows the first device in the menus just cleared.
     settingsReplaced();
 }
 
@@ -1837,9 +1852,23 @@ function deviceErrorReason(err) {
     return errorReason(err);
 }
 
+/**
+ * The deviceId constraint for the microphone or camera in a menu. Until the user
+ * grants access (in Firefox, on every page load) the menu has no IDs: then it
+ * prefers the device picked on an earlier visit, which may be gone.
+ * @param {string} menuId
+ * @returns {ConstrainDOMStringParameters | null} null for the browser's default.
+ */
+function pickedDevice(menuId) {
+    const listed = AppUI.getValue(menuId);
+    if (listed) return { exact: listed };
+    const remembered = AppState.pickedDevices[menuId];
+    return remembered ? { ideal: remembered } : null;
+}
+
 async function startAudioInput() {
     const attempt = ++AppState.micAttempt;
-    const deviceId = AppUI.getValue("audioSource") || null;
+    const deviceId = pickedDevice("audioSource");
     try {
         const webRtcManager = webRtcManagerIfActive();
         if (webRtcManager) {
@@ -2060,7 +2089,7 @@ async function startCameraCapture() {
     showScreenState(false);
     const camera = AppState.liveVideoManager;
     camera.stopWebcam();
-    camera.deviceId = AppUI.getValue("cameraSource") || null;
+    camera.deviceId = pickedDevice("cameraSource");
     camera.intervalMs = videoIntervalMs();
     try {
         // WebRTC sends the camera track itself; WebSocket sends JPEG frames.
@@ -2182,14 +2211,14 @@ function stopScreenBtnClick() {
 }
 
 function newCameraSelected() {
-    AppState.liveVideoManager.deviceId = AppUI.getValue("cameraSource") || null;
+    AppState.liveVideoManager.deviceId = pickedDevice("cameraSource");
     if (isCameraOn()) {
         startCameraCapture();
     }
 }
 
 function newMicSelected() {
-    AppState.liveAudioInputManager.deviceId = AppUI.getValue("audioSource") || null;
+    AppState.liveAudioInputManager.deviceId = pickedDevice("audioSource");
     if (isMicOn()) {
         cancelTurnStart();
         startAudioInput();
@@ -2248,11 +2277,13 @@ function setMaterialSelect(allOptions, selectElement, stream) {
     if (!selectElement) return;
     // Show the device in use: the first start asks for none by ID, and the
     // user may pick any of them in the browser's prompt. Otherwise keep the
-    // current choice if it still exists, or show the first.
+    // current choice if it still exists, or show the one picked on an earlier
+    // visit, or the first.
     const idInUse = stream?.getTracks()[0]?.getSettings().deviceId;
     const selected =
         allOptions.find((o) => o.id === idInUse) ||
         allOptions.find((o) => o.id === selectElement.value) ||
+        allOptions.find((o) => o.id === AppState.pickedDevices[selectElement.id]) ||
         allOptions[0];
     const selectedId = selected ? selected.id : "";
     selectElement.replaceChildren(); // Clean old options securely
@@ -2678,10 +2709,10 @@ async function handleRecordClick() {
         let cancel = null;
         // A second click while the first waits for the microphone supersedes it.
         const attempt = ++AppState.recordingAttempt;
-        const deviceId = AppUI.getValue("audioSource"); // Empty until the user grants access.
+        const deviceId = pickedDevice("audioSource");
         try {
             stream = await navigator.mediaDevices.getUserMedia({
-                audio: deviceId ? { deviceId: { exact: deviceId } } : true,
+                audio: deviceId ? { deviceId } : true,
             });
             if (attempt !== AppState.recordingAttempt) {
                 // The dialog was closed, or Record clicked again, meanwhile.
