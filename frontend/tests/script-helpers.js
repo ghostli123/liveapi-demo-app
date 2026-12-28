@@ -149,6 +149,7 @@ function recordChat(element) {
         line.append = (words) => {
             words.isConnected = true;
             words.textContent = "";
+            words.parentElement = line;
             line.words = words;
             words.append = (text) => {
                 line.added.push(text);
@@ -158,6 +159,20 @@ function recordChat(element) {
         lines.push(line);
     };
     return { lines, text: () => lines.map((line) => line.textContent + line.added.join("")) };
+}
+
+/** Lets script.js read back the lines that `chat` (from recordChat) recorded. */
+function showChat(document, chat) {
+    document.querySelectorAll = (selector) => {
+        if (!selector.startsWith("#text-chat > .chat-line")) return [];
+        return chat.lines
+            .filter((line) => !selector.includes(":not([data-passing])") || !("passing" in line.dataset))
+            .map((line) => ({
+                className: line.className,
+                textContent: line.textContent + line.added.join(""),
+                querySelector: () => line.words ?? null,
+            }));
+    };
 }
 
 /**
@@ -453,4 +468,5 @@ module.exports = {
     plainJson,
     recordDialogs,
     recordChat,
+    showChat,
 };

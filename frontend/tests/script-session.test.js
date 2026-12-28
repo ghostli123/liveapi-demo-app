@@ -9,6 +9,7 @@ const {
     loadSession,
     reconnect,
     recordChat,
+    showChat,
 } = require("./script-helpers");
 
 test("the managers exist once the script has loaded, wired to the session", () => {
@@ -369,6 +370,51 @@ test("a reload during a session keeps its handle and says so; one after Disconne
     const third = await load();
     assert.ok(!third.handle.value);
     assert.deepEqual(third.chat.text(), []);
+});
+
+test("a reload keeps the chat log for as long as the handle", async () => {
+    const storage = fakeStorage();
+    const load = async () => {
+        const app = loadSession({ sessionStorage: storage });
+        const chat = recordChat(app.element);
+        showChat(app.document, chat);
+        app.element("resumption").checked = true;
+        await app.context.restoreSettings();
+        return { ...app, chat, receive: (type, data) => app.context.handleReceiveResponse({ type, data }) };
+    };
+    const first = await load();
+    Object.assign(first.api, { enableS2ST: true, s2stTargetLanguage: "ar" });
+    first.receive("INPUT_TRANSCRIPTION", "Good morning.");
+    first.receive("OUTPUT_TRANSCRIPTION", "صباح ");
+    first.receive("OUTPUT_TRANSCRIPTION", "الخير.");
+    first.receive("END_OF_TURN");
+    first.context.newErrorMessage("Function f failed.");
+    const said = ["You: Good morning.", "Gemini: صباح الخير.", "Function f failed."];
+    first.receive("RESUMPTION", "handle-1");
+    first.context.newSystemMessage("After the handle.");
+    first.context.saveChatLog(); // What beforeunload runs.
+
+    // Twice: "Connect will continue" isn't kept, so it doesn't pile up.
+    let app;
+    for (let i = 0; i < 2; i++) {
+        app = await load();
+        const lines = app.chat.text();
+        assert.match(lines.pop(), /^Connect will continue/);
+        assert.deepEqual(lines, [...said, "After the handle."]);
+        const kept = app.chat.lines.slice(0, 4);
+        assert.deepEqual(
+            kept.map((line) => line.className),
+            ["user", "model", "error", "system"].map((kind) => `chat-line chat-${kind}`)
+        );
+        assert.equal(kept[1].words.lang, "ar");
+        assert.ok(kept.every((line) => line.attributes["aria-live"] === "off"));
+        app.context.saveChatLog();
+    }
+
+    app.element("handle").value = ""; // As Disconnect leaves it.
+    app.context.saveHandle();
+    assert.equal(storage.items.get("liveapi-demo-chat"), "");
+    assert.deepEqual((await load()).chat.text(), []);
 });
 
 test("after a reload the chat names the uploads the session used that didn't fit in the tab's storage", async () => {

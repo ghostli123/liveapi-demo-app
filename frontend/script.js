@@ -296,8 +296,8 @@ initApplicationManagers();
 // --- Settings Persistence ---
 // Fields restored on reload, kept in localStorage (not cookies, which went to
 // the server with every request). Every setting in the sidebar except the
-// resumption handle and the uploads, which only this tab remembers (keepInTab),
-// and the speaker, which is in DEVICE_MENUS.
+// resumption handle and the uploads, which only this tab remembers, like the
+// chat (keepInTab), and the speaker, which is in DEVICE_MENUS.
 const PERSISTED_FIELDS = [
     "transportMode",
     "location",
@@ -333,10 +333,13 @@ const PERSISTED_CHECKBOXES = [
 const DEVICE_MENUS = ["audioSource", "cameraSource", "speaker"];
 const SETTINGS_KEY = "liveapi-demo-settings";
 const HANDLE_KEY = "liveapi-demo-handle";
+const CHAT_KEY = "liveapi-demo-chat";
 const TOOLS_KEY = "liveapi-demo-tools";
 const AVATAR_KEY = "liveapi-demo-avatar";
 const VOICE_KEY = "liveapi-demo-voice";
 const UPLOADS_LOST_KEY = "liveapi-demo-uploads-lost";
+// How much of the chat a reload keeps; the uploads need most of the space.
+const KEPT_CHAT_LINES = 500;
 
 function loadSavedSettings() {
     let saved = {};
@@ -485,10 +488,43 @@ function keptInTab(key) {
 /**
  * Remembers the resumption handle field, so a page that is reloaded during a
  * session (or that a phone dropped in the background) can continue the
- * conversation. Only Disconnect forgets it.
+ * conversation. Only Disconnect forgets it. The chat log goes with it.
  */
 function saveHandle() {
     keepInTab(HANDLE_KEY, AppUI.getValue("handle"));
+    saveChatLog();
+}
+
+/** Remembers the chat log for as long as the handle that continues the conversation. */
+function saveChatLog() {
+    const lines = [...document.querySelectorAll("#text-chat > .chat-line:not([data-passing])")]
+        .slice(-KEPT_CHAT_LINES)
+        .map((line) => ({
+            kind: line.className.replace("chat-line chat-", ""),
+            text: line.textContent,
+            lang: line.querySelector("bdi")?.lang,
+        }));
+    keepInTab(CHAT_KEY, keptInTab(HANDLE_KEY) ? JSON.stringify(lines) : "");
+}
+
+function restoreChatLog() {
+    const textChat = AppUI.getElement("text-chat");
+    if (!textChat) return;
+    textChat.hidden = true; // Adding a line measures the chat, which takes ~1 s for 500 shown ones.
+    for (const { kind, text, lang } of JSON.parse(keptInTab(CHAT_KEY) || "[]")) {
+        let line;
+        if (kind === "user" || kind === "model") {
+            const stream = kind === "user" ? "input" : "output";
+            const words = newTranscriptLine(stream, lang);
+            words.append(text.slice(TRANSCRIPT_LABELS[stream].length));
+            line = words.parentElement;
+        } else {
+            line = addMessageToChat(text, kind);
+        }
+        line?.setAttribute("aria-live", "off"); // Or a screen reader reads out the whole log.
+    }
+    textChat.hidden = false;
+    textChat.scrollTop = textChat.scrollHeight;
 }
 
 function restoreHandle() {
@@ -496,10 +532,11 @@ function restoreHandle() {
     const input = AppUI.getControl("handle");
     if (!handle || !input) return;
     input.value = handle;
+    restoreChatLog();
     sayConnectContinues();
     const lost = keptInTab(UPLOADS_LOST_KEY);
     if (lost) {
-        newSystemMessage(
+        newPassingMessage(
             `A reload doesn't keep your ${lost}: choose again before you connect, or the session uses the defaults.`
         );
     }
@@ -517,7 +554,7 @@ function saveUploadsLost() {
 /** Says in the chat that the next Connect continues a conversation, if it does. */
 function sayConnectContinues() {
     if (!AppUI.getChecked("resumption") || !AppUI.getValue("handle")) return;
-    newSystemMessage(
+    newPassingMessage(
         "Connect will continue your last conversation. To start a new one, first clear Resumption Handle in " +
         "Advanced Settings."
     );
@@ -590,6 +627,9 @@ window.addEventListener("load", () => {
     keepChatAtBottom();
     restoreSettings();
     refreshDeviceLists();
+    // With the lines since the last handle. Not on pagehide: by then Firefox has
+    // closed the WebSocket, and the chat says that the server ended the session.
+    window.addEventListener("beforeunload", saveChatLog);
     if (navigator.mediaDevices) {
         navigator.mediaDevices.addEventListener("devicechange", refreshDeviceLists);
         // Phone browsers mostly can't share a screen.
@@ -1833,8 +1873,31 @@ function newSystemMessage(message) {
     return line;
 }
 
+/** A system message about the page as it is now, which a reload leaves out of the chat. */
+function newPassingMessage(message) {
+    const line = newSystemMessage(message);
+    if (line) line.dataset.passing = "";
+    return line;
+}
+
 function newErrorMessage(message) {
     return addMessageToChat(message, "error");
+}
+
+/**
+ * Adds a chat line for an utterance.
+ * @param {"input"|"output"} stream
+ * @param {string} [lang] - The language of its words, if known.
+ * @returns {HTMLElement} The element for its words.
+ */
+function newTranscriptLine(stream, lang) {
+    // <bdi> runs in the direction of its first letter, whatever the label's:
+    // otherwise an Arabic sentence has its period at the wrong end.
+    const words = document.createElement("bdi");
+    if (lang) words.lang = lang;
+    const line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
+    line?.append(words);
+    return words;
 }
 
 /**
@@ -1849,17 +1912,11 @@ function appendTranscript(stream, text, { fixSpacing = true } = {}) {
     if (!text || !textChat) return;
     let words = ChatState.transcriptLines[stream];
     if (!words || !words.isConnected) {
-        // <bdi> runs in the direction of its first letter, whatever the label's:
-        // otherwise an Arabic sentence has its period at the wrong end.
-        words = document.createElement("bdi");
         const api = AppState.geminiLiveApi;
-        if (stream === "output" && api.enableS2ST) {
-            // Tells a screen reader which voice to use. The canonical form of the
-            // menu's "cmn" is "zh", the usual tag for Mandarin voices.
-            words.lang = Intl.getCanonicalLocales(api.s2stTargetLanguage)[0];
-        }
-        const line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
-        line?.append(words);
+        // Tells a screen reader which voice to use. The canonical form of the
+        // menu's "cmn" is "zh", the usual tag for Mandarin voices.
+        const translated = stream === "output" && api.enableS2ST;
+        words = newTranscriptLine(stream, translated ? Intl.getCanonicalLocales(api.s2stTargetLanguage)[0] : "");
         ChatState.transcriptLines[stream] = words;
     }
     const atBottom = textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight < 24;
@@ -2085,7 +2142,7 @@ function watchMicMuted(stream) {
 
 function showMicMuted(muted) {
     ChatState.micMutedLine?.remove();
-    ChatState.micMutedLine = muted ? addMessageToChat(MIC_MUTED_MESSAGE) : null;
+    ChatState.micMutedLine = muted ? newPassingMessage(MIC_MUTED_MESSAGE) : null;
 }
 
 // With automatic activity detection the server ends a spoken turn after a

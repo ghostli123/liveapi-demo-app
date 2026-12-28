@@ -1172,6 +1172,11 @@ const scenarios = {
         check(!(await page.evaluate(() => document.getElementById("disconnected").hidden)), "still connected after leaving");
         await page.waitForFunction(() => document.getElementById("handle").value, null, { timeout: 5000 });
         check(await continues(), "the chat doesn't say that Connect continues the conversation");
+        const log = (await chat(page)).map(({ text }) => text);
+        check(log.includes("You: My favorite color is teal."), `the chat after the reload: ${log.join(" | ")}`);
+        check(/^Gemini: ./.test(log[log.indexOf("You: My favorite color is teal.") + 1]), "the answer is gone from the chat");
+        // Firefox closes the WebSocket before the page is gone.
+        check(!log.some((text) => /closed by the server/.test(text)), "the chat blames the server for the reload");
         await startSession(page, { transport: "websocket", modality: "TEXT" });
         const keptAvatar = await page.evaluate(() => AppState.geminiLiveApi.customizedAvatarData);
         check(avatar && keptAvatar === avatar, "the session lost its avatar image");
@@ -1180,6 +1185,10 @@ const scenarios = {
         const answered = await reply(page, "What is my favorite color?");
         check(/teal/i.test(answered), `the conversation didn't go on after the reload: ${answered}`);
         await endSession(page);
+        await page.reload();
+        await loaded();
+        await page.waitForTimeout(1000);
+        check((await chat(page)).length === 0, "the chat came back after Disconnect");
     },
 
     async "Connect continues a session that ended by itself, not one ended with Disconnect"(browser, run) {
