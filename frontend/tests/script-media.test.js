@@ -1343,23 +1343,9 @@ test("an earlier device-list refresh that finishes last doesn't replace a newer 
         },
         requestAnimationFrame: () => 0,
     });
+    document.createElement = () => fakeElement("");
     // An md-select-option holds its label in a headline <div>.
-    document.createElement = (tag) => {
-        const node = fakeElement("");
-        node.appendChild = (headline) => {
-            node.textContent = headline.textContent;
-        };
-        return tag === "div" ? {} : node;
-    };
-    const options = (id) => {
-        const select = element(id);
-        select.children ??= [];
-        select.replaceChildren = () => {
-            select.children = [];
-        };
-        select.appendChild = (option) => select.children.push(option.textContent);
-        return () => select.children;
-    };
+    const options = (id) => () => element(id).children.map((option) => option.firstElementChild.textContent);
     const mics = options("audioSource");
     const cameras = options("cameraSource");
     const device = (kind, deviceId, label) => ({ kind, deviceId, label });
@@ -1382,6 +1368,37 @@ test("an earlier device-list refresh that finishes last doesn't replace a newer 
     await first;
     assert.deepEqual(plainJson(mics()), ["Built-in mic", "Headset"]);
     assert.deepEqual(plainJson(cameras()), ["Webcam"]);
+});
+
+test("a refresh keeps the options of the devices that are still there, so an open menu stays usable", async () => {
+    let mics = [];
+    const { context, element, document } = loadApp({
+        navigator: {
+            mediaDevices: {
+                enumerateDevices: async () =>
+                    mics.map(([deviceId, label]) => ({ kind: "audioinput", deviceId, label })),
+            },
+        },
+        requestAnimationFrame: () => 0,
+    });
+    document.createElement = () => fakeElement("");
+    const refresh = async (...list) => {
+        mics = list;
+        await context.refreshDeviceLists();
+        const options = [...element("audioSource").children];
+        assert.deepEqual(options.map((o) => [o.value, o.firstElementChild.textContent]), list);
+        return options;
+    };
+    const [builtIn, usb] = await refresh(["built-in", "Built-in mic"], ["usb", "USB mic"]);
+    const moved = [];
+    for (const option of [builtIn, usb]) option.remove = () => moved.push(option.value);
+
+    assert.deepEqual(await refresh(["built-in", "Built-in mic"], ["usb", "USB mic"]), [builtIn, usb]);
+    const [headset, ...others] = await refresh(["headset", "Headset"], ["built-in", "Built-in"], ["usb", "USB mic"]);
+    assert.deepEqual(others, [builtIn, usb]);
+    assert.deepEqual(moved, []); // Moving an option closes the menu too.
+    usb.remove = fakeElement("").remove;
+    assert.deepEqual(await refresh(["headset", "Headset"], ["built-in", "Built-in"]), [headset, builtIn]);
 });
 
 test("the device menus show the camera and microphone in use, not the first in the list", async () => {

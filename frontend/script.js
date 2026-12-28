@@ -2268,6 +2268,16 @@ async function getAvailableDevices(deviceType, fallbackName) {
     }
 }
 
+/** @param {string} value */
+function newSelectOption(value) {
+    const option = /** @type {FormControl} */ (document.createElement("md-select-option"));
+    option.value = value;
+    const headline = document.createElement("div");
+    headline.slot = "headline";
+    option.appendChild(headline);
+    return option;
+}
+
 /**
  * @param {{id: string, name: string}[]} allOptions
  * @param {FormControl | null} selectElement
@@ -2286,17 +2296,20 @@ function setMaterialSelect(allOptions, selectElement, stream) {
         allOptions.find((o) => o.id === AppState.pickedDevices[selectElement.id]) ||
         allOptions[0];
     const selectedId = selected ? selected.id : "";
-    selectElement.replaceChildren(); // Clean old options securely
-    allOptions.forEach((optionData) => {
-        const option = /** @type {FormControl} */ (document.createElement("md-select-option"));
-        option.value = optionData.id;
-
-        const slotDiv = document.createElement("div");
-        slotDiv.slot = "headline";
-        slotDiv.textContent = optionData.name; // Secure against XSS
-        option.appendChild(slotDiv);
-
-        selectElement.appendChild(option);
+    // Keep the options that are still listed: replacing them closes an open menu
+    // in Chrome, and drops its keyboard focus in Firefox.
+    const unlisted = /** @type {FormControl[]} */ ([...selectElement.children]);
+    const listed = allOptions.map(({ id, name }) => {
+        const index = unlisted.findIndex((o) => o.value === id);
+        const option = index < 0 ? newSelectOption(id) : unlisted.splice(index, 1)[0];
+        const headline = /** @type {Element} */ (option.firstElementChild);
+        if (headline.textContent !== name) headline.textContent = name; // Secure against XSS
+        return option;
+    });
+    unlisted.forEach((option) => option.remove());
+    listed.forEach((option, i) => {
+        const current = selectElement.children[i];
+        if (option !== current) selectElement.insertBefore(option, current ?? null);
     });
     // The select registers new options asynchronously; setting its value
     // after that updates the displayed text too.

@@ -111,8 +111,24 @@ function fakeElement(id) {
         setAttribute(name, value) {
             this.attributes[name] = value;
         },
-        replaceChildren() {},
-        appendChild() {},
+        children: [],
+        get firstElementChild() {
+            return this.children[0] ?? null;
+        },
+        replaceChildren() {
+            this.children = [];
+        },
+        appendChild(child) {
+            this.insertBefore(child, null);
+        },
+        insertBefore(child, next) {
+            child.remove?.();
+            this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, child);
+            child.parent = this;
+        },
+        remove() {
+            if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this);
+        },
         append(text) {
             this.textContent += text;
         },

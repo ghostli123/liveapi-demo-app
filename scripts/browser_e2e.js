@@ -1002,6 +1002,34 @@ const scenarios = {
         );
     },
 
+    async "an open device menu stays usable when a device is plugged in"(browser, run) {
+        const page = await run.newPage(browser);
+        const menu = (property) => page.evaluate((name) => document.getElementById("audioSource")[name], property);
+        const plugIn = async (...labels) => {
+            await page.evaluate((labels) => {
+                navigator.mediaDevices.enumerateDevices = async () =>
+                    labels.map((label) => ({ kind: "audioinput", deviceId: label, label }));
+                navigator.mediaDevices.dispatchEvent(new Event("devicechange"));
+            }, labels);
+            await page.waitForFunction(
+                (count) => document.getElementById("audioSource").options.length === count,
+                labels.length
+            );
+            await page.waitForTimeout(500);
+        };
+        await plugIn("Built-in", "USB");
+        await page.focus("#audioSource");
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(500);
+        await plugIn("Built-in", "USB", "Headset");
+        check(await menu("open"), "the menu closed");
+        await page.keyboard.press("End");
+        await page.keyboard.press("Enter");
+        await page.waitForTimeout(500);
+        check((await menu("displayText")) === "Headset", `the menu shows ${await menu("displayText")}`);
+        checkNoErrors(page);
+    },
+
     async "the picked microphone and speaker come back after a reload"(browser, run) {
         const page = await run.newPage(browser);
         await page.addInitScript(() => {
