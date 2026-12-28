@@ -508,6 +508,29 @@ test("the sources of an answer are listed once after it, as links", () => {
     assert.deepEqual(chat.text().slice(3), ["Sources: example.com", "Gemini: Anything else?"]);
 });
 
+test("a turn that ends without its answer says why, unless the model chose to stay silent", () => {
+    const { element, at } = loadLatencySession();
+    const chat = recordChat(element);
+    at(0, "INPUT_TRANSCRIPTION", "First question.");
+    at(100, "END_OF_TURN", "", { reason: "PROHIBITED_INPUT_CONTENT" });
+    at(200, "INPUT_TRANSCRIPTION", "Second question.");
+    at(300, "OUTPUT_TRANSCRIPTION", "Well,");
+    at(400, "END_OF_TURN", "", { reason: "GENERATED_AUDIO_SAFETY" });
+    const lines = [
+        "You: First question.",
+        "The model's answer is missing or cut short (PROHIBITED_INPUT_CONTENT).",
+        "You: Second question.",
+        "Gemini: Well,",
+        "The model's answer is missing or cut short (GENERATED_AUDIO_SAFETY).",
+    ];
+    assert.deepEqual(chat.text(), lines);
+    assert.equal(chat.lines[1].className, "chat-line chat-error");
+    for (const reason of ["", "TURN_COMPLETE_REASON_UNSPECIFIED", "RESPONSE_REJECTED", "NEED_MORE_INPUT"]) {
+        at(500, "END_OF_TURN", "", { reason });
+    }
+    assert.deepEqual(chat.text(), lines);
+});
+
 test("only a translation's chat lines are marked with its language", () => {
     for (const [enableS2ST, target, lang] of [
         [true, "ar", "ar"],

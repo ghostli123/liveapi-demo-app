@@ -1344,6 +1344,11 @@ function isWebRtcTransport() {
     return AppState.geminiLiveApi.transportMode === "webrtc";
 }
 
+// Reasons for the end of a turn that aren't a failure: none given, or the model
+// chose to stay silent, as the user wasn't talking to it or hadn't finished.
+// The others are blocked input or answers and invalid function calls.
+const QUIET_TURN_ENDS = new Set(["TURN_COMPLETE_REASON_UNSPECIFIED", "RESPONSE_REJECTED", "NEED_MORE_INPUT"]);
+
 function handleReceiveResponse(messageResponse) {
     switch (messageResponse.type) {
         case "SETUP COMPLETE": {
@@ -1441,6 +1446,10 @@ function handleReceiveResponse(messageResponse) {
             closeTranscriptLine("output");
             setModelSpeaking(false);
             endModelResponse();
+            if (messageResponse.reason && !QUIET_TURN_ENDS.has(messageResponse.reason)) {
+                closeTranscriptLine("input"); // No answer may have come to close it.
+                newErrorMessage(`The model's answer is missing or cut short (${messageResponse.reason}).`);
+            }
             break;
         case "INTERRUPT":
             AppState.liveAudioOutputManager.clear();

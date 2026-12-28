@@ -1325,6 +1325,24 @@ const scenarios = {
         checkNoErrors(page);
     },
 
+    async "a blocked answer is reported in the chat, and the session goes on"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        await say(page, "/block PROHIBITED_INPUT_CONTENT");
+        const last = (await chat(page)).pop();
+        check(
+            last.kind.includes("chat-error") && last.text.includes("(PROHIBITED_INPUT_CONTENT)"),
+            `the last line after a blocked answer: ${last.text}`
+        );
+        const lines = (await chat(page)).length;
+        await say(page, "/block NEED_MORE_INPUT");
+        const added = (await chat(page)).slice(lines).map((l) => l.text);
+        check(added.length === 1 && added[0].startsWith("You: "), `after a deliberate silence: ${added}`);
+        check((await reply(page, "Hello.")).includes("Hello."), "no reply after the blocked answer");
+        await endSession(page);
+    },
+
     async "text turn over WebRTC"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "webrtc" });

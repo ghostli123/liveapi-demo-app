@@ -102,6 +102,13 @@ test("parseAll reads what an answer found with Google Search, before the end of 
     assert.deepEqual(types(GeminiLiveResponseMessage.parseAll({ server_content: { grounding_metadata: {} } })), []);
 });
 
+test("parseAll says why a turn ended, if the server does", () => {
+    const reason = (serverContent) => GeminiLiveResponseMessage.parseAll({ serverContent })[0].reason;
+    assert.equal(reason({ turnComplete: true, turnCompleteReason: "BLOCKLIST" }), "BLOCKLIST");
+    assert.equal(reason({ turn_complete: true, turn_complete_reason: "BLOCKLIST" }), "BLOCKLIST");
+    assert.equal(reason({ turnComplete: true }), "");
+});
+
 test("parseAll emits one event per model turn part", () => {
     const events = GeminiLiveResponseMessage.parseAll({
         serverContent: {

@@ -243,6 +243,19 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ws.close_code, 1011)
         self.assertEqual(msg.extra, "Internal error")
 
+    async def test_block_command(self):
+        ws = await self.open_session(setup_message())
+        await ws.send_json(text_turn("/block BLOCKLIST"))
+        self.assertEqual(
+            await self.receive(ws),
+            {
+                "serverContent": {
+                    "turnComplete": True,
+                    "turnCompleteReason": "BLOCKLIST",
+                }
+            },
+        )
+
 
 def _close_after_tasks():
     code = mock_live_api.MockSession.close_after.__code__

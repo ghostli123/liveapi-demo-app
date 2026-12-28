@@ -119,7 +119,9 @@ class GeminiLiveResponseMessage {
                 add("INTERRUPT");
             }
             if (field(content, "turnComplete", "turn_complete")) {
-                add("END_OF_TURN");
+                add("END_OF_TURN", "", {
+                    reason: str(field(content, "turnCompleteReason", "turn_complete_reason")),
+                });
             }
         }
 
