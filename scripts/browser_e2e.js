@@ -369,9 +369,20 @@ const scenarios = {
             await auditAt(state);
             await resize(page, { width: 412, height: 915 });
             await auditAt(`${state} at phone width`);
+            await page.emulateMedia({ colorScheme: "dark" });
+            await page.waitForTimeout(300); // Some Material colors fade.
+            await auditAt(`${state} at phone width, dark`);
+            await page.emulateMedia({ colorScheme: "light" });
             await resize(page, desktop);
         };
         await page.waitForTimeout(1000); // Let the Material components render.
+        // Light text on a page that stayed white would fail the audits below, but
+        // a page that ignores the dark theme altogether would pass them.
+        const background = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+        const light = await background();
+        await page.emulateMedia({ colorScheme: "dark" });
+        check((await background()) !== light, "the page ignores the system's dark theme");
+        await page.emulateMedia({ colorScheme: "light" });
         await audit("idle");
         // One status label shows at a time, and "connecting" and "model
         // speaking" don't stay up for an audit (the mock never speaks), so show

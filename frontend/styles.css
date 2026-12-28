@@ -8,6 +8,82 @@
   --md-sys-color-surface-container: #f3f4f6;
   --md-sys-color-on-surface-variant: #43474e;
   --md-sys-color-outline: #73777f;
+
+  --gcp-bg: #F8F9FA;
+  --gcp-surface: #FFFFFF;
+  --gcp-blue: #1A73E8;
+  --gcp-on-blue: #FFFFFF;
+  --gcp-text-primary: #202124;
+  --gcp-text-secondary: #5F6368;
+  --gcp-border: #DADCE0;
+  --gcp-disabled-bg: #E0E0E0;
+  --gcp-active-blue-bg: #E8F0FE;
+  /* --gcp-blue is under 4.5:1 on the active background. */
+  --gcp-active-blue-text: #1967D2;
+
+  --chat-user: #0b57d0;
+  --chat-model: #1f1f1f;
+  --chat-error: #b3261e;
+
+  --disconnected-bg: #ffebee;
+  --disconnected-text: #b71c1c;
+  --connecting-bg: #fffde7;
+  --connecting-text: #a15c00;
+  --connected-bg: #e8f5e9;
+  --connected-text: #2e7d32;
+  --speaking-bg: #e3f2fd;
+  --speaking-text: #1565c0;
+  --hearing-bg: #f3e5f5;
+  --hearing-text: #6a1b9a;
+}
+
+/* The system's dark theme. index.html's color-scheme meta tag does the same for
+   what the browser draws: scrollbars, the native inputs and the video controls. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* Material's own dark colors, except for the neutral surfaces. */
+    --md-sys-color-primary: #d0bcff;
+    --md-sys-color-on-primary: #381e72;
+    --md-sys-color-secondary: #ccc2dc;
+    --md-sys-color-secondary-container: #4a4458;
+    --md-sys-color-on-secondary-container: #e8def8;
+    --md-sys-color-error: #f2b8b5;
+    --md-sys-color-on-error-container: #f9dedc;
+    --md-sys-color-surface: #202124;
+    --md-sys-color-surface-container: #2a2b2f;
+    --md-sys-color-surface-container-high: #303134;
+    --md-sys-color-surface-container-highest: #3c4043;
+    --md-sys-color-on-surface: #e8eaed;
+    --md-sys-color-on-surface-variant: #c4c7cc;
+    --md-sys-color-outline: #8e9299;
+    --md-sys-color-outline-variant: #4a4d52;
+
+    --gcp-bg: #17181a;
+    --gcp-surface: #202124;
+    --gcp-blue: #8ab4f8;
+    --gcp-on-blue: #202124;
+    --gcp-text-primary: #e8eaed;
+    --gcp-text-secondary: #a8adb3;
+    --gcp-border: #45484d;
+    --gcp-disabled-bg: #3c4043;
+    --gcp-active-blue-bg: #283a56;
+    --gcp-active-blue-text: #a8c7fa;
+
+    --chat-user: #a8c7fa;
+    --chat-model: #e8eaed;
+    --chat-error: #f2b8b5;
+
+    --disconnected-bg: #4a2023;
+    --disconnected-text: #ffb4ab;
+    --connecting-bg: #42350f;
+    --connecting-text: #fdd663;
+    --connected-bg: #1c3a23;
+    --connected-text: #81c995;
+    --speaking-bg: #1b3657;
+    --speaking-text: #a8c7fa;
+    --hearing-bg: #42274d;
+    --hearing-text: #e0b0f0;
+  }
 }
 
 /* Configuration Column */
@@ -209,11 +285,11 @@ details .details-content {
 }
 
 .chat-user {
-    color: #0b57d0;
+    color: var(--chat-user);
 }
 
 .chat-model {
-    color: #1f1f1f;
+    color: var(--chat-model);
 }
 
 .chat-system {
@@ -222,7 +298,7 @@ details .details-content {
 }
 
 .chat-error {
-    color: #b3261e;
+    color: var(--chat-error);
     font-size: 12px;
 }
 
@@ -239,11 +315,11 @@ details .details-content {
 }
 
 /* Status Styles */
-#disconnected { background-color: #ffebee; color: #b71c1c; }
-#connecting { background-color: #fffde7; color: #a15c00; }
-#connected { background-color: #e8f5e9; color: #2e7d32; }
-#speaking { background-color: #e3f2fd; color: #1565c0; }
-#hearing { background-color: #f3e5f5; color: #6a1b9a; margin-left: 8px; }
+#disconnected { background-color: var(--disconnected-bg); color: var(--disconnected-text); }
+#connecting { background-color: var(--connecting-bg); color: var(--connecting-text); }
+#connected { background-color: var(--connected-bg); color: var(--connected-text); }
+#speaking { background-color: var(--speaking-bg); color: var(--speaking-text); }
+#hearing { background-color: var(--hearing-bg); color: var(--hearing-text); margin-left: 8px; }
 /* Only the icon pulses: faded text would fall below 4.5:1 contrast. */
 #connecting .material-symbols-outlined,
 #speaking .material-symbols-outlined,
@@ -342,8 +418,8 @@ details .details-content {
   position: absolute;
   top: 100%;
   left: 0;
-  background: #ffffff;
-  border: 1px solid #ccc;
+  background: var(--gcp-surface);
+  border: 1px solid var(--gcp-border);
   border-radius: 8px;
   padding: 15px;
   box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
@@ -354,17 +430,6 @@ details .details-content {
 /* --- Page layout (Google Cloud console look) --- */
 /* --- General Styling & Variables from BrandedVoice.html --- */
 :root {
-  --gcp-bg: #F8F9FA;
-  --gcp-surface: #FFFFFF;
-  --gcp-blue: #1A73E8;
-  --gcp-blue-hover: #1765CC;
-  --gcp-text-primary: #202124;
-  --gcp-text-secondary: #5F6368;
-  --gcp-border: #DADCE0;
-  --gcp-sidebar-bg: #F1F3F4;
-  --gcp-active-blue-bg: #E8F0FE;
-  /* --gcp-blue is under 4.5:1 on the active background. */
-  --gcp-active-blue-text: #1967D2;
   --font-family: 'Roboto', sans-serif;
 }
 
@@ -609,6 +674,12 @@ body {
   margin-bottom: 20px;
 }
 
+/* The browsers' own gray is under 4.5:1 on the dark theme. */
+#newVoiceName::placeholder {
+  color: var(--gcp-text-secondary);
+  opacity: 1;
+}
+
 .record-section {
   background-color: var(--gcp-bg);
   border: 1px solid var(--gcp-border);
@@ -633,7 +704,7 @@ body {
 
 #recordButton {
   background-color: var(--gcp-blue);
-  color: white;
+  color: var(--gcp-on-blue);
   border: none;
   padding: 10px 20px;
   border-radius: 4px;
@@ -646,7 +717,7 @@ body {
 
 #recordButton:disabled,
 #recordButton[aria-disabled="true"] {
-  background-color: #E0E0E0;
+  background-color: var(--gcp-disabled-bg);
   cursor: not-allowed;
   color: var(--gcp-text-secondary);
 }
