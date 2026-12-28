@@ -45,6 +45,7 @@ async function start() {
 
   // 2. Send the offer in setup, and apply the answer from setupComplete.
   const socket = ws = new WebSocket(WS_URL);
+  socket.binaryType = "arraybuffer";  // Server frames are binary. Reading Blobs can reorder them.
   socket.onopen = () => socket.send(JSON.stringify({
     setup: {
       model: `projects/${PROJECT_ID}/locations/${LOCATION}/publishers/google/models/gemini-3.8-live`,
@@ -57,8 +58,7 @@ async function start() {
 
   socket.onmessage = async (event) => {
     if (socket !== ws) return;  // Ignore a socket from a previous session.
-    // Server frames are binary (Blob).
-    const text = typeof event.data === "string" ? event.data : await event.data.text();
+    const text = typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data);
     const msg = JSON.parse(text);
     if (msg.setupComplete) {
       log(`[setup] session ${msg.setupComplete.sessionId}`);

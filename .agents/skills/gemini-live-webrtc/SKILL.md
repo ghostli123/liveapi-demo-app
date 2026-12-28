@@ -54,9 +54,12 @@ blocks playback.
    ```
 
 2. **Send the offer in `setup` and apply the answer.** Add `rtc_setup` to the
-   normal `setup` message. Server frames are binary, so read them as text first:
+   normal `setup` message. Server frames are binary; receive them as
+   `ArrayBuffer`s, because `await event.data.text()` on `Blob`s can finish out of
+   order in Firefox:
 
    ```javascript
+   ws.binaryType = "arraybuffer";
    ws.onopen = () => ws.send(JSON.stringify({
      setup: {
        model: `projects/${PROJECT_ID}/locations/${LOCATION}/` +
@@ -67,7 +70,7 @@ blocks playback.
    }));
    ws.onmessage = async (event) => {
      const text = typeof event.data === "string"
-       ? event.data : await event.data.text();
+       ? event.data : new TextDecoder().decode(event.data);
      const msg = JSON.parse(text);
      if (msg.setupComplete) {
        // Firefox ignores the answer's candidates unless they have a foundation.

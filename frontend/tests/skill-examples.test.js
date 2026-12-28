@@ -33,6 +33,7 @@ function loadPage(file, { prompt } = {}) {
         return tracks.at(-1);
     };
     vm.runInNewContext(script, {
+        TextDecoder,
         document: {
             getElementById: (id) => (elements[id] ??= { textContent: "", async play() {} }),
         },
@@ -81,6 +82,7 @@ function loadPage(file, { prompt } = {}) {
             constructor() {
                 sockets.push(this);
             }
+            binaryType = "blob";
             sent = [];
             send(message) {
                 this.sent.push(JSON.parse(message));
@@ -101,6 +103,26 @@ for (const file of ["voice-quickstart.html", "avatar-camera-tools.html"]) {
         });
         assert.equal(pcs[0].remoteDescription.type, "answer");
         assert.equal(pcs[0].remoteDescription.sdp, answerSdp.replace("candidate: 1", "candidate:0 1"));
+    });
+}
+
+/** Delivers a binary frame as a browser would; reading a Blob takes `readMs`. */
+function deliver(socket, message, readMs) {
+    const bytes = new TextEncoder().encode(JSON.stringify(message));
+    const blob = { text: () => new Promise((resolve) => setTimeout(resolve, readMs, JSON.stringify(message))) };
+    return socket.onmessage({ data: socket.binaryType === "arraybuffer" ? bytes.buffer : blob });
+}
+
+for (const file of ["voice-quickstart.html", "avatar-camera-tools.html"]) {
+    test(`${file} handles binary messages in the order they arrive`, async () => {
+        const { elements, sockets } = loadPage(file);
+        await elements.start.onclick();
+        const transcript = (text) => ({ serverContent: { outputTranscription: { text } } });
+        await Promise.all([
+            deliver(sockets[0], transcript("première"), 20),
+            deliver(sockets[0], transcript("second"), 0),
+        ]);
+        assert.equal(elements.log.textContent, "[model] première\n[model] second\n");
     });
 }
 

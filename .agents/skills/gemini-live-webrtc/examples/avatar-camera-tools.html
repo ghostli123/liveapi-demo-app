@@ -74,6 +74,7 @@ async function connect() {
   if (peer !== pc) return;  // Stopped while gathering.
 
   const socket = ws = new WebSocket(WS_URL);
+  socket.binaryType = "arraybuffer";  // Server frames are binary. Reading Blobs can reorder them.
 
   socket.onopen = () => {
     socket.send(JSON.stringify({
@@ -93,7 +94,7 @@ async function connect() {
 
   socket.onmessage = async (event) => {
     if (socket !== ws) return;  // Ignore a socket that has been replaced.
-    const text = typeof event.data === "string" ? event.data : await event.data.text();
+    const text = typeof event.data === "string" ? event.data : new TextDecoder().decode(event.data);
     const msg = JSON.parse(text);
 
     if (msg.setupComplete) {
