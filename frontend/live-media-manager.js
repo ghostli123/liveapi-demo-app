@@ -54,6 +54,7 @@ class LiveAudioOutputManager {
         this.muted = false;
         /** @type {GainNode | null} */
         this.gainNode = null; // Between the worklet and the speakers; see setMuted().
+        this.sinkId = ""; // The speaker's device ID; empty for the system's default. See setSpeaker().
         // Called with a message for the user the first time after a Connect
         // that the player crashes or a chunk is dropped because it couldn't
         // start; see reportFailure().
@@ -133,6 +134,15 @@ class LiveAudioOutputManager {
     }
 
     /**
+     * Plays through the given speaker from now on, also in later sessions.
+     * @param {string} sinkId - Its device ID; empty for the system's default.
+     */
+    async setSpeaker(sinkId) {
+        this.sinkId = sinkId;
+        await this.audioContext?.setSinkId(sinkId);
+    }
+
+    /**
      * Stops playback and closes the audio context so the browser can release
      * the output device between sessions. Also invalidates any in-flight
      * worklet load or queued chunks so they can't start or report errors after
@@ -199,10 +209,11 @@ class LiveAudioOutputManager {
         if (this.ready) return this.ready;
         if (this.failed && performance.now() < this.retryAt) return this.failed;
         const generation = this.generation;
+        // TypeScript doesn't know sinkId; browsers that can't pick a speaker ignore it.
+        const options = /** @type {AudioContextOptions} */ ({ sampleRate: 24000, sinkId: this.sinkId });
         let audioContext;
         try {
-            audioContext = new (window.AudioContext ||
-                window.webkitAudioContext)({ sampleRate: 24000 });
+            audioContext = new (window.AudioContext || window.webkitAudioContext)(options);
         } catch (error) {
             // E.g. no audio device, an unsupported sample rate, or a browser
             // without Web Audio. Callers get a rejection rather than a throw,

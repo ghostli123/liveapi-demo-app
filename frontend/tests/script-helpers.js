@@ -44,8 +44,12 @@ class FakeGeminiLiveAPI {
 }
 
 class FakeManager {
+    sinkId = "";
     setMuted(muted) {
         this.muted = muted;
+    }
+    async setSpeaker(sinkId) {
+        this.sinkId = sinkId;
     }
 }
 
@@ -221,6 +225,8 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         document,
         localStorage: fakeStorage(),
         sessionStorage: fakeStorage(),
+        navigator: {}, // No devices; Connect lists them.
+        requestAnimationFrame: () => 0,
         customElements: { whenDefined: () => Promise.resolve() },
         ResizeObserver: class {
             observe() {}

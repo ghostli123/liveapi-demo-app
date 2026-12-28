@@ -893,14 +893,14 @@ const scenarios = {
     async "settings survive a reload, and can be reset"(browser, run) {
         const page = await run.newPage(browser);
         const restored = () => page.waitForFunction(() => AppState.preferredTransport);
-        // The handle isn't kept, and the environment and the model change each other.
+        // The handle and the speaker aren't kept, and the environment and the model change each other.
         const read = () =>
             page.evaluate(() => {
                 const controls = document.querySelectorAll(
                     ["md-outlined-select", "md-outlined-text-field", "md-checkbox"].map((name) => `aside ${name}`).join()
                 );
                 return [...controls]
-                    .filter(({ id }) => !["handle", "envApiHost", "liveApiModel"].includes(id))
+                    .filter(({ id }) => !["handle", "speaker", "envApiHost", "liveApiModel"].includes(id))
                     .map(({ id, localName, checked, value, disabled }) => ({
                         id,
                         value: localName === "md-checkbox" ? checked : value,
@@ -969,6 +969,36 @@ const scenarios = {
             check((await notes()) === (session === "first" ? 1 : 2), `not one note in the ${session} session`);
             await endSession(page);
         }
+    },
+
+    async "the Speaker menu switches where the model plays"(browser, run) {
+        const page = await run.newPage(browser);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        // Starting the microphone is what lets the page see the speakers.
+        await page.click("#micOffBtn md-filled-icon-button");
+        await page.waitForFunction(() => !document.getElementById("micBtn").hidden);
+        if (BROWSER === "firefox") {
+            await page.waitForFunction(() => document.getElementById("audioSource").options.length > 0);
+            check(!(await page.isVisible("#speaker")), "the menu shows, but Firefox can't switch the audio player");
+            return;
+        }
+        await page.click("#speaker");
+        await page.click('#speaker md-select-option:has-text("Fake Audio Output 2")');
+        await page.waitForFunction(() => {
+            const { value } = document.getElementById("speaker");
+            const { audioContext } = AppState.liveAudioOutputManager;
+            return (
+                value &&
+                value !== "default" &&
+                /** @type {any} */ (audioContext).sinkId === value &&
+                audioContext.state === "running" &&
+                document.getElementById("video_player").sinkId === value
+            );
+        });
+        check(
+            !(await chat(page)).some(({ text }) => text.includes("applies from the next connection")),
+            "the chat says that the speaker applies later"
+        );
     },
 
     async "a reload during a session asks first"(browser, run) {

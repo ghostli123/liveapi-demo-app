@@ -1798,8 +1798,9 @@ function audioOutputWithFakeContexts({ holdAddModule = false } = {}) {
         wallNow: 0,
     };
     class FakeAudioContext {
-        constructor() {
+        constructor({ sinkId }) {
             if (fake.refuseContexts) throw new Error("NotSupportedError");
+            this.sinkId = sinkId;
             this.state = "suspended";
             this.destination = {};
             let failed = false;
@@ -1834,6 +1835,9 @@ function audioOutputWithFakeContexts({ holdAddModule = false } = {}) {
             this.state = "closed";
             return Promise.resolve();
         }
+        async setSinkId(sinkId) {
+            this.sinkId = sinkId;
+        }
     }
     class FakeWorkletNode {
         constructor(context) {
@@ -1865,6 +1869,18 @@ function audioOutputWithFakeContexts({ holdAddModule = false } = {}) {
 
 const AUDIO_CHUNK = Buffer.alloc(8).toString("base64");
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("a speaker applies to the running player and to later ones", async () => {
+    const { manager, fake } = audioOutputWithFakeContexts();
+    await manager.setSpeaker("headset"); // Before the first Connect.
+    manager.resume();
+    assert.equal(fake.contexts[0].sinkId, "headset");
+    await manager.setSpeaker("hdmi");
+    assert.equal(fake.contexts[0].sinkId, "hdmi");
+    manager.close(); // Disconnect.
+    manager.resume();
+    assert.equal(fake.contexts[1].sinkId, "hdmi");
+});
 
 test("a failed audio worklet load is retried on a new context", async () => {
     const { manager, fake } = audioOutputWithFakeContexts();

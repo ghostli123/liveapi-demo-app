@@ -294,7 +294,8 @@ initApplicationManagers();
 // --- Settings Persistence ---
 // Fields restored on reload, kept in localStorage (not cookies, which went to
 // the server with every request). Every setting in the sidebar except the
-// resumption handle, which only this tab remembers (saveHandle), and uploaded files.
+// resumption handle, which only this tab remembers (saveHandle), uploaded files,
+// and the speaker, which may be gone by then, like the microphone and the camera.
 const PERSISTED_FIELDS = [
     "transportMode",
     "location",
@@ -488,6 +489,7 @@ function resetSettings() {
 // Controls in the sidebar that act during a session, or say themselves when they apply.
 const NOT_FOR_NEXT_CONNECTION = new Set([
     "enableAvatarMode",
+    "speaker",
     "audioInterval",
     "videoInterval",
     "handle",
@@ -556,6 +558,7 @@ function initDOMEventListeners() {
     const listeners = [
         ["#cameraSource", "change", newCameraSelected],
         ["#audioSource", "change", newMicSelected],
+        ["#speaker", "change", useSelectedSpeaker],
         ["#micBtn md-filled-icon-button", "click", micBtnClick],
         ["#micOffBtn md-filled-icon-button", "click", micOffBtnClick],
         ["#cameraBtn md-filled-icon-button", "click", cameraBtnClick],
@@ -2193,6 +2196,29 @@ function newMicSelected() {
     }
 }
 
+/**
+ * Plays the model through the speaker in the menu: the video element plays avatars
+ * and everything over WebRTC, the audio player the rest.
+ */
+async function useSelectedSpeaker() {
+    const selected = AppUI.getValue("speaker");
+    const sinkId = !selected || selected === "default" ? "" : selected;
+    const player = AppState.liveAudioOutputManager;
+    if (sinkId === player.sinkId) return;
+    try {
+        await Promise.all([player.setSpeaker(sinkId), getAvatarVideoElement()?.setSinkId(sinkId)]);
+    } catch (err) {
+        console.error("Failed to switch the speaker:", err);
+        AppUI.showModal(`Could not switch the speaker: ${deviceErrorReason(err)}`);
+    }
+}
+
+/** Chrome and Edge on computers can. Firefox and Safari can't for the audio player. */
+function canPickSpeaker() {
+    const player = window.AudioContext?.prototype;
+    return Boolean(player && "setSinkId" in player && getAvatarVideoElement()?.setSinkId);
+}
+
 // --- Device Enumeration ---
 async function getAvailableDevices(deviceType, fallbackName) {
     if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
@@ -2253,14 +2279,18 @@ async function refreshDeviceLists() {
     // Plugging in a headset fires several device changes; a slow enumeration
     // from an earlier one must not replace the list a later one read.
     const attempt = ++AppState.deviceListAttempt;
-    const [cameras, mics] = await Promise.all([
+    const [cameras, mics, speakers] = await Promise.all([
         getAvailableDevices("videoinput", "Camera"),
         getAvailableDevices("audioinput", "Microphone"),
+        canPickSpeaker() ? getAvailableDevices("audiooutput", "Speaker") : [],
     ]);
     if (attempt !== AppState.deviceListAttempt) return;
     const mic = webRtcManagerIfActive()?.micStream || AppState.liveAudioInputManager.stream;
     setMaterialSelect(cameras, AppUI.getControl("cameraSource"), AppState.liveVideoManager.stream);
     setMaterialSelect(mics, AppUI.getControl("audioSource"), mic);
+    setMaterialSelect(speakers, AppUI.getControl("speaker"), null);
+    AppUI.setHidden("speaker", !speakers.some((speaker) => speaker.id)); // No IDs before the user allows the mic.
+    useSelectedSpeaker(); // The selected one may be gone: the menu is back at the default then.
 }
 
 // --- App Lifecycle Handlers (Connect / Disconnect) ---
@@ -2432,6 +2462,9 @@ function connectBtnClick() {
         avatarVideo.muted = false;
         avatarVideo.play().catch(() => {}); // No source yet; this only unlocks.
     }
+    // Chrome may not report that a speaker is gone (seen on Linux), and a video
+    // that starts on a missing one stays silent, even once switched.
+    refreshDeviceLists();
     AppUI.setText("usage-tokens", "--");
     AppUI.setText("response-latency", "--");
     AppUI.setText("server-session-id", "--");

@@ -1419,6 +1419,62 @@ test("the device menus show the camera and microphone in use, not the first in t
     assert.deepEqual(await shown(), ["cam-2", "mic-3"]);
 });
 
+test("the Speaker menu switches the audio player and the video element, and follows a speaker that goes away", async () => {
+    const speaker = (deviceId) => ({ kind: "audiooutput", deviceId, label: deviceId });
+    let speakers = [speaker("")]; // Before the user allows the microphone.
+    class AudioContext {
+        setSinkId() {}
+    }
+    const app = (window) =>
+        loadApp({
+            window: { location: { protocol: "http:", host: "localhost:1234" }, addEventListener() {}, ...window },
+            navigator: { mediaDevices: { enumerateDevices: async () => speakers } },
+            requestAnimationFrame: () => 0,
+            console: { log() {}, error() {} },
+        });
+    const { context, element, document } = app({ AudioContext });
+    document.querySelector = (selector) => element(selector.slice(1));
+    const menu = element("speaker");
+    const switches = [];
+    element("video_player").setSinkId = async (id) => {
+        if (id === "busy") throw new Error("device in use");
+        switches.push(id);
+    };
+    context.initDOMEventListeners();
+    const pick = async (id) => {
+        menu.value = id;
+        menu.listeners.change[0]();
+        await flush();
+    };
+    const player = context.AppState.liveAudioOutputManager;
+
+    await context.refreshDeviceLists();
+    assert.equal(menu.hidden, true);
+
+    speakers = ["default", "headset", "busy"].map(speaker);
+    await context.refreshDeviceLists();
+    assert.deepEqual([menu.hidden, menu.value], [false, "default"]);
+    assert.deepEqual(switches, []); // Already on the default.
+
+    await pick("headset");
+    assert.deepEqual([player.sinkId, switches], ["headset", ["headset"]]);
+    await context.refreshDeviceLists();
+    assert.deepEqual([menu.value, switches.length], ["headset", 1]);
+
+    speakers = [speaker("default"), speaker("busy")];
+    await context.refreshDeviceLists();
+    assert.deepEqual([menu.value, player.sinkId, switches], ["default", "", ["headset", ""]]);
+
+    await pick("busy");
+    assert.equal(element("dialogMessage").textContent, "Could not switch the speaker: device in use");
+
+    // Firefox and Safari: the video element can switch, the audio player can't.
+    const other = app({ AudioContext: class {} });
+    other.element("video_player").setSinkId = async () => {};
+    await other.context.refreshDeviceLists();
+    assert.equal(other.element("speaker").hidden, true);
+});
+
 test("multi-part avatar recordings become links, released by the next Connect", () => {
     const urls = { created: [], revoked: [] };
     const { context, element, document } = loadApp({
