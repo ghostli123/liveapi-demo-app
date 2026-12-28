@@ -3,7 +3,9 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { FakeGeminiLiveAPI, loadApp, loadSession, flush, plainJson, recordDialogs } = require("./script-helpers");
+const {
+    FakeGeminiLiveAPI, fakeElement, loadApp, loadSession, flush, plainJson, recordDialogs,
+} = require("./script-helpers");
 
 test("bufferToWave writes a 16-bit PCM WAV, clamping samples", async () => {
     const { context } = loadApp();
@@ -44,7 +46,7 @@ function fakeRecordingDevices({ deferStop = false } = {}) {
     const timers = [];
     const getUserMedia = (constraints) =>
         new Promise((resolve, reject) => {
-            const track = { stopped: false, stop() { this.stopped = true; } };
+            const track = { stopped: false, stop() { this.stopped = true; }, getSettings: () => ({ deviceId: "usb" }) };
             const stream = { track, getTracks: () => [track] };
             prompts.push({
                 constraints,
@@ -120,6 +122,35 @@ test("a branded voice is recorded with the microphone picked in the menu, or any
         { audio: true },
         { audio: { deviceId: { exact: "headset" } } },
     ]);
+});
+
+test("allowing the microphone for a recording lists the devices, with the one in use selected", async () => {
+    const devices = fakeRecordingDevices();
+    let allowed = false;
+    devices.globals.navigator.mediaDevices.enumerateDevices = async () =>
+        ["built-in", "usb"].map((name) => ({
+            kind: "audioinput",
+            deviceId: allowed ? name : "",
+            label: allowed ? name : "",
+        }));
+    const { context, element, document } = loadApp({ ...devices.globals, requestAnimationFrame: () => 0 });
+    document.createElement = () => fakeElement("");
+    await context.refreshDeviceLists();
+    assert.equal(element("audioSource").value, "");
+
+    context.openModal();
+    element("newVoiceName").value = "Kai";
+    const click = context.handleRecordClick();
+    allowed = true;
+    devices.prompts[0].grant();
+    await click;
+    await flush();
+    assert.equal(element("audioSource").value, "usb");
+
+    context.closeModal();
+    await flush();
+    await context.refreshDeviceLists();
+    assert.equal(element("audioSource").value, "usb"); // For the session's first start too.
 });
 
 test("a mic granted after the recording dialog closed is released, not recorded", async () => {
@@ -740,8 +771,8 @@ test("recording a branded voice ends an open turn and silences the session's mic
             const { context, element } = loadApp({ ...devices.globals, performance });
             const { AppState } = context;
             const api = AppState.geminiLiveApi;
-            const track = { enabled: true };
-            const stream = { getAudioTracks: () => [track] };
+            const track = { enabled: true, getSettings: () => ({}) };
+            const stream = { getAudioTracks: () => [track], getTracks: () => [track] };
             api.transportMode = transport;
             api.webRtcManager = { micStream: transport === "webrtc" ? stream : null };
             AppState.liveAudioInputManager.stream = transport === "websocket" ? stream : null;

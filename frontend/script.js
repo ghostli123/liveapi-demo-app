@@ -1,7 +1,7 @@
 // @ts-check
 /**
  * Global application state and UI coordinator for the Gemini Realtime Demo web application.
- * Manages WebSocket connections, media devices (camera/mic/screen), Cookie persistence,
+ * Manages WebSocket connections, media devices (camera/mic/screen), settings persistence,
  * tool/function calling declarations, and secure DOM manipulations.
  */
 
@@ -2335,7 +2335,10 @@ async function refreshDeviceLists() {
         canPickSpeaker() ? getAvailableDevices("audiooutput", "Speaker") : [],
     ]);
     if (attempt !== AppState.deviceListAttempt) return;
-    const mic = webRtcManagerIfActive()?.micStream || AppState.liveAudioInputManager.stream;
+    const mic =
+        webRtcManagerIfActive()?.micStream ||
+        AppState.liveAudioInputManager.stream ||
+        AppState.mediaRecorder?.stream; // A branded voice being recorded.
     setMaterialSelect(cameras, AppUI.getControl("cameraSource"), AppState.liveVideoManager.stream);
     setMaterialSelect(mics, AppUI.getControl("audioSource"), mic);
     setMaterialSelect(speakers, AppUI.getControl("speaker"), null);
@@ -2819,6 +2822,7 @@ async function handleRecordClick() {
             recorder.start();
             AppState.recordingStartTime = performance.now();
             setRecording(true);
+            refreshDeviceLists(); // This can be the first time the user allows the microphone.
 
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");
             AppUI.setAriaDisabled("recordButton", true);
