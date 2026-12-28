@@ -1417,6 +1417,72 @@ const scenarios = {
         await endSession(page);
     },
 
+    async "keyboard shortcuts for the microphone and a spoken turn"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.evaluate(() => {
+            window.addEventListener("keydown", (event) => {
+                // The timer runs after every other listener, to see what the page did with the key.
+                if (event.code === "KeyD") setTimeout(() => (window.leftAlone = !event.defaultPrevented));
+            }, { capture: true });
+            const api = AppState.geminiLiveApi;
+            const send = api.sendVoiceActivityMessage.bind(api);
+            window.turns = [];
+            api.sendVoiceActivityMessage = (start) => {
+                window.turns.push(start);
+                return send(start);
+            };
+        });
+        const isMicOn = () => page.evaluate(() => !document.getElementById("micBtn").hidden);
+        /** Resolves to whether the page left the key to the browser. */
+        const press = async (key) => {
+            await page.evaluate(() => {
+                window.leftAlone = null;
+            });
+            await page.keyboard.press(key);
+            await page.waitForFunction(() => window.leftAlone !== null);
+            return page.evaluate(() => window.leftAlone);
+        };
+
+        await startSession(page, {
+            transport: "websocket",
+            modality: "AUDIO",
+            before: () => (document.getElementById("disableDetection").checked = true),
+        });
+        await page.fill("#text-message textarea", "A draft");
+        check(!(await press("Control+d")), "Ctrl+D also went to the browser");
+        check(await isMicOn(), "Ctrl+D in the message box didn't turn the microphone on");
+        // A letter typed on a menu picks an option: D is de-DE here.
+        await page.focus("#voiceLocale");
+        await press("Control+d");
+        check(!(await isMicOn()), "Ctrl+D on a menu didn't turn the microphone off");
+        const locale = await page.evaluate(() => document.getElementById("voiceLocale").value);
+        check(locale !== "de-DE", "Ctrl+D on the Voice Locale menu picked de-DE");
+        // A menu that got the key would wait for more letters, and Enter wouldn't open it.
+        await page.keyboard.press("Enter");
+        await page
+            .waitForFunction(() => document.getElementById("voiceLocale").open, null, { timeout: 5000 })
+            .catch(() => {
+                throw new Error("the Voice Locale menu doesn't open after Ctrl+D on it");
+            });
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !document.getElementById("voiceLocale").open);
+
+        await press("Control+Shift+d");
+        const turnShows = (text) =>
+            page.waitForFunction((t) => document.getElementById("turnBtn").textContent === t, text, { timeout: 10000 });
+        await turnShows("Done speaking");
+        check(await isMicOn(), "Ctrl+Shift+D didn't turn the microphone on for the turn");
+        await press("Control+Shift+d");
+        await turnShows("Start speaking");
+        const turns = await page.evaluate(() => window.turns);
+        check(turns.join() === "true,false", `activity messages: ${turns}`);
+        const draft = await page.evaluate(() => document.getElementById("text-message").value);
+        check(draft === "A draft", `the message box has: ${draft}`);
+        await endSession(page);
+        check(await press("Control+d"), "Ctrl+D without a session was kept from the browser");
+        check(!(await isMicOn()), "Ctrl+D without a session turned the microphone on");
+    },
+
     async "repeated GoAways stop resuming after the limit"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);

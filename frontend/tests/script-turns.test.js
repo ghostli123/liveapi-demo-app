@@ -527,3 +527,46 @@ test("Save chat is available from the first message and saves every line", () =>
     assert.deepEqual(blobs, ["You: Hi.\nBye.\nDisconnected.\n"]);
     assert.match(links[0].download, /^chat_\d+\.txt$/);
 });
+
+test("Ctrl+D clicks the microphone button and Ctrl+Shift+D the turn button, on a Mac with Command", () => {
+    for (const [platform, modifier, other, title] of [
+        ["Linux x86_64", "ctrlKey", "metaKey", "Ctrl+D"],
+        ["MacIntel", "metaKey", "ctrlKey", "⌘D"],
+    ]) {
+        const { context, element, document } = loadSession({ navigator: { platform } });
+        const clicked = [];
+        for (const id of ["micBtn", "micOffBtn", "turnBtnWrap"]) {
+            const button = { title: id, click: () => clicked.push(id) };
+            element(id).querySelector = () => button;
+        }
+        element("micBtn").hidden = true; // The mic is off.
+        context.initDOMEventListeners();
+        assert.equal(element("micBtn").querySelector().title, `micBtn (${title})`);
+
+        /** Presses a key; returns whether the page kept it from the browser and the focused control. */
+        const press = (event) => {
+            const did = [];
+            const key = { key: "d", code: "KeyD", [modifier]: true, ...event };
+            key.preventDefault = () => did.push("prevented");
+            key.stopPropagation = () => did.push("stopped");
+            for (const listener of document.listeners.keydown) listener(key);
+            return did.join() === "prevented,stopped";
+        };
+        assert.equal(press({}), true);
+        assert.equal(press({ repeat: true }), true); // Held down: no second click.
+        assert.equal(press({ key: "D", shiftKey: true }), true);
+        assert.equal(press({ key: "в" }), true); // A Russian layout.
+        assert.deepEqual(clicked, ["micOffBtn", "turnBtnWrap", "micOffBtn"]);
+
+        clicked.length = 0;
+        element("turnBtnWrap").hidden = true; // Speech detection is on.
+        assert.equal(press({ shiftKey: true }), false);
+        assert.equal(press({ [modifier]: false }), false); // Typing.
+        assert.equal(press({ [modifier]: false, [other]: true }), false);
+        assert.equal(press({ altKey: true }), false);
+        assert.equal(press({ key: "e" }), false); // The D key's place on a Dvorak layout.
+        element("disconnected").hidden = false; // No session.
+        assert.equal(press({}), false);
+        assert.deepEqual(clicked, []);
+    }
+});

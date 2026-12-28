@@ -710,6 +710,7 @@ function initDOMEventListeners() {
     }
 
     initMetricsDisclosure();
+    initShortcuts();
 }
 
 /** Opens or closes the metrics panel and tells assistive technology which. */
@@ -747,6 +748,46 @@ function initMetricsDisclosure() {
     container.addEventListener("focusout", (event) => {
         if (!container.contains(/** @type {Node | null} */ (event.relatedTarget))) setMetricsOpen(false);
     });
+}
+
+/**
+ * Ctrl+D turns the microphone on or off, as in Google Meet, and Ctrl+Shift+D is
+ * "Start speaking" / "Done speaking". On a Mac it's Command: Ctrl+D deletes text.
+ */
+function initShortcuts() {
+    const onMac = /^(Mac|iP)/.test(navigator.platform);
+    const keys = onMac ? { mic: "⌘D", turn: "⇧⌘D" } : { mic: "Ctrl+D", turn: "Ctrl+Shift+D" };
+    for (const [id, shortcut] of [["micBtn", keys.mic], ["micOffBtn", keys.mic], ["turnBtnWrap", keys.turn]]) {
+        const button = shortcutButton(id);
+        if (button) button.title += ` (${shortcut})`;
+    }
+    // Capture, and stopped there: a focused Material menu would take the D as the first letter of an option.
+    document.addEventListener("keydown", (event) => {
+        const modifiers = onMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+        if (modifiers && !event.altKey && isKeyD(event)) shortcutPressed(event);
+    }, { capture: true });
+}
+
+/** On a layout without Latin letters (Russian, Arabic...) the key's place counts, as for the browser's own shortcuts. */
+function isKeyD({ key, code }) {
+    return key.toLowerCase() === "d" || (code === "KeyD" && !/^[a-z]$/i.test(key));
+}
+
+/** @returns {HTMLElement | null | undefined} */
+function shortcutButton(wrapperId) {
+    return AppUI.getElement(wrapperId)?.querySelector("md-filled-icon-button, md-filled-tonal-button");
+}
+
+/** Clicks the button the shortcut is for. Without a session the keys stay the browser's (bookmarks). */
+function shortcutPressed(event) {
+    const id = event.shiftKey ? "turnBtnWrap" : isMicOn() ? "micBtn" : "micOffBtn";
+    if (!AppUI.isHidden("disconnected") || AppUI.isHidden(id)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    shortcutButton(id)?.click(); // Ignored while the button is disabled.
+    // The focus is elsewhere, so a screen reader wouldn't notice the change.
+    if (!event.shiftKey) AppUI.setText("connection-announcer", isMicOn() ? "Microphone on" : "Microphone off");
 }
 
 const COMMON_ONLY_MODELS = new Set([
