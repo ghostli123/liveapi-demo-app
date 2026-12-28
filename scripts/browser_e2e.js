@@ -182,12 +182,32 @@ async function resize(page, { width, height }) {
     await page.waitForTimeout(300); // Let the layout settle.
 }
 
-async function say(page, text, waitMs = 9000) {
+async function send(page, text) {
     await page.fill("#text-message textarea", text).catch(() =>
         page.evaluate((t) => (document.getElementById("text-message").value = t), text)
     );
     await page.press("#text-message", "Enter");
-    await page.waitForTimeout(waitMs);
+}
+
+// Sends text and waits for the end of the model's turn.
+async function say(page, text) {
+    await page.evaluate(() => {
+        const api = AppState.geminiLiveApi;
+        const receive = api.onReceiveResponse;
+        window.turnEnded = false;
+        api.onReceiveResponse = (message) => {
+            receive(message);
+            if (message.type !== "END_OF_TURN") return;
+            window.turnEnded = true;
+            api.onReceiveResponse = receive;
+        };
+    });
+    await send(page, text);
+    await page.waitForFunction(() => window.turnEnded, null, { timeout: 30000 }).catch((error) => {
+        throw new Error(`the model's turn didn't end after "${text}": ${error.message}`, { cause: error });
+    });
+    // The Live API doesn't promise that transcripts come before the end of the turn.
+    if (!MOCK) await page.waitForTimeout(1000);
 }
 
 const chat = (page) =>
@@ -199,9 +219,9 @@ const modelLines = async (page) => (await chat(page)).filter((l) => l.kind.inclu
 // Says text and returns the model lines that came after it, joined. The chat
 // keeps earlier replies across a resume, so the last line alone could be from
 // before it.
-async function reply(page, text, waitMs) {
+async function reply(page, text) {
     const before = (await modelLines(page)).length;
-    await say(page, text, waitMs);
+    await say(page, text);
     return (await modelLines(page))
         .slice(before)
         .map((l) => l.text)
@@ -231,21 +251,24 @@ async function checkResumedAfterLoss(page) {
         (await chat(page)).some((l) => l.text === "Lost the connection to the server. Resuming the session..."),
         "the chat doesn't say why the session resumes"
     );
-    const answer = await reply(page, "Hello again.", 2000);
+    const answer = await reply(page, "Hello again.");
     check(answer.length > 0, "no reply after the resume");
     await endSession(page);
 }
 
 // Runs axe-core in the page and returns its WCAG 2.1 A/AA and best-practice
-// violations, one line each.
-async function accessibilityViolations(page) {
+// violations, one line each. With colorsOnly, only the rules that a change of
+// colors can break, which takes about half the time.
+async function accessibilityViolations(page, { colorsOnly = false } = {}) {
     if (!(await page.evaluate(() => "axe" in window))) {
         await page.evaluate(fs.readFileSync(require.resolve("axe-core/axe.min.js"), "utf8"));
     }
-    const violations = await page.evaluate(async () => {
-        const tags = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"];
+    const runOnly = colorsOnly
+        ? { type: "rule", values: ["color-contrast", "link-in-text-block"] }
+        : { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"] };
+    const violations = await page.evaluate(async (runOnly) => {
         // No preload: fetching the font stylesheets breaks the page's connect-src.
-        const result = await axe.run(document, { preload: false, runOnly: { type: "tag", values: tags } });
+        const result = await axe.run(document, { preload: false, runOnly });
         return result.violations.flatMap(({ id, nodes }) => {
             // md-dialog passes its label on to the <dialog> inside it, but axe still
             // reads it on the host, as text outside any landmark.
@@ -254,7 +277,7 @@ async function accessibilityViolations(page) {
                 .filter((target) => id !== "region" || target !== "#dialog");
             return targets.length ? [`${id} (${targets.join(", ")})`] : [];
         });
-    });
+    }, runOnly);
     return violations;
 }
 
@@ -358,8 +381,8 @@ const scenarios = {
     async "no accessibility violations (axe-core)"(browser, run) {
         const page = await run.newPage(browser);
         const desktop = page.viewportSize();
-        const auditAt = async (state) => {
-            const violations = await accessibilityViolations(page);
+        const auditAt = async (state, options) => {
+            const violations = await accessibilityViolations(page, options);
             check(violations.length === 0, `${state}: ${violations.join("; ")}`);
         };
         // axe skips what it can't scroll into view, and the desktop sidebar
@@ -371,7 +394,7 @@ const scenarios = {
             await auditAt(`${state} at phone width`);
             await page.emulateMedia({ colorScheme: "dark" });
             await page.waitForTimeout(300); // Some Material colors fade.
-            await auditAt(`${state} at phone width, dark`);
+            await auditAt(`${state} at phone width, dark`, { colorsOnly: true });
             await page.emulateMedia({ colorScheme: "light" });
             await resize(page, desktop);
         };
@@ -436,7 +459,7 @@ const scenarios = {
         );
         await page.evaluate(() => (document.getElementById("text-message").value = ""));
         await startSession(page, { transport: "websocket" });
-        await say(page, "Say hello in one short sentence.", 4000);
+        await say(page, "Say hello in one short sentence.");
         // Enough lines, of every kind, that the chat scrolls: it has to be
         // reachable from the keyboard then.
         const scrolls = await page.evaluate(() => {
@@ -1152,12 +1175,12 @@ const scenarios = {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
         const start = () => startSession(page, { transport: "websocket", modality: "TEXT" });
-        const knowsColor = async () => /teal/i.test(await reply(page, "What is my favorite color?", 2000));
+        const knowsColor = async () => /teal/i.test(await reply(page, "What is my favorite color?"));
         await start();
-        await say(page, "My favorite color is teal.", 2000);
+        await say(page, "My favorite color is teal.");
         await waitForHandle(page);
         for (const ending of ["the first session", "the continued one"]) {
-            await say(page, "/close 1011 Internal", 0);
+            await send(page, "/close 1011 Internal");
             await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 10000 });
             const last = (await chat(page)).pop().text;
             check(last.startsWith("Connect will continue"), `the last line after ${ending} ended: ${last}`);
@@ -1190,6 +1213,9 @@ const scenarios = {
         if (MOCK) {
             run.notChecked("avatar video (the mock sends none)");
         } else {
+            await page
+                .waitForFunction(() => document.getElementById("video_player").currentTime > 0, null, { timeout: 10000 })
+                .catch(() => {}); // The check below says what the video did.
             const video = await page.evaluate(() => {
                 const v = document.getElementById("video_player");
                 return { width: v.videoWidth, time: v.currentTime };
@@ -1272,7 +1298,7 @@ const scenarios = {
     async "resumption keeps the conversation"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket", modality: "AUDIO" });
-        await say(page, "My favorite fruit is mango. Just say OK.", 6000);
+        await say(page, "My favorite fruit is mango. Just say OK.");
         await waitForHandle(page);
         await page.evaluate(() => handleSessionResumptionReconnect()); // As on GoAway.
         await waitConnected(page);
@@ -1303,9 +1329,16 @@ const scenarios = {
             page,
             "Call create_appointment now: client Jane Doe, client id JD-42, type haircut, " +
                 "2026-12-01 at 15:30:00, location Main Street Salon, duration 30 minutes. " +
-                "Do not ask questions.",
-            15000
+                "Do not ask questions."
         );
+        // A model may end its turn at the call and answer in another one.
+        await page
+            .waitForFunction(() => {
+                const lines = [...document.querySelectorAll("#text-chat > *")];
+                const result = lines.findIndex((l) => l.textContent.startsWith("Simulated result of"));
+                return result >= 0 && lines.slice(result).some((l) => l.classList.contains("chat-model"));
+            }, null, { timeout: 15000 })
+            .catch(() => {}); // The checks below say what is missing.
         const lines = await chat(page);
         check(lines.some((l) => l.text.startsWith("Function call: create_appointment")), "no function call");
         check(!lines.some((l) => l.kind.includes("chat-error")), "function call failed");
@@ -1342,15 +1375,15 @@ const scenarios = {
         });
         const wakeLocks = () => page.evaluate(() => window.wakeLocks.map((lock) => (lock.released ? "released" : "held")).join());
         await startSession(page, { transport: "websocket", modality: "AUDIO" });
-        await say(page, "My favorite fruit is mango.", 1000);
+        await say(page, "My favorite fruit is mango.");
         await waitForHandle(page);
         const sessionId = await getSessionId(page);
         // The mock sends goAway, then closes the connection 1 s later.
-        await say(page, "/goaway 1", 0);
+        await send(page, "/goaway 1");
         await waitForNewSession(page, sessionId);
         await page.waitForTimeout(2000); // Past the old connection's close.
         check((await wakeLocks()) === "held", `wake locks after the resume: ${(await wakeLocks()) || "none"}`);
-        const answer = await reply(page, "What is my favorite fruit?", 2000);
+        const answer = await reply(page, "What is my favorite fruit?");
         check(/mango/i.test(answer), `reply after resume: ${answer || "none"}`);
         check((await dialog(page)) === null, `GoAway showed: ${await dialog(page)}`);
         await endSession(page);
@@ -1373,7 +1406,7 @@ const scenarios = {
             return Math.round(right - row.getBoundingClientRect().right);
         });
         check(clipped <= 0, `the media controls run ${clipped} px out of their row`);
-        await say(page, "Hello.", 1000);
+        await say(page, "Hello.");
         await waitForHandle(page);
         // Press "Start speaking" and send text right after resume() drops the
         // old connection, before the new one is set up.
@@ -1393,7 +1426,7 @@ const scenarios = {
                 return resumed;
             };
         });
-        await say(page, "/goaway 1", 0);
+        await send(page, "/goaway 1");
         await page
             .waitForFunction(() => window.duringResume && AppState.geminiLiveApi.isSetupComplete, null, {
                 timeout: 15000,
@@ -1423,7 +1456,7 @@ const scenarios = {
             timeout: 5000,
         });
         await page.click("#turnBtn");
-        const answer = await reply(page, "Hello again.", 2000);
+        const answer = await reply(page, "Hello again.");
         check(answer.length > 0, "no reply after resume");
         await endSession(page);
     },
@@ -1506,13 +1539,13 @@ const scenarios = {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket", modality: "AUDIO" });
-        await say(page, "Hello.", 1000);
+        await say(page, "Hello.");
         await waitForHandle(page);
         const sessionIds = [];
         for (let i = 0; i < 4; i++) {
             sessionIds.push(await getSessionId(page));
             // The last connection isn't resumed, so let the mock close it soon.
-            await say(page, i < 3 ? "/goaway 30" : "/goaway 1", 0);
+            await send(page, i < 3 ? "/goaway 30" : "/goaway 1");
             if (i === 3) break;
             await waitForNewSession(page, sessionIds[i]);
         }
@@ -1532,7 +1565,7 @@ const scenarios = {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket", modality: "AUDIO" });
-        await say(page, "Hello.", 1000);
+        await say(page, "Hello.");
         await waitForHandle(page);
         // A page can't drop its own TCP connection, so report the close a
         // browser gives for one: code 1006, no reason.
@@ -1559,7 +1592,7 @@ const scenarios = {
         });
         await startSession(page, { transport: "websocket", modality: "AUDIO" });
         const sessionId = await getSessionId(page);
-        await say(page, "Hello.", 0);
+        await send(page, "Hello.");
         await waitForNewSession(page, sessionId, 30000);
         await checkResumedAfterLoss(page);
     },
@@ -1610,7 +1643,7 @@ const scenarios = {
         const disabled = () => page.evaluate(() => document.getElementById("saveChatBtn").softDisabled);
         check(await disabled(), "Save chat is available with nothing to save");
         await startSession(page, { transport: "websocket", modality: "AUDIO" });
-        await say(page, "Is \u0645\u0631\u062d\u0628\u0627 a greeting?", MOCK ? 1000 : 9000);
+        await say(page, "Is \u0645\u0631\u062d\u0628\u0627 a greeting?");
         await endSession(page);
         check(!(await disabled()), "Save chat is disabled after a conversation");
         const [download] = await Promise.all([page.waitForEvent("download"), page.click("#saveChatBtn")]);
@@ -1672,7 +1705,7 @@ const scenarios = {
             if ("idle_timeout_s" in json) json.idle_timeout_s = 5;
         });
         await startSession(page, { transport: "websocket", modality: "AUDIO" });
-        await say(page, "Say hi.", 0);
+        await send(page, "Say hi.");
         const saidAt = Date.now();
         await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 30000 });
         const elapsed = Date.now() - saidAt;
