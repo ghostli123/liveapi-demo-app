@@ -1448,6 +1448,14 @@ const scenarios = {
             modality: "AUDIO",
             before: () => (document.getElementById("disableDetection").checked = true),
         });
+        // On the button that takes the focus: screen readers don't read the tooltip around it.
+        const announced = await page.evaluate(() =>
+            ["#micBtn md-filled-icon-button", "#micOffBtn md-filled-icon-button", "#turnBtn"].map((selector) => {
+                const button = document.querySelector(selector);
+                return button.shadowRoot.querySelector("button").getAttribute("aria-keyshortcuts");
+            })
+        );
+        check(announced.join() === "Control+D,Control+D,Control+Shift+D", `shortcuts on the buttons: ${announced}`);
         await page.fill("#text-message textarea", "A draft");
         check(!(await press("Control+d")), "Ctrl+D also went to the browser");
         check(await isMicOn(), "Ctrl+D in the message box didn't turn the microphone on");

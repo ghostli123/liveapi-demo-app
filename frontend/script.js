@@ -756,11 +756,13 @@ function initMetricsDisclosure() {
  */
 function initShortcuts() {
     const onMac = /^(Mac|iP)/.test(navigator.platform);
-    const keys = onMac ? { mic: "⌘D", turn: "⇧⌘D" } : { mic: "Ctrl+D", turn: "Ctrl+Shift+D" };
-    for (const [id, shortcut] of [["micBtn", keys.mic], ["micOffBtn", keys.mic], ["turnBtnWrap", keys.turn]]) {
-        const button = shortcutButton(id);
-        if (button) button.title += ` (${shortcut})`;
-    }
+    /** @type {[string, string]} The tooltip's text and the aria-keyshortcuts value. */
+    const mic = onMac ? ["⌘D", "Meta+D"] : ["Ctrl+D", "Control+D"];
+    /** @type {[string, string]} */
+    const turn = onMac ? ["⇧⌘D", "Meta+Shift+D"] : ["Ctrl+Shift+D", "Control+Shift+D"];
+    showShortcut("micBtn", ...mic);
+    showShortcut("micOffBtn", ...mic);
+    showShortcut("turnBtnWrap", ...turn);
     // Capture, and stopped there: a focused Material menu would take the D as the first letter of an option.
     document.addEventListener("keydown", (event) => {
         const modifiers = onMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
@@ -768,12 +770,21 @@ function initShortcuts() {
     }, { capture: true });
 }
 
+/** Shows a shortcut in a button's tooltip, and gives it to the inner button: screen readers read that one. */
+async function showShortcut(id, label, ariaKeys) {
+    const button = shortcutButton(id);
+    if (!button) return;
+    button.title += ` (${label})`;
+    await button.updateComplete;
+    button.shadowRoot?.querySelector("button")?.setAttribute("aria-keyshortcuts", ariaKeys);
+}
+
 /** On a layout without Latin letters (Russian, Arabic...) the key's place counts, as for the browser's own shortcuts. */
 function isKeyD({ key, code }) {
     return key.toLowerCase() === "d" || (code === "KeyD" && !/^[a-z]$/i.test(key));
 }
 
-/** @returns {HTMLElement | null | undefined} */
+/** @returns {FormControl | null | undefined} */
 function shortcutButton(wrapperId) {
     return AppUI.getElement(wrapperId)?.querySelector("md-filled-icon-button, md-filled-tonal-button");
 }

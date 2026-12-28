@@ -528,20 +528,28 @@ test("Save chat is available from the first message and saves every line", () =>
     assert.match(links[0].download, /^chat_\d+\.txt$/);
 });
 
-test("Ctrl+D clicks the microphone button and Ctrl+Shift+D the turn button, on a Mac with Command", () => {
-    for (const [platform, modifier, other, title] of [
-        ["Linux x86_64", "ctrlKey", "metaKey", "Ctrl+D"],
-        ["MacIntel", "metaKey", "ctrlKey", "⌘D"],
+test("Ctrl+D clicks the microphone button and Ctrl+Shift+D the turn button, on a Mac with Command", async () => {
+    for (const [platform, modifier, other, title, ariaKeys] of [
+        ["Linux x86_64", "ctrlKey", "metaKey", "Ctrl+D", ["Control+D", "Control+D", "Control+Shift+D"]],
+        ["MacIntel", "metaKey", "ctrlKey", "⌘D", ["Meta+D", "Meta+D", "Meta+Shift+D"]],
     ]) {
         const { context, element, document } = loadSession({ navigator: { platform } });
         const clicked = [];
+        const announced = [];
         for (const id of ["micBtn", "micOffBtn", "turnBtnWrap"]) {
-            const button = { title: id, click: () => clicked.push(id) };
+            // Material's button renders the one that takes the focus later, in its shadow root.
+            const button = { title: id, click: () => clicked.push(id), shadowRoot: { querySelector: () => null } };
+            button.updateComplete = Promise.resolve().then(() => {
+                const inner = { setAttribute: (name, value) => announced.push(`${name}=${value}`) };
+                button.shadowRoot.querySelector = () => inner;
+            });
             element(id).querySelector = () => button;
         }
         element("micBtn").hidden = true; // The mic is off.
         context.initDOMEventListeners();
         assert.equal(element("micBtn").querySelector().title, `micBtn (${title})`);
+        await new Promise(setImmediate);
+        assert.deepEqual(announced, ariaKeys.map((keys) => `aria-keyshortcuts=${keys}`));
 
         /** Presses a key; returns whether the page kept it from the browser and the focused control. */
         const press = (event) => {
