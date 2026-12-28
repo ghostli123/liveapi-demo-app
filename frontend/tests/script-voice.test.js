@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
-    FakeGeminiLiveAPI, fakeElement, loadApp, loadSession, flush, plainJson, recordDialogs,
+    FakeGeminiLiveAPI, fakeElement, fakeStorage, loadApp, loadSession, flush, plainJson, recordDialogs,
 } = require("./script-helpers");
 
 test("bufferToWave writes a 16-bit PCM WAV, clamping samples", async () => {
@@ -523,6 +523,39 @@ test("an empty voice file, or one over the size limit, is refused before it is r
         assert.equal(element("dialogMessage").textContent, `Could not use "voice.wav" as a voice sample: ${reason}`);
         assert.equal(context.AppState.customVoiceBase64, "");
     }
+});
+
+test("the avatar image and the selected voice come back after a reload, until another choice", async () => {
+    const items = new Map();
+    const load = async () => {
+        const app = loadApp({
+            OfflineAudioContext: fakeOfflineAudioContext(12),
+            FileReader: FakeFileReader,
+            sessionStorage: fakeStorage(items),
+        });
+        await app.context.restoreSettings();
+        return app;
+    };
+    const first = await load();
+    const image = { name: "face.jpg", type: "image/jpeg", size: 3, bytes: "abc" };
+    await first.context.handleAvatarFileInputChange({ target: { files: [image] } });
+    const voice = { name: "ann.wav", arrayBuffer: async () => new ArrayBuffer(8) };
+    await first.context.handleAudioFileInputChange({ target: { files: [voice] } });
+
+    const second = await load();
+    assert.deepEqual(plainJson(second.context.AppState.customAvatar), { image: "YWJj", mimeType: "image/jpeg" });
+    assert.equal(second.element("avatarName").textContent, "Avatar: face.jpg");
+    assert.equal(second.element("avatarStockLink").hidden, false);
+    assert.ok(second.context.AppState.customVoiceBase64.length > 0);
+    assert.equal(second.context.AppState.customVoiceBase64, first.context.AppState.customVoiceBase64);
+    assert.equal(second.element("voice-dropdown").value, "custom-1");
+
+    second.context.useStockAvatar();
+    second.element("voice-dropdown").value = "";
+    second.context.selectBrandedVoice();
+    const third = await load();
+    assert.deepEqual(plainJson(third.context.AppState.customAvatar), { image: "", mimeType: "image/png" });
+    assert.equal(third.context.AppState.customVoiceBase64, "");
 });
 
 test("the last avatar choice wins over a slower earlier one, which shows no dialog", async () => {

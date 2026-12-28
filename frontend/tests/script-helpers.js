@@ -160,12 +160,20 @@ function recordChat(element) {
     return { lines, text: () => lines.map((line) => line.textContent + line.added.join("")) };
 }
 
-/** A localStorage or sessionStorage stand-in; `items` survives a reload of the app. */
-function fakeStorage(items = new Map()) {
+/**
+ * A localStorage or sessionStorage stand-in; `items` survives a reload of the
+ * app. `quota` is how many characters all values together may have.
+ */
+function fakeStorage(items = new Map(), quota = Infinity) {
     return {
         items,
         getItem: (key) => items.get(key) ?? null,
-        setItem: (key, value) => items.set(key, String(value)),
+        setItem: (key, value) => {
+            const others = [...items].filter(([other]) => other !== key);
+            const used = others.reduce((sum, [, kept]) => sum + kept.length, 0);
+            if (used + String(value).length > quota) throw new Error("QuotaExceededError");
+            items.set(key, String(value));
+        },
     };
 }
 

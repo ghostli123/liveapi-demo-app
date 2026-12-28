@@ -371,21 +371,24 @@ test("a reload during a session keeps its handle and says so; one after Disconne
     assert.deepEqual(third.chat.text(), []);
 });
 
-test("after a reload the chat names the uploads the session used that are gone", async () => {
+test("after a reload the chat names the uploads the session used that didn't fit in the tab's storage", async () => {
     const wakeLock = { request: async () => ({ release: async () => {} }) };
-    for (const [image, voice, lost] of [
-        ["", "", null],
-        ["png", "", "avatar image"],
-        ["png", "wav", "avatar image and branded voice"],
+    for (const [quota, lost] of [
+        [10_000, null],
+        [1_000, "avatar image"],
+        [200, "avatar image and branded voice"],
     ]) {
         const items = new Map();
-        const app = loadWakeLockSession(wakeLock, { sessionStorage: fakeStorage(items) });
-        app.context.AppState.customAvatar.image = image;
-        app.context.AppState.customVoiceBase64 = voice;
+        const storage = fakeStorage(items, quota);
+        const app = loadWakeLockSession(wakeLock, { sessionStorage: storage });
+        app.context.addBrandedVoice("Ann", "v".repeat(500));
+        app.context.keepInTab("liveapi-demo-avatar", "an earlier, smaller image");
+        app.context.AppState.customAvatar = { image: "a".repeat(2_000), mimeType: "image/png" };
+        app.context.keepInTab("liveapi-demo-avatar", JSON.stringify({ avatar: app.context.AppState.customAvatar, note: "" }));
         app.connect();
         app.context.handleReceiveResponse({ type: "RESUMPTION", data: "handle-1" });
 
-        const reloaded = loadSession({ sessionStorage: fakeStorage(items) });
+        const reloaded = loadSession({ sessionStorage: storage });
         const chat = recordChat(reloaded.element);
         reloaded.element("resumption").checked = true;
         await reloaded.context.restoreSettings();
@@ -393,6 +396,8 @@ test("after a reload the chat names the uploads the session used that are gone",
         if (lost) assert.ok(note.startsWith(`A reload doesn't keep your ${lost}: choose again`), note);
         else assert.equal(note, undefined);
         assert.deepEqual(more, []);
+        // Not the earlier image either.
+        assert.equal(reloaded.context.AppState.customAvatar.image.length, lost ? 0 : 2_000);
     }
 });
 

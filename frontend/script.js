@@ -296,8 +296,8 @@ initApplicationManagers();
 // --- Settings Persistence ---
 // Fields restored on reload, kept in localStorage (not cookies, which went to
 // the server with every request). Every setting in the sidebar except the
-// resumption handle and the function declarations, which only this tab remembers
-// (keepInTab), the other uploads, and the speaker, which is in DEVICE_MENUS.
+// resumption handle and the uploads, which only this tab remembers (keepInTab),
+// and the speaker, which is in DEVICE_MENUS.
 const PERSISTED_FIELDS = [
     "transportMode",
     "location",
@@ -334,7 +334,9 @@ const DEVICE_MENUS = ["audioSource", "cameraSource", "speaker"];
 const SETTINGS_KEY = "liveapi-demo-settings";
 const HANDLE_KEY = "liveapi-demo-handle";
 const TOOLS_KEY = "liveapi-demo-tools";
-const UPLOADS_USED_KEY = "liveapi-demo-uploads-used";
+const AVATAR_KEY = "liveapi-demo-avatar";
+const VOICE_KEY = "liveapi-demo-voice";
+const UPLOADS_LOST_KEY = "liveapi-demo-uploads-lost";
 
 function loadSavedSettings() {
     let saved = {};
@@ -425,6 +427,8 @@ async function restoreSettings() {
     settingsReplaced(saved.preferredTransport);
     restoreHandle();
     restoreFunctionDeclarations();
+    restoreAvatarImage();
+    restoreBrandedVoice();
     matchTextDirection("text-message"); // The browser puts a draft back too.
     await growMessageBox();
 }
@@ -456,9 +460,14 @@ function settingsReplaced(preferred) {
     saveSettings();
 }
 
-/** Keeps `value` over a reload in sessionStorage, which other tabs don't see. */
+/**
+ * Keeps `value` over a reload in sessionStorage, which other tabs don't see.
+ * Browsers allow about 5 million characters in all. That holds every upload,
+ * except that an avatar image can still be over 2 MB once scaled.
+ */
 function keepInTab(key, value) {
     try {
+        sessionStorage.setItem(key, ""); // If the new value doesn't fit, the old one mustn't come back.
         sessionStorage.setItem(key, value);
     } catch (error) {
         console.warn(`Could not save ${key}:`, error);
@@ -488,7 +497,7 @@ function restoreHandle() {
     if (!handle || !input) return;
     input.value = handle;
     sayConnectContinues();
-    const lost = keptInTab(UPLOADS_USED_KEY);
+    const lost = keptInTab(UPLOADS_LOST_KEY);
     if (lost) {
         newSystemMessage(
             `A reload doesn't keep your ${lost}: choose again before you connect, or the session uses the defaults.`
@@ -496,12 +505,13 @@ function restoreHandle() {
     }
 }
 
-/** Remembers which uploads this session uses that are too big for sessionStorage. */
-function saveUploadsUsed() {
-    const used = [];
-    if (AppState.customAvatar.image) used.push("avatar image");
-    if (AppState.customVoiceBase64) used.push("branded voice");
-    keepInTab(UPLOADS_USED_KEY, used.join(" and "));
+/** Remembers which uploads this session uses that didn't fit in sessionStorage. */
+function saveUploadsLost() {
+    const lost = [];
+    if (AppState.customAvatar.image && !keptInTab(AVATAR_KEY)) lost.push("avatar image");
+    if (AppState.customVoiceBase64 && !keptInTab(VOICE_KEY)) lost.push("branded voice");
+    if (AppState.functionCallDefinition && !keptInTab(TOOLS_KEY)) lost.push("function declarations");
+    keepInTab(UPLOADS_LOST_KEY, lost.join(" and "));
 }
 
 /** Says in the chat that the next Connect continues a conversation, if it does. */
@@ -947,7 +957,7 @@ const SCALED_AVATAR_PIXELS = 1280 * 960;
 // failing every Connect with HTTP 413.
 const MAX_FC_FILE_BYTES = 512 * 1024;
 const AVATAR_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
-const BrandedVoices = new Map(); // voice-dropdown value -> base64 WAV
+const BrandedVoices = new Map(); // voice-dropdown value -> { name, base64 }, a WAV file
 const STOCK_AVATAR_NOTE = "Avatar: Piper (stock)";
 // What the voice file's and the avatar's notes say while no file is being read.
 const fileNotes = { fileName: "", avatarName: STOCK_AVATAR_NOTE };
@@ -1047,7 +1057,7 @@ function addBrandedVoice(name, base64) {
     AppState.voiceAttempt++; // Supersedes voice files still being read.
     endReading("fileName");
     const id = `custom-${BrandedVoices.size + 1}`;
-    BrandedVoices.set(id, base64);
+    BrandedVoices.set(id, { name, base64 });
     const option = document.createElement("option");
     option.value = id;
     option.textContent = name;
@@ -1058,7 +1068,17 @@ function addBrandedVoice(name, base64) {
 
 function selectBrandedVoice() {
     const dropdown = AppUI.getControl("voice-dropdown");
-    AppState.customVoiceBase64 = (dropdown && BrandedVoices.get(dropdown.value)) || "";
+    const voice = dropdown && BrandedVoices.get(dropdown.value);
+    AppState.customVoiceBase64 = voice ? voice.base64 : "";
+    keepInTab(VOICE_KEY, voice ? JSON.stringify(voice) : "");
+}
+
+/** Puts the voice that was selected back after a reload. */
+function restoreBrandedVoice() {
+    const kept = keptInTab(VOICE_KEY);
+    if (!kept) return;
+    const { name, base64 } = JSON.parse(kept);
+    addBrandedVoice(name, base64);
 }
 
 // --- Custom avatar image ---
@@ -1100,9 +1120,23 @@ async function setAvatarImage(blob, name, attempt) {
     if (!base64) {
         throw new Error("the image is empty.");
     }
-    AppState.customAvatar = { image: base64, mimeType: scaled ? scaled.blob.type : mimeType };
-    setFileNote("avatarName", `Avatar: ${name}${scaled ? ` (scaled to ${scaled.size})` : ""}`);
+    const avatar = { image: base64, mimeType: scaled ? scaled.blob.type : mimeType };
+    const note = `Avatar: ${name}${scaled ? ` (scaled to ${scaled.size})` : ""}`;
+    showCustomAvatar(avatar, note);
+    keepInTab(AVATAR_KEY, JSON.stringify({ avatar, note }));
+}
+
+function showCustomAvatar(avatar, note) {
+    AppState.customAvatar = avatar;
+    setFileNote("avatarName", note);
     AppUI.setHidden("avatarStockLink", false);
+}
+
+function restoreAvatarImage() {
+    const kept = keptInTab(AVATAR_KEY);
+    if (!kept) return;
+    const { avatar, note } = JSON.parse(kept);
+    showCustomAvatar(avatar, note);
 }
 
 async function handleAvatarFileInputChange(event) {
@@ -1137,6 +1171,7 @@ async function useSampleAvatar() {
 function useStockAvatar() {
     AppState.avatarAttempt++;
     AppState.customAvatar = { image: "", mimeType: "image/png" };
+    keepInTab(AVATAR_KEY, "");
     setFileNote("avatarName", STOCK_AVATAR_NOTE);
     AppUI.passFocus("avatarStockLink", "avatarSampleLink");
     AppUI.setHidden("avatarStockLink", true);
@@ -2655,7 +2690,7 @@ function connectBtnClick() {
         AppUI.getValue("handle")
     );
     saveHandle(); // If it's empty now, a reload mustn't bring back an older one.
-    saveUploadsUsed();
+    saveUploadsLost();
     AppState.geminiLiveApi.setBitrates(
         AppUI.getValue("audioBitrate"),
         AppUI.getValue("videoBitrate")
