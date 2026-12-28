@@ -1155,6 +1155,12 @@ const scenarios = {
 
         const continues = async () => (await chat(page)).some(({ text }) => text.startsWith("Connect will continue"));
         check(!(await continues()), "the page offers to continue a conversation that was ended");
+        await page.setInputFiles("#fcFileInput", path.join(__dirname, "..", "fc_definition.json"));
+        await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 5000 });
+        await page.click("#dialogOkBtn");
+        await page.waitForFunction(() => !document.getElementById("dialog").open, null, { timeout: 5000 });
+        await page.evaluate(() => document.getElementById("avatarSampleLink").click());
+        await page.waitForFunction(() => AppState.customAvatar.image, null, { timeout: 5000 });
         await startSession(page, { transport: "websocket", modality: "TEXT" });
         await say(page, "My favorite color is teal.");
         await waitForHandle(page);
@@ -1165,7 +1171,11 @@ const scenarios = {
         check(!(await page.evaluate(() => document.getElementById("disconnected").hidden)), "still connected after leaving");
         await page.waitForFunction(() => document.getElementById("handle").value, null, { timeout: 5000 });
         check(await continues(), "the chat doesn't say that Connect continues the conversation");
+        const avatarNote = (await chat(page)).some(({ text }) => text.startsWith("A reload doesn't keep your avatar image:"));
+        check(avatarNote, "the chat doesn't say that the avatar image is gone");
         await startSession(page, { transport: "websocket", modality: "TEXT" });
+        const tools = await page.evaluate(() => AppState.geminiLiveApi.functionCallDefinition);
+        check(JSON.stringify(tools) === JSON.stringify(FC_DEFINITION), "the session lost its function declarations");
         const answered = await reply(page, "What is my favorite color?");
         check(/teal/i.test(answered), `the conversation didn't go on after the reload: ${answered}`);
         await endSession(page);

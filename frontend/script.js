@@ -296,8 +296,8 @@ initApplicationManagers();
 // --- Settings Persistence ---
 // Fields restored on reload, kept in localStorage (not cookies, which went to
 // the server with every request). Every setting in the sidebar except the
-// resumption handle, which only this tab remembers (saveHandle), uploaded files,
-// and the speaker, which is in DEVICE_MENUS.
+// resumption handle and the function declarations, which only this tab remembers
+// (keepInTab), the other uploads, and the speaker, which is in DEVICE_MENUS.
 const PERSISTED_FIELDS = [
     "transportMode",
     "location",
@@ -333,6 +333,8 @@ const PERSISTED_CHECKBOXES = [
 const DEVICE_MENUS = ["audioSource", "cameraSource", "speaker"];
 const SETTINGS_KEY = "liveapi-demo-settings";
 const HANDLE_KEY = "liveapi-demo-handle";
+const TOOLS_KEY = "liveapi-demo-tools";
+const UPLOADS_USED_KEY = "liveapi-demo-uploads-used";
 
 function loadSavedSettings() {
     let saved = {};
@@ -422,6 +424,7 @@ async function restoreSettings() {
     showIntervalUsed(AppUI.getControl("videoInterval"), VIDEO_INTERVAL_MS);
     settingsReplaced(saved.preferredTransport);
     restoreHandle();
+    restoreFunctionDeclarations();
     matchTextDirection("text-message"); // The browser puts a draft back too.
     await growMessageBox();
 }
@@ -453,31 +456,52 @@ function settingsReplaced(preferred) {
     saveSettings();
 }
 
-/**
- * Remembers the resumption handle field in sessionStorage, so a page that is
- * reloaded during a session (or that a phone dropped in the background) can
- * continue the conversation. Other tabs have their own. Only Disconnect
- * forgets it.
- */
-function saveHandle() {
+/** Keeps `value` over a reload in sessionStorage, which other tabs don't see. */
+function keepInTab(key, value) {
     try {
-        sessionStorage.setItem(HANDLE_KEY, AppUI.getValue("handle"));
+        sessionStorage.setItem(key, value);
     } catch (error) {
-        console.warn("Could not save the resumption handle:", error);
+        console.warn(`Could not save ${key}:`, error);
     }
 }
 
-function restoreHandle() {
-    let handle = "";
+function keptInTab(key) {
     try {
-        handle = sessionStorage.getItem(HANDLE_KEY) ?? "";
+        return sessionStorage.getItem(key) ?? "";
     } catch {
-        // Storage is blocked.
+        return ""; // Storage is blocked.
     }
+}
+
+/**
+ * Remembers the resumption handle field, so a page that is reloaded during a
+ * session (or that a phone dropped in the background) can continue the
+ * conversation. Only Disconnect forgets it.
+ */
+function saveHandle() {
+    keepInTab(HANDLE_KEY, AppUI.getValue("handle"));
+}
+
+function restoreHandle() {
+    const handle = keptInTab(HANDLE_KEY);
     const input = AppUI.getControl("handle");
     if (!handle || !input) return;
     input.value = handle;
     sayConnectContinues();
+    const lost = keptInTab(UPLOADS_USED_KEY);
+    if (lost) {
+        newSystemMessage(
+            `A reload doesn't keep your ${lost}: choose again before you connect, or the session uses the defaults.`
+        );
+    }
+}
+
+/** Remembers which uploads this session uses that are too big for sessionStorage. */
+function saveUploadsUsed() {
+    const used = [];
+    if (AppState.customAvatar.image) used.push("avatar image");
+    if (AppState.customVoiceBase64) used.push("branded voice");
+    keepInTab(UPLOADS_USED_KEY, used.join(" and "));
 }
 
 /** Says in the chat that the next Connect continues a conversation, if it does. */
@@ -1182,10 +1206,10 @@ async function handleFcFileInputChange(event) {
         if (declarations.length === 0 || unnamed.length > 0) {
             throw new Error("expected a list of function declarations, each with a non-empty name");
         }
-        AppState.functionCallDefinition = declarations;
         const names = declarations.map((d) => d.name.trim()).join(", ");
-        AppUI.setText("fcFileName", `File: ${file.name} (${names})`);
-        AppUI.setHidden("fcRemove", false);
+        const note = `File: ${file.name} (${names})`;
+        useFunctionDeclarations(declarations, note);
+        keepInTab(TOOLS_KEY, JSON.stringify({ declarations, note }));
         AppUI.showModal(
             `Loaded ${declarations.length} function declaration(s) from "${file.name}". ` +
             "They apply from the next connection."
@@ -1196,9 +1220,24 @@ async function handleFcFileInputChange(event) {
     }
 }
 
+function useFunctionDeclarations(declarations, note) {
+    AppState.functionCallDefinition = declarations;
+    AppUI.setText("fcFileName", note);
+    AppUI.setHidden("fcRemove", false);
+}
+
+/** Puts the uploaded declarations back after a reload, as the conversation may go on. */
+function restoreFunctionDeclarations() {
+    const kept = keptInTab(TOOLS_KEY);
+    if (!kept) return;
+    const { declarations, note } = JSON.parse(kept);
+    useFunctionDeclarations(declarations, note);
+}
+
 function removeFunctionDeclarations() {
     AppState.fcAttempt++;
     AppState.functionCallDefinition = null;
+    keepInTab(TOOLS_KEY, "");
     AppUI.setText("fcFileName", "");
     AppUI.passFocus("fcRemove", "fcUploadBtn");
     AppUI.setHidden("fcRemove", true);
@@ -2616,6 +2655,7 @@ function connectBtnClick() {
         AppUI.getValue("handle")
     );
     saveHandle(); // If it's empty now, a reload mustn't bring back an older one.
+    saveUploadsUsed();
     AppState.geminiLiveApi.setBitrates(
         AppUI.getValue("audioBitrate"),
         AppUI.getValue("videoBitrate")

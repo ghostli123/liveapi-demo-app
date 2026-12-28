@@ -183,8 +183,9 @@ test("connection age stops when a GoAway resume drops the connection and restart
 });
 
 /** A session in a browser with this `wakeLock`; `connect()` clicks Connect and lets the server confirm setup. */
-function loadWakeLockSession(wakeLock) {
+function loadWakeLockSession(wakeLock, globals = {}) {
     const app = loadSession({
+        ...globals,
         navigator: { wakeLock },
         getAvatarVideoElement: () => null,
         // connectBtnClick configures the session through many setters.
@@ -368,6 +369,31 @@ test("a reload during a session keeps its handle and says so; one after Disconne
     const third = await load();
     assert.ok(!third.handle.value);
     assert.deepEqual(third.chat.text(), []);
+});
+
+test("after a reload the chat names the uploads the session used that are gone", async () => {
+    const wakeLock = { request: async () => ({ release: async () => {} }) };
+    for (const [image, voice, lost] of [
+        ["", "", null],
+        ["png", "", "avatar image"],
+        ["png", "wav", "avatar image and branded voice"],
+    ]) {
+        const items = new Map();
+        const app = loadWakeLockSession(wakeLock, { sessionStorage: fakeStorage(items) });
+        app.context.AppState.customAvatar.image = image;
+        app.context.AppState.customVoiceBase64 = voice;
+        app.connect();
+        app.context.handleReceiveResponse({ type: "RESUMPTION", data: "handle-1" });
+
+        const reloaded = loadSession({ sessionStorage: fakeStorage(items) });
+        const chat = recordChat(reloaded.element);
+        reloaded.element("resumption").checked = true;
+        await reloaded.context.restoreSettings();
+        const [, note, ...more] = chat.text();
+        if (lost) assert.ok(note.startsWith(`A reload doesn't keep your ${lost}: choose again`), note);
+        else assert.equal(note, undefined);
+        assert.deepEqual(more, []);
+    }
 });
 
 test("a handle the user cleared stays cleared after a reload", async () => {

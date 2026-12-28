@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const { loadScript } = require("./load-script");
 const {
     FakeGeminiLiveAPI,
+    fakeStorage,
     loadApp,
     loadFunctionCalls,
     plainJson,
@@ -466,6 +467,32 @@ test("a function declarations file superseded by another file or Remove while it
     assert.equal(element("fcFileName").textContent, "");
     assert.equal(dialogs.length, 1);
     assert.match(dialogs[0], /^Loaded 1 function declaration\(s\) from "tools.json"/);
+});
+
+test("uploaded function declarations come back after a reload, until Remove", async () => {
+    const items = new Map();
+    const load = async () => {
+        const app = loadApp({
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                static toFunctionDeclarations = (json) => json;
+            },
+            sessionStorage: fakeStorage(items),
+        });
+        await app.context.restoreSettings();
+        return app;
+    };
+    const first = await load();
+    assert.equal(first.context.AppState.functionCallDefinition, null);
+    const file = { name: "tools.json", text: async () => '[{"name": "get_weather"}]' };
+    await first.context.handleFcFileInputChange({ target: { value: file.name, files: [file] } });
+
+    const second = await load();
+    assert.deepEqual(plainJson(second.context.AppState.functionCallDefinition), [{ name: "get_weather" }]);
+    assert.equal(second.element("fcFileName").textContent, "File: tools.json (get_weather)");
+    assert.equal(second.element("fcRemove").hidden, false);
+    second.context.removeFunctionDeclarations();
+
+    assert.equal((await load()).context.AppState.functionCallDefinition, null);
 });
 
 test("a function declarations file over the size limit is refused before it is read and keeps prior declarations", async () => {
