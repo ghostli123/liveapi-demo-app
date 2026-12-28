@@ -21,6 +21,8 @@ It speaks enough of BidiGenerateContent for the frontend:
   turn; a later setup with that handle restores the conversation.
 - A turn that names a declared function gets a toolCall for it, and the reply
   follows the toolResponse, quoting it.
+- With the googleSearch tool, the reply to a turn that has the word "search" has
+  groundingMetadata: a web page and a search query.
 - Models named no-such-* are rejected with close code 1008, like an unknown
   model.
 - The turn "/goaway [seconds]" sends goAway, then closes with 1001 once the
@@ -180,6 +182,7 @@ class MockSession:
             is not None
         )
         self.functions = declared_functions(setup)
+        self.can_search = any("googleSearch" in tool for tool in setup.get("tools", []))
         resumption = _field(setup, "sessionResumption", "session_resumption")
         self.resumable = resumption is not None
         # An unknown handle starts a new conversation.
@@ -269,6 +272,24 @@ class MockSession:
                 await self.send(
                     {"serverContent": {"outputTranscription": {"text": reply_text}}}
                 )
+        if self.can_search and "search" in user_text.lower().split():
+            await self.send(
+                {
+                    "serverContent": {
+                        "groundingMetadata": {
+                            "groundingChunks": [
+                                {
+                                    "web": {
+                                        "uri": "https://example.com/found",
+                                        "title": "example.com",
+                                    }
+                                }
+                            ],
+                            "webSearchQueries": [user_text],
+                        }
+                    }
+                }
+            )
         prompt_tokens, response_tokens = len(user_text.split()), len(reply_text.split())
         await self.send(
             {

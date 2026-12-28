@@ -486,6 +486,28 @@ test("a streamed reply adds each fragment to its chat line once", () => {
     assert.deepEqual(chat.lines[1].added, ["I have a dog.", " She is 3", ".5."]);
 });
 
+test("the sources of an answer are listed once after it, as links", () => {
+    const { context, element } = loadSession();
+    const chat = recordChat(element);
+    element("speaking").hidden = true;
+    element("connected").hidden = false;
+    const receive = (type, data) => context.handleReceiveResponse({ type, data });
+    const page = { uri: "https://example.com/a", title: "example.com" };
+    receive("OUTPUT_TRANSCRIPTION", "It is ");
+    receive("SOURCES", { pages: [page], queries: ["weather & wind"] });
+    receive("OUTPUT_TRANSCRIPTION", "sunny.");
+    receive("SOURCES", { pages: [page, { uri: "https://example.org/b", title: "" }], queries: [] });
+    receive("END_OF_TURN");
+    const answer = ["Gemini: It is sunny.", "Sources: example.com, https://example.org/b", "Google searches: weather & wind"];
+    assert.deepEqual(chat.text(), answer);
+    assert.equal(chat.lines[2].links[0].href, "https://www.google.com/search?q=weather%20%26%20wind");
+
+    receive("SOURCES", { pages: [page], queries: [] }); // After the end of the turn.
+    receive("OUTPUT_TRANSCRIPTION", "Anything else?");
+    receive("END_OF_TURN");
+    assert.deepEqual(chat.text().slice(3), ["Sources: example.com", "Gemini: Anything else?"]);
+});
+
 test("only a translation's chat lines are marked with its language", () => {
     for (const [enableS2ST, target, lang] of [
         [true, "ar", "ar"],

@@ -389,7 +389,9 @@ test("a reload keeps the chat log for as long as the handle", async () => {
     first.receive("OUTPUT_TRANSCRIPTION", "الخير.");
     first.receive("END_OF_TURN");
     first.context.newErrorMessage("Function f failed.");
-    const said = ["You: Good morning.", "Gemini: صباح الخير.", "Function f failed."];
+    const uri = "https://example.com/a";
+    first.receive("SOURCES", { pages: [{ uri, title: "example.com" }, { uri: `${uri}b`, title: "B: b" }], queries: [] });
+    const said = ["You: Good morning.", "Gemini: صباح الخير.", "Function f failed.", "Sources: example.com, B: b"];
     first.receive("RESUMPTION", "handle-1");
     first.context.newSystemMessage("After the handle.");
     first.context.saveChatLog(); // What beforeunload runs.
@@ -401,12 +403,13 @@ test("a reload keeps the chat log for as long as the handle", async () => {
         const lines = app.chat.text();
         assert.match(lines.pop(), /^Connect will continue/);
         assert.deepEqual(lines, [...said, "After the handle."]);
-        const kept = app.chat.lines.slice(0, 4);
+        const kept = app.chat.lines.slice(0, 5);
         assert.deepEqual(
             kept.map((line) => line.className),
-            ["user", "model", "error", "system"].map((kind) => `chat-line chat-${kind}`)
+            ["user", "model", "error", "system", "system"].map((kind) => `chat-line chat-${kind}`)
         );
         assert.equal(kept[1].words.lang, "ar");
+        assert.deepEqual(kept[3].links.map((link) => link.href), [uri, `${uri}b`]);
         assert.ok(kept.every((line) => line.attributes["aria-live"] === "off"));
         app.context.saveChatLog();
     }

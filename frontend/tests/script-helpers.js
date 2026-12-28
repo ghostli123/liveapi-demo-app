@@ -129,8 +129,12 @@ function fakeElement(id) {
         remove() {
             if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this);
         },
-        append(text) {
-            this.textContent += text;
+        links: [],
+        append(...nodes) {
+            for (const node of nodes) {
+                this.textContent += node.textContent ?? node;
+                if (node.href) this.links.push(node);
+            }
         },
         focus() {},
         scrollIntoView() {},
@@ -171,6 +175,7 @@ function showChat(document, chat) {
                 className: line.className,
                 textContent: line.textContent + line.added.join(""),
                 querySelector: () => line.words ?? null,
+                querySelectorAll: () => line.links,
             }));
     };
 }

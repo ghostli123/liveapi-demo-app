@@ -503,6 +503,8 @@ function saveChatLog() {
             kind: line.className.replace("chat-line chat-", ""),
             text: line.textContent,
             lang: line.querySelector("bdi")?.lang,
+            links: [.../** @type {NodeListOf<HTMLAnchorElement>} */ (line.querySelectorAll("a[target]"))]
+                .map((link) => [link.href, link.textContent]),
         }));
     keepInTab(CHAT_KEY, keptInTab(HANDLE_KEY) ? JSON.stringify(lines) : "");
 }
@@ -511,13 +513,15 @@ function restoreChatLog() {
     const textChat = AppUI.getElement("text-chat");
     if (!textChat) return;
     textChat.hidden = true; // Adding a line measures the chat, which takes ~1 s for 500 shown ones.
-    for (const { kind, text, lang } of JSON.parse(keptInTab(CHAT_KEY) || "[]")) {
+    for (const { kind, text, lang, links } of JSON.parse(keptInTab(CHAT_KEY) || "[]")) {
         let line;
         if (kind === "user" || kind === "model") {
             const stream = kind === "user" ? "input" : "output";
             const words = newTranscriptLine(stream, lang);
             words.append(text.slice(TRANSCRIPT_LABELS[stream].length));
             line = words.parentElement;
+        } else if (links?.length) {
+            line = addLinksToChat(text.slice(0, text.indexOf(": ") + 2), links);
         } else {
             line = addMessageToChat(text, kind);
         }
@@ -1424,6 +1428,15 @@ function handleReceiveResponse(messageResponse) {
             appendTranscript("output", messageResponse.data);
             if (messageResponse.finished) closeTranscriptLine("output");
             break;
+        case "SOURCES": {
+            const { pages, queries } = messageResponse.data;
+            for (const { title, uri } of pages) ChatState.sources.set(uri, title || uri);
+            for (const query of queries) {
+                ChatState.searches.set(`https://www.google.com/search?q=${encodeURIComponent(query)}`, query);
+            }
+            if (AppUI.isHidden("speaking")) showSources(); // Else they follow the answer.
+            break;
+        }
         case "END_OF_TURN":
             closeTranscriptLine("output");
             setModelSpeaking(false);
@@ -1799,6 +1812,11 @@ const ChatState = {
     // The text of the chat line each transcript stream is appending to, if any.
     /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
     transcriptLines: { input: null, output: null },
+    // The web pages and Google searches behind the current answer: link -> text.
+    /** @type {Map<string, string>} */
+    sources: new Map(),
+    /** @type {Map<string, string>} */
+    searches: new Map(),
     // Shown while the microphone is on but muted outside the page.
     /** @type {HTMLElement | null} */
     micMutedLine: null,
@@ -1815,9 +1833,10 @@ const TRANSCRIPT_LABELS = { input: "You: ", output: "Gemini: " };
  * the user has scrolled up to read earlier messages.
  * @param {string} text
  * @param {"user"|"model"|"system"|"error"} kind
+ * @param {(Node|string)[]} [more] - What follows the text, e.g. links.
  * @returns {HTMLElement|null} The new line.
  */
-function addMessageToChat(text, kind = "system") {
+function addMessageToChat(text, kind = "system", more = []) {
     const textChat = AppUI.getElement("text-chat");
     if (!textChat) return null;
 
@@ -1825,6 +1844,7 @@ function addMessageToChat(text, kind = "system") {
     const line = document.createElement("p");
     line.className = `chat-line chat-${kind}`;
     line.textContent = text; // Secure against XSS
+    line.append(...more);
     textChat.appendChild(line);
     AppUI.setSoftDisabled("saveChatBtn", false);
     if (atBottom) {
@@ -1935,6 +1955,32 @@ function appendTranscript(stream, text, { fixSpacing = true } = {}) {
 /** Ends the current utterance, so the next transcript text starts a new line. */
 function closeTranscriptLine(stream) {
     ChatState.transcriptLines[stream] = null;
+    if (stream === "output") showSources();
+}
+
+/** Lists what the model's answer is based on, if it used Google Search. */
+function showSources() {
+    const { sources, searches } = ChatState;
+    if (sources.size) addLinksToChat("Sources: ", [...sources]);
+    if (searches.size) addLinksToChat("Google searches: ", [...searches]);
+    sources.clear();
+    searches.clear();
+}
+
+/**
+ * @param {string} label
+ * @param {[string, string][]} links - The address and text of each.
+ */
+function addLinksToChat(label, links) {
+    const nodes = links.flatMap(([href, text], i) => {
+        const link = document.createElement("a");
+        link.href = href;
+        link.textContent = text; // Secure against XSS
+        link.target = "_blank"; // Leaving the page would end the session.
+        link.rel = "noopener noreferrer";
+        return i ? [", ", link] : [link];
+    });
+    return addMessageToChat(label, "system", nodes);
 }
 
 /**

@@ -167,6 +167,23 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         )
         await ws.close()
 
+    async def test_google_search(self):
+        for tools, text, grounded in (
+            ([{"googleSearch": {}}], "Search the news", True),
+            ([{"googleSearch": {}}], "Hello there", False),
+            ([], "Search the news", False),
+        ):
+            with self.subTest(tools=tools, text=text):
+                ws = await self.open_session(setup_message(tools=tools))
+                await ws.send_json(text_turn(text))
+                queries = [
+                    m["serverContent"]["groundingMetadata"]["webSearchQueries"]
+                    for m in await self.receive_turn(ws)
+                    if "groundingMetadata" in m.get("serverContent", {})
+                ]
+                self.assertEqual(queries, [[text]] if grounded else [])
+                await ws.close()
+
     async def test_function_call(self):
         # As the page sends it with Google Search on.
         tools = [

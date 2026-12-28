@@ -106,6 +106,15 @@ class GeminiLiveResponseMessage {
                     finished: !!outputTranscription.finished,
                 });
             }
+            // What the model found with Google Search.
+            const grounding = field(content, "groundingMetadata", "grounding_metadata");
+            const pages = list(field(grounding, "groundingChunks", "grounding_chunks"))
+                .map((chunk) => ({ title: str(chunk?.web?.title), uri: str(chunk?.web?.uri) }))
+                .filter(({ uri }) => /^https?:/i.test(uri)); // They become links.
+            const queries = list(field(grounding, "webSearchQueries", "web_search_queries")).filter(str);
+            if (pages.length || queries.length) {
+                add("SOURCES", { pages, queries });
+            }
             if (content.interrupted) {
                 add("INTERRUPT");
             }

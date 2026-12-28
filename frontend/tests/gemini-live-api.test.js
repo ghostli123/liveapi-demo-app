@@ -81,6 +81,27 @@ test("parseAll returns every event in a message, in order", () => {
     assert.equal(events[2].data.totalTokenCount, 42);
 });
 
+test("parseAll reads what an answer found with Google Search, before the end of its turn", () => {
+    const web = { uri: "https://example.com/a", title: "example.com", domain: "example.com" };
+    const events = GeminiLiveResponseMessage.parseAll({
+        serverContent: {
+            groundingMetadata: {
+                searchEntryPoint: { renderedContent: "<div></div>" },
+                groundingChunks: [{ web }, { web: { uri: "javascript:alert(1)", title: "x" } }, { retrievedContext: {} }],
+                webSearchQueries: ["weather in Paris"],
+            },
+            turnComplete: true,
+        },
+    });
+    assert.deepEqual(types(events), ["SOURCES", "END_OF_TURN"]);
+    assert.deepEqual(plain(events[0].data), {
+        pages: [{ title: "example.com", uri: "https://example.com/a" }],
+        queries: ["weather in Paris"],
+    });
+    // Sent without results when the model didn't search.
+    assert.deepEqual(types(GeminiLiveResponseMessage.parseAll({ server_content: { grounding_metadata: {} } })), []);
+});
+
 test("parseAll emits one event per model turn part", () => {
     const events = GeminiLiveResponseMessage.parseAll({
         serverContent: {

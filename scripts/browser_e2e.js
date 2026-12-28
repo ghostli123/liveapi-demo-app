@@ -1287,6 +1287,44 @@ const scenarios = {
         check((await box()) === "ltr", "the emptied message box is still right to left");
     },
 
+    async "an answer from Google Search lists its sources, also after a reload"(browser, run) {
+        if (!MOCK) skip("needs --mock"); // Whether the model searches is up to it.
+        const page = await run.newPage(browser);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        await say(page, "Please search for tea & cake");
+        await waitForHandle(page);
+        const links = () =>
+            page.evaluate(() =>
+                [...document.querySelectorAll("#text-chat a")].map((a) => `${a.parentElement.textContent} ${a.href}`)
+            );
+        const expected = [
+            "Sources: example.com https://example.com/found",
+            "Google searches: Please search for tea & cake " +
+                "https://www.google.com/search?q=Please%20search%20for%20tea%20%26%20cake",
+        ];
+        check(JSON.stringify(await links()) === JSON.stringify(expected), `links: ${await links()}`);
+        const lines = (await chat(page)).map((l) => l.text);
+        const answer = lines.findIndex((text) => text.startsWith("Gemini: "));
+        check(lines[answer + 1].startsWith("Sources: "), `the sources don't follow the answer: ${lines}`);
+        const violations = await accessibilityViolations(page);
+        check(violations.length === 0, `axe: ${violations}`);
+        const hidden = await page.evaluate(() => {
+            for (let i = 0; i < 40; i++) window.addMessageToChat(`Line ${i}`);
+            const pages = Array.from({ length: 30 }, (_, i) => ({ title: `site-${i}.example.com`, uri: `https://example.com/${i}` }));
+            window.handleReceiveResponse({ type: "SOURCES", data: { pages, queries: [] } });
+            const box = document.getElementById("text-chat");
+            const hidden = box.scrollHeight - box.scrollTop - box.clientHeight;
+            box.replaceChildren(...[...box.children].slice(0, -41));
+            return hidden;
+        });
+        check(hidden < 24, `${hidden} px of a long list of sources are below the chat's view`);
+        page.once("dialog", (question) => question.accept().catch(() => {}));
+        await page.reload();
+        await page.waitForFunction(() => AppState.preferredTransport && document.querySelector("#text-chat a"));
+        check(JSON.stringify(await links()) === JSON.stringify(expected), `links after a reload: ${await links()}`);
+        checkNoErrors(page);
+    },
+
     async "text turn over WebRTC"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "webrtc" });
