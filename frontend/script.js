@@ -1826,11 +1826,13 @@ function isCameraOn() {
 function showMicState(on) {
     if (on) AppUI.swap("micOffBtn", "micBtn");
     else AppUI.swap("micBtn", "micOffBtn");
+    if (!on) refreshDeviceLists(); // The picked one may have come back while another was in use.
 }
 
 function showCameraState(on) {
     if (on) AppUI.swap("cameraOffBtn", "cameraBtn");
     else AppUI.swap("cameraBtn", "cameraOffBtn");
+    if (!on) refreshDeviceLists(); // As in showMicState.
 }
 
 function showScreenState(on) {
@@ -2286,15 +2288,19 @@ function newSelectOption(value) {
 function setMaterialSelect(allOptions, selectElement, stream) {
     if (!selectElement) return;
     // Show the device in use: the first start asks for none by ID, and the
-    // user may pick any of them in the browser's prompt. Otherwise keep the
-    // current choice if it still exists, or show the one picked on an earlier
-    // visit, or the first.
+    // user may pick any of them in the browser's prompt. Otherwise show the
+    // picked one, which may have been plugged in only now, or keep the current
+    // one if it still exists, or show the first.
     const idInUse = stream?.getTracks()[0]?.getSettings().deviceId;
-    const selected =
-        allOptions.find((o) => o.id === idInUse) ||
-        allOptions.find((o) => o.id === selectElement.value) ||
-        allOptions.find((o) => o.id === AppState.pickedDevices[selectElement.id]) ||
-        allOptions[0];
+    const inUse = allOptions.find((o) => o.id === idInUse);
+    const picked = allOptions.find((o) => o.id === AppState.pickedDevices[selectElement.id]);
+    // No ID in the menu yet, so the browser was asked to prefer the picked one:
+    // the user chose another in its prompt.
+    if (inUse && picked && inUse !== picked && !selectElement.value) {
+        AppState.pickedDevices[selectElement.id] = inUse.id;
+        saveSettings();
+    }
+    const selected = inUse || picked || allOptions.find((o) => o.id === selectElement.value) || allOptions[0];
     const selectedId = selected ? selected.id : "";
     // Keep the options that are still listed: replacing them closes an open menu
     // in Chrome, and drops its keyboard focus in Firefox.

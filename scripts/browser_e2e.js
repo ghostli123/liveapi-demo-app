@@ -1002,7 +1002,7 @@ const scenarios = {
         );
     },
 
-    async "an open device menu stays usable when a device is plugged in"(browser, run) {
+    async "an open device menu stays usable when a device is plugged in, and a picked one comes back"(browser, run) {
         const page = await run.newPage(browser);
         const menu = (property) => page.evaluate((name) => document.getElementById("audioSource")[name], property);
         const plugIn = async (...labels) => {
@@ -1027,6 +1027,10 @@ const scenarios = {
         await page.keyboard.press("Enter");
         await page.waitForTimeout(500);
         check((await menu("displayText")) === "Headset", `the menu shows ${await menu("displayText")}`);
+        await plugIn("Built-in", "USB");
+        check((await menu("displayText")) === "Built-in", `unplugged, the menu shows ${await menu("displayText")}`);
+        await plugIn("Built-in", "USB", "Headset");
+        check((await menu("displayText")) === "Headset", `plugged in again, it shows ${await menu("displayText")}`);
         checkNoErrors(page);
     },
 
