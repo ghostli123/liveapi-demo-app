@@ -136,14 +136,15 @@ async function connect() {
   };
 }
 
-// Closes the current WebSocket and peer connection. Keeps the mic, camera, and screen.
+// Closes the current WebSocket and peer connection. Keeps the mic, camera, and screen,
+// and the Reconnect button, which resumes a session that was dropped.
 function teardown() {
   const oldWs = ws;
   ws = null;
   oldWs?.close();
   pc?.close();
   pc = null;
-  for (const id of ["send", "reconnect", "screen"]) document.getElementById(id).disabled = true;
+  for (const id of ["send", "screen"]) document.getElementById(id).disabled = true;
 }
 
 // Resumes the session on a new WebSocket and a new peer connection.
@@ -186,7 +187,7 @@ function stop() {
   screenTrack?.stop();
   screenTrack = null;
   resumptionHandle = null;
-  document.getElementById("stop").disabled = true;
+  for (const id of ["stop", "reconnect"]) document.getElementById(id).disabled = true;
   document.getElementById("start").disabled = false;
 }
 

@@ -81,7 +81,10 @@ function loadPage(file, { prompt } = {}) {
             constructor() {
                 sockets.push(this);
             }
-            send() {}
+            sent = [];
+            send(message) {
+                this.sent.push(JSON.parse(message));
+            }
             close() {}
         },
     });
@@ -160,4 +163,22 @@ test("avatar-camera-tools.html drops a screen picked after Stop", async () => {
     await shared;
     assert.equal(page.tracks.at(-1).name, "screen");
     assert.deepEqual(media(page).live, []);
+});
+
+test("avatar-camera-tools.html can resume a dropped session until Stop", async () => {
+    const { elements, sockets } = loadPage("avatar-camera-tools.html");
+    await elements.start.onclick();
+    const rtcSetupComplete = { answerSdp: "" };
+    await sockets[0].onmessage({ data: JSON.stringify({ setupComplete: { rtcSetupComplete } }) });
+    await sockets[0].onmessage({
+        data: JSON.stringify({ sessionResumptionUpdate: { resumable: true, newHandle: "h1" } }),
+    });
+    sockets[0].onclose({ code: 1011, reason: "Internal" });
+    assert.equal(elements.send.disabled, true);
+    assert.equal(elements.reconnect.disabled, false);
+    await elements.reconnect.onclick();
+    sockets[1].onopen();
+    assert.equal(sockets[1].sent[0].setup.session_resumption.handle, "h1");
+    elements.stop.onclick();
+    assert.equal(elements.reconnect.disabled, true);
 });
