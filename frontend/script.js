@@ -167,6 +167,7 @@ const AppState = {
     turnAttempt: 0, // Advanced by each "Start speaking" wait, mic stop/switch, resume, or session end
     /** @type {string | null} */
     preferredTransport: null, // The transport the user last picked
+    webRtcBlocked: false, // WebRTC couldn't connect on this network, so Connect doesn't wait for it again
     recordingStartTime: 0, // performance.now() when the voice recording started
     // Advanced by each choice of that kind, so a slow read that a later choice
     // superseded is dropped rather than applied when it finishes.
@@ -218,6 +219,7 @@ function initApplicationManagers() {
             AppState.liveVideoOutputManager.initMediaSource();
             newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.");
         } else {
+            AppState.webRtcBlocked = true;
             const missed = reconnectFrom ? "didn't hear what you said meanwhile" : "doesn't know what you said so far";
             newSystemMessage(
                 "WebRTC couldn't connect; UDP may be blocked on this network. " +
@@ -792,8 +794,16 @@ function initDOMEventListeners() {
     if (transportSelect) {
         transportSelect.addEventListener("change", () => {
             AppState.preferredTransport = transportSelect.value;
+            AppState.webRtcBlocked = false;
+        });
+        // Picking WebRTC when the menu already shows it fires no change event.
+        transportSelect.addEventListener("close-menu", (event) => {
+            const { reason } = /** @type {CustomEvent} */ (event).detail;
+            if (reason.key !== "Escape") AppState.webRtcBlocked = false;
         });
     }
+    // Perhaps on another network.
+    window.addEventListener("online", () => (AppState.webRtcBlocked = false));
 
     const textMessage = AppUI.getControl("text-message");
     if (textMessage) {
@@ -2817,6 +2827,13 @@ function connectBtnClick() {
         if (transportSelect) {
             transportSelect.value = "websocket";
         }
+    }
+    if (transportMode === "webrtc" && AppState.webRtcBlocked) {
+        transportMode = "websocket";
+        newSystemMessage(
+            "WebRTC couldn't connect earlier, so media uses the WebSocket. " +
+            "To try WebRTC again, pick it in the Transport menu and reconnect."
+        );
     }
     AppState.geminiLiveApi.setTransportMode(transportMode);
     AppUI.setText(

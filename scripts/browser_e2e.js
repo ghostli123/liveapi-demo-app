@@ -1931,6 +1931,25 @@ const scenarios = {
         // Firefox logs an error for it.
         page.errors = page.errors.filter((text) => !/WebRTC: ICE failed/.test(text));
         await endSession(page);
+
+        // The next Connect doesn't wait for WebRTC again, unless it is picked again.
+        const connectAgain = async () => {
+            await page.click("#connectBtn");
+            await waitConnected(page);
+            const mode = await page.evaluate(() => AppState.geminiLiveApi.transportMode);
+            await endSession(page);
+            return mode;
+        };
+        check((await connectAgain()) === "websocket", "the next Connect tried WebRTC again");
+        check((await chat(page)).some((l) => /^WebRTC couldn't connect earlier/.test(l.text)), "the chat doesn't say why");
+        await page.click("#transportMode");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(500); // The menu closes with an animation.
+        check((await connectAgain()) === "websocket", "closing the menu counted as picking WebRTC");
+        await page.click("#transportMode");
+        await page.click('#transportMode md-select-option[value="webrtc"]');
+        await page.waitForTimeout(500);
+        check((await connectAgain()) === "webrtc", "picking WebRTC again didn't try it");
     },
 
     async "the camera keeps sending frames"(_, run) {

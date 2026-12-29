@@ -17,7 +17,7 @@ A web app for talking to Gemini through the [Gemini Live API](https://cloud.goog
 Two transports are available:
 
 - **WebSocket**: audio, camera frames (JPEG), and the model's audio and MP4 video all travel as JSON over the WebSocket.
-- **WebRTC**: the WebSocket only carries setup and control messages; media flows over a WebRTC peer connection, which gives lower latency. Not every endpoint supports it. If it can't connect within 15 seconds, e.g. because the network blocks UDP, the app reconnects with media over the WebSocket for the rest of the session and says so in the chat log; choose WebSocket to skip that wait. The conversation continues if the server had already sent a resumption handle, otherwise it starts over.
+- **WebRTC**: the WebSocket only carries setup and control messages; media flows over a WebRTC peer connection, which gives lower latency. Not every endpoint supports it. If it can't connect within 15 seconds, e.g. because the network blocks UDP, the app reconnects with media over the WebSocket for the rest of the session and says so in the chat log. The conversation continues if the server had already sent a resumption handle, otherwise it starts over. Later connections use the WebSocket right away, until you pick WebRTC in the Transport menu again, reload the page, or the computer goes offline and back online.
 
 Both transports are tested in Chrome and Firefox. Safari support is intended but untested.
 

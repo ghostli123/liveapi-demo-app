@@ -304,6 +304,41 @@ test("the pause that ends a turn is kept in the server's range, and blank leaves
     }
 });
 
+test("after WebRTC couldn't connect, Connect uses the WebSocket until WebRTC is picked again or the network is back", () => {
+    const app = loadWakeLockSession();
+    app.context.document.querySelector = (selector) => app.element(selector.slice(1));
+    app.context.initDOMEventListeners();
+    const menu = app.element("transportMode");
+    menu.value = "webrtc";
+    app.api.resume = async () => {};
+    app.context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+    let used;
+    app.api.setTransportMode = (mode) => (used = mode);
+    const connect = () => {
+        app.context.connectBtnClick();
+        reconnect(app);
+        return used;
+    };
+    const fire = (type, detail) => menu.listeners[type].forEach((listener) => listener({ target: menu, detail }));
+
+    app.api.onTransportFallback(); // The endpoint has no WebRTC; another one may.
+    assert.equal(connect(), "webrtc");
+    for (const retry of [
+        () => fire("change"),
+        () => fire("close-menu", { reason: { kind: "click-selection" } }), // It was still selected.
+        () => app.context.window.dispatchEvent(new Event("online")),
+    ]) {
+        app.api.onTransportFallback("handle");
+        assert.equal(connect(), "websocket");
+        fire("close-menu", { reason: { kind: "keydown", key: "Escape" } });
+        assert.equal(connect(), "websocket");
+        assert.equal(app.element("active-transport").textContent, "WebSocket");
+        assert.equal(menu.value, "webrtc");
+        retry();
+        assert.equal(connect(), "webrtc");
+    }
+});
+
 /** A `loadSession()` app with `handle` in the field, its chat, and Disconnect. */
 function loadSessionWithHandle(handle) {
     const app = loadSession();
