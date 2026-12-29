@@ -197,8 +197,6 @@ const CONTEXT_UPDATE_MODEL = "gemini-3.8-live";
 const AFFECTIVE_DIALOG_MODEL = "gemini-live-2.5-flash-native-audio";
 // Only translates: audio in, audio out, all the time rather than in turns.
 const TRANSLATION_MODEL = "gemini-4-live-translate";
-// Its codes for languages that the page's menu has under another one.
-const TRANSLATION_LANGUAGES = { cmn: "zh-Hans", pt: "pt-BR" };
 // Server events that mean a conversation is going on, for the idle timeout.
 // Audio, avatar video and usage reports also arrive while nobody is there.
 const ACTIVITY_EVENTS = new Set([
@@ -1536,11 +1534,10 @@ class GeminiLiveAPI {
 
     _buildGenerationConfig() {
         if (this.model === TRANSLATION_MODEL) {
-            const language = this.s2stTargetLanguage;
             // Without a voice, it speaks in the user's own.
             return {
                 response_modalities: this.responseModalities,
-                translation_config: { target_language_code: TRANSLATION_LANGUAGES[language] ?? language },
+                translation_config: { target_language_code: this.s2stTargetLanguage },
             };
         }
         const voiceConfig = this.customVoiceSample

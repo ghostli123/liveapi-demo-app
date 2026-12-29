@@ -326,6 +326,7 @@ const PERSISTED_FIELDS = [
     "toolBehavior",
     "fcScheduling",
     "s2stTargetLanguage",
+    "translatorLanguage",
     "audioInterval",
     "videoInterval",
     "audioBitrate",
@@ -657,6 +658,7 @@ window.addEventListener("load", () => {
 
     initDOMEventListeners();
     keepChatAtBottom();
+    fillTranslatorLanguages();
     restoreSettings();
     refreshDeviceLists();
     // With the lines since the last handle. Not on pagehide: by then Firefox has
@@ -987,6 +989,38 @@ function isTranslationModelPicked() {
     return AppUI.getValue("liveApiModel") === TRANSLATION_MODEL;
 }
 
+// What TRANSLATION_MODEL translates into (the table in its page of the Vertex docs).
+const TRANSLATOR_LANGUAGES = (
+    "af ak am ar az be bg bn ca cs da de el en es et eu fa fi fil fr gl gu ha he hi hr hu hy id is it ja jv ka kk km " +
+    "kn ko lo lt lv mk ml mn mr ms my ne nl no pa pl pt-BR pt-PT ro ru rw sd si sk sl sq sr su sv sw ta te th tr uk " +
+    "ur uz vi zh-Hans zh-Hant zu"
+).split(" ");
+// Not the model's own default, English: it is silent when the user already speaks the target language.
+const DEFAULT_TRANSLATOR_LANGUAGE = "es";
+
+/** @param {string} code */
+function languageName(code) {
+    return new Intl.DisplayNames("en", { type: "language", languageDisplay: "standard" }).of(code) ?? code;
+}
+
+function fillTranslatorLanguages() {
+    const languages = TRANSLATOR_LANGUAGES.map((code) => ({ code, name: languageName(code) }));
+    languages.sort((a, b) => a.name.localeCompare(b.name, "en"));
+    const options = languages.map(({ code, name }) => {
+        const option = newSelectOption(code);
+        const headline = /** @type {Element} */ (option.firstElementChild);
+        headline.textContent = `${name} (${code})`;
+        // "Reset all settings" goes back to the option with this attribute.
+        if (code === DEFAULT_TRANSLATOR_LANGUAGE) option.setAttribute("selected", "");
+        return option;
+    });
+    const menu = AppUI.getControl("translatorLanguage");
+    if (!menu) return;
+    menu.append(...options);
+    // The attribute alone picks nothing if the menu has already rendered without options.
+    selectNewOption(menu, DEFAULT_TRANSLATOR_LANGUAGE);
+}
+
 /**
  * TRANSLATION_MODEL is served only by the global endpoint of prod: picking it
  * goes there, and leaving it goes back. It also has settings of its own.
@@ -997,6 +1031,8 @@ function syncTranslationModel() {
     for (const radio of getResponseModalityRadios()) radio.disabled = picked;
     AppUI.setDisabled("enableS2ST", picked);
     AppUI.setHidden("translationModelNote", !picked);
+    AppUI.setHidden("translatorLanguage", !picked);
+    AppUI.setHidden("s2stTargetLanguage", picked);
     toggleTargetLanguageDisable();
 
     const location = AppUI.getControl("location");
@@ -2705,11 +2741,20 @@ function setMaterialSelect(allOptions, selectElement, stream) {
         const current = selectElement.children[i];
         if (option !== current) selectElement.insertBefore(option, current ?? null);
     });
+    selectNewOption(selectElement, selectedId);
+}
+
+/**
+ * Selects an option that was only just added.
+ * @param {FormControl} selectElement
+ * @param {string} value
+ */
+function selectNewOption(selectElement, value) {
     // The select registers new options asynchronously; setting its value
     // after that updates the displayed text too.
-    selectElement.value = selectedId;
+    selectElement.value = value;
     requestAnimationFrame(() => {
-        if (selectElement.value === selectedId) selectElement.value = selectedId;
+        if (selectElement.value === value) selectElement.value = value;
     });
 }
 
@@ -2958,9 +3003,8 @@ function connectBtnClick() {
 
     const translator = isTranslationModelPicked();
     if (translator) {
-        const language = new Intl.DisplayNames("en", { type: "language" }).of(AppUI.getValue("s2stTargetLanguage"));
         newSystemMessage(
-            `${TRANSLATION_MODEL} translates what you say into ${language}. ` +
+            `${TRANSLATION_MODEL} translates what you say into ${languageName(AppUI.getValue("translatorLanguage"))}. ` +
             "To change the language, pick it under Translation and reconnect."
         );
     }
@@ -3003,7 +3047,7 @@ function connectBtnClick() {
     AppState.geminiLiveApi.setAffectiveDialog(AppUI.getChecked("affectiveDialog"));
     AppState.geminiLiveApi.setS2ST(
         AppUI.getChecked("enableS2ST"),
-        AppUI.getValue("s2stTargetLanguage")
+        AppUI.getValue(translator ? "translatorLanguage" : "s2stTargetLanguage")
     );
     // The backend normalizes the location for the host; use the same value in
     // the model URI.
@@ -3372,7 +3416,7 @@ function toggleSchedulingDisable() {
 }
 
 function toggleTargetLanguageDisable() {
-    AppUI.setSelectDisabled("s2stTargetLanguage", !AppUI.getChecked("enableS2ST") && !isTranslationModelPicked());
+    AppUI.setSelectDisabled("s2stTargetLanguage", !AppUI.getChecked("enableS2ST"));
 }
 
 function toggleAvatarMode() {

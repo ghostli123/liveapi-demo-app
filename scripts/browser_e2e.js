@@ -1483,7 +1483,16 @@ const scenarios = {
         const before = await endpoint();
         await pick("liveApiModel", "gemini-4-live-translate");
         check((await endpoint()) === "prod,global", `the model's endpoint: ${await endpoint()}`);
-        await pick("s2stTargetLanguage", "es");
+        // Its own languages, with Spanish picked, in place of the other models'.
+        const menu = await page.evaluate(() => {
+            const { options, displayText, offsetHeight } = document.getElementById("translatorLanguage");
+            const other = document.getElementById("s2stTargetLanguage").offsetHeight;
+            return { count: new Set(options.map((o) => o.value)).size, displayText, shown: offsetHeight > 0 && other === 0 };
+        });
+        check(JSON.stringify(menu) === '{"count":78,"displayText":"Spanish (es)","shown":true}', `languages: ${JSON.stringify(menu)}`);
+        await page.click("#translatorLanguage");
+        await page.click('#translatorLanguage md-select-option:has-text("Chinese (Traditional)")');
+        await page.waitForFunction(() => document.getElementById("translatorLanguage").value === "zh-Hant");
 
         const requested = [];
         const setups = [];
@@ -1508,11 +1517,13 @@ const scenarios = {
         const { model, ...setup } = setups[0];
         check(model.endsWith("/locations/global/publishers/google/models/gemini-4-live-translate"), `model: ${model}`);
         const expected = {
-            generation_config: { response_modalities: ["AUDIO"], translation_config: { target_language_code: "es" } },
+            generation_config: { response_modalities: ["AUDIO"], translation_config: { target_language_code: "zh-Hant" } },
             input_audio_transcription: {},
             output_audio_transcription: {},
         };
         check(JSON.stringify(setup) === JSON.stringify(expected), `setup: ${JSON.stringify(setup)}`);
+        const greeting = (await chat(page)).map(({ text }) => text).join();
+        check(greeting.includes("into Chinese (Traditional)."), `the chat doesn't name the language: ${greeting}`);
         const usable = await page.evaluate(() =>
             ["micOffBtn", "cameraOffBtn", "screenBtn"].filter(
                 (id) => !document.getElementById(id).querySelector("md-filled-icon-button").softDisabled
