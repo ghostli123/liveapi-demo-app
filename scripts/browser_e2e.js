@@ -1856,7 +1856,19 @@ const scenarios = {
             page.waitForFunction(() => document.getElementById("webrtc-state").textContent === "connected", null, {
                 timeout: 15000,
             });
+        // The newest peer gets the camera's frames.
+        const waitForCamera = () =>
+            page.waitForFunction(
+                async () => {
+                    const stats = [...(await window.answerers.at(-1).getStats()).values()];
+                    return stats.some((s) => s.type === "inbound-rtp" && s.framesDecoded > 1);
+                },
+                null,
+                { timeout: 15000 }
+            );
         await waitForMedia();
+        await page.click("#cameraOffBtn md-filled-icon-button");
+        await waitForCamera();
         await say(page, "Hello.");
         await waitForHandle(page);
         const oldId = await getSessionId(page);
@@ -1865,6 +1877,7 @@ const scenarios = {
         await page.evaluate(() => window.answerers.at(-1).close());
         await waitForNewSession(page, oldId, 45000);
         await waitForMedia();
+        await waitForCamera();
         // Firefox logs an error for it.
         page.errors = page.errors.filter((text) => !/WebRTC: ICE failed/.test(text));
         await checkResumedAfterLoss(page);

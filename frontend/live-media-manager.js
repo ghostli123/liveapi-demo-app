@@ -1243,6 +1243,9 @@ const WEBRTC_CONNECT_TIMEOUT_MS = 15000;
 // The Live API takes about one camera or screen frame per second as input, so
 // WebRTC sends no more than that.
 const WEBRTC_MAX_VIDEO_FRAMERATE = 1;
+// A round trip this long means that the camera fills the uplink, which delays the
+// user's speech and then loses it (Firefox, below about 300 kbit/s).
+const WEBRTC_CONGESTED_ROUND_TRIP_S = 0.5;
 
 class G3RtcWebRtcManager {
     constructor(videoPlayerElement) {
@@ -1259,6 +1262,8 @@ class G3RtcWebRtcManager {
         /** @type {Set<() => void>} */
         this.onSendersDropped = new Set();
         this.videoTrack = null;
+        this.videoIsCamera = false;
+        this.slowUplink = false;
         this.videoGeneration = 0;
         this.statsInterval = null;
         /** @type {number | null} */
@@ -1356,6 +1361,8 @@ class G3RtcWebRtcManager {
             sendEncodings: [{ maxFramerate: WEBRTC_MAX_VIDEO_FRAMERATE }],
         });
         this.videoSender = sendVideoTransceiver.sender;
+        this.slowUplink = false;
+        this._updateVideoPreference();
         transceiverToGroupId.set(sendVideoTransceiver, sendStreamGroupId);
 
         const micTrack = this.micStream && this.micStream.getAudioTracks()[0];
@@ -1545,6 +1552,27 @@ class G3RtcWebRtcManager {
         }
     }
 
+    /**
+     * Keeps the camera at full size: at one frame per second a sharp picture
+     * matters more than a smooth one, and Firefox otherwise sends it at half its
+     * width and height. A shared screen is much larger, so the browser decides
+     * there, and for the camera too once the uplink turns out to be slow.
+     */
+    _updateVideoPreference() {
+        if (!this.videoSender) return;
+        const parameters = this.videoSender.getParameters();
+        if (this.videoIsCamera && !this.slowUplink) {
+            parameters.degradationPreference = "maintain-resolution";
+        } else if (parameters.degradationPreference) {
+            delete parameters.degradationPreference;
+        } else {
+            return;
+        }
+        this.videoSender.setParameters(parameters).catch((error) => {
+            console.warn("[WebRTC] Could not change the video parameters:", error);
+        });
+    }
+
     stopMicrophone() {
         this.micGeneration++; // Abandons a startMicrophone() still in flight.
         if (this.micStream) {
@@ -1556,12 +1584,18 @@ class G3RtcWebRtcManager {
         }
     }
 
-    async attachVideoStream(stream) {
+    /**
+     * @param {MediaStream | null} stream
+     * @param {{ isCamera?: boolean }} [options]
+     */
+    async attachVideoStream(stream, { isCamera = false } = {}) {
         if (!stream) return;
         const generation = ++this.videoGeneration;
         // Remembered so a renegotiated session (resumption) keeps sending it.
         const track = stream.getVideoTracks()[0] || null;
         this.videoTrack = track;
+        this.videoIsCamera = isCamera;
+        this._updateVideoPreference();
         if (this.videoSender) {
             try {
                 await this._replaceTrack(this.videoSender, track);
@@ -1600,6 +1634,7 @@ class G3RtcWebRtcManager {
                 let bytesReceived = 0;
                 let bytesSent = 0;
                 let packetsLost = 0;
+                let roundTripS = 0;
                 let framesPerSecond = /** @type {number | null} */ (null);
 
                 stats.forEach((report) => {
@@ -1614,8 +1649,15 @@ class G3RtcWebRtcManager {
                         }
                     } else if (report.type === "outbound-rtp") {
                         bytesSent += report.bytesSent || 0;
+                    } else if (report.type === "candidate-pair" && report.nominated) {
+                        roundTripS = report.currentRoundTripTime || 0;
                     }
                 });
+
+                if (roundTripS > WEBRTC_CONGESTED_ROUND_TRIP_S && this.videoTrack && !this.slowUplink) {
+                    this.slowUplink = true; // For the rest of this connection.
+                    this._updateVideoPreference();
+                }
 
                 const nowMs = performance.now();
                 const elapsedSec = Math.max(0.001, (nowMs - this.lastStatsTimeMs) / 1000);

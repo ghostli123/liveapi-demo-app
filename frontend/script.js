@@ -2373,7 +2373,7 @@ async function startCameraCapture() {
         // while the user answered it, so don't attach to a closed manager.
         const webRtcManager = webRtcManagerIfActive();
         if (webRtcManager) {
-            await webRtcManager.attachVideoStream(camera.stream);
+            await webRtcManager.attachVideoStream(camera.stream, { isCamera: true });
             if (attempt !== AppState.videoAttempt) return;
         }
         sendFramesIfWebSocket(camera);

@@ -43,6 +43,16 @@ function fakeTrack() {
     };
 }
 
+/** An RTCRtpSender that keeps what setParameters() gets. */
+function fakeSender() {
+    return {
+        parameters: { encodings: [{}] },
+        getParameters() { return { ...this.parameters }; },
+        async setParameters(parameters) { this.parameters = parameters; },
+        replaceTrack: async () => {},
+    };
+}
+
 // A fake getUserMedia whose calls stay pending until the test resolves them,
 // like a permission prompt the user hasn't answered yet.
 function pendingMediaDevices() {
@@ -189,7 +199,7 @@ test("startMicrophone stops micStream if replaceTrack() rejects and stays quiet 
 test("attachVideoStream returns when the connection closes during its replaceTrack()", async () => {
     const { manager } = webRtcManagerWithPendingMic();
     // Firefox never settles a videoSender.replaceTrack() that is pending when pc.close() runs.
-    manager.videoSender = { replaceTrack: () => new Promise(() => {}) };
+    manager.videoSender = { ...fakeSender(), replaceTrack: () => new Promise(() => {}) };
     const track = fakeTrack();
     const attaching = manager.attachVideoStream({ getVideoTracks: () => [track] });
     await settle();
@@ -203,6 +213,7 @@ test("attachVideoStream returns when the connection closes during its replaceTra
 test("attachVideoStream clears videoTrack if replaceTrack() rejects and stays quiet if superseded", async () => {
     const { manager } = webRtcManagerWithPendingMic();
     manager.videoSender = {
+        ...fakeSender(),
         replaceTrack: () => Promise.reject(new Error("InvalidModificationError")),
     };
     const track1 = fakeTrack();
@@ -218,6 +229,7 @@ test("attachVideoStream clears videoTrack if replaceTrack() rejects and stays qu
     let rejectFirst;
     let calls = 0;
     manager.videoSender = {
+        ...fakeSender(),
         replaceTrack() {
             calls++;
             if (calls === 1) {
@@ -241,6 +253,7 @@ test("attachVideoStream clears videoTrack if replaceTrack() rejects and stays qu
     // If superseded by detachVideoStream(), a late rejection also stays quiet.
     let rejectDetached;
     manager.videoSender = {
+        ...fakeSender(),
         replaceTrack(t) {
             if (t === null) return Promise.resolve();
             return new Promise((_, reject) => {
@@ -927,7 +940,7 @@ test("a WebRTC renegotiation keeps the avatar muted if the user muted it", async
             this.localDescription = { sdp: "v=0\r\n" };
         }
         createDataChannel() { return { close() {} }; }
-        addTransceiver() { return { sender: { replaceTrack: async () => {} }, receiver: { track: {} }, mid: null }; }
+        addTransceiver() { return { sender: fakeSender(), receiver: { track: {} }, mid: null }; }
         async setLocalDescription() {}
         async setRemoteDescription() {}
         close() {}
@@ -977,7 +990,7 @@ async function webRtcSessionWithManualTimers({ onSetRemote } = {}) {
             this.localDescription = { sdp: "v=0\r\n" };
         }
         createDataChannel() { return { close() {} }; }
-        addTransceiver() { return { sender: { replaceTrack: async () => {} }, receiver: { track: {} }, mid: null }; }
+        addTransceiver() { return { sender: fakeSender(), receiver: { track: {} }, mid: null }; }
         async setLocalDescription() {}
         async setRemoteDescription() {
             if (onSetRemote) onSetRemote(this);
@@ -2606,7 +2619,7 @@ test("the WebRTC state reads negotiating while a session is set up, not closed",
             this.localDescription = { sdp: "v=0\r\n" };
         }
         createDataChannel() { return { close() {} }; }
-        addTransceiver() { return { sender: { replaceTrack: async () => {} }, receiver: { track: {} }, mid: null }; }
+        addTransceiver() { return { sender: fakeSender(), receiver: { track: {} }, mid: null }; }
         setLocalDescription() { return new Promise((resolve) => (finishOffer = resolve)); }
         close() {}
     }
@@ -2661,7 +2674,7 @@ function webRtcManagerWithHeldReplaceTrack() {
         }
         createDataChannel() { return { close() {} }; }
         addTransceiver(kind, { direction, sendEncodings }) {
-            const sender = { replaceTrack: () => new Promise((resolve) => held.push(resolve)) };
+            const sender = { ...fakeSender(), replaceTrack: () => new Promise((resolve) => held.push(resolve)) };
             const transceiver = { kind, direction, sendEncodings, sender, receiver: { track: {} }, mid: null };
             this.transceivers.push(transceiver);
             return transceiver;
@@ -2735,6 +2748,33 @@ test("initiateSession caps the camera or screen it sends at 1 fps", async () => 
     assert.deepEqual(JSON.parse(JSON.stringify(sender.sendEncodings)), [{ maxFramerate: 1 }]);
 });
 
+test("WebRTC sends the camera at full size, also after a resume, and leaves a screen to the browser", async () => {
+    const { manager, pcs, releaseAll } = webRtcManagerWithHeldReplaceTrack();
+    const preference = () => manager.videoSender.parameters.degradationPreference;
+    const connect = async () => {
+        const offering = manager.initiateSession();
+        await settle();
+        releaseAll(); // The microphone's track, then the camera's.
+        await settle();
+        releaseAll();
+        await offering;
+    };
+    const attach = async (options) => {
+        const attaching = manager.attachVideoStream({ getVideoTracks: () => [fakeTrack()] }, options);
+        releaseAll();
+        await attaching;
+    };
+    await connect();
+    await attach({ isCamera: true });
+    assert.equal(preference(), "maintain-resolution");
+    manager.close({ keepLocalMedia: true });
+    await connect();
+    assert.equal(pcs.length, 2);
+    assert.equal(preference(), "maintain-resolution");
+    await attach();
+    assert.equal(preference(), undefined);
+});
+
 test("stats that arrive after close() aren't shown", async () => {
     const elements = new Map();
     const element = (id) => {
@@ -2763,6 +2803,35 @@ test("stats that arrive after close() aren't shown", async () => {
     assert.equal(element("download-speed").textContent, "--");
     assert.equal(element("webrtc-packet-loss").textContent, "0"); // As close() reset it.
     assert.equal(element("webrtc-fps").textContent, "--");
+});
+
+test("on a slow uplink the browser picks the camera's size", async () => {
+    const ticks = [];
+    const context = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+        document: { getElementById: () => null },
+        setInterval: (fn) => ticks.push(fn),
+        clearInterval() {},
+        performance: { now: () => 0 },
+    });
+    const manager = new context.G3RtcWebRtcManager(null);
+    const pair = { type: "candidate-pair", nominated: true, currentRoundTripTime: 0.2 };
+    const other = { type: "candidate-pair", nominated: false, currentRoundTripTime: 3 };
+    manager.pc = { getStats: async () => new Map([["pair", pair], ["other", other]]) };
+    manager.videoSender = fakeSender();
+    const preference = () => manager.videoSender.parameters.degradationPreference;
+    manager.startStatsPolling();
+    pair.currentRoundTripTime = 1.4;
+    await ticks[0](); // Nothing is on that could fill the uplink.
+    pair.currentRoundTripTime = 0.2;
+    await manager.attachVideoStream({ getVideoTracks: () => [fakeTrack()] }, { isCamera: true });
+    await ticks[0]();
+    assert.equal(preference(), "maintain-resolution");
+    pair.currentRoundTripTime = 1.4;
+    await ticks[0]();
+    assert.equal(preference(), undefined);
+    pair.currentRoundTripTime = 0.2;
+    await ticks[0]();
+    assert.equal(preference(), undefined); // For the rest of the connection.
 });
 
 test("close() resets the WebRTC frame rate and packet loss readouts", async () => {
