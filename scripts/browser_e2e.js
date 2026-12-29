@@ -25,7 +25,7 @@
 const { chromium, firefox } = require("playwright-core");
 const fs = require("fs");
 const path = require("path");
-const { usedIcons } = require("./build_icon_fonts.js");
+const { usedIcons } = require("./build_fonts.js");
 
 const FLAGS = ["server", "environment", "model", "browser", "chrome", "speech", "mock"];
 const args = {};
@@ -267,7 +267,7 @@ async function accessibilityViolations(page, { colorsOnly = false } = {}) {
         ? { type: "rule", values: ["color-contrast", "link-in-text-block"] }
         : { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"] };
     const violations = await page.evaluate(async (runOnly) => {
-        // No preload: fetching the font stylesheets breaks the page's connect-src.
+        // No preload: waiting for the page's videos makes these audits take three times as long.
         const result = await axe.run(document, { preload: false, runOnly });
         return result.violations.flatMap(({ id, nodes }) => {
             // md-dialog passes its label on to the <dialog> inside it, but axe still
@@ -887,6 +887,25 @@ const scenarios = {
         });
         check(overflow <= 0, `the file name runs ${overflow} px out of its card`);
         checkNoErrors(page);
+    },
+
+    async "the page needs no other site"(browser, run) {
+        // Requests to other sites get no answer at all, as behind some firewalls:
+        // a stylesheet or script from one would keep the page blank.
+        const page = await browser.newPage();
+        run.pages.push(page);
+        const others = [];
+        await page.route(
+            (url) => url.origin !== new URL(SERVER).origin,
+            (route) => void others.push(route.request().url())
+        );
+        await page.goto(SERVER, { waitUntil: "commit" });
+        await page
+            .waitForFunction(() => document.readyState === "complete", null, { timeout: 15000 })
+            .catch(() => check(false, `the page didn't load without ${others.join(", ")}`));
+        check(others.length === 0, `requests to other sites: ${others.join(", ")}`);
+        const loaded = await page.evaluate(async () => (await document.fonts.load("500 14px Roboto", "Connect")).length);
+        check(loaded > 0, "Roboto isn't in the app's fonts");
     },
 
     async "every icon is in the app's icon fonts"(browser, run) {

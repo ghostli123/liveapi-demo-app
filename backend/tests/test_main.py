@@ -4318,7 +4318,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         csp = resp.headers["Content-Security-Policy"]
         self.assertEqual(csp, main.CONTENT_SECURITY_POLICY)
         self.assertIn("frame-ancestors 'self'", csp)
-        self.assertNotIn("'unsafe-inline' https", csp)
+        self.assertNotIn("https:", csp)  # The page needs no other site.
         self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
         resp = await self.client.get("/healthz")
         self.assertEqual(await resp.text(), "ok")

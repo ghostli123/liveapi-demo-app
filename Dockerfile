@@ -16,7 +16,7 @@ COPY backend backend
 COPY frontend frontend
 # aiohttp sends FILE.gz instead of FILE to browsers that accept gzip. Built here
 # only, so an edited file in a checkout can't be hidden by an old .gz. The
-# avatar image (JPEG) and the icon fonts are already compressed.
+# avatar image (JPEG) and the fonts are already compressed.
 RUN find frontend -type f ! -name '*.jpg' ! -name '*.woff2' -exec gzip -9 -k {} +
 
 RUN useradd --system --uid 10001 app

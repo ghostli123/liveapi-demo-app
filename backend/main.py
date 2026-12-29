@@ -1071,20 +1071,20 @@ async def health_check(request):
     return web.Response(text="ok")
 
 
-# The page runs only its own scripts (Material Web is bundled in
-# frontend/vendor), so an injected <script> or on* attribute can't run and read
-# the user's session. Inline style attributes stay allowed: index.html and
-# Material Web's templates use them. blob: and data: cover the avatar video
-# (MediaSource) and its JPEG frames. Other sites may not frame the page: a
-# framed page could trick the user into clicking Connect or allowing the
-# microphone.
+# The page loads nothing from other sites (Material Web and the fonts are in
+# frontend/vendor) and runs only its own scripts, so an injected <script> or on*
+# attribute can't run and read the user's session. Inline style attributes stay
+# allowed: index.html and Material Web's templates use them. blob: and data:
+# cover the avatar video (MediaSource) and its JPEG frames. Other sites may not
+# frame the page: a framed page could trick the user into clicking Connect or
+# allowing the microphone.
 CONTENT_SECURITY_POLICY = "; ".join(
     [
         "default-src 'self'",
         "script-src 'self'",
-        "style-src 'self' https://fonts.googleapis.com",
+        "style-src 'self'",
         "style-src-attr 'unsafe-inline'",
-        "font-src 'self' https://fonts.gstatic.com",
+        "font-src 'self'",
         "img-src 'self' data: blob:",
         "media-src 'self' blob:",
         "connect-src 'self'",
