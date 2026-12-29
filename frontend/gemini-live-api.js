@@ -332,17 +332,16 @@ class GeminiLiveAPI {
         this.transportMode = "webrtc";
         this.webRtcManager = new G3RtcWebRtcManager();
         this.webRtcManager.onConnectionFailed = (hadConnected) => {
-            if (hadConnected && this.webSocket) {
+            if (hadConnected) {
                 // The network changed or went away, which ICE notices before
                 // the WebSocket's heartbeats do.
                 this.loseConnection("the WebRTC connection failed");
                 return;
             }
-            this.disconnect();
-            this.onErrorMessage(
-                "The WebRTC connection failed. UDP may be blocked on this network; " +
-                "try the WebSocket transport."
-            );
+            // E.g. UDP is blocked. The server settled on WebRTC when it set this
+            // session up, so WebSocket media needs a new connection.
+            const handle = this.latestResumptionHandle || this.resumptionHandle;
+            this.fallBackToWebSocketMedia(this.enableSessionResumption ? handle : "");
         };
 
         // Real-time bandwidth usage statistics
@@ -378,7 +377,9 @@ class GeminiLiveAPI {
         // LOST_CONNECTION_CODES) and the session can be resumed.
         /** @type {(closeCode: number) => void} */
         this.onReconnectNeeded = () => {};
-        // Called after falling back from WebRTC to WebSocket media.
+        // Called after falling back from WebRTC to WebSocket media. If that needs
+        // a new connection, with the handle to resume() from ("" if none).
+        /** @type {(reconnectFrom?: string) => void} */
         this.onTransportFallback = () => {};
         console.log("Created Gemini Live API object: ", this);
     }
@@ -795,7 +796,8 @@ class GeminiLiveAPI {
     /**
      * Replaces the current connection with one that resumes the session from
      * `handle`, e.g. after a GoAway. The old connection is closed quietly.
-     * @param {string} handle - Session resumption handle.
+     * @param {string} handle - Session resumption handle; "" starts the
+     *     conversation over.
      * @param {number} [retryUntil] - performance.now() until which to try again
      *     if the connection is lost before the session is set up.
      * @returns {Promise<void>} Rejects if the new session could not be prepared.
@@ -815,7 +817,7 @@ class GeminiLiveAPI {
             keepLocalMedia: true,
             markClosed: this.transportMode === "webrtc",
         });
-        this.setResumption(true, handle);
+        this.setResumption(this.enableSessionResumption || !!handle, handle);
         // A new session ID keeps the backend from mixing up the two connections.
         const sessionId = randomId();
         this.sessionId = sessionId;
@@ -1169,14 +1171,17 @@ class GeminiLiveAPI {
     /**
      * Switches media to the WebSocket when the server ignored the WebRTC offer
      * (setupComplete without an SDP answer). It then streams audio and video
-     * over the WebSocket, which would otherwise be dropped.
+     * over the WebSocket, which would otherwise be dropped. Also when the peer
+     * connection can't connect, which takes a new connection to the server.
+     * @param {string} [reconnectFrom] - For onTransportFallback().
      */
-    fallBackToWebSocketMedia() {
-        console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
+    fallBackToWebSocketMedia(reconnectFrom) {
+        const cause = reconnectFrom === undefined ? "setupComplete has no SDP answer" : "Could not connect";
+        console.warn(`[WebRTC] ${cause}; using WebSocket media.`);
         this.transportMode = "websocket";
         this.webRtcManager.close();
         this.updateBandwidthUsage();
-        this.onTransportFallback();
+        this.onTransportFallback(reconnectFrom);
     }
 
     /**

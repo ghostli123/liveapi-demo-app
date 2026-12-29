@@ -211,11 +211,20 @@ function initApplicationManagers() {
     });
 
     AppState.geminiLiveApi.onReceiveResponse = handleReceiveResponse;
-    AppState.geminiLiveApi.onTransportFallback = () => {
-        AppState.liveVideoOutputManager.initMediaSource();
+    AppState.geminiLiveApi.onTransportFallback = (reconnectFrom) => {
         AppUI.setText("active-transport", "WebSocket");
         AppUI.setText("webrtc-state", "n/a");
-        newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.");
+        if (reconnectFrom === undefined) {
+            AppState.liveVideoOutputManager.initMediaSource();
+            newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.");
+        } else {
+            const missed = reconnectFrom ? "didn't hear what you said meanwhile" : "doesn't know what you said so far";
+            newSystemMessage(
+                "WebRTC couldn't connect; UDP may be blocked on this network. " +
+                `Reconnecting with media over the WebSocket... The model ${missed}.`
+            );
+            handleSessionResumptionReconnect(reconnectFrom);
+        }
         // On a resume, input that was on went over the peer connection, which
         // is closed now (with the WebRTC mic). Send it over the WebSocket.
         if (isMicOn()) startAudioInput();
@@ -1653,7 +1662,8 @@ function showUsage(usage) {
     AppUI.setText("usage-tokens", `${prompt.toLocaleString()} in / ${total.toLocaleString()} total`);
 }
 
-async function handleSessionResumptionReconnect() {
+/** @param {string} [handle] - "" starts the conversation over. */
+async function handleSessionResumptionReconnect(handle = AppState.geminiLiveApi.latestResumptionHandle) {
     const api = AppState.geminiLiveApi;
     try {
         abortPendingFunctionCalls("replaced");
@@ -1679,7 +1689,7 @@ async function handleSessionResumptionReconnect() {
         return;
     }
     try {
-        await api.resume(api.latestResumptionHandle);
+        await api.resume(handle);
     } catch (error) {
         // resume() already reported the error and ended the session.
         console.error("Session resumption failed: ", error);

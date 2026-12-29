@@ -258,9 +258,10 @@ async function checkResumedAfterLoss(page, cause = "Lost the connection to the s
 }
 
 // Answers the page's WebRTC offers with a peer in the page itself, as the Live
-// API would. window.answerers holds the peers, the newest last.
-async function answerWebRtcInPage(page) {
-    await page.evaluate(async () => {
+// API would. window.answerers holds the peers, the newest last. With blocked,
+// they can't be reached, as on a network without UDP.
+async function answerWebRtcInPage(page, { blocked = false } = {}) {
+    await page.evaluate(async (blocked) => {
         // Browsers hide local addresses behind .local names, which not every
         // machine can look up, from pages that don't use the microphone.
         window.capture = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -271,7 +272,9 @@ async function answerWebRtcInPage(page) {
             await peer.setRemoteDescription({ type: "offer", sdp: offerSdp });
             await peer.setLocalDescription();
             while (peer.iceGatheringState !== "complete") await new Promise((resolve) => setTimeout(resolve, 50));
-            return peer.localDescription.sdp;
+            const { sdp } = peer.localDescription;
+            if (blocked) peer.close();
+            return sdp;
         };
         const api = AppState.geminiLiveApi;
         let answerSdp;
@@ -288,7 +291,7 @@ async function answerWebRtcInPage(page) {
             message.setupComplete.rtcSetupComplete = { answerSdp: await answerSdp };
             receive({ data: JSON.stringify(message) });
         };
-    });
+    }, blocked);
 }
 
 // Runs axe-core in the page and returns its WCAG 2.1 A/AA and best-practice
@@ -1881,6 +1884,47 @@ const scenarios = {
         // Firefox logs an error for it.
         page.errors = page.errors.filter((text) => !/WebRTC: ICE failed/.test(text));
         await checkResumedAfterLoss(page);
+    },
+
+    async "WebRTC that can't connect goes on over the WebSocket"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        const received = { audio: 0, image: 0 };
+        page.on("websocket", (socket) => {
+            socket.on("framesent", ({ payload }) => {
+                if (String(payload).includes('"audio/pcm;rate=16000"')) received.audio++;
+                if (String(payload).includes('"image/jpeg"')) received.image++;
+            });
+        });
+        // Gets a conversation to continue first: Firefox may give up on WebRTC
+        // before the server has sent the next session a handle.
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        await say(page, "Hello.");
+        await waitForHandle(page);
+        const handle = await page.evaluate(() => AppState.geminiLiveApi.latestResumptionHandle);
+        await endSession(page);
+        await page.evaluate((value) => (document.getElementById("handle").value = value), handle);
+        await answerWebRtcInPage(page, { blocked: true });
+        await startSession(page, { transport: "webrtc", modality: "AUDIO" });
+        const oldId = await getSessionId(page);
+        await page.click("#micOffBtn md-filled-icon-button");
+        await page.click("#cameraOffBtn md-filled-icon-button");
+        // The page gives WebRTC 15 s to connect.
+        await waitForNewSession(page, oldId, 30000);
+        await page.waitForTimeout(3000);
+        check(received.audio > 0 && received.image > 0, `sent over the WebSocket: ${JSON.stringify(received)}`);
+        const shown = await page.evaluate(() => [
+            document.getElementById("active-transport").textContent,
+            document.getElementById("webrtc-state").textContent,
+            document.getElementById("transportMode").value,
+        ]);
+        check(shown.join() === "WebSocket,n/a,webrtc", `transport, state and menu: ${shown}`);
+        check((await chat(page)).some((l) => /^WebRTC couldn't connect/.test(l.text)), "the chat doesn't say why");
+        const answer = await reply(page, "Hello again.");
+        check(/Earlier you said: Hello\./.test(answer), `the conversation started over: ${answer}`);
+        // Firefox logs an error for it.
+        page.errors = page.errors.filter((text) => !/WebRTC: ICE failed/.test(text));
+        await endSession(page);
     },
 
     async "the camera keeps sending frames"(_, run) {

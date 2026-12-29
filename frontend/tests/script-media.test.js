@@ -622,12 +622,15 @@ test("a resume that falls back to WebSocket media restarts the mic and camera fr
     const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
         setInterval: () => 1,
         clearInterval() {},
+        clearTimeout() {},
     });
     const mic = { starts: 0, stops: 0 };
     const frames = { camera: 0, screen: 0 };
     const meterStreams = [];
     const { context, element } = loadApp({
         navigator: {},
+        clearInterval,
+        clearTimeout,
         requestAnimationFrame: () => 0,
         GeminiLiveAPI,
         LiveAudioInputManager: class {
@@ -689,6 +692,20 @@ test("a resume that falls back to WebSocket media restarts the mic and camera fr
     api.fallBackToWebSocketMedia();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(mic.starts, 1);
+
+    // WebRTC that can't connect needs a new connection for it, with or without a handle.
+    element("micBtn").hidden = false;
+    element("micOffBtn").hidden = true;
+    const resumed = [];
+    api.resume = async (handle) => resumed.push(handle);
+    for (const handle of ["h1", ""]) {
+        api.transportMode = "webrtc";
+        api.fallBackToWebSocketMedia(handle);
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.deepEqual(resumed, ["h1", ""]);
+    assert.equal(mic.starts, 3);
+    assert.equal(element("active-transport").textContent, "WebSocket");
 });
 
 /** loadApp with a WebRTC manager stand-in that records what it was told. */

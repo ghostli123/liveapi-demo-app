@@ -801,15 +801,31 @@ test("a WebRTC connection that fails after connecting resumes the session, or en
     }
 });
 
-test("a WebRTC connection that never connects ends the session, whether or not it could resume", () => {
-    const api = connectedApi();
-    api.setResumption(true, "");
-    api.isSetupComplete = true;
-    api.latestResumptionHandle = "h1";
-    api.webRtcManager.onConnectionFailed(false);
-    assert.equal(api.reconnects, 0);
-    assert.equal(api.errors.length, 1);
-    assert.match(api.errors[0], /UDP may be blocked/);
+test("a WebRTC connection that never connects moves media to the WebSocket, on a new connection", async () => {
+    // [resumption on, handle at Connect, latest handle, handle to go on from]
+    const cases = [
+        [true, "", "h1", "h1"],
+        [true, "h0", "", "h0"],
+        [true, "", "", ""],
+        [false, "", "h1", ""], // The server may send one anyway.
+    ];
+    for (const [resumption, startedFrom, latest, expected] of cases) {
+        const api = connectedApi();
+        api.transportMode = "webrtc";
+        api.setResumption(resumption, startedFrom);
+        api.isSetupComplete = true;
+        api.latestResumptionHandle = latest;
+        const fallbacks = [];
+        api.onTransportFallback = (handle) => fallbacks.push(handle);
+        api.webRtcManager.onConnectionFailed(false);
+        assert.deepEqual(plain(fallbacks), [expected]);
+        assert.equal(api.transportMode, "websocket");
+        await api.resume(fallbacks[0]);
+        assert.equal(api.enableSessionResumption, resumption);
+        assert.equal(api.resumptionHandle, expected);
+        assert.deepEqual(plain(api.errors), []);
+        api.disconnect();
+    }
 });
 
 // A session set up with a server that sends a heartbeat every `heartbeatS`, and
