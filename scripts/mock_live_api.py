@@ -29,7 +29,8 @@ It speaks enough of BidiGenerateContent for the frontend:
   time is up; "/close <code> [reason]" closes with that code; "/drop [seconds]"
   drops the connection without a close, and new ones for that long, like a
   network that is down. "/block <reason>" ends the turn without a reply, with
-  that turnCompleteReason.
+  that turnCompleteReason. "/instructions" is answered with the session's system
+  instruction, from the setup or the last context_update.
 """
 
 import argparse
@@ -114,6 +115,12 @@ def declared_functions(setup: dict) -> list[str]:
     ]
 
 
+def instruction_text(message: dict) -> str:
+    """The system instruction in a setup or context_update, or "none"."""
+    content = _field(message, "systemInstruction", "system_instruction") or {}
+    return " ".join(part["text"] for part in content.get("parts", [])) or "none"
+
+
 class MockLiveApi:
     """Serves mock Live API sessions; keeps state for resumption and tests."""
 
@@ -195,6 +202,7 @@ class MockSession:
             _field(setup, "outputAudioTranscription", "output_audio_transcription")
             is not None
         )
+        self.instructions = instruction_text(setup)
         self.functions = declared_functions(setup)
         self.can_search = any("googleSearch" in tool for tool in setup.get("tools", []))
         resumption = _field(setup, "sessionResumption", "session_resumption")
@@ -223,10 +231,13 @@ class MockSession:
                     return
                 content = _field(message, "clientContent", "client_content")
                 tool_response = _field(message, "toolResponse", "tool_response")
+                update = _field(message, "contextUpdate", "context_update")
                 if content:
                     await self.on_text_turn(content)
                 elif tool_response and self.pending_turn is not None:
                     await self.on_tool_response(tool_response)
+                elif update:
+                    self.instructions = instruction_text(update)
                 # Realtime audio and video are accepted and ignored.
         finally:
             await self._cancel_expiry()
@@ -377,6 +388,8 @@ class MockSession:
         elif command == "/block" and args:
             content = {"turnComplete": True, "turnCompleteReason": args[0]}
             await self.send({"serverContent": content})
+        elif command == "/instructions":
+            await self.reply(text, f"System instructions: {self.instructions}")
         else:
             await self.reply(text, f"Unknown command: {command}")
 

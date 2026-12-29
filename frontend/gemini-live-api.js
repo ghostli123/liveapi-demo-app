@@ -185,6 +185,8 @@ const AUTO_RESUME_LIMIT = 3;
 // The backend sends something at least once per heartbeat interval. After this
 // many intervals with nothing, the connection is dead, though no close arrived.
 const MAX_QUIET_HEARTBEATS = 3;
+// The only model documented to take a context_update during a session.
+const CONTEXT_UPDATE_MODEL = "gemini-3.8-live";
 // Server events that mean a conversation is going on, for the idle timeout.
 // Audio, avatar video and usage reports also arrive while nobody is there.
 const ACTIVITY_EVENTS = new Set([
@@ -1625,6 +1627,21 @@ class GeminiLiveAPI {
         };
         this.noteActivity();
         return this.sendMessage(textMessage);
+    }
+
+    /**
+     * Replaces the system instructions of the running session, and of its resumes.
+     * @param {string} text - The new instructions.
+     * @returns {boolean} False if this session can't take them; it keeps the old ones.
+     */
+    updateSystemInstructions(text) {
+        // Translation has no instructions to replace: the server refuses the update.
+        const accepted = this.model === CONTEXT_UPDATE_MODEL && !this.enableS2ST;
+        if (!this.isSetupComplete || !accepted || !text.trim()) return false;
+        this.systemInstructions = text;
+        return this.sendMessage({
+            context_update: { system_instruction: this._buildSystemInstructionConfig() },
+        });
     }
 
     /**

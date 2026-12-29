@@ -171,6 +171,21 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         )
         await ws.close()
 
+    async def test_instructions_command(self):
+        def instruction(text):
+            return {"system_instruction": {"parts": [{"text": text}]}}
+
+        ws = await self.open_session(setup_message(**instruction("Be brief.")))
+        for update, expected in ((None, "Be brief."), ("Use French.", "Use French.")):
+            if update:
+                await ws.send_json({"context_update": instruction(update)})
+            await ws.send_json(text_turn("/instructions"))
+            self.assertEqual(
+                self.transcript(await self.receive_turn(ws)),
+                f"System instructions: {expected}",
+            )
+        await ws.close()
+
     async def test_google_search(self):
         for tools, text, grounded in (
             ([{"googleSearch": {}}], "Search the news", True),

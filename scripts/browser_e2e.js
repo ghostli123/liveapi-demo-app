@@ -1040,6 +1040,32 @@ const scenarios = {
         }
     },
 
+    async "system instructions changed during a session reach the model, also after a resume"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        const write = async (text) => {
+            await page.fill("#systemInstructions textarea", text);
+            await page.press("#systemInstructions textarea", "Tab");
+        };
+        const lines = async (text) => (await chat(page)).filter((l) => l.text.includes(text)).length;
+        await page.evaluate(() => (document.getElementById("systemInstructions").closest("details").open = true));
+        await write("Answer in English.");
+        await startSession(page, { transport: "websocket", modality: "AUDIO", model: "gemini-3.8-live" });
+        check((await lines("new system instructions")) === 0, "the chat says so before a session");
+        check(/Answer in English\./.test(await reply(page, "/instructions")), "the setup has other instructions");
+        await write("Answer in French.");
+        check((await lines("new system instructions")) === 1, "the chat doesn't say that they were sent");
+        check(/Answer in French\./.test(await reply(page, "/instructions")), "the model has the old instructions");
+        await waitForHandle(page);
+        const sessionId = await getSessionId(page);
+        await send(page, "/goaway 1");
+        await waitForNewSession(page, sessionId);
+        check(/Answer in French\./.test(await reply(page, "/instructions")), "the resume sent the old instructions");
+        await write("");
+        check((await lines("applies from the next connection")) === 1, "no note for instructions that were cleared");
+        await endSession(page);
+    },
+
     async "the Speaker menu switches where the model plays"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket", modality: "AUDIO" });

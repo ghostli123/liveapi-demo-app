@@ -40,6 +40,11 @@ class FakeGeminiLiveAPI {
         this.sent.push(["audio_stream_end"]);
         return true;
     }
+    updateSystemInstructions(text) {
+        if (!this.isSetupComplete) return false;
+        this.sent.push(["instructions", text]);
+        return true;
+    }
     noteActivity() {}
 }
 

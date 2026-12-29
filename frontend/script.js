@@ -595,8 +595,12 @@ const NOT_FOR_NEXT_CONNECTION = new Set([
     "avatarFileInput",
 ]);
 
-function settingChanged(event) {
-    if (!NOT_FOR_NEXT_CONNECTION.has(event.target.id)) noteNextConnection();
+function settingChanged({ target }) {
+    if (target.id === "systemInstructions" && AppState.geminiLiveApi.updateSystemInstructions(target.value)) {
+        newSystemMessage("Sent the new system instructions to the model.");
+    } else if (!NOT_FOR_NEXT_CONNECTION.has(target.id)) {
+        noteNextConnection();
+    }
 }
 
 /** Says, once in a session, that it doesn't use a setting changed since Connect. */

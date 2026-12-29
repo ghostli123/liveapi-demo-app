@@ -104,7 +104,7 @@ The browser remembers the settings (in `localStorage`) for the next visit, excep
 
 The page is light or dark, as the system or the browser is set.
 
-A session keeps the settings it was connected with. A setting changed meanwhile applies from the next connection, and the chat says so at the first such change. The exceptions are **Show input and avatar side by side** and **Speaker**, which act at once, and the sampling rates, which the next start of the microphone, camera or screen share uses.
+A session keeps the settings it was connected with. A setting changed meanwhile applies from the next connection, and the chat says so at the first such change. The exceptions are **System Instructions** with `gemini-3.8-live`, which the model gets when you leave the field (not while translating, and clearing them waits for the next connection); **Show input and avatar side by side** and **Speaker**, which act at once; and the sampling rates, which the next start of the microphone, camera or screen share uses.
 
 A session with no conversation and no typing or clicking on the page for 15 minutes (`--idle_timeout_s`) ends with "Disconnected after 15 minutes without activity."; as after an error, **Connect** continues the conversation.
 

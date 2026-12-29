@@ -342,6 +342,27 @@ test("the first setting changed during a session says that it applies from the n
     assert.deepEqual(linesAfter(context.removeFunctionDeclarations), [line]);
 });
 
+test("system instructions changed during a session go to the model, or else apply from the next connection", () => {
+    const { context, element, document } = loadSession();
+    const sidebar = fakeElement("");
+    document.querySelector = (selector) => (selector === ".right-sidebar" ? sidebar : null);
+    context.initDOMEventListeners();
+    const chat = recordChat(element);
+    element("disconnected").hidden = true;
+    const target = element("systemInstructions");
+    const api = context.AppState.geminiLiveApi;
+    for (const [taken, line] of [
+        [true, /Sent the new system instructions/],
+        [false, /applies from the next connection/],
+    ]) {
+        api.isSetupComplete = taken;
+        target.value = `Taken: ${taken}`;
+        sidebar.listeners.change.forEach((listener) => listener({ target }));
+        assert.match(chat.text().at(-1), line);
+    }
+    assert.deepEqual(api.sent, [["instructions", "Taken: true"]]);
+});
+
 test("the settings can't be reset from Connect until the session ends", () => {
     const { context, element } = loadSession();
     Object.assign(context.AppState.liveVideoOutputManager, { getRecordings: () => [], clearRecordedChunks() {} });

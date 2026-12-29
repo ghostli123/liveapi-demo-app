@@ -404,6 +404,32 @@ test("frames don't wait for a server that doesn't acknowledge them", async () =>
     assert.equal(sendFrame(), 2);
 });
 
+test("new system instructions reach a session that can take them, and its resumes", () => {
+    const session = (settings = {}) => {
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = new FakeWebSocket();
+        Object.assign(api, { model: "gemini-3.8-live", isSetupComplete: true, systemInstructions: "Old" }, settings);
+        return api;
+    };
+    const api = session();
+    assert.equal(api.updateSystemInstructions("New"), true);
+    const instruction = { parts: [{ text: "New" }] };
+    assert.deepEqual(plain(api.webSocket.sent), [{ context_update: { system_instruction: instruction } }]);
+    assert.deepEqual(plain(api._buildSystemInstructionConfig()), instruction); // For a resume's setup.
+
+    for (const [settings, text] of [
+        [{ isSetupComplete: false }, "New"],
+        [{ model: "gemini-3.1-flash-live-preview" }, "New"],
+        [{ enableS2ST: true }, "New"],
+        [{}, " "],
+    ]) {
+        const other = session(settings);
+        assert.equal(other.updateSystemInstructions(text), false);
+        assert.equal(other.webSocket.sent.length, 0);
+        assert.equal(other.systemInstructions, "Old");
+    }
+});
+
 test("text and push-to-talk aren't sent until the server confirms setup", () => {
     const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
     api.webSocket = new FakeWebSocket();
