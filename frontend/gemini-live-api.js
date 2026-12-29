@@ -167,6 +167,9 @@ const TRY_INTERVAL_MS = 1000;
 const SHORT_TRY_MS = 4000;
 const CONNECT_TRIES_MS = [CONTROL_TIMEOUT_MS, ...Array(14).fill(SHORT_TRY_MS), CONTROL_TIMEOUT_MS];
 const RESUME_TRIES_MS = Array(27).fill(SHORT_TRY_MS);
+// Function declarations can be 512 KB, so their tries allow for an upload at
+// 250 kbit/s, less than the microphone needs.
+const SLOW_UPLOAD_BYTES_PER_MS = 250 / 8;
 // How long after its start a resume tries again, every TRY_INTERVAL_MS, when
 // the backend can't reach the Live API or the connection drops again.
 const RESUME_RETRY_MS = 30000;
@@ -636,7 +639,7 @@ class GeminiLiveAPI {
             this.acknowledgesFrames = control?.acknowledges_frames === true;
 
             console.log("prepare(): Setting up function declarations...");
-            await this.setupFuncDeclarationToService(sessionId, signal);
+            await this.setupFuncDeclarationToService(sessionId, signal, resuming ? RESUME_ATTEMPTS : CONNECT_ATTEMPTS);
         } catch (error) {
             if (created) {
                 this.abandonSession(sessionId);
@@ -946,9 +949,11 @@ class GeminiLiveAPI {
      * Posts tool / function declarations to the function registry service.
      * @param {string} [sessionId]
      * @param {AbortSignal} [signal] - Aborts the in-flight request.
+     * @param {number} [attempts] - As for postWithRetry(). With 1, the request
+     *     is sent only once, whether or not it is answered.
      * @returns {Promise<void>}
      */
-    async setupFuncDeclarationToService(sessionId = this.sessionId, signal = undefined) {
+    async setupFuncDeclarationToService(sessionId = this.sessionId, signal = undefined, attempts = 1) {
         if (!this.functionCallDefinition) {
             return;
         }
@@ -957,11 +962,14 @@ class GeminiLiveAPI {
             session_id: sessionId,
             functionDefinition: this.functionCallDefinition,
         };
+        // Like CONNECT_TRIES_MS, but a large upload needs longer tries, and
+        // further apart: they share the uplink.
+        const uploadMs = JSON.stringify(funcDeclarationMessage).length / SLOW_UPLOAD_BYTES_PER_MS;
+        const intervalMs = TRY_INTERVAL_MS + uploadMs;
+        const shortTries = Array(Math.floor(CONTROL_TIMEOUT_MS / intervalMs)).fill(SHORT_TRY_MS + uploadMs);
+        const triesMs = attempts > 1 ? [CONTROL_TIMEOUT_MS, ...shortTries, CONTROL_TIMEOUT_MS] : [CONTROL_TIMEOUT_MS];
         try {
-            await this.sendPostRequest(this.frUrl, funcDeclarationMessage, {
-                signal,
-                timeoutMs: CONTROL_TIMEOUT_MS,
-            });
+            await this.postWithRetry(this.frUrl, funcDeclarationMessage, { attempts, triesMs, intervalMs, signal });
         } catch (error) {
             if (!signal?.aborted) {
                 console.error("Error in setupFuncDeclarationToService:", error);
@@ -1868,17 +1876,18 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Like sendPostRequest(), but starts another try every TRY_INTERVAL_MS
-     * until one is answered. The first reply, or failure other than a timeout,
+     * Like sendPostRequest(), but starts another try every `intervalMs` until
+     * one is answered. The first reply, or failure other than a timeout,
      * settles it and aborts the other tries.
      * @param {string} url
      * @param {Object} data
      * @param {number[]} triesMs - Each try's timeout.
+     * @param {number} intervalMs
      * @param {AbortSignal} [signal]
      * @returns {Promise<Object>} Rejects with an error whose `unanswered`
      *     counts the tries the server may still act on.
      */
-    async postOverlapping(url, data, triesMs, signal) {
+    async postOverlapping(url, data, triesMs, intervalMs, signal) {
         const controller = new AbortController();
         const forwardAbort = () => controller.abort(signal?.reason);
         signal?.addEventListener("abort", forwardAbort, { once: true });
@@ -1890,7 +1899,7 @@ class GeminiLiveAPI {
                 let timeouts = 0;
                 const start = () => {
                     const timeoutMs = triesMs[started++];
-                    if (started < triesMs.length) timer = setTimeout(start, TRY_INTERVAL_MS);
+                    if (started < triesMs.length) timer = setTimeout(start, intervalMs);
                     this.sendPostRequest(url, data, { signal: controller.signal, timeoutMs }).then(resolve, (error) => {
                         if (!error.timeout) {
                             reject(Object.assign(error, { unanswered: started - 1 }));
@@ -1914,8 +1923,9 @@ class GeminiLiveAPI {
      * request must be safe to repeat.
      * @param {string} url
      * @param {Object} data
-     * @param {{attempts?: number, triesMs?: number[], isCurrent?: () => boolean,
-     *     signal?: AbortSignal}} [options] - `isCurrent` returning false or
+     * @param {{attempts?: number, triesMs?: number[], intervalMs?: number,
+     *     isCurrent?: () => boolean, signal?: AbortSignal}} [options] -
+     *     `triesMs` and `intervalMs` as for postOverlapping(). `isCurrent` returning false or
      *     `signal` aborting (e.g. after disconnect()) stops the request and
      *     retries; the error then has `cancelled` set, and `abortedInFlight`
      *     if an active request was aborted.
@@ -1929,6 +1939,7 @@ class GeminiLiveAPI {
         {
             attempts = CONNECT_ATTEMPTS,
             triesMs = CONNECT_TRIES_MS,
+            intervalMs = TRY_INTERVAL_MS,
             isCurrent = () => true,
             signal,
         } = {}
@@ -1941,7 +1952,7 @@ class GeminiLiveAPI {
                 }
                 // At least one: the last try can be the one that failed.
                 const left = triesMs.slice(Math.min(timeouts, triesMs.length - 1));
-                return await this.postOverlapping(url, data, left, signal);
+                return await this.postOverlapping(url, data, left, intervalMs, signal);
             } catch (error) {
                 if (error.cancelled) {
                     throw Object.assign(error, { timeouts });

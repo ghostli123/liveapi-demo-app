@@ -1389,6 +1389,53 @@ test("a new connect() aborts an earlier hung prepare() without cancelling itself
     assert.ok(timers.every((t) => t.cleared));
 });
 
+test("function declarations that get no answer are sent again, a large file less often", async () => {
+    // Each case: the length of the declarations, which try is answered (0: none), and the second each one starts.
+    for (const [length, answered, expected] of [
+        [100, 3, [0, 1, 2]],
+        [100, 0, Array.from({ length: 16 }, (_, i) => i)],
+        [512 * 1024, 2, [0, 18]], // After the first has had its 15 s: they share the uplink.
+        [512 * 1024, 0, [0, 18]],
+    ]) {
+        let now = 0;
+        const starts = [];
+        const { api, posts, timers } = apiWithFetch((body) => {
+            if (body.objective === "fc_definition") {
+                starts.push(Math.round(now / 1000));
+                if (starts.length !== answered) return "hang";
+            }
+            return { type: "application/json", text: "{}" };
+        });
+        const push = timers.push.bind(timers);
+        timers.push = (timer) => push({ ...timer, due: now + timer.ms });
+        api.setFunctionCall([{ name: "f", description: "x".repeat(length) }]);
+        const errors = [];
+        api.onErrorMessage = (message) => errors.push(message);
+        let opened = 0;
+        api.setupWebSocketToService = () => opened++;
+        const connecting = api.connect();
+        for (;;) {
+            await new Promise((resolve) => setImmediate(resolve));
+            const next = timers.filter((t) => !t.cleared && !t.fired).sort((x, y) => x.due - y.due)[0];
+            if (!next || opened) break;
+            now = next.due;
+            next.fired = true;
+            next.fn();
+        }
+        await connecting;
+        const label = `${length} characters, answer to try ${answered}`;
+        assert.deepEqual(starts, expected, label);
+        assert.equal(opened, answered ? 1 : 0, label);
+        assert.deepEqual(
+            errors,
+            answered ? [] : ["Could not set up function declarations: the server didn't answer within 15 s"],
+            label
+        );
+        assert.equal(posts.at(-1).command, answered ? undefined : "disconnect", label);
+        assert.ok(now < 33000, label);
+    }
+});
+
 test("a resume keeps trying to reach the server for 30 s, a Connect for 6 s", async () => {
     const run = async (start, connectsBeforeRecovery) => {
         let connects = 0;
@@ -1562,21 +1609,6 @@ test("a connect that fails without a timeout isn't released", async () => {
     for (let i = 0; i < 3; i++) await fireNextTimer(timers);
     await connecting;
     assert.deepEqual(plain(posts.map((b) => b.command)), ["connect", "connect", "connect", "connect"]);
-});
-
-test("function declarations the server never takes fail the connect after the timeout", async () => {
-    const { api, posts, timers } = apiWithFetch((body) =>
-        body.objective === "fc_definition" ? "hang" : { type: "application/json", text: "{}" }
-    );
-    api.functionCallDefinition = [{ name: "f" }];
-    const errors = [];
-    api.onErrorMessage = (message) => errors.push(message);
-    const connecting = api.connect();
-    assert.equal(await fireNextTimer(timers), 15000);
-    await connecting;
-    assert.deepEqual(errors, ["Could not set up function declarations: the server didn't answer within 15 s"]);
-    // The connect succeeded, so its record is released.
-    assert.deepEqual(plain(posts.map((b) => b.command ?? b.objective)), ["connect", "fc_definition", "disconnect"]);
 });
 
 test("sendPostRequest() with a timeout still honors the caller's signal", async () => {
