@@ -1912,7 +1912,13 @@ const scenarios = {
         // The page gives WebRTC 15 s to connect.
         await waitForNewSession(page, oldId, 30000);
         await page.waitForTimeout(3000);
-        check(received.audio > 0 && received.image > 0, `sent over the WebSocket: ${JSON.stringify(received)}`);
+        check(received.image > 0, "no camera frames went over the WebSocket");
+        const mic = await page.evaluate(
+            () => AppState.liveAudioInputManager.stream?.getAudioTracks()[0].readyState
+        );
+        check(mic === "live", `the WebSocket's microphone is ${mic}`);
+        // Firefox processes no audio on a machine without a sound device, as in CI.
+        if (BROWSER !== "firefox") check(received.audio > 0, "no audio went over the WebSocket");
         const shown = await page.evaluate(() => [
             document.getElementById("active-transport").textContent,
             document.getElementById("webrtc-state").textContent,
