@@ -674,6 +674,12 @@ body {
   margin-bottom: 20px;
 }
 
+/* iPhones zoom into the page when a control with smaller text gets the focus. */
+#voice-dropdown,
+#newVoiceName {
+  font-size: 16px;
+}
+
 /* The browsers' own gray is under 4.5:1 on the dark theme. */
 #newVoiceName::placeholder {
   color: var(--gcp-text-secondary);

@@ -441,7 +441,7 @@ async function restoreSettings() {
     restoreAvatarImage();
     restoreBrandedVoice();
     matchTextDirection("text-message"); // The browser puts a draft back too.
-    await growMessageBox();
+    await setUpMessageBox();
 }
 
 /**
@@ -2053,16 +2053,19 @@ function newUserMessage() {
 }
 
 /**
- * Lets the message box grow with its text, up to five lines. The textarea is in
- * a shadow root, out of styles.css's reach. Browsers without field-sizing
- * (Safari before 26.2, Firefox before 152) keep one line, which scrolls.
+ * Lets the message box grow with its text, up to five lines, and labels Enter
+ * "Send" on phone keyboards. The textarea is in a shadow root, out of
+ * styles.css's reach. Browsers without field-sizing (Safari before 26.2,
+ * Firefox before 152) keep one line, which scrolls.
  */
-async function growMessageBox() {
+async function setUpMessageBox() {
     const field = AppUI.getControl("text-message");
     await field?.updateComplete;
-    const style = field?.shadowRoot?.querySelector("textarea")?.style;
-    style?.setProperty("field-sizing", "content");
-    style?.setProperty("max-height", "min(5lh, 25vh)");
+    const textarea = field?.shadowRoot?.querySelector("textarea");
+    if (!textarea) return;
+    textarea.enterKeyHint = "send";
+    textarea.style.setProperty("field-sizing", "content");
+    textarea.style.setProperty("max-height", "min(5lh, 25vh)");
 }
 
 /** Does what dir="auto" does for a native text box; Material's ignore it. */

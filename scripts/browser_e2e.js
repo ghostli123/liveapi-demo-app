@@ -754,6 +754,12 @@ const scenarios = {
     async "the branded-voice dialog fits small windows, or scrolls"(browser, run) {
         const page = await run.newPage(browser);
         await page.click("#createVoiceBtn");
+        const small = await page.evaluate(() =>
+            ["voice-dropdown", "newVoiceName"].filter(
+                (id) => parseFloat(getComputedStyle(document.getElementById(id)).fontSize) < 16
+            )
+        );
+        check(small.length === 0, `iPhones would zoom into the page at: ${small.join(", ")}`);
         for (const size of [
             { width: 1280, height: 720 },
             { width: 844, height: 390 }, // A phone held sideways
@@ -1817,6 +1823,10 @@ const scenarios = {
         await page.fill("#text-message textarea", "line\n".repeat(30));
         const full = await height();
         check(full <= oneLine + 4 * 24 + 1, `30 lines made the box ${full} px high`);
+        const enterKey = await page.evaluate(
+            () => document.getElementById("text-message").shadowRoot.querySelector("textarea").enterKeyHint
+        );
+        check(enterKey === "send", `phone keyboards label Enter "${enterKey}"`);
         await endSession(page);
     },
 
