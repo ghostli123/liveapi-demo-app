@@ -1992,6 +1992,22 @@ test("proactive video is sent with the proactive audio it requires, or not at al
     assert.deepEqual(await sentProactivity(), { proactive_audio: true, proactive_video: true });
 });
 
+test("affective dialog is sent only when enabled, and only to the model that takes it", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.transportMode = "websocket";
+    const sentAffectiveDialog = async () => {
+        api.webSocket = new FakeWebSocket();
+        await api.sendInitialSetupMessages();
+        return plain(api.webSocket.sent[0].setup).generation_config.enable_affective_dialog;
+    };
+    api.setModel("gemini-live-2.5-flash-native-audio");
+    assert.equal(await sentAffectiveDialog(), undefined);
+    api.setAffectiveDialog(true);
+    assert.equal(await sentAffectiveDialog(), true);
+    api.setModel("gemini-3.8-live");
+    assert.equal(await sentAffectiveDialog(), undefined);
+});
+
 test("typed bitrates are sent as positive integers or not at all", async () => {
     const sentBitrates = async (audio, video) => {
         const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");

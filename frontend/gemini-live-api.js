@@ -187,6 +187,8 @@ const AUTO_RESUME_LIMIT = 3;
 const MAX_QUIET_HEARTBEATS = 3;
 // The only model documented to take a context_update during a session.
 const CONTEXT_UPDATE_MODEL = "gemini-3.8-live";
+// The only model documented to take enable_affective_dialog.
+const AFFECTIVE_DIALOG_MODEL = "gemini-live-2.5-flash-native-audio";
 // Server events that mean a conversation is going on, for the idle timeout.
 // Audio, avatar video and usage reports also arrive while nobody is there.
 const ACTIVITY_EVENTS = new Set([
@@ -273,6 +275,7 @@ class GeminiLiveAPI {
         this.resumptionHandle = "";
         this.enableContextCompression = false;
         this.enableProactiveVideo = false;
+        this.enableAffectiveDialog = false;
 
         // Voice and Audio/Video Settings
         this.voiceName = "";
@@ -559,6 +562,15 @@ class GeminiLiveAPI {
      */
     setProactiveVideo(enable) {
         this.enableProactiveVideo = enable;
+    }
+
+    /**
+     * Enables or disables affective dialog: the model responds to the user's
+     * tone of voice. Only sent to AFFECTIVE_DIALOG_MODEL.
+     * @param {boolean} enable - Whether to enable affective dialog.
+     */
+    setAffectiveDialog(enable) {
+        this.enableAffectiveDialog = enable;
     }
 
     /**
@@ -1478,13 +1490,17 @@ class GeminiLiveAPI {
             ? this.s2stTargetLanguage
             : this.voiceLocale;
 
-        return {
+        const config = {
             response_modalities: this.responseModalities,
             speech_config: {
                 voice_config: voiceConfig,
                 language_code: languageCode,
             },
         };
+        if (this.enableAffectiveDialog && this.model === AFFECTIVE_DIALOG_MODEL) {
+            config.enable_affective_dialog = true;
+        }
+        return config;
     }
 
     _buildAvatarConfig() {

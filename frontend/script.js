@@ -333,6 +333,7 @@ const PERSISTED_CHECKBOXES = [
     "disableInterruption",
     "disableDetection",
     "proactiveVideo",
+    "affectiveDialog",
 ];
 // Remembered as AppState.pickedDevices: the browser lists the devices later, and
 // the picked one may be gone by then.
@@ -2855,6 +2856,7 @@ function connectBtnClick() {
     AppState.geminiLiveApi.toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
     AppState.geminiLiveApi.fcScheduling = AppUI.getValue("fcScheduling", "WHEN_IDLE");
     AppState.geminiLiveApi.setProactiveVideo(AppUI.getChecked("proactiveVideo"));
+    AppState.geminiLiveApi.setAffectiveDialog(AppUI.getChecked("affectiveDialog"));
     AppState.geminiLiveApi.setS2ST(
         AppUI.getChecked("enableS2ST"),
         AppUI.getValue("s2stTargetLanguage")
