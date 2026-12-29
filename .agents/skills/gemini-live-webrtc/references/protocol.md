@@ -131,6 +131,12 @@ ws.send(JSON.stringify({
 }));
 ```
 
+A function declared without a `behavior` runs as `NON_BLOCKING`: the
+conversation goes on while your code works, and the model uses the result once
+it is idle. To change that, add `scheduling: "INTERRUPT"` or `"SILENT"` to the
+function response, beside `response`. To make the model wait for the result
+instead, put `"behavior": "BLOCKING"` in the function's declaration.
+
 ## Session resumption
 
 1. Send `session_resumption: {}` in the first `setup` to receive handles.
