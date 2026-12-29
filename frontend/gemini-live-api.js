@@ -548,7 +548,8 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Enables or disables proactive video generation.
+     * Enables or disables proactive video: the model may speak about a camera
+     * or screen frame without being asked.
      * @param {boolean} enable - Whether to enable proactive video.
      */
     setProactiveVideo(enable) {
@@ -1592,7 +1593,9 @@ class GeminiLiveAPI {
         if (!this.enableProactiveVideo) {
             return null;
         }
+        // proactive_video requires proactive_audio, with which the model may also stay silent.
         return {
+            proactive_audio: true,
             proactive_video: true,
         };
     }

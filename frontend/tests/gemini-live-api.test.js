@@ -1901,6 +1901,19 @@ test("context window compression is sent only when enabled, also in a resume", a
     assert.deepEqual(await sentCompression(), { sliding_window: {} });
 });
 
+test("proactive video is sent with the proactive audio it requires, or not at all", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.transportMode = "websocket";
+    const sentProactivity = async () => {
+        api.webSocket = new FakeWebSocket();
+        await api.sendInitialSetupMessages();
+        return plain(api.webSocket.sent[0].setup).proactivity;
+    };
+    assert.equal(await sentProactivity(), undefined);
+    api.setProactiveVideo(true);
+    assert.deepEqual(await sentProactivity(), { proactive_audio: true, proactive_video: true });
+});
+
 test("typed bitrates are sent as positive integers or not at all", async () => {
     const sentBitrates = async (audio, video) => {
         const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
