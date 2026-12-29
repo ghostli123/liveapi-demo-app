@@ -2155,6 +2155,54 @@ test("affective dialog is sent only when enabled, and only to the model that tak
     assert.equal(await sentAffectiveDialog(), undefined);
 });
 
+test("the translation model gets only what it takes, whatever else is set", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    Object.assign(api, { transportMode: "websocket", projectId: "p", location: "global", responseModalities: ["AUDIO"] });
+    api.setModel("gemini-4-live-translate");
+    api.setVoice("puck", "en-US");
+    api.setCustomVoice("UklGRg==");
+    api.setResumption(true, "h1");
+    api.setContextCompression(true);
+    api.setVad(true, true, "low", "low", 500);
+    api.setProactiveVideo(true);
+    api.setAffectiveDialog(true);
+    api.setFunctionCall([{ name: "f" }]);
+    api.googleSearchEnabled = true;
+    api.setTranscript(true, true);
+    api.systemInstructions = "Keep product names.";
+    for (const [picked, sent] of [["es", "es"], ["cmn", "zh-Hans"], ["pt", "pt-BR"]]) {
+        api.webSocket = new FakeWebSocket();
+        api.setS2ST(true, picked);
+        await api.sendInitialSetupMessages();
+        assert.deepEqual(plain(api.webSocket.sent), [{
+            setup: {
+                model: "projects/p/locations/global/publishers/google/models/gemini-4-live-translate",
+                generation_config: {
+                    response_modalities: ["AUDIO"],
+                    translation_config: { target_language_code: sent },
+                },
+                input_audio_transcription: {},
+                output_audio_transcription: {},
+                system_instruction: { parts: [{ text: "Keep product names." }] },
+            },
+        }]);
+    }
+
+    api.isSetupComplete = true;
+    api.sendAudioMessage("AAAA");
+    assert.deepEqual(plain(api.webSocket.sent.at(-1)), {
+        realtime_input: { audio: { mime_type: "audio/pcm;rate=16000", data: "AAAA" } },
+    });
+});
+
+test("a translation goes on over a new connection without a handle, a conversation doesn't", () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.setModel("gemini-3.8-live");
+    assert.equal(api.goAwayAction(), "unavailable");
+    api.setModel("gemini-4-live-translate");
+    assert.deepEqual([1, 2, 3, 4].map(() => api.goAwayAction()), ["resume", "resume", "resume", "limited"]);
+});
+
 test("typed bitrates are sent as positive integers or not at all", async () => {
     const sentBitrates = async (audio, video) => {
         const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");

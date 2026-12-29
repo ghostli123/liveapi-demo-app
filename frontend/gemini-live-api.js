@@ -1,6 +1,6 @@
 // @ts-check
 /* global G3RtcWebRtcManager -- from live-media-manager.js (see index.html) */
-/* exported GeminiLiveAPI, randomId, errorReason */
+/* exported GeminiLiveAPI, randomId, errorReason, TRANSLATION_MODEL */
 
 /**
  * One event from a Gemini Live API server message. A single server message can
@@ -195,6 +195,10 @@ const RESUME_QUIET_HEARTBEATS = 1.5;
 const CONTEXT_UPDATE_MODEL = "gemini-3.8-live";
 // The only model documented to take enable_affective_dialog.
 const AFFECTIVE_DIALOG_MODEL = "gemini-live-2.5-flash-native-audio";
+// Only translates: audio in, audio out, all the time rather than in turns.
+const TRANSLATION_MODEL = "gemini-4-live-translate";
+// Its codes for languages that the page's menu has under another one.
+const TRANSLATION_LANGUAGES = { cmn: "zh-Hans", pt: "pt-BR" };
 // Server events that mean a conversation is going on, for the idle timeout.
 // Audio, avatar video and usage reports also arrive while nobody is there.
 const ACTIVITY_EVENTS = new Set([
@@ -757,12 +761,13 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Whether the current session can be resumed: resumption is on and the
-     * server has sent this session a handle.
+     * Whether the current session can go on over a new connection: resumption
+     * is on and the server has sent this session a handle. A translation needs
+     * neither, as a new session translates the next sentence just as well.
      * @returns {boolean}
      */
     canResume() {
-        return this.enableSessionResumption && !!this.latestResumptionHandle;
+        return this.model === TRANSLATION_MODEL || (this.enableSessionResumption && !!this.latestResumptionHandle);
     }
 
     /**
@@ -1474,38 +1479,13 @@ class GeminiLiveAPI {
             };
         }
 
-        const toolsConfig = this._buildToolsConfig();
-        if (toolsConfig) {
-            sessionSetupMessage.setup.tools = toolsConfig;
-        }
-
         const sysInstruction = this._buildSystemInstructionConfig();
         if (sysInstruction) {
             sessionSetupMessage.setup.system_instruction = sysInstruction;
         }
 
-        const sessionResumption = this._buildSessionResumptionConfig();
-        if (sessionResumption) {
-            sessionSetupMessage.setup.session_resumption = sessionResumption;
-        }
-
-        if (this.enableContextCompression) {
-            // Empty: the server's defaults for when to cut and how much to keep.
-            sessionSetupMessage.setup.context_window_compression = { sliding_window: {} };
-        }
-
-        const realtimeInputConfig = this._buildRealtimeInputConfig();
-        if (realtimeInputConfig) {
-            sessionSetupMessage.setup.realtime_input_config = realtimeInputConfig;
-        }
-
-        const proactivityConfig = this._buildProactivityConfig();
-        if (proactivityConfig) {
-            sessionSetupMessage.setup.proactivity = proactivityConfig;
-        }
-
-        if (this.enableS2ST) {
-            sessionSetupMessage.setup.enable_speech_to_speech_translation = true;
+        if (this.model !== TRANSLATION_MODEL) {
+            Object.assign(sessionSetupMessage.setup, this._buildConversationSetup());
         }
 
         // Abbreviate base64 payloads (voice sample, avatar image) in the log.
@@ -1520,7 +1500,49 @@ class GeminiLiveAPI {
         this.sendMessage(sessionSetupMessage);
     }
 
+    /** The setup fields that TRANSLATION_MODEL doesn't take. */
+    _buildConversationSetup() {
+        const setup = {};
+        const toolsConfig = this._buildToolsConfig();
+        if (toolsConfig) {
+            setup.tools = toolsConfig;
+        }
+
+        const sessionResumption = this._buildSessionResumptionConfig();
+        if (sessionResumption) {
+            setup.session_resumption = sessionResumption;
+        }
+
+        if (this.enableContextCompression) {
+            // Empty: the server's defaults for when to cut and how much to keep.
+            setup.context_window_compression = { sliding_window: {} };
+        }
+
+        const realtimeInputConfig = this._buildRealtimeInputConfig();
+        if (realtimeInputConfig) {
+            setup.realtime_input_config = realtimeInputConfig;
+        }
+
+        const proactivityConfig = this._buildProactivityConfig();
+        if (proactivityConfig) {
+            setup.proactivity = proactivityConfig;
+        }
+
+        if (this.enableS2ST) {
+            setup.enable_speech_to_speech_translation = true;
+        }
+        return setup;
+    }
+
     _buildGenerationConfig() {
+        if (this.model === TRANSLATION_MODEL) {
+            const language = this.s2stTargetLanguage;
+            // Without a voice, it speaks in the user's own.
+            return {
+                response_modalities: this.responseModalities,
+                translation_config: { target_language_code: TRANSLATION_LANGUAGES[language] ?? language },
+            };
+        }
         const voiceConfig = this.customVoiceSample
             ? {
                 replicated_voice_config: {
@@ -1771,11 +1793,9 @@ class GeminiLiveAPI {
             // reconnecting for session resumption. Drop it.
             return false;
         }
-        const message = {
-            realtime_input: isVideo
-                ? { video: { mime_type: mimeType, data: data } }
-                : { media_chunks: [{ mime_type: mimeType, data: data }] },
-        };
+        const blob = { mime_type: mimeType, data: data };
+        const audio = this.model === TRANSLATION_MODEL ? { audio: blob } : { media_chunks: [blob] };
+        const message = { realtime_input: isVideo ? { video: blob } : audio };
         return this.sendMessage(message);
     }
 

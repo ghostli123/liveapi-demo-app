@@ -163,6 +163,39 @@ test("handleModelChange syncs transportMode to websocket when switching prod-us-
     assert.equal(fresh.context.AppState.preferredTransport, "webrtc");
 });
 
+test("the translation model goes to its own endpoint, and leaving it goes back, also after a reload", async () => {
+    const translator = "gemini-4-live-translate";
+    const load = async (items) => {
+        const app = await loadWithSettings(fakeStorage(items));
+        const { context, element } = app;
+        const pick = (id, value) => {
+            element(id).value = value;
+            context[id === "liveApiModel" ? "handleModelChange" : "handleEnvironmentChange"]();
+        };
+        const endpoint = () => ["envApiHost", "location", "transportMode"].map((id) => element(id).value).join();
+        return { ...app, pick, endpoint, items: context.localStorage.items };
+    };
+    const saved = { envApiHost: "prod-us-rep", location: "us", transportMode: "webrtc", liveApiModel: "gemini-3.8-live" };
+    const app = await load(new Map([[SETTINGS_KEY, JSON.stringify(saved)]]));
+    app.pick("liveApiModel", translator);
+    assert.equal(app.endpoint(), "prod,global,websocket");
+    assert.equal(app.element("s2stTargetLanguage").disabled, false);
+    assert.equal(app.element("voiceName").disabled, true);
+    app.context.handleModelChange(); // As Connect does.
+
+    const reloaded = await load(new Map(app.items));
+    assert.equal(reloaded.element("voiceName").disabled, true);
+    reloaded.pick("liveApiModel", "gemini-3.8-live");
+    assert.equal(reloaded.endpoint(), "prod-us-rep,us,webrtc");
+    assert.equal(reloaded.element("s2stTargetLanguage").disabled, true);
+    assert.equal(reloaded.element("voiceName").disabled, false);
+
+    // Another environment has another model.
+    app.pick("envApiHost", "autopush");
+    assert.equal(app.element("liveApiModel").value, "gemini-3.1-flash-live-preview-04-2026");
+    assert.equal(app.endpoint(), "autopush,us,webrtc");
+});
+
 test("restoreSettings reconciles a saved WebSocket-only environment with webrtc transport", async () => {
     const storage = fakeStorage(
         new Map([[SETTINGS_KEY, JSON.stringify({ envApiHost: "prod", transportMode: "webrtc" })]])

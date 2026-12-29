@@ -7,7 +7,7 @@
 
 /* global GeminiLiveAPI, LiveAudioOutputManager, LiveVideoOutputManager, LiveAudioInputManager,
    MicLevelMeter, LiveVideoManager, LiveScreenManager, getAvatarVideoElement, parseIntervalMs,
-   AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS, errorReason -- from
+   AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS, errorReason, TRANSLATION_MODEL -- from
    gemini-live-api.js and live-media-manager.js, loaded before this script (see index.html) */
 
 // --- Application Configuration ---
@@ -167,6 +167,8 @@ const AppState = {
     turnAttempt: 0, // Advanced by each "Start speaking" wait, mic stop/switch, resume, or session end
     /** @type {string | null} */
     preferredTransport: null, // The transport the user last picked
+    /** @type {{location: string, environment: string} | null} */
+    conversationEndpoint: null, // What the user had before picking TRANSLATION_MODEL, which has its own
     webRtcBlocked: false, // WebRTC couldn't connect on this network, so Connect doesn't wait for it again
     recordingStartTime: 0, // performance.now() when the voice recording started
     // Advanced by each choice of that kind, so a slow read that a later choice
@@ -395,6 +397,7 @@ function saveSettings() {
     settings.devices = AppState.pickedDevices;
     // Kept apart from transportMode, which a WebSocket-only environment overrides.
     if (AppState.preferredTransport) settings.preferredTransport = AppState.preferredTransport;
+    if (AppState.conversationEndpoint) settings.conversationEndpoint = AppState.conversationEndpoint;
     try {
         localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
     } catch (error) {
@@ -446,7 +449,7 @@ async function restoreSettings() {
     showIntervalUsed(AppUI.getControl("audioInterval"), AUDIO_INTERVAL_MS);
     showIntervalUsed(AppUI.getControl("videoInterval"), VIDEO_INTERVAL_MS);
     showIntervalUsed(AppUI.getControl("endPause"), END_PAUSE_MS);
-    settingsReplaced(saved.preferredTransport);
+    settingsReplaced(saved.preferredTransport, saved.conversationEndpoint);
     restoreHandle();
     restoreFunctionDeclarations();
     restoreAvatarImage();
@@ -460,11 +463,11 @@ async function restoreSettings() {
  * change event fires for a value set by this script, or by the browser itself
  * (Firefox on a reload, Chrome on Back).
  * @param {unknown} [preferred] The transport the user last picked, if known.
+ * @param {typeof AppState.conversationEndpoint} [conversationEndpoint]
  */
-function settingsReplaced(preferred) {
+function settingsReplaced(preferred, conversationEndpoint = null) {
     toggleAvatarMode();
     toggleSchedulingDisable();
-    toggleTargetLanguageDisable();
     matchTextDirection("systemInstructions");
     // The default or restored transport counts as the user's choice, so leaving
     // a WebSocket-only environment returns to it without a change event.
@@ -475,6 +478,8 @@ function settingsReplaced(preferred) {
                 ? preferred
                 : transportSelect.value;
     }
+    AppState.conversationEndpoint = conversationEndpoint;
+    syncTranslationModel();
     const restoredEnv = AppUI.getValue("envApiHost");
     if (isWebSocketOnlyEnvironment(restoredEnv)) {
         syncTransportForEnvironment(restoredEnv);
@@ -576,7 +581,7 @@ function saveUploadsLost() {
 
 /** Says in the chat that the next Connect continues a conversation, if it does. */
 function sayConnectContinues() {
-    if (!AppUI.getChecked("resumption") || !AppUI.getValue("handle")) return;
+    if (!AppUI.getChecked("resumption") || !AppUI.getValue("handle") || isTranslationModelPicked()) return;
     newPassingMessage(
         "Connect will continue your last conversation. To start a new one, first clear Resumption Handle in " +
         "Advanced Settings."
@@ -960,7 +965,10 @@ function handleEnvironmentChange() {
     const currentModel = modelSelect.value;
     if (envVal === "prod-us-rep") {
         modelSelect.value = PROD_US_REP_MODEL;
-    } else if (!isCommon && COMMON_ONLY_MODELS.has(currentModel)) {
+    } else if (
+        !isCommon &&
+        (COMMON_ONLY_MODELS.has(currentModel) || (currentModel === TRANSLATION_MODEL && envVal !== "prod"))
+    ) {
         modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
     } else if (isCommon && !COMMON_ONLY_MODELS.has(currentModel)) {
         modelSelect.value = "live_avatar_v2_rev25_rc2";
@@ -970,11 +978,49 @@ function handleEnvironmentChange() {
     ) {
         modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
     }
+    syncTranslationModel();
     syncTransportForEnvironment(envVal);
     saveSettings(); // Programmatic changes don't fire change events.
 }
 
+function isTranslationModelPicked() {
+    return AppUI.getValue("liveApiModel") === TRANSLATION_MODEL;
+}
+
+/**
+ * TRANSLATION_MODEL is served only by the global endpoint of prod: picking it
+ * goes there, and leaving it goes back. It also has settings of its own.
+ */
+function syncTranslationModel() {
+    const picked = isTranslationModelPicked();
+    for (const id of ["voiceName", "voiceLocale"]) AppUI.setSelectDisabled(id, picked);
+    for (const radio of getResponseModalityRadios()) radio.disabled = picked;
+    AppUI.setDisabled("enableS2ST", picked);
+    AppUI.setHidden("translationModelNote", !picked);
+    toggleTargetLanguageDisable();
+
+    const location = AppUI.getControl("location");
+    const environment = AppUI.getControl("envApiHost");
+    if (!location || !environment) return;
+    const before = AppState.conversationEndpoint;
+    if (picked) {
+        AppState.conversationEndpoint = before ?? { location: location.value, environment: environment.value };
+        location.value = "global";
+        environment.value = "prod";
+    } else if (before) {
+        AppState.conversationEndpoint = null;
+        location.value = before.location;
+        // Unless the user left the model by picking another environment.
+        if (environment.value === "prod") environment.value = before.environment;
+    } else {
+        return;
+    }
+    syncTransportForEnvironment(environment.value);
+    saveSettings(); // Programmatic changes don't fire change events.
+}
+
 function handleModelChange() {
+    syncTranslationModel();
     const selectedModel = AppUI.getValue("liveApiModel");
     if (!US_CENTRAL1_REGIONAL_ONLY_MODELS.has(selectedModel)) {
         return;
@@ -1583,6 +1629,7 @@ function markUserSpeechStart() {
 
 /** The model's first response in a turn; `what` names it if not audio/text. */
 function markModelResponse(what = "") {
+    if (isTranslator()) return; // It doesn't wait for the end of a turn.
     if (LatencyState.responding) return; // A later part of the same response.
     LatencyState.responding = true;
     LatencyState.speechOverModel = false;
@@ -1978,8 +2025,13 @@ function newTranscriptLine(stream, lang) {
     return words;
 }
 
+/** Whether the session's model only translates, all the time rather than in turns. */
+function isTranslator() {
+    return AppState.geminiLiveApi.model === TRANSLATION_MODEL;
+}
+
 function isTranslating() {
-    return AppState.geminiLiveApi.enableS2ST;
+    return AppState.geminiLiveApi.enableS2ST || isTranslator();
 }
 
 /** The model has begun to answer. A translation can begin while the user still talks. */
@@ -2098,6 +2150,10 @@ function newUserMessage() {
     if (val.trim() === "") return;
 
     const api = AppState.geminiLiveApi;
+    if (api.isSetupComplete && isTranslator()) {
+        AppUI.showModal(`${TRANSLATION_MODEL} translates only speech. Turn on the microphone and speak.`);
+        return;
+    }
     if (!api.sendTextMessage(val)) {
         AppUI.showModal(notReadyMessage("sending a message"));
         return; // The text stays in the box to send later.
@@ -2773,8 +2829,17 @@ function releaseSavedVideoLinks() {
     ChatState.savedVideoLinks = [];
 }
 
+// A translator has no turns, by the docs, so none may end: after this long without output, it isn't speaking.
+const TRANSLATION_PAUSE_MS = 1500;
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let translationPauseTimer;
+
 /** Switches between the "connected" and "model speaking" badges. */
 function setModelSpeaking(speaking) {
+    if (isTranslator()) {
+        clearTimeout(translationPauseTimer);
+        if (speaking) translationPauseTimer = setTimeout(() => setModelSpeaking(false), TRANSLATION_PAUSE_MS);
+    }
     const connected = !AppUI.isHidden("connected");
     const speakingNow = !AppUI.isHidden("speaking");
     if (speaking && connected) {
@@ -2798,7 +2863,8 @@ function setMediaButtonsEnabled(enabled) {
         const element = AppUI.getElement(id);
         /** @type {FormControl | null} */
         const iconBtn = element && element.querySelector("md-filled-icon-button");
-        if (iconBtn) iconBtn.softDisabled = !enabled;
+        // A translator only listens.
+        if (iconBtn) iconBtn.softDisabled = !enabled || (isTranslator() && id !== "micOffBtn");
     }
 }
 
@@ -2890,7 +2956,15 @@ function connectBtnClick() {
         AppState.liveVideoOutputManager.initMediaSource();
     }
 
-    AppState.geminiLiveApi.responseModalities = [getSelectedResponseModality()];
+    const translator = isTranslationModelPicked();
+    if (translator) {
+        const language = new Intl.DisplayNames("en", { type: "language" }).of(AppUI.getValue("s2stTargetLanguage"));
+        newSystemMessage(
+            `${TRANSLATION_MODEL} translates what you say into ${language}. ` +
+            "To change the language, pick it under Translation and reconnect."
+        );
+    }
+    AppState.geminiLiveApi.responseModalities = [translator ? "AUDIO" : getSelectedResponseModality()];
     AppState.geminiLiveApi.systemInstructions = AppUI.getValue("systemInstructions");
 
     AppState.geminiLiveApi.setModel(AppUI.getValue("liveApiModel"));
@@ -2899,7 +2973,7 @@ function connectBtnClick() {
         AppUI.getChecked("outputTranscript")
     );
     AppState.geminiLiveApi.setResumption(
-        AppUI.getChecked("resumption"),
+        AppUI.getChecked("resumption") && !translator,
         AppUI.getValue("handle")
     );
     AppState.geminiLiveApi.setContextCompression(AppUI.getChecked("contextCompression"));
@@ -2915,7 +2989,7 @@ function connectBtnClick() {
     );
     AppState.geminiLiveApi.setVad(
         AppUI.getChecked("disableInterruption"),
-        AppUI.getChecked("disableDetection"),
+        AppUI.getChecked("disableDetection") && !translator,
         AppUI.getValue("startSensitivity"),
         AppUI.getValue("endSensitivity"),
         parseIntervalMs(AppUI.getValue("endPause"), END_PAUSE_MS)
@@ -3298,7 +3372,7 @@ function toggleSchedulingDisable() {
 }
 
 function toggleTargetLanguageDisable() {
-    AppUI.setSelectDisabled("s2stTargetLanguage", !AppUI.getChecked("enableS2ST"));
+    AppUI.setSelectDisabled("s2stTargetLanguage", !AppUI.getChecked("enableS2ST") && !isTranslationModelPicked());
 }
 
 function toggleAvatarMode() {

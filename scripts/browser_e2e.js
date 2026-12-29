@@ -1471,6 +1471,67 @@ const scenarios = {
         check(streamed.below < 24, `the chat stopped following the translation ${streamed.below} px above its end`);
     },
 
+    async "the translation model gets its own endpoint and setup, and goes on after a GoAway"(browser, run) {
+        const page = await run.newPage(browser);
+        const pick = async (id, value) => {
+            await page.click(`#${id}`);
+            await page.click(`#${id} md-select-option[value="${value}"]`);
+            await page.waitForFunction(([id, value]) => document.getElementById(id).value === value, [id, value]);
+        };
+        const endpoint = () =>
+            page.evaluate(() => ["envApiHost", "location"].map((id) => document.getElementById(id).value).join());
+        const before = await endpoint();
+        await pick("liveApiModel", "gemini-4-live-translate");
+        check((await endpoint()) === "prod,global", `the model's endpoint: ${await endpoint()}`);
+        await pick("s2stTargetLanguage", "es");
+
+        const requested = [];
+        const setups = [];
+        page.on("websocket", (socket) =>
+            socket.on("framesent", ({ payload }) => {
+                const { setup } = JSON.parse(payload);
+                if (setup) setups.push(setup);
+            })
+        );
+        if (MOCK) {
+            // The model's only endpoint is a real one; the mock stands in for it.
+            await page.route("**/api/control", (route) => {
+                const request = route.request().postDataJSON();
+                if (request.command !== "connect") return route.continue();
+                requested.push(`${request.endpoint},${request.location}`);
+                return route.continue({ postData: JSON.stringify({ ...request, endpoint: ENVIRONMENT }) });
+            });
+        }
+        await page.click("#connectBtn");
+        await waitConnected(page);
+        if (MOCK) check(requested.join(";") === "aiplatform.googleapis.com,global", `asked for ${requested.join(";")}`);
+        const { model, ...setup } = setups[0];
+        check(model.endsWith("/locations/global/publishers/google/models/gemini-4-live-translate"), `model: ${model}`);
+        const expected = {
+            generation_config: { response_modalities: ["AUDIO"], translation_config: { target_language_code: "es" } },
+            input_audio_transcription: {},
+            output_audio_transcription: {},
+        };
+        check(JSON.stringify(setup) === JSON.stringify(expected), `setup: ${JSON.stringify(setup)}`);
+        const usable = await page.evaluate(() =>
+            ["micOffBtn", "cameraOffBtn", "screenBtn"].filter(
+                (id) => !document.getElementById(id).querySelector("md-filled-icon-button").softDisabled
+            )
+        );
+        check(usable.join() === "micOffBtn", `usable buttons: ${usable.join()}`);
+
+        if (MOCK) {
+            // The page doesn't send a translator text, so the mock's command goes around it.
+            const oldId = await getSessionId(page);
+            await page.evaluate(() => AppState.geminiLiveApi.sendTextMessage("/goaway 5"));
+            await waitForNewSession(page, oldId);
+            check(JSON.stringify(setups[1]) === JSON.stringify(setups[0]), `setup after GoAway: ${JSON.stringify(setups[1])}`);
+        }
+        await endSession(page);
+        await pick("liveApiModel", MODEL);
+        check((await endpoint()) === before, `the endpoint after leaving the model: ${await endpoint()}, not ${before}`);
+    },
+
     async "an answer from Google Search lists its sources, also after a reload"(browser, run) {
         if (!MOCK) skip("needs --mock"); // Whether the model searches is up to it.
         const page = await run.newPage(browser);

@@ -567,6 +567,36 @@ test("a translation that waits for the end of the user's turn gets one line per 
     }
 });
 
+test("a translator's badge goes off after a pause, and it has no latency", () => {
+    const timers = new Map();
+    const { context, element, api } = loadSession({
+        setTimeout: (callback, ms) => timers.set(timers.size + 1, { callback, ms }).size,
+        clearTimeout: (id) => timers.delete(id),
+    });
+    Object.assign(api, { model: "gemini-4-live-translate", s2stTargetLanguage: "es", isSetupComplete: true });
+    context.setAppStatus("connected");
+    timers.clear();
+    element("response-latency").textContent = "--";
+    context.handleReceiveResponse({ type: "INPUT_TRANSCRIPTION", data: "Good morning." });
+    for (const data of ["Buenos", " días."]) context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data });
+    assert.equal(element("speaking").hidden, false);
+    assert.equal(element("response-latency").textContent, "--");
+    assert.equal(timers.size, 1); // Each piece of the translation starts the pause again.
+    [...timers.values()][0].callback();
+    assert.equal(element("speaking").hidden, true);
+    assert.equal(element("connected").hidden, false);
+});
+
+test("a typed message isn't sent to a translator, and stays in the box", () => {
+    const { context, element, api, dialogText } = loadSession();
+    Object.assign(api, { model: "gemini-4-live-translate", isSetupComplete: true });
+    element("text-message").value = "hello";
+    context.newUserMessage();
+    assert.match(dialogText(), /translates only speech/);
+    assert.deepEqual(api.sent, []);
+    assert.equal(element("text-message").value, "hello");
+});
+
 test("a translation of speech without punctuation still moves on to new lines", () => {
     const { context, element, at } = loadLatencySession();
     Object.assign(context.AppState.geminiLiveApi, { enableS2ST: true, s2stTargetLanguage: "en" });

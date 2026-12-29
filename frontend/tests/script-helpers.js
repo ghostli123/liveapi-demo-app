@@ -297,6 +297,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         LiveScreenManager: class extends FakeFrameSource {},
         ...intervalHelpers,
         errorReason,
+        TRANSLATION_MODEL: "gemini-4-live-translate",
         ...globals,
     });
     return { context, element: getElementById, document };
