@@ -377,6 +377,40 @@ async function annotateFailure(name, error, pages) {
     console.log(`::error ${properties.join(",")}::${data(message)}`);
 }
 
+// Camera frames reach the server, and show new pictures also while the preview is out of view.
+async function cameraKeepsSending(page) {
+    // The page sends a frame only once the server has the one before.
+    let received = 0;
+    let pictures = [];
+    page.on("websocket", (webSocket) => {
+        webSocket.on("framereceived", ({ payload }) => {
+            if (String(payload).includes('"frame_received"')) received++;
+        });
+        webSocket.on("framesent", ({ payload }) => {
+            if (String(payload).includes('"image/jpeg"')) pictures.push(String(payload));
+        });
+    });
+    await startSession(page, { transport: "websocket", modality: "AUDIO" });
+    await page.click("#cameraOffBtn md-filled-icon-button");
+    const deadline = Date.now() + 20000;
+    while (received < 4 && Date.now() < deadline) await page.waitForTimeout(200);
+    check(received >= 4, `the server acknowledged ${received} camera frames in 20 s`);
+    // On a phone the settings are below the preview, which is out of view there. The fake camera's picture always moves.
+    await page.setViewportSize({ width: 412, height: 915 });
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await page.waitForTimeout(1000);
+    const bottom = await page.evaluate(() => document.getElementById("video").getBoundingClientRect().bottom);
+    check(bottom < 0, `the preview is still in view, its bottom at ${bottom} px`);
+    pictures = [];
+    const scrolledDeadline = Date.now() + 20000;
+    while (pictures.length < 4 && Date.now() < scrolledDeadline) await page.waitForTimeout(200);
+    const different = new Set(pictures).size;
+    check(different >= 3, `${different} different pictures in ${pictures.length} frames with the preview out of view`);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.click("#cameraBtn md-filled-icon-button");
+    await endSession(page);
+}
+
 const scenarios = {
     async "no accessibility violations (axe-core)"(browser, run) {
         const page = await run.newPage(browser);
@@ -1686,22 +1720,14 @@ const scenarios = {
         await checkResumedAfterLoss(page);
     },
 
-    async "the camera keeps sending frames"(browser, run) {
-        const page = await run.newPage(browser);
-        // The page sends a frame only once the server has the one before.
-        let received = 0;
-        page.on("websocket", (webSocket) =>
-            webSocket.on("framereceived", ({ payload }) => {
-                if (String(payload).includes('"frame_received"')) received++;
-            })
-        );
-        await startSession(page, { transport: "websocket", modality: "AUDIO" });
-        await page.click("#cameraOffBtn md-filled-icon-button");
-        const deadline = Date.now() + 20000;
-        while (received < 4 && Date.now() < deadline) await page.waitForTimeout(200);
-        check(received >= 4, `the server acknowledged ${received} camera frames in 20 s`);
-        await page.click("#cameraBtn md-filled-icon-button");
-        await endSession(page);
+    async "the camera keeps sending frames"(_, run) {
+        // Chrome's own autoplay rules, unlike in the other scenarios: they pause a preview that is out of view.
+        const browser = await launch(["--autoplay-policy=document-user-activation-required"]);
+        try {
+            await cameraKeepsSending(await run.newPage(browser));
+        } finally {
+            await browser.close();
+        }
     },
 
     async "a message keeps its line breaks, and the box grows with it"(browser, run) {

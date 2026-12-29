@@ -633,6 +633,10 @@ class LiveFrameSource {
     _attach(stream, sendFrames) {
         this.stream = stream;
         this.previewVideoElement.srcObject = stream;
+        // The frames are drawn from the preview. Chrome pauses a video that only
+        // its autoplay attribute started while it's out of view (a hidden tab,
+        // the page scrolled), and the model would keep getting the same picture.
+        this.previewVideoElement.play().catch(() => {}); // Rejects if stopped before it plays.
         if (sendFrames) {
             this.startSendingFrames();
         }

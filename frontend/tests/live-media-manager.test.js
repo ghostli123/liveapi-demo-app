@@ -756,6 +756,29 @@ test("updateAudioInterval sends audio at the clamped interval", async () => {
     }
 });
 
+/** The preview's <video>; its play() is pending until the source stops, then rejects. */
+function fakePreviewVideo() {
+    let interrupt = () => {};
+    let source = null;
+    return {
+        playing: null,
+        get srcObject() {
+            return source;
+        },
+        set srcObject(stream) {
+            source = stream;
+            this.playing = null;
+            interrupt();
+        },
+        play() {
+            this.playing = source;
+            return new Promise((_, reject) => {
+                interrupt = () => reject(Object.assign(new Error("interrupted"), { name: "AbortError" }));
+            });
+        },
+    };
+}
+
 /** A LiveVideoManager whose getUserMedia() calls wait for the test. */
 function cameraManagerWithPendingCamera() {
     const devices = pendingMediaDevices();
@@ -769,10 +792,21 @@ function cameraManagerWithPendingCamera() {
         },
         clearInterval: (id) => intervals.delete(id),
     });
-    const video = { srcObject: null };
+    const video = fakePreviewVideo();
     const manager = new context.LiveVideoManager(video, { getContext: () => ({}) });
     return { manager, requests: devices.requests, intervals, video };
 }
+
+test("the camera preview is played, not left to autoplay, which stops out of view", async () => {
+    const { manager, requests, video } = cameraManagerWithPendingCamera();
+    const starting = manager.startWebcam();
+    requests[0].grant();
+    await starting;
+    assert.equal(video.playing, requests[0].stream);
+    manager.stopWebcam(); // Interrupts play(); its rejection must not go unhandled.
+    await new Promise(setImmediate);
+    assert.equal(video.srcObject, null);
+});
 
 test("a camera that ends on its own is detached and reported with its track", async () => {
     const { manager, requests, intervals, video } = cameraManagerWithPendingCamera();
@@ -1133,7 +1167,7 @@ function screenManagerWithPendingPicker() {
         },
         clearInterval: (id) => intervals.delete(id),
     });
-    const video = { srcObject: null };
+    const video = fakePreviewVideo();
     const canvas = { getContext: () => ({}) };
     const manager = new context.LiveScreenManager(video, canvas);
     return { manager, requests, intervals, video };
@@ -1146,6 +1180,7 @@ test("startCapture shares the picked screen and sends frames", async () => {
     assert.equal(await starting, true);
     assert.equal(manager.stream, requests[0].stream);
     assert.equal(video.srcObject, requests[0].stream);
+    assert.equal(video.playing, requests[0].stream); // Not autoplay's: see the camera's test.
     assert.equal(intervals.size, 1);
 });
 
