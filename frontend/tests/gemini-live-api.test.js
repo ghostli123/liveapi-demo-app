@@ -306,21 +306,22 @@ test("a non-string resumption handle is ignored, not offered for a resume", () =
     assert.equal(api.canResume(), true);
 });
 
-test("tools put behavior on each function declaration, only for NON_BLOCKING", () => {
+test("tools put behavior on each function declaration, unless the file sets one", () => {
     const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
     api.setFunctionCall([{ name: "f" }, { name: "g" }]);
     api.toolBehavior = "BLOCKING";
     assert.deepEqual(plain(api._buildToolsConfig()), [
-        { function_declarations: [{ name: "f" }, { name: "g" }] },
+        { function_declarations: [{ behavior: "BLOCKING", name: "f" }, { behavior: "BLOCKING", name: "g" }] },
     ]);
 
+    api.setFunctionCall([{ name: "f" }, { name: "g", behavior: "BLOCKING" }]);
     api.toolBehavior = "NON_BLOCKING";
     api.googleSearchEnabled = true;
     const tools = plain(api._buildToolsConfig());
     assert.deepEqual(Object.keys(tools[0]), ["googleSearch"]);
     assert.deepEqual(
         tools[1].function_declarations.map((d) => d.behavior),
-        ["NON_BLOCKING", "NON_BLOCKING"]
+        ["NON_BLOCKING", "BLOCKING"]
     );
     assert.equal(tools[1].behavior, undefined);
 });
@@ -342,7 +343,10 @@ test("function declarations go in the setup message and to the simulator, or now
     assert.equal(posted.length, 0);
 
     api.setFunctionCall([{ name: "f" }]);
-    assert.deepEqual(plain(api._buildToolsConfig()), [{ googleSearch: {} }, { function_declarations: [{ name: "f" }] }]);
+    assert.deepEqual(plain(api._buildToolsConfig()), [
+        { googleSearch: {} },
+        { function_declarations: [{ behavior: "BLOCKING", name: "f" }] },
+    ]);
     await api.setupFuncDeclarationToService("s1");
     assert.deepEqual(plain(posted), [
         { objective: "fc_definition", session_id: "s1", functionDefinition: [{ name: "f" }] },

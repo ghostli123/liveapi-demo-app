@@ -357,8 +357,10 @@ test("fcScheduling is snapshotted at Connect and ignores mid-session select chan
     const first = context.handleFunctionCallRequest([{ id: "c1", name: "lookup", args: {} }]);
     posts[0].resolve({ response: "ok" });
     await first;
-    assert.deepEqual(plainJson(api.sent[0].toolResponse.functionResponses[0].response), {
-        result: { response: "ok" },
+    assert.deepEqual(plainJson(api.sent[0].toolResponse.functionResponses[0]), {
+        id: "c1",
+        name: "lookup",
+        response: { result: { response: "ok" } },
         scheduling: "INTERRUPT",
     });
     assert.equal(api.toolBehavior, "NON_BLOCKING");
@@ -375,8 +377,10 @@ test("fcScheduling is snapshotted at Connect and ignores mid-session select chan
     const second = context.handleFunctionCallRequest([{ id: "c2", name: "lookup", args: {} }]);
     posts[1].resolve({ response: "ok2" });
     await second;
-    assert.deepEqual(plainJson(api.sent[1].toolResponse.functionResponses[0].response), {
-        result: { response: "ok2" },
+    assert.deepEqual(plainJson(api.sent[1].toolResponse.functionResponses[0]), {
+        id: "c2",
+        name: "lookup",
+        response: { result: { response: "ok2" } },
         scheduling: "SILENT",
     });
 
@@ -391,8 +395,10 @@ test("fcScheduling is snapshotted at Connect and ignores mid-session select chan
     const third = context.handleFunctionCallRequest([{ id: "c3", name: "lookup", args: {} }]);
     posts[2].resolve({ response: "ok3" });
     await third;
-    assert.deepEqual(plainJson(api.sent[2].toolResponse.functionResponses[0].response), {
-        result: { response: "ok3" },
+    assert.deepEqual(plainJson(api.sent[2].toolResponse.functionResponses[0]), {
+        id: "c3",
+        name: "lookup",
+        response: { result: { response: "ok3" } },
     });
 });
 

@@ -1518,12 +1518,10 @@ class GeminiLiveAPI {
                 fcDef = [];
             }
             // `behavior` belongs to each FunctionDeclaration, not the Tool.
-            // BLOCKING is the default, so it is only sent for NON_BLOCKING.
+            // Always sent: without it Vertex runs functions as NON_BLOCKING.
+            // One in the file wins, so a file can mix both kinds.
             fcDef.push({
-                function_declarations:
-                    this.toolBehavior === "NON_BLOCKING"
-                        ? declarations.map((d) => ({ ...d, behavior: "NON_BLOCKING" }))
-                        : declarations,
+                function_declarations: declarations.map((d) => ({ behavior: this.toolBehavior, ...d })),
             });
         }
         return fcDef;

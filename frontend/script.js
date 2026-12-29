@@ -1781,8 +1781,10 @@ async function handleFunctionCallRequest(functionCalls) {
             if (calls[i].cancelled || calls[i].controller.signal.aborted) continue; // Cancelled before it started.
             const response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
             if (!response) continue;
-            if (schedulingVal) response.scheduling = schedulingVal;
-            responses.push({ call: calls[i], item: { id: funcCall.id, name: funcCall.name, response } });
+            const item = { id: funcCall.id, name: funcCall.name, response };
+            // Beside `response`, whose content is only data for the model.
+            if (schedulingVal) item.scheduling = schedulingVal;
+            responses.push({ call: calls[i], item });
         }
     } finally {
         for (const [i, call] of calls.entries()) {
