@@ -319,6 +319,7 @@ const PERSISTED_FIELDS = [
     "videoBitrate",
     "startSensitivity",
     "endSensitivity",
+    "endPause",
 ];
 const PERSISTED_CHECKBOXES = [
     "enableGoogleSearch",
@@ -429,9 +430,10 @@ async function restoreSettings() {
             saveSettings();
         });
     }
-    // Saved while it was being typed, an interval can be out of range.
+    // Saved while it was being typed, a number can be out of range.
     showIntervalUsed(AppUI.getControl("audioInterval"), AUDIO_INTERVAL_MS);
     showIntervalUsed(AppUI.getControl("videoInterval"), VIDEO_INTERVAL_MS);
+    showIntervalUsed(AppUI.getControl("endPause"), END_PAUSE_MS);
     settingsReplaced(saved.preferredTransport);
     restoreHandle();
     restoreFunctionDeclarations();
@@ -678,6 +680,7 @@ function initDOMEventListeners() {
         ["#avatarStockLink", "click", useStockAvatar],
         ["#audioInterval", "change", (event) => showIntervalUsed(event.target, AUDIO_INTERVAL_MS)],
         ["#videoInterval", "change", (event) => showIntervalUsed(event.target, VIDEO_INTERVAL_MS)],
+        ["#endPause", "change", (event) => showIntervalUsed(event.target, END_PAUSE_MS)],
         ["#enableS2ST", "change", toggleTargetLanguageDisable],
         ["#resetSettingsBtn", "click", resetSettings],
         [".right-sidebar", "change", settingChanged],
@@ -2324,10 +2327,14 @@ function videoIntervalMs() {
     return parseIntervalMs(AppUI.getValue("videoInterval"), VIDEO_INTERVAL_MS);
 }
 
+// How long a pause ends the user's turn, in ms. The Live API refuses a session
+// with more than the maximum; 0 leaves it to the server.
+const END_PAUSE_MS = { min: 1, max: 2000, fallback: 0 };
+
 // Replaces a typed interval with the one the app will use: clamped, or the
-// default for a blank or unusable value.
+// default (blank if that is the server's) for a blank or unusable value.
 function showIntervalUsed(field, limits) {
-    field.value = String(parseIntervalMs(field.value, limits));
+    field.value = String(parseIntervalMs(field.value, limits) || "");
 }
 
 async function startCameraCapture() {
@@ -2823,7 +2830,8 @@ function connectBtnClick() {
         AppUI.getChecked("disableInterruption"),
         AppUI.getChecked("disableDetection"),
         AppUI.getValue("startSensitivity"),
-        AppUI.getValue("endSensitivity")
+        AppUI.getValue("endSensitivity"),
+        parseIntervalMs(AppUI.getValue("endPause"), END_PAUSE_MS)
     );
     AppState.geminiLiveApi.setCustomVoice(AppState.customVoiceBase64);
     AppState.geminiLiveApi.setCustomizedAvatar(AppState.customAvatar.image, AppState.customAvatar.mimeType);

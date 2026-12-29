@@ -287,6 +287,23 @@ test("the browser asks before the page is left only during a session", () => {
     assert.equal(asks(), false);
 });
 
+test("the pause that ends a turn is kept in the server's range, and blank leaves it to the server", () => {
+    const app = loadWakeLockSession();
+    app.context.document.querySelector = (selector) => app.element(selector.slice(1));
+    app.context.initDOMEventListeners();
+    const field = app.element("endPause");
+    let sent;
+    app.api.setVad = (...args) => (sent = args.at(-1));
+    for (const [typed, shown, used] of [["800", "800", 800], ["5000", "2000", 2000], ["", "", 0], ["-5", "", 0]]) {
+        field.value = typed;
+        app.context.connectBtnClick(); // Also before the field's change event.
+        assert.equal(sent, used);
+        for (const listener of field.listeners.change) listener({ target: field });
+        assert.equal(field.value, shown);
+        reconnect(app);
+    }
+});
+
 /** A `loadSession()` app with `handle` in the field, its chat, and Disconnect. */
 function loadSessionWithHandle(handle) {
     const app = loadSession();

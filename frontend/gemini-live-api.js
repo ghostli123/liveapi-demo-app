@@ -284,6 +284,7 @@ class GeminiLiveAPI {
         this.disableInterruption = false;
         this.startSensitivity = "";
         this.endSensitivity = "";
+        this.endPauseMs = 0;
 
         // S2ST (Speech to Speech Translation) Settings
         this.enableS2ST = false;
@@ -539,12 +540,14 @@ class GeminiLiveAPI {
      * @param {boolean} disableDetection - Whether to completely disable VAD.
      * @param {string} startSen - Speech start sensitivity ('low', 'high', or empty).
      * @param {string} endSen - Speech end sensitivity ('low', 'high', or empty).
+     * @param {number} [endPauseMs] - How long a pause ends the user's turn; 0 for the server's default.
      */
-    setVad(disableInterruption, disableDetection, startSen, endSen) {
+    setVad(disableInterruption, disableDetection, startSen, endSen, endPauseMs = 0) {
         this.disableInterruption = disableInterruption;
         this.disableDetection = disableDetection;
         this.startSensitivity = startSen;
         this.endSensitivity = endSen;
+        this.endPauseMs = endPauseMs;
     }
 
     /**
@@ -1554,7 +1557,8 @@ class GeminiLiveAPI {
         const hasDetectionConfig =
             this.disableDetection ||
             Boolean(this.startSensitivity) ||
-            Boolean(this.endSensitivity);
+            Boolean(this.endSensitivity) ||
+            this.endPauseMs > 0;
 
         const hasInterruptionConfig = this.disableInterruption;
 
@@ -1564,7 +1568,10 @@ class GeminiLiveAPI {
 
         const config = {};
 
-        if (hasDetectionConfig) {
+        if (this.disableDetection) {
+            // Alone: the rest has no effect then, and a server may refuse it.
+            config.automatic_activity_detection = { disabled: true };
+        } else if (hasDetectionConfig) {
             // Only what the user chose; the rest keeps the server's defaults.
             config.automatic_activity_detection = {};
             if (this.startSensitivity) {
@@ -1575,8 +1582,8 @@ class GeminiLiveAPI {
                 config.automatic_activity_detection.end_of_speech_sensitivity =
                     `END_SENSITIVITY_${this.endSensitivity.toUpperCase()}`;
             }
-            if (this.disableDetection) {
-                config.automatic_activity_detection.disabled = true;
+            if (this.endPauseMs > 0) {
+                config.automatic_activity_detection.silence_duration_ms = this.endPauseMs;
             }
         }
 

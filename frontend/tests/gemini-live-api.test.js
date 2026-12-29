@@ -1810,10 +1810,21 @@ test("realtime input config sends only what the user chose", () => {
         automatic_activity_detection: { start_of_speech_sensitivity: "START_SENSITIVITY_HIGH" },
     });
 
-    api.setVad(true, true, "", "low");
+    api.setVad(true, false, "", "low");
     assert.deepEqual(plain(api._buildRealtimeInputConfig()), {
-        automatic_activity_detection: { end_of_speech_sensitivity: "END_SENSITIVITY_LOW", disabled: true },
+        automatic_activity_detection: { end_of_speech_sensitivity: "END_SENSITIVITY_LOW" },
         activity_handling: "NO_INTERRUPTION",
+    });
+
+    api.setVad(false, false, "", "", 800);
+    assert.deepEqual(plain(api._buildRealtimeInputConfig()), {
+        automatic_activity_detection: { silence_duration_ms: 800 },
+    });
+
+    // Without detection the rest has no effect, and a server may refuse it.
+    api.setVad(false, true, "high", "low", 800);
+    assert.deepEqual(plain(api._buildRealtimeInputConfig()), {
+        automatic_activity_detection: { disabled: true },
     });
 });
 
