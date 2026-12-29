@@ -842,8 +842,13 @@ async function openedResume() {
         performance: { now: () => fake.now },
         setInterval: () => 1,
         clearInterval: () => {},
-        setTimeout: (fn, ms) => waits.push({ fn, ms }),
-        clearTimeout: () => {},
+        setTimeout: (fn, ms) => {
+            waits.push({ fn, ms });
+            return waits.at(-1);
+        },
+        clearTimeout: (timer) => {
+            if (timer) timer.cleared = true;
+        },
     });
     const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
     api.transportMode = "websocket";
@@ -861,7 +866,7 @@ async function openedResume() {
         fn();
         await new Promise((resolve) => setImmediate(resolve));
     };
-    return { api, fake, failToReach, wait };
+    return { api, fake, waits, failToReach, wait };
 }
 
 test("a resume tries again for 30 s while the backend can't reach the Live API", async () => {
@@ -905,6 +910,47 @@ test("a resume tries again when its own connection is lost", async () => {
         api.webSocket.onclose({ code: 1006, reason: "" });
         assert.deepEqual(plain(api.errors), ["Lost the connection to the server."]);
     }
+});
+
+test("a resume tries again when its own connection goes silent", async () => {
+    for (const opened of [false, true]) {
+        const { api, waits, wait } = await openedResume();
+        api.sendPostRequest = async () => ({ heartbeat_s: 10 });
+        api.webSocket.onclose({ code: 1006, reason: "" });
+        await wait();
+        const { webSocket, sessionId } = api;
+        let closed = 0;
+        webSocket.close = () => closed++;
+        if (opened) {
+            await webSocket.onopen();
+            // A slow upload: the server is there, so it gets the whole setup timeout.
+            const quiet = waits.at(-1);
+            webSocket.onmessage({ data: '{"heartbeat": {}}' });
+            assert.equal(quiet.cleared, true);
+        }
+        assert.equal(waits.at(-1).ms, opened ? 15000 : 4000);
+        waits.at(-1).fn();
+        assert.equal(closed, 1);
+        await wait();
+        assert.notEqual(api.sessionId, sessionId);
+        assert.equal(api.lostSessionId, ""); // Named in the new connect's "replaces".
+        assert.deepEqual(plain(api.errors), []);
+        // Once it is set up, only the heartbeat watch counts.
+        await api.webSocket.onopen();
+        const quiet = waits.at(-1);
+        api.webSocket.onmessage({ data: '{"setupComplete": {}}' });
+        assert.equal(quiet.cleared, true);
+        assert.equal(waits.at(-1), quiet);
+    }
+});
+
+test("a Connect that hears nothing waits for the setup timeout", async () => {
+    const { api, waits } = await openedResume();
+    api.sendPostRequest = async () => ({ heartbeat_s: 10 });
+    api.webSocket.close = () => {};
+    await api.connect();
+    await api.webSocket.onopen();
+    assert.equal(waits.at(-1).ms, 30000);
 });
 
 test("Disconnect stops a resume that waits to try again", async () => {

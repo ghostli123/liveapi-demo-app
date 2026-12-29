@@ -185,6 +185,9 @@ const AUTO_RESUME_LIMIT = 3;
 // The backend sends something at least once per heartbeat interval. After this
 // many intervals with nothing, the connection is dead, though no close arrived.
 const MAX_QUIET_HEARTBEATS = 3;
+// The same for a resume that isn't set up yet, which can still try again on a
+// new connection. Not a shorter SETUP_TIMEOUT_MS: a large upload needs that long.
+const RESUME_QUIET_HEARTBEATS = 1.5;
 // The only model documented to take a context_update during a session.
 const CONTEXT_UPDATE_MODEL = "gemini-3.8-live";
 // The only model documented to take enable_affective_dialog.
@@ -1253,8 +1256,13 @@ class GeminiLiveAPI {
         };
         webSocket.onclose = handleClose;
 
-        // A link that goes away silently (VPN or Wi-Fi loss) gives no close
-        // event. Counting ticks rather than elapsed time keeps a page that was
+        // A link that goes away silently (VPN or Wi-Fi loss) gives no close event.
+        /** @param {string} reason */
+        const lose = (reason) => {
+            handleClose({ code: 1006, reason });
+            webSocket.close();
+        };
+        // Counting ticks rather than elapsed time keeps a page that was
         // suspended from giving up before it reads the messages that waited.
         let quietTicks = 0;
         if (this.heartbeatMs) {
@@ -1263,11 +1271,24 @@ class GeminiLiveAPI {
                     clearInterval(watch);
                 } else if (opened && ++quietTicks >= MAX_QUIET_HEARTBEATS) {
                     clearInterval(watch);
-                    handleClose({ code: 1006, reason: "no heartbeat from the server" });
-                    webSocket.close();
+                    lose("no heartbeat from the server");
                 }
             }, this.heartbeatMs);
         }
+        /** @type {ReturnType<typeof setTimeout>|undefined} */
+        let quietTimer;
+        /**
+         * Has a resume try again if nothing arrives in time before it is set up.
+         * @param {number} ms - 0 for no limit.
+         */
+        const expectAnswer = (ms) => {
+            clearTimeout(quietTimer);
+            if (!ms || !this.retryResumeUntil || this.isSetupComplete) return;
+            quietTimer = setTimeout(() => {
+                if (this.webSocket === webSocket && !this.isSetupComplete) lose("no answer to the resume");
+            }, Math.min(ms, MAX_TIMEOUT_MS));
+        };
+        expectAnswer(SHORT_TRY_MS);
 
         // An error is always followed by a close event, which reports it.
         webSocket.onerror = (event) => {
@@ -1277,6 +1298,7 @@ class GeminiLiveAPI {
         webSocket.onopen = async () => {
             opened = true;
             console.log("websocket open");
+            expectAnswer(this.heartbeatMs * RESUME_QUIET_HEARTBEATS);
             try {
                 // onConnectionStarted() runs when the server confirms setup.
                 await this.sendInitialSetupMessages(webSocket);
@@ -1292,6 +1314,7 @@ class GeminiLiveAPI {
             if (this.webSocket !== webSocket) return; // Superseded by disconnect() or resume().
             quietTicks = 0;
             this.onReceiveMessage(event);
+            expectAnswer(this.heartbeatMs * RESUME_QUIET_HEARTBEATS);
         };
 
         // Override send to track outbound bandwidth
