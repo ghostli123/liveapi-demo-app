@@ -92,17 +92,17 @@ blocks playback.
      pc.connectionState === "failed" && ws.close();
    ```
 
-For avatar video, camera or screen input, tools, text input, and session
-resumption, read `references/protocol.md`. Complete, working pages are in
-`examples/`.
+For avatar video, camera or screen input, tools, text input, new instructions or
+tools during a session, and session resumption, read `references/protocol.md`.
+Complete, working pages are in `examples/`.
 
 ## Rules
 
 - Send no media on the WebSocket: no `realtime_input` audio or video chunks.
   The server sends no `inlineData` audio or video either, so don't wait for it.
 - Everything else stays on the WebSocket, unchanged: `client_content`,
-  `tool_response`, transcripts, `toolCall`, `turnComplete`, `interrupted`,
-  `goAway`, `sessionResumptionUpdate`, `usageMetadata`.
+  `tool_response`, `context_update`, transcripts, `toolCall`, `turnComplete`,
+  `interrupted`, `goAway`, `sessionResumptionUpdate`, `usageMetadata`.
 - All other `setup` fields work as usual. For transcripts, add
   `input_audio_transcription: {}` and `output_audio_transcription: {}`. They
   arrive in small chunks in `serverContent.inputTranscription.text` and

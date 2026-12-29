@@ -137,6 +137,33 @@ it is idle. To change that, add `scheduling: "INTERRUPT"` or `"SILENT"` to the
 function response, beside `response`. To make the model wait for the result
 instead, put `"behavior": "BLOCKING"` in the function's declaration.
 
+## Changing instructions or tools during a session
+
+`gemini-3.8-live` takes a new system instruction, a new tool list, or both, in a
+running session. Send `context_update` on the WebSocket:
+
+```javascript
+ws.send(JSON.stringify({
+  context_update: {
+    system_instruction: { parts: [{ text: "Respond only in Spanish." }] },
+    tools: { tools: [{ function_declarations: [{ name: "get_weather" }] }] },
+  },
+}));
+```
+
+- A field you leave out keeps its value.
+- `tools` holds an object with its own `tools` list, unlike in `setup`. The list
+  replaces the whole old one, so include every tool to keep; `{ tools: [] }`
+  removes them all.
+- `google_search` works after an update only if `setup` declared it too. Web
+  Grounding for Enterprise, Agent Search and RAG Engine can be declared only in
+  `setup`; an update with one of them is refused.
+- Speech translation sessions refuse the update.
+- The next answer can take longer, because an update invalidates the prompt
+  cache. Send one only when something changed.
+- When you resume, put the current instruction and tools in the new `setup`, not
+  the original ones.
+
 ## Session resumption
 
 1. Send `session_resumption: {}` in the first `setup` to receive handles.
