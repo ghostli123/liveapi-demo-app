@@ -704,16 +704,18 @@ test("a server restart (1001) resumes when the session has a handle", () => {
     assert.equal(api.latestResumptionHandle, "h1");
 });
 
-test("a dropped connection (1006) resumes when the session has a handle", () => {
-    const api = connectedApi();
-    const codes = [];
-    api.onReconnectNeeded = (code) => codes.push(code);
-    api.setResumption(true, "");
-    api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
-    api.onReceiveMessage({ data: JSON.stringify({ sessionResumptionUpdate: { newHandle: "h1" } }) });
-    api.webSocket.onclose({ code: 1006, reason: "" });
-    assert.deepEqual(plain(codes), [1006]);
-    assert.deepEqual(plain(api.errors), []);
+test("a dropped connection (1006, or 1014 for the server's) resumes when the session has a handle", () => {
+    for (const code of [1006, 1014]) {
+        const api = connectedApi();
+        const codes = [];
+        api.onReconnectNeeded = (code) => codes.push(code);
+        api.setResumption(true, "");
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        api.onReceiveMessage({ data: JSON.stringify({ sessionResumptionUpdate: { newHandle: "h1" } }) });
+        api.webSocket.onclose({ code, reason: "" });
+        assert.deepEqual(plain(codes), [code]);
+        assert.deepEqual(plain(api.errors), []);
+    }
 });
 
 // A session set up with a server that sends a heartbeat every `heartbeatS`, and

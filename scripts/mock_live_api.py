@@ -26,8 +26,9 @@ It speaks enough of BidiGenerateContent for the frontend:
 - Models named no-such-* are rejected with close code 1008, like an unknown
   model.
 - The turn "/goaway [seconds]" sends goAway, then closes with 1001 once the
-  time is up; "/close <code> [reason]" closes with that code. "/block <reason>"
-  ends the turn without a reply, with that turnCompleteReason.
+  time is up; "/close <code> [reason]" closes with that code; "/drop"
+  drops the connection without a close. "/block <reason>" ends the turn without
+  a reply, with that turnCompleteReason.
 """
 
 import argparse
@@ -350,6 +351,9 @@ class MockSession:
             code, reason = parsed
             await self._cancel_expiry()
             await self.connection.close(code, reason)
+        elif command == "/drop":
+            await self._cancel_expiry()
+            self.connection.transport.abort()
         elif command == "/block" and args:
             content = {"turnComplete": True, "turnCompleteReason": args[0]}
             await self.send({"serverContent": content})

@@ -3452,7 +3452,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                     while (msg := await ws.receive()).type == aiohttp.WSMsgType.TEXT:
                         self.assertEqual(json.loads(msg.data), {"heartbeat": {}})
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
-        self.assertEqual(msg.data, 1011)
+        self.assertEqual(msg.data, 1014)
         await self.wait_for_session_end("s18")
 
     async def test_heartbeat_can_be_disabled(self):

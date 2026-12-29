@@ -35,7 +35,7 @@ class ClientCloseFrameTest(unittest.TestCase):
     def test_maps_reserved_codes(self):
         self.assertEqual(self.frame(None), (1000, ""))
         self.assertEqual(self.frame(1005), (1000, ""))
-        self.assertEqual(self.frame(1006), (1011, "Upstream connection lost"))
+        self.assertEqual(self.frame(1006), (1014, "Upstream connection lost"))
 
     def test_truncates_long_reasons_on_character_boundary(self):
         code, reason = self.frame(1011, "é" * 100)

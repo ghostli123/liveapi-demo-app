@@ -223,8 +223,12 @@ function initApplicationManagers() {
         AppState.liveScreenManager.startSendingFrames();
     };
     AppState.geminiLiveApi.onReconnectNeeded = (closeCode) => {
-        const cause = closeCode === 1006 ? "Lost the connection to the server." : "The server restarted.";
-        newSystemMessage(`${cause} Resuming the session...`);
+        const causes = {
+            1001: "The server restarted.",
+            1006: "Lost the connection to the server.",
+            1014: "The server lost its connection to the Live API.",
+        };
+        newSystemMessage(`${causes[closeCode]} Resuming the session...`);
         handleSessionResumptionReconnect();
     };
 

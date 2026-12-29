@@ -243,6 +243,13 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ws.close_code, 1011)
         self.assertEqual(msg.extra, "Internal error")
 
+    async def test_drop_command(self):
+        ws = await self.open_session(setup_message())
+        await ws.send_json(text_turn("/drop"))
+        msg = await asyncio.wait_for(ws.receive(), TIMEOUT_S)
+        self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
+        self.assertEqual(ws.close_code, 1014)
+
     async def test_block_command(self):
         ws = await self.open_session(setup_message())
         await ws.send_json(text_turn("/block BLOCKLIST"))

@@ -246,9 +246,9 @@ async function endSession(page) {
 }
 
 // Checks that the session went on after a lost connection, then ends it.
-async function checkResumedAfterLoss(page) {
+async function checkResumedAfterLoss(page, cause = "Lost the connection to the server.") {
     check(
-        (await chat(page)).some((l) => l.text === "Lost the connection to the server. Resuming the session..."),
+        (await chat(page)).some((l) => l.text === `${cause} Resuming the session...`),
         "the chat doesn't say why the session resumes"
     );
     const answer = await reply(page, "Hello again.");
@@ -1654,6 +1654,18 @@ const scenarios = {
         });
         await waitForNewSession(page, oldId);
         await checkResumedAfterLoss(page);
+    },
+
+    async "a dropped connection to the Live API resumes the session"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        await say(page, "Hello.");
+        await waitForHandle(page);
+        const oldId = await getSessionId(page);
+        await send(page, "/drop");
+        await waitForNewSession(page, oldId);
+        await checkResumedAfterLoss(page, "The server lost its connection to the Live API.");
     },
 
     async "a connection that goes silent resumes the session"(browser, run) {

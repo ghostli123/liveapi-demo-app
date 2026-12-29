@@ -36,6 +36,9 @@ UPSTREAM_CLOSE_TIMEOUT_S = 10
 UPSTREAM_OPEN_TIMEOUT_S = 10
 # Close codes that must not appear in a close frame (RFC 6455, section 7.4.1).
 _RESERVED_CLOSE_CODES = frozenset({1005, 1006, 1015})
+# Tells the page that the connection to the Live API was lost, so it can resume
+# the session; 1011 is an error of the Live API's or ours.
+_BAD_GATEWAY_CLOSE_CODE = 1014
 # A close frame carries at most 123 bytes of reason after the 2-byte code.
 _MAX_CLOSE_REASON_BYTES = 123
 _DEBUG_PREVIEW_CHARS = 300
@@ -664,7 +667,8 @@ class WebsocketHandler:
         if code is None or code == 1005:
             code = 1000
         elif code in _RESERVED_CLOSE_CODES:
-            code, reason = 1011, reason or "Upstream connection lost"
+            code = _BAD_GATEWAY_CLOSE_CODE
+            reason = reason or "Upstream connection lost"
         return code, truncate_close_reason(reason)
 
     async def start_websocket(self) -> None:
