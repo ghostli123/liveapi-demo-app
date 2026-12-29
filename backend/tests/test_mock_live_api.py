@@ -65,8 +65,8 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.close)
         self.session_count = 0
 
-    async def open_session(self, setup):
-        """Connects like the browser and returns the WebSocket after setupComplete."""
+    async def connect_websocket(self):
+        """Connects like the browser and returns the WebSocket before the setup."""
         self.session_count += 1
         session_id = f"mock-{self.session_count}"
         resp = await self.client.post(
@@ -79,7 +79,11 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(resp.status, 200, await resp.text())
-        ws = await self.client.ws_connect(f"/ws?session_id={session_id}")
+        return await self.client.ws_connect(f"/ws?session_id={session_id}")
+
+    async def open_session(self, setup):
+        """Connects like the browser and returns the WebSocket after setupComplete."""
+        ws = await self.connect_websocket()
         await ws.send_json(setup)
         self.assertEqual(await self.receive(ws), {"setupComplete": {}})
         return ws
@@ -250,6 +254,18 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
         self.assertEqual(ws.close_code, 1014)
 
+    async def test_drop_command_with_an_outage(self):
+        ws = await self.open_session(setup_message())
+        await ws.send_json(text_turn("/drop 60"))
+        await asyncio.wait_for(ws.receive(), TIMEOUT_S)
+        # The proxy can't connect again, and says so with the same code.
+        ws = await self.connect_websocket()
+        msg = await asyncio.wait_for(ws.receive(), TIMEOUT_S)
+        self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
+        self.assertEqual(ws.close_code, 1014)
+        self.upstream.down_until = 0
+        await self.open_session(setup_message())
+
     async def test_block_command(self):
         ws = await self.open_session(setup_message())
         await ws.send_json(text_turn("/block BLOCKLIST"))
@@ -379,6 +395,9 @@ class MockLiveApiDirectTest(unittest.IsolatedAsyncioTestCase):
                             "Invalid /goaway command", await receive_text_reply()
                         )
                         self.assertEqual(_close_after_tasks(), [])
+
+                await ws.send(json.dumps(text_turn("/drop soon")))
+                self.assertIn("Invalid /drop command", await receive_text_reply())
 
                 for cmd in (
                     "/close",

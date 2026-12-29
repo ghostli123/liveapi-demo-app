@@ -36,8 +36,9 @@ UPSTREAM_CLOSE_TIMEOUT_S = 10
 UPSTREAM_OPEN_TIMEOUT_S = 10
 # Close codes that must not appear in a close frame (RFC 6455, section 7.4.1).
 _RESERVED_CLOSE_CODES = frozenset({1005, 1006, 1015})
-# Tells the page that the connection to the Live API was lost, so it can resume
-# the session; 1011 is an error of the Live API's or ours.
+# Tells the page that the connection to the Live API was lost or, for a new one,
+# that the network failed, so it can resume the session or try again; 1011 is an
+# error of the Live API's or ours.
 _BAD_GATEWAY_CLOSE_CODE = 1014
 # A close frame carries at most 123 bytes of reason after the 2-byte code.
 _MAX_CLOSE_REASON_BYTES = 123
@@ -404,7 +405,10 @@ class WebsocketHandler:
             self.upstream_token = token
             return upstream
         except Exception as e:
-            self.close_code = 1011
+            # No answer at all: the host wasn't reached, or the connection
+            # broke before its reply.
+            unreachable = isinstance(e, (OSError, websockets.InvalidMessage))
+            self.close_code = _BAD_GATEWAY_CLOSE_CODE if unreachable else 1011
             self.close_reason = describe_connect_error(e)
             logging.warning(
                 "Upstream connection failed for session %s: %s",

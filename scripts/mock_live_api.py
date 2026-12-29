@@ -26,9 +26,10 @@ It speaks enough of BidiGenerateContent for the frontend:
 - Models named no-such-* are rejected with close code 1008, like an unknown
   model.
 - The turn "/goaway [seconds]" sends goAway, then closes with 1001 once the
-  time is up; "/close <code> [reason]" closes with that code; "/drop"
-  drops the connection without a close. "/block <reason>" ends the turn without
-  a reply, with that turnCompleteReason.
+  time is up; "/close <code> [reason]" closes with that code; "/drop [seconds]"
+  drops the connection without a close, and new ones for that long, like a
+  network that is down. "/block <reason>" ends the turn without a reply, with
+  that turnCompleteReason.
 """
 
 import argparse
@@ -39,6 +40,7 @@ import json
 import logging
 import math
 import struct
+import time
 import uuid
 
 import websockets
@@ -56,10 +58,10 @@ VALID_STANDARD_CLOSE_CODES = frozenset(
 MAX_CLOSE_REASON_BYTES = 123
 
 
-def _parse_goaway_seconds(args: list[str]) -> float | None:
-    """Returns a non-negative finite delay for /goaway [seconds], or None."""
+def _parse_seconds(args: list[str], default: float) -> float | None:
+    """Returns a command's optional non-negative, finite [seconds], or None."""
     if not args:
-        return DEFAULT_GOAWAY_S
+        return default
     if len(args) > 1:
         return None
     try:
@@ -121,6 +123,8 @@ class MockLiveApi:
         # Every setup received, for tests.
         self.setups: list[dict] = []
         self._call_ids = itertools.count(1)
+        # Until this time.monotonic(), new connections are dropped (/drop).
+        self.down_until = 0.0
         self.server = None
         self.port = None
 
@@ -132,7 +136,11 @@ class MockLiveApi:
 
     async def start(self, host: str = "127.0.0.1", port: int = 0):
         self.server = await websockets.serve(
-            self.handler, host, port, max_size=MAX_MESSAGE_BYTES
+            self.handler,
+            host,
+            port,
+            max_size=MAX_MESSAGE_BYTES,
+            process_request=self.drop_while_down,
         )
         self.port = next(iter(self.server.sockets)).getsockname()[1]
         return self
@@ -142,6 +150,10 @@ class MockLiveApi:
             return
         self.server.close()
         await self.server.wait_closed()
+
+    def drop_while_down(self, connection, request) -> None:
+        if time.monotonic() < self.down_until:
+            connection.transport.abort()
 
     async def handler(self, connection) -> None:
         try:
@@ -330,7 +342,7 @@ class MockSession:
     async def on_command(self, text: str) -> None:
         command, *args = text.split(maxsplit=2)
         if command == "/goaway":
-            seconds = _parse_goaway_seconds(args)
+            seconds = _parse_seconds(args, DEFAULT_GOAWAY_S)
             if seconds is None:
                 await self.reply(
                     text,
@@ -352,7 +364,15 @@ class MockSession:
             await self._cancel_expiry()
             await self.connection.close(code, reason)
         elif command == "/drop":
+            seconds = _parse_seconds(args, 0)
+            if seconds is None:
+                await self.reply(
+                    text,
+                    "Invalid /drop command: expected /drop [non-negative seconds]",
+                )
+                return
             await self._cancel_expiry()
+            self.api.down_until = time.monotonic() + seconds
             self.connection.transport.abort()
         elif command == "/block" and args:
             content = {"turnComplete": True, "turnCompleteReason": args[0]}

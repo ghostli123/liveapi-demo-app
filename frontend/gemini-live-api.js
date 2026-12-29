@@ -167,13 +167,19 @@ const TRY_INTERVAL_MS = 1000;
 const SHORT_TRY_MS = 4000;
 const CONNECT_TRIES_MS = [CONTROL_TIMEOUT_MS, ...Array(14).fill(SHORT_TRY_MS), CONTROL_TIMEOUT_MS];
 const RESUME_TRIES_MS = Array(27).fill(SHORT_TRY_MS);
+// How long after its start a resume tries again, every TRY_INTERVAL_MS, when
+// the backend is there but can't reach the Live API.
+const RESUME_RETRY_MS = 30000;
 
 // The longest delay setTimeout supports (a signed 32-bit millisecond count).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+// The backend lost its connection to the Live API, or couldn't open one because
+// of the network.
+const LIVE_API_LOST_CODE = 1014;
 // Close codes for a lost connection rather than an error: the server is going
 // away (e.g. the backend restarts for a deploy), the connection to the backend
 // dropped (a crash, a network change), and the backend's to the Live API did.
-const LOST_CONNECTION_CODES = [1001, 1006, 1014];
+const LOST_CONNECTION_CODES = [1001, 1006, LIVE_API_LOST_CODE];
 // Most automatic resumes (GoAway, or a lost connection) allowed per minute.
 const AUTO_RESUME_LIMIT = 3;
 // The backend sends something at least once per heartbeat interval. After this
@@ -331,6 +337,7 @@ class GeminiLiveAPI {
         this.prepareController = /** @type {AbortController | null} */ (null);
         this.cancelResumeClose = /** @type {(() => void) | null} */ (null);
         this.autoResumeTimes = []; // When automatic resumes happened
+        this.retryResumeUntil = 0; // performance.now() when the current resume gives up
         this.setupTimer = null;
         // How often the server sends a heartbeat; 0 means it doesn't.
         this.heartbeatMs = 0;
@@ -693,6 +700,7 @@ class GeminiLiveAPI {
         this.latestResumptionHandle = "";
         const attempt = ++this.connectAttempt;
         this.autoResumeTimes = [];
+        this.retryResumeUntil = 0;
         try {
             if (!(await this.prepare(attempt))) return; // Cancelled by disconnect().
             console.log("connect(): Preparation successful. Starting WebSocket connection...");
@@ -744,9 +752,12 @@ class GeminiLiveAPI {
      * Replaces the current connection with one that resumes the session from
      * `handle`, e.g. after a GoAway. The old connection is closed quietly.
      * @param {string} handle - Session resumption handle.
+     * @param {number} [retryUntil] - performance.now() until which to try again
+     *     while the backend can't reach the Live API.
      * @returns {Promise<void>} Rejects if the new session could not be prepared.
      */
-    async resume(handle) {
+    async resume(handle, retryUntil = performance.now() + RESUME_RETRY_MS) {
+        this.retryResumeUntil = retryUntil;
         const oldSessionId = this.sessionId;
         const oldWebSocket = this.webSocket;
         this.webSocket = null;
@@ -823,6 +834,18 @@ class GeminiLiveAPI {
         // The same conversation goes on, so its last activity still counts;
         // re-arm because the server's idle_timeout_s may have changed.
         this.startIdleTimer({ keepActivity: true });
+    }
+
+    /** Tries the current resume again in a moment, unless something ends it first. */
+    retryResume() {
+        const attempt = this.connectAttempt;
+        setTimeout(() => {
+            if (attempt !== this.connectAttempt) return;
+            this.resume(this.resumptionHandle, this.retryResumeUntil).catch((error) => {
+                // resume() already reported the error and ended the session.
+                console.error("Session resumption failed: ", error);
+            });
+        }, TRY_INTERVAL_MS);
     }
 
     /**
@@ -1166,10 +1189,13 @@ class GeminiLiveAPI {
             } else if (event.code === 1006) {
                 this.lostSessionId = sessionId;
             }
+            const retrying =
+                event.code === LIVE_API_LOST_CODE && !wasSetUp && performance.now() < this.retryResumeUntil;
             // Resume the session on a new connection if this one worked and
             // we aren't already resuming in a loop.
             const resumable =
-                LOST_CONNECTION_CODES.includes(event.code) && wasSetUp && this.canResume() && this.takeAutoResume();
+                retrying ||
+                (LOST_CONNECTION_CODES.includes(event.code) && wasSetUp && this.canResume() && this.takeAutoResume());
             if (!resumable) {
                 this.clearIdleTimer();
             }
@@ -1177,6 +1203,10 @@ class GeminiLiveAPI {
                 keepLocalMedia: resumable,
                 markClosed: this.transportMode === "webrtc",
             });
+            if (retrying) {
+                this.retryResume();
+                return;
+            }
             if (resumable) {
                 try {
                     this.onReconnectNeeded(event.code);

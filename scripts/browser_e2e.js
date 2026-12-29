@@ -1663,7 +1663,8 @@ const scenarios = {
         await say(page, "Hello.");
         await waitForHandle(page);
         const oldId = await getSessionId(page);
-        await send(page, "/drop");
+        // The first tries to resume fail too.
+        await send(page, "/drop 3");
         await waitForNewSession(page, oldId);
         await checkResumedAfterLoss(page, "The server lost its connection to the Live API.");
     },

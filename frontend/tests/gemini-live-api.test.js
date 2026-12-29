@@ -764,6 +764,76 @@ test("a server that sends no heartbeats isn't expected to", async () => {
     assert.equal(tick, undefined);
 });
 
+// A resume whose WebSocket has opened, but not set up. `fake.now` is the page's
+// clock; `failToReach()` closes it as the backend does without a network.
+async function openedResume() {
+    const fake = { now: 0 };
+    const waits = [];
+    const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: FakeWebSocket,
+        document: { getElementById: element },
+        performance: { now: () => fake.now },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        setTimeout: (fn, ms) => waits.push({ fn, ms }),
+        clearTimeout: () => {},
+    });
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.transportMode = "websocket";
+    api.errors = [];
+    api.onErrorMessage = (message) => api.errors.push(message);
+    api.sendPostRequest = async () => ({});
+    api.sendInitialSetupMessages = async () => {};
+    await api.resume("h1");
+    await api.webSocket.onopen();
+    const failToReach = () => api.webSocket.onclose({ code: 1014, reason: "Could not connect" });
+    const wait = async () => {
+        const { fn, ms } = waits.at(-1);
+        assert.equal(ms, 1000);
+        fake.now += ms;
+        fn();
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    return { api, fake, failToReach, wait };
+}
+
+test("a resume tries again for 30 s while the backend can't reach the Live API", async () => {
+    const { api, fake, failToReach, wait } = await openedResume();
+    const ids = new Set([api.sessionId]);
+    while (fake.now < 30000) {
+        failToReach();
+        assert.deepEqual(plain(api.errors), []);
+        await wait();
+        assert.equal(api.resumptionHandle, "h1");
+        ids.add(api.sessionId);
+        await api.webSocket.onopen();
+    }
+    assert.equal(ids.size, 31); // Each try is a session of its own.
+    assert.equal(api.autoResumeTimes.length, 0);
+    failToReach();
+    assert.deepEqual(plain(api.errors), ["Connection closed (code 1014): Could not connect"]);
+});
+
+test("Disconnect stops a resume that waits to try again", async () => {
+    const { api, failToReach, wait } = await openedResume();
+    failToReach();
+    const { sessionId } = api;
+    api.disconnect();
+    await wait();
+    assert.equal(api.webSocket, null);
+    assert.equal(api.sessionId, sessionId);
+    assert.deepEqual(plain(api.errors), []);
+});
+
+test("a Connect that can't reach the Live API says so at once", async () => {
+    const { api, failToReach } = await openedResume();
+    api.webSocket.close = () => {};
+    await api.connect();
+    await api.webSocket.onopen();
+    failToReach();
+    assert.deepEqual(plain(api.errors), ["Connection closed (code 1014): Could not connect"]);
+});
+
 test("the connect after a dropped connection names the lost session until one succeeds", async () => {
     const api = connectedApi();
     api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });

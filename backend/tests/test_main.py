@@ -412,7 +412,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             ws = await self.client.ws_connect("/ws?session_id=s2")
             msg = await asyncio.wait_for(ws.receive(), 5)
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
-        self.assertEqual(msg.data, 1011)
+        self.assertEqual(msg.data, 1014)
         # The address it tried (an internal proxy, in production) stays in
         # the log.
         self.assertEqual(
@@ -3281,7 +3281,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             ws = await self.client.ws_connect("/ws?session_id=s48")
             msg = await asyncio.wait_for(ws.receive(), 5)
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
-        self.assertEqual(msg.data, 1011)
+        self.assertEqual(msg.data, 1014)
         self.assertIn("timed out during opening handshake", str(msg.extra))
 
     async def test_concurrent_websockets_for_one_session(self):
