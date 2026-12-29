@@ -1886,6 +1886,21 @@ test("a pasted resumption handle is sent without surrounding whitespace", async 
     assert.deepEqual(await sentResumption(""), {});
 });
 
+test("context window compression is sent only when enabled, also in a resume", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.transportMode = "websocket";
+    const sentCompression = async () => {
+        api.webSocket = new FakeWebSocket();
+        await api.sendInitialSetupMessages();
+        return plain(api.webSocket.sent[0].setup).context_window_compression;
+    };
+    assert.equal(await sentCompression(), undefined);
+    api.setContextCompression(true);
+    assert.deepEqual(await sentCompression(), { sliding_window: {} });
+    api.setResumption(true, "h1");
+    assert.deepEqual(await sentCompression(), { sliding_window: {} });
+});
+
 test("typed bitrates are sent as positive integers or not at all", async () => {
     const sentBitrates = async (audio, video) => {
         const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");

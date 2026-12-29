@@ -328,6 +328,7 @@ const PERSISTED_CHECKBOXES = [
     "saveAvatarVideo",
     "enableS2ST",
     "resumption",
+    "contextCompression",
     "disableInterruption",
     "disableDetection",
     "proactiveVideo",
@@ -2805,6 +2806,7 @@ function connectBtnClick() {
         AppUI.getChecked("resumption"),
         AppUI.getValue("handle")
     );
+    AppState.geminiLiveApi.setContextCompression(AppUI.getChecked("contextCompression"));
     saveHandle(); // If it's empty now, a reload mustn't bring back an older one.
     saveUploadsLost();
     AppState.geminiLiveApi.setBitrates(

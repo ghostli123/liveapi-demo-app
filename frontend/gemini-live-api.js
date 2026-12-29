@@ -269,6 +269,7 @@ class GeminiLiveAPI {
         this.enableOutputTranscript = false;
         this.enableSessionResumption = false;
         this.resumptionHandle = "";
+        this.enableContextCompression = false;
         this.enableProactiveVideo = false;
 
         // Voice and Audio/Video Settings
@@ -503,6 +504,16 @@ class GeminiLiveAPI {
     setResumption(enable, handle) {
         this.enableSessionResumption = enable;
         this.resumptionHandle = handle;
+    }
+
+    /**
+     * Enables or disables context window compression. With it, the server drops
+     * the oldest turns when the context window fills up, instead of ending the
+     * session.
+     * @param {boolean} enable - Whether to enable context window compression.
+     */
+    setContextCompression(enable) {
+        this.enableContextCompression = enable;
     }
 
     /**
@@ -1410,6 +1421,11 @@ class GeminiLiveAPI {
         const sessionResumption = this._buildSessionResumptionConfig();
         if (sessionResumption) {
             sessionSetupMessage.setup.session_resumption = sessionResumption;
+        }
+
+        if (this.enableContextCompression) {
+            // Empty: the server's defaults for when to cut and how much to keep.
+            sessionSetupMessage.setup.context_window_compression = { sliding_window: {} };
         }
 
         const realtimeInputConfig = this._buildRealtimeInputConfig();
