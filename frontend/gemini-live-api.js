@@ -326,9 +326,18 @@ class GeminiLiveAPI {
 
         // Internal State
         this.webSocket = null;
+        // Handles webSocket's connection as lost, though it hasn't closed.
+        /** @type {(reason: string) => void} */
+        this.loseConnection = () => {};
         this.transportMode = "webrtc";
         this.webRtcManager = new G3RtcWebRtcManager();
-        this.webRtcManager.onConnectionFailed = () => {
+        this.webRtcManager.onConnectionFailed = (hadConnected) => {
+            if (hadConnected && this.webSocket) {
+                // The network changed or went away, which ICE notices before
+                // the WebSocket's heartbeats do.
+                this.loseConnection("the WebRTC connection failed");
+                return;
+            }
             this.disconnect();
             this.onErrorMessage(
                 "The WebRTC connection failed. UDP may be blocked on this network; " +
@@ -1270,6 +1279,7 @@ class GeminiLiveAPI {
             handleClose({ code: 1006, reason });
             webSocket.close();
         };
+        this.loseConnection = lose;
         // Counting ticks rather than elapsed time keeps a page that was
         // suspended from giving up before it reads the messages that waited.
         let quietTicks = 0;

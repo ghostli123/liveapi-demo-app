@@ -1002,7 +1002,8 @@ async function webRtcSessionWithManualTimers({ onSetRemote } = {}) {
     });
     const manager = new context.G3RtcWebRtcManager(null);
     const failures = [];
-    manager.onConnectionFailed = () => failures.push(pc.connectionState);
+    manager.onConnectionFailed = (hadConnected) =>
+        failures.push(pc.connectionState + (hadConnected ? " after connecting" : ""));
     await manager.initiateSession();
     await manager.completeSession("v=0\r\n");
     const setState = (state) => {
@@ -1037,7 +1038,7 @@ test("a WebRTC session that connected isn't failed by the connect timeout while 
     fireConnectTimeout();
     assert.deepEqual(failures, []);
     setState("failed"); // It didn't recover.
-    assert.deepEqual(failures, ["failed"]);
+    assert.deepEqual(failures, ["failed after connecting"]);
 });
 
 test("completeSession doesn't arm connectTimer if connected already fired during setRemoteDescription", async () => {
@@ -1052,7 +1053,7 @@ test("completeSession doesn't arm connectTimer if connected already fired during
     fireConnectTimeout();
     assert.deepEqual(failures, []);
     setState("failed");
-    assert.deepEqual(failures, ["failed"]);
+    assert.deepEqual(failures, ["failed after connecting"]);
 });
 
 test("completeSession doesn't arm connectTimer if connected then disconnected fired during setRemoteDescription", async () => {

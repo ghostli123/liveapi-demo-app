@@ -1265,7 +1265,9 @@ class G3RtcWebRtcManager {
         this.connectTimer = null;
         this.hasConnected = false;
         this.inConnectionFailed = false;
-        // Called when the peer connection fails, e.g. UDP is blocked.
+        // Called when the peer connection fails, e.g. UDP is blocked, or the
+        // network changed after it had connected.
+        /** @type {(hadConnected: boolean) => void} */
         this.onConnectionFailed = () => {};
         // Called when the browser refuses to start playback without a click.
         this.onAutoplayBlocked = () => {};
@@ -1668,7 +1670,7 @@ class G3RtcWebRtcManager {
         G3RtcWebRtcManager.showState("failed");
         this.inConnectionFailed = true;
         try {
-            this.onConnectionFailed();
+            this.onConnectionFailed(this.hasConnected);
         } finally {
             this.inConnectionFailed = false;
         }

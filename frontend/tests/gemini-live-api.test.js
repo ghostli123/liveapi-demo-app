@@ -785,6 +785,33 @@ test("a dropped connection (1006, or 1014 for the server's) resumes when the ses
     }
 });
 
+test("a WebRTC connection that fails after connecting resumes the session, or ends it without a handle", () => {
+    for (const handle of ["h1", ""]) {
+        const api = connectedApi();
+        const { webSocket, sessionId } = api;
+        api.setResumption(true, "");
+        api.isSetupComplete = true;
+        api.latestResumptionHandle = handle;
+        api.webRtcManager.onConnectionFailed(true);
+        assert.equal(api.reconnects, handle ? 1 : 0);
+        assert.deepEqual(plain(api.errors), handle ? [] : ["Lost the connection to the server."]);
+        // The backend may still hold the session, whose WebSocket was open.
+        assert.equal(api.lostSessionId, sessionId);
+        assert.equal(webSocket.readyState, FakeWebSocket.CLOSED);
+    }
+});
+
+test("a WebRTC connection that never connects ends the session, whether or not it could resume", () => {
+    const api = connectedApi();
+    api.setResumption(true, "");
+    api.isSetupComplete = true;
+    api.latestResumptionHandle = "h1";
+    api.webRtcManager.onConnectionFailed(false);
+    assert.equal(api.reconnects, 0);
+    assert.equal(api.errors.length, 1);
+    assert.match(api.errors[0], /UDP may be blocked/);
+});
+
 // A session set up with a server that sends a heartbeat every `heartbeatS`, and
 // the function its page runs at that interval (undefined if none).
 async function heartbeatSession(heartbeatS) {

@@ -16,11 +16,12 @@
 // to that port. The mock sends no avatar video or WebRTC answer, so those
 // checks become checks of the audio-only and WebSocket-fallback paths; the
 // function-response simulator (a Gemini call) is answered in the browser; and
-// the GoAway scenarios run, since only the mock can be told to send one. A
+// the GoAway scenarios run, since only the mock can be told to send one. One
+// scenario answers the WebRTC offer in the page, to have a connection to lose. A
 // scenario that passes with some of its checks left out prints "PASS*" and
 // says which.
 
-/* global window, document, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, AppState, handleSessionResumptionReconnect,
+/* global window, document, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, AppState, handleSessionResumptionReconnect,
    addMessageToChat, axe -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox } = require("playwright-core");
 const fs = require("fs");
@@ -254,6 +255,40 @@ async function checkResumedAfterLoss(page, cause = "Lost the connection to the s
     const answer = await reply(page, "Hello again.");
     check(answer.length > 0, "no reply after the resume");
     await endSession(page);
+}
+
+// Answers the page's WebRTC offers with a peer in the page itself, as the Live
+// API would. window.answerers holds the peers, the newest last.
+async function answerWebRtcInPage(page) {
+    await page.evaluate(async () => {
+        // Browsers hide local addresses behind .local names, which not every
+        // machine can look up, from pages that don't use the microphone.
+        window.capture = await navigator.mediaDevices.getUserMedia({ audio: true });
+        window.answerers = [];
+        const answer = async (offerSdp) => {
+            const peer = new RTCPeerConnection();
+            window.answerers.push(peer);
+            await peer.setRemoteDescription({ type: "offer", sdp: offerSdp });
+            await peer.setLocalDescription();
+            while (peer.iceGatheringState !== "complete") await new Promise((resolve) => setTimeout(resolve, 50));
+            return peer.localDescription.sdp;
+        };
+        const api = AppState.geminiLiveApi;
+        let answerSdp;
+        const sendMessage = api.sendMessage.bind(api);
+        api.sendMessage = (message) => {
+            const offerSdp = message.setup?.rtc_setup?.offer_sdp;
+            if (offerSdp) answerSdp = answer(offerSdp);
+            return sendMessage(message);
+        };
+        const receive = api.onReceiveMessage.bind(api);
+        api.onReceiveMessage = async (event) => {
+            const message = JSON.parse(event.data);
+            if (!message.setupComplete) return receive(event);
+            message.setupComplete.rtcSetupComplete = { answerSdp: await answerSdp };
+            receive({ data: JSON.stringify(message) });
+        };
+    });
 }
 
 // Runs axe-core in the page and returns its WCAG 2.1 A/AA and best-practice
@@ -1809,6 +1844,29 @@ const scenarios = {
         const sessionId = await getSessionId(page);
         await send(page, "Hello.");
         await waitForNewSession(page, sessionId, 30000);
+        await checkResumedAfterLoss(page);
+    },
+
+    async "a WebRTC connection that fails resumes the session"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        await answerWebRtcInPage(page);
+        await startSession(page, { transport: "webrtc", modality: "AUDIO" });
+        const waitForMedia = () =>
+            page.waitForFunction(() => document.getElementById("webrtc-state").textContent === "connected", null, {
+                timeout: 15000,
+            });
+        await waitForMedia();
+        await say(page, "Hello.");
+        await waitForHandle(page);
+        const oldId = await getSessionId(page);
+        // Only the media stops, as when UDP does; the WebSocket stays up. The
+        // browser takes 15-30 s to give up on the connection.
+        await page.evaluate(() => window.answerers.at(-1).close());
+        await waitForNewSession(page, oldId, 45000);
+        await waitForMedia();
+        // Firefox logs an error for it.
+        page.errors = page.errors.filter((text) => !/WebRTC: ICE failed/.test(text));
         await checkResumedAfterLoss(page);
     },
 
