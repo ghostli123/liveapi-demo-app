@@ -1066,6 +1066,47 @@ const scenarios = {
         await endSession(page);
     },
 
+    async "function declarations changed during a session reach the model, also after a resume"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        const posted = [];
+        await page.route("**/api/post_endpoint", (route) => {
+            const { objective } = route.request().postDataJSON();
+            posted.push(objective);
+            return objective === "fr_generate"
+                ? route.fulfill({ json: { response: '{"appointment_id": "APT-1234"}' } })
+                : route.continue();
+        });
+        const upload = async () => {
+            await page.setInputFiles("#fcFileInput", path.join(__dirname, "..", "fc_definition.json"));
+            await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 5000 });
+            const message = await dialog(page);
+            await page.click("#dialogOkBtn");
+            await page.waitForFunction(() => !document.getElementById("dialog").open, null, { timeout: 5000 });
+            return message;
+        };
+        // The mock calls a function that a turn names, if it is declared.
+        const calls = async () => /APT-1234/.test(await reply(page, "Use create_appointment now."));
+        await startSession(page, { transport: "websocket", modality: "AUDIO", model: "gemini-3.8-live" });
+        check(!(await calls()), "a function call before the upload");
+        const message = await upload();
+        check(/The model can use them now/.test(message), `the dialog after the upload: ${message}`);
+        check(await calls(), "no function call after the upload");
+        check(posted.join() === "fc_definition,fr_generate", `requests to the simulator: ${posted.join()}`);
+        await waitForHandle(page);
+        const sessionId = await getSessionId(page);
+        await send(page, "/goaway 1");
+        await waitForNewSession(page, sessionId);
+        check(await calls(), "no function call after the resume");
+        await page.evaluate(() => document.getElementById("fcRemove").click());
+        check(!(await calls()), "a function call after Remove");
+        const notes = (await chat(page)).filter((l) => /next connection/.test(l.text)).length;
+        check(notes === 0, "the chat says that the change applies from the next connection");
+        await endSession(page);
+        const later = await upload();
+        check(/apply from the next connection/.test(later), `the dialog without a session: ${later}`);
+    },
+
     async "the Speaker menu switches where the model plays"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket", modality: "AUDIO" });

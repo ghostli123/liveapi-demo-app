@@ -45,6 +45,11 @@ class FakeGeminiLiveAPI {
         this.sent.push(["instructions", text]);
         return true;
     }
+    updateFunctionCall(declarations) {
+        if (!this.isSetupComplete) return false;
+        this.sent.push(["functions", declarations]);
+        return true;
+    }
     noteActivity() {}
 }
 

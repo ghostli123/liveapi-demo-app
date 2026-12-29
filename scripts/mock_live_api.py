@@ -31,6 +31,8 @@ It speaks enough of BidiGenerateContent for the frontend:
   network that is down. "/block <reason>" ends the turn without a reply, with
   that turnCompleteReason. "/instructions" is answered with the session's system
   instruction, from the setup or the last context_update.
+- A context_update replaces the system instruction, the tools, or both. Google
+  Search works after one only if the setup declared it too.
 """
 
 import argparse
@@ -103,6 +105,10 @@ def _field(obj: dict, camel: str, snake: str):
     """Reads a field the browser may send in either case, like the real API."""
     value = obj.get(camel)
     return obj.get(snake) if value is None else value
+
+
+def declares_search(setup: dict) -> bool:
+    return any("googleSearch" in tool for tool in setup.get("tools", []))
 
 
 def declared_functions(setup: dict) -> list[str]:
@@ -204,7 +210,7 @@ class MockSession:
         )
         self.instructions = instruction_text(setup)
         self.functions = declared_functions(setup)
-        self.can_search = any("googleSearch" in tool for tool in setup.get("tools", []))
+        self.setup_has_search = self.can_search = declares_search(setup)
         resumption = _field(setup, "sessionResumption", "session_resumption")
         self.resumable = resumption is not None
         # An unknown handle starts a new conversation.
@@ -237,10 +243,19 @@ class MockSession:
                 elif tool_response and self.pending_turn is not None:
                     await self.on_tool_response(tool_response)
                 elif update:
-                    self.instructions = instruction_text(update)
+                    self.on_context_update(update)
                 # Realtime audio and video are accepted and ignored.
         finally:
             await self._cancel_expiry()
+
+    def on_context_update(self, update: dict) -> None:
+        # A field that isn't set keeps its value.
+        if _field(update, "systemInstruction", "system_instruction") is not None:
+            self.instructions = instruction_text(update)
+        tools = update.get("tools")  # {"tools": [...]}: an empty list clears them.
+        if tools is not None:
+            self.functions = declared_functions(tools)
+            self.can_search = self.setup_has_search and declares_search(tools)
 
     async def on_text_turn(self, content: dict) -> None:
         text = " ".join(

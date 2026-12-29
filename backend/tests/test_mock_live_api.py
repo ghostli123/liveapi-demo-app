@@ -229,6 +229,34 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         )
         await ws.close()
 
+    async def test_context_update_replaces_only_the_tools(self):
+        functions = {"function_declarations": [{"name": "get_weather"}]}
+        search = {"googleSearch": {}}
+        ws = await self.open_session(
+            setup_message(system_instruction={"parts": [{"text": "Be brief."}]})
+        )
+        await ws.send_json(
+            {"context_update": {"tools": {"tools": [functions, search]}}}
+        )
+        # Not declared in the setup, so search has no effect.
+        await ws.send_json(text_turn("search the news"))
+        self.assertNotIn("groundingMetadata", str(await self.receive_turn(ws)))
+        await ws.send_json(text_turn("Call get_weather"))
+        call = (await self.receive(ws))["toolCall"]["functionCalls"][0]
+        self.assertEqual(call["name"], "get_weather")
+
+        await ws.send_json({"context_update": {"tools": {"tools": []}}})
+        await ws.send_json(text_turn("Now get_weather"))
+        self.assertIn(
+            "You said: Now get_weather", self.transcript(await self.receive_turn(ws))
+        )
+        await ws.send_json(text_turn("/instructions"))
+        self.assertEqual(
+            self.transcript(await self.receive_turn(ws)),
+            "System instructions: Be brief.",
+        )
+        await ws.close()
+
     async def test_unknown_model_is_relayed_as_1008(self):
         resp = await self.client.post(
             "/api/control",

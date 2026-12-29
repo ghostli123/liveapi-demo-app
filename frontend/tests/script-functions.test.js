@@ -8,6 +8,7 @@ const {
     loadApp,
     loadFunctionCalls,
     plainJson,
+    recordChat,
     recordDialogs,
 } = require("./script-helpers");
 
@@ -499,6 +500,34 @@ test("uploaded function declarations come back after a reload, until Remove", as
     second.context.removeFunctionDeclarations();
 
     assert.equal((await load()).context.AppState.functionCallDefinition, null);
+});
+
+test("function declarations uploaded or removed during a session go to the model, if it takes them", async () => {
+    const { context, element } = loadApp({
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations = (json) => json;
+        },
+    });
+    const api = context.AppState.geminiLiveApi;
+    const chat = recordChat(element);
+    const dialogs = recordDialogs(context);
+    element("disconnected").hidden = true;
+    const file = { name: "tools.json", text: async () => '[{"name": "get_weather"}]' };
+    const upload = () => context.handleFcFileInputChange({ target: { value: file.name, files: [file] } });
+
+    api.isSetupComplete = true;
+    await upload();
+    assert.match(dialogs.at(-1), /The model can use them now\.$/);
+    assert.match(chat.text().at(-1), /Sent the new function declarations to the model\./);
+    context.removeFunctionDeclarations();
+    assert.match(chat.text().at(-1), /Removed the model's functions\./);
+    assert.deepEqual(plainJson(api.sent), [["functions", [{ name: "get_weather" }]], ["functions", null]]);
+
+    api.isSetupComplete = false; // Stands for a model that can't.
+    await upload();
+    assert.match(dialogs.at(-1), /They apply from the next connection\.$/);
+    context.removeFunctionDeclarations();
+    assert.match(chat.text().at(-1), /applies from the next connection/);
 });
 
 test("a function declarations file over the size limit is refused before it is read and keeps prior declarations", async () => {

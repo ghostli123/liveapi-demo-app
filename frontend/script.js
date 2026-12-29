@@ -1301,9 +1301,10 @@ async function handleFcFileInputChange(event) {
         const note = `File: ${file.name} (${names})`;
         useFunctionDeclarations(declarations, note);
         keepInTab(TOOLS_KEY, JSON.stringify({ declarations, note }));
+        const sent = sendFunctionDeclarations();
         AppUI.showModal(
             `Loaded ${declarations.length} function declaration(s) from "${file.name}". ` +
-            "They apply from the next connection."
+            (sent ? "The model can use them now." : "They apply from the next connection.")
         );
     } catch (error) {
         if (attempt !== AppState.fcAttempt) return;
@@ -1315,6 +1316,17 @@ function useFunctionDeclarations(declarations, note) {
     AppState.functionCallDefinition = declarations;
     AppUI.setText("fcFileName", note);
     AppUI.setHidden("fcRemove", false);
+}
+
+/** Gives a running session the declarations chosen now; false if it can't take them. */
+function sendFunctionDeclarations() {
+    const declarations = AppState.functionCallDefinition;
+    if (!AppState.geminiLiveApi.updateFunctionCall(declarations)) return false;
+    saveUploadsLost();
+    newSystemMessage(
+        declarations ? "Sent the new function declarations to the model." : "Removed the model's functions."
+    );
+    return true;
 }
 
 /** Puts the uploaded declarations back after a reload, as the conversation may go on. */
@@ -1332,7 +1344,7 @@ function removeFunctionDeclarations() {
     AppUI.setText("fcFileName", "");
     AppUI.passFocus("fcRemove", "fcUploadBtn");
     AppUI.setHidden("fcRemove", true);
-    noteNextConnection();
+    if (!sendFunctionDeclarations()) noteNextConnection();
 }
 
 /** @returns {NodeListOf<FormControl>} */

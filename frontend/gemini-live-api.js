@@ -1629,18 +1629,39 @@ class GeminiLiveAPI {
         return this.sendMessage(textMessage);
     }
 
+    /** Whether the running session takes a context_update. */
+    _takesContextUpdates() {
+        // Translation has no context to replace: the server refuses the update.
+        return this.isSetupComplete && this.model === CONTEXT_UPDATE_MODEL && !this.enableS2ST;
+    }
+
     /**
      * Replaces the system instructions of the running session, and of its resumes.
      * @param {string} text - The new instructions.
      * @returns {boolean} False if this session can't take them; it keeps the old ones.
      */
     updateSystemInstructions(text) {
-        // Translation has no instructions to replace: the server refuses the update.
-        const accepted = this.model === CONTEXT_UPDATE_MODEL && !this.enableS2ST;
-        if (!this.isSetupComplete || !accepted || !text.trim()) return false;
+        if (!this._takesContextUpdates() || !text.trim()) return false;
         this.systemInstructions = text;
         return this.sendMessage({
             context_update: { system_instruction: this._buildSystemInstructionConfig() },
+        });
+    }
+
+    /**
+     * Replaces the function declarations of the running session, and of its resumes.
+     * @param {Object[] | null} fcDefinition - As for setFunctionCall().
+     * @returns {boolean} False if this session can't take them; it keeps the old ones.
+     */
+    updateFunctionCall(fcDefinition) {
+        if (!this._takesContextUpdates()) return false;
+        this.setFunctionCall(fcDefinition);
+        // The simulator also answers without the definitions, only less precisely,
+        // so the model doesn't wait for this. A failure is logged there.
+        this.setupFuncDeclarationToService().catch(() => {});
+        // Replaces the whole list, Google Search included; an empty one clears it.
+        return this.sendMessage({
+            context_update: { tools: { tools: this._buildToolsConfig() ?? [] } },
         });
     }
 
