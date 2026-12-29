@@ -342,6 +342,7 @@ const PERSISTED_CHECKBOXES = [
     "outputTranscript",
     "saveAvatarVideo",
     "enableS2ST",
+    "echoTargetLanguage",
     "resumption",
     "contextCompression",
     "disableInterruption",
@@ -1032,6 +1033,7 @@ function syncTranslationModel() {
     AppUI.setDisabled("enableS2ST", picked);
     AppUI.setHidden("translationModelNote", !picked);
     AppUI.setHidden("translatorLanguage", !picked);
+    AppUI.setHidden("echoTargetLanguageRow", !picked);
     AppUI.setHidden("s2stTargetLanguage", picked);
     toggleTargetLanguageDisable();
 
@@ -3047,7 +3049,8 @@ function connectBtnClick() {
     AppState.geminiLiveApi.setAffectiveDialog(AppUI.getChecked("affectiveDialog"));
     AppState.geminiLiveApi.setS2ST(
         AppUI.getChecked("enableS2ST"),
-        AppUI.getValue(translator ? "translatorLanguage" : "s2stTargetLanguage")
+        AppUI.getValue(translator ? "translatorLanguage" : "s2stTargetLanguage"),
+        AppUI.getChecked("echoTargetLanguage")
     );
     // The backend normalizes the location for the host; use the same value in
     // the model URI.

@@ -2170,16 +2170,16 @@ test("the translation model gets only what it takes, whatever else is set", asyn
     api.googleSearchEnabled = true;
     api.setTranscript(true, true);
     api.systemInstructions = "Keep product names.";
-    for (const language of ["es", "zh-Hans"]) {
+    for (const [language, echo, extra] of [["es", false, {}], ["zh-Hans", true, { echo_target_language: true }]]) {
         api.webSocket = new FakeWebSocket();
-        api.setS2ST(true, language);
+        api.setS2ST(true, language, echo);
         await api.sendInitialSetupMessages();
         assert.deepEqual(plain(api.webSocket.sent), [{
             setup: {
                 model: "projects/p/locations/global/publishers/google/models/gemini-4-live-translate",
                 generation_config: {
                     response_modalities: ["AUDIO"],
-                    translation_config: { target_language_code: language },
+                    translation_config: { target_language_code: language, ...extra },
                 },
                 input_audio_transcription: {},
                 output_audio_transcription: {},

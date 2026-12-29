@@ -1493,6 +1493,7 @@ const scenarios = {
         await page.click("#translatorLanguage");
         await page.click('#translatorLanguage md-select-option:has-text("Chinese (Traditional)")');
         await page.waitForFunction(() => document.getElementById("translatorLanguage").value === "zh-Hant");
+        await page.click("label[for=echoTargetLanguage]");
 
         const requested = [];
         const setups = [];
@@ -1517,7 +1518,10 @@ const scenarios = {
         const { model, ...setup } = setups[0];
         check(model.endsWith("/locations/global/publishers/google/models/gemini-4-live-translate"), `model: ${model}`);
         const expected = {
-            generation_config: { response_modalities: ["AUDIO"], translation_config: { target_language_code: "zh-Hant" } },
+            generation_config: {
+                response_modalities: ["AUDIO"],
+                translation_config: { target_language_code: "zh-Hant", echo_target_language: true },
+            },
             input_audio_transcription: {},
             output_audio_transcription: {},
         };
@@ -1541,6 +1545,7 @@ const scenarios = {
         await endSession(page);
         await pick("liveApiModel", MODEL);
         check((await endpoint()) === before, `the endpoint after leaving the model: ${await endpoint()}, not ${before}`);
+        check(!(await page.isVisible("#echoTargetLanguage")), "another model has the translator's checkbox");
     },
 
     async "an answer from Google Search lists its sources, also after a reload"(browser, run) {

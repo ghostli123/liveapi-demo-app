@@ -302,6 +302,7 @@ class GeminiLiveAPI {
         // S2ST (Speech to Speech Translation) Settings
         this.enableS2ST = false;
         this.s2stTargetLanguage = "";
+        this.echoTargetLanguage = false;
 
         // Function Calling / Tools Settings
         this.functionCallDefinition = /** @type {Object[] | null} */ (null);
@@ -595,11 +596,14 @@ class GeminiLiveAPI {
      * Configures Speech-to-Speech Translation (S2ST).
      * @param {boolean} enable - Whether S2ST is enabled.
      * @param {string} language - Target translation language code.
+     * @param {boolean} [echo] - Whether to repeat speech already in that language rather than
+     *     stay silent. Only sent to TRANSLATION_MODEL.
      */
-    setS2ST(enable, language) {
+    setS2ST(enable, language, echo = false) {
         console.log(`Setting S2ST to: ${enable}, Target Language: ${language}`);
         this.enableS2ST = enable;
         this.s2stTargetLanguage = language;
+        this.echoTargetLanguage = echo;
     }
 
     /**
@@ -1534,10 +1538,14 @@ class GeminiLiveAPI {
 
     _buildGenerationConfig() {
         if (this.model === TRANSLATION_MODEL) {
+            const translationConfig = { target_language_code: this.s2stTargetLanguage };
+            if (this.echoTargetLanguage) {
+                translationConfig.echo_target_language = true;
+            }
             // Without a voice, it speaks in the user's own.
             return {
                 response_modalities: this.responseModalities,
-                translation_config: { target_language_code: this.s2stTargetLanguage },
+                translation_config: translationConfig,
             };
         }
         const voiceConfig = this.customVoiceSample

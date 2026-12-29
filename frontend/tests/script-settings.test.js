@@ -179,8 +179,8 @@ test("the translation model goes to its own endpoint, and leaving it goes back, 
     const app = await load(new Map([[SETTINGS_KEY, JSON.stringify(saved)]]));
     app.pick("liveApiModel", translator);
     assert.equal(app.endpoint(), "prod,global,websocket");
-    const languageMenus = ({ element }) => ["s2stTargetLanguage", "translatorLanguage"].filter((id) => !element(id).hidden);
-    assert.deepEqual(languageMenus(app), ["translatorLanguage"]);
+    const languageMenus = ({ element }) => ["s2stTargetLanguage", "translatorLanguage", "echoTargetLanguageRow"].filter((id) => !element(id).hidden);
+    assert.deepEqual(languageMenus(app), ["translatorLanguage", "echoTargetLanguageRow"]);
     assert.equal(app.element("voiceName").disabled, true);
     app.context.handleModelChange(); // As Connect does.
 
