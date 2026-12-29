@@ -103,7 +103,7 @@ Behind a proxy, set `https_proxy` (or `all_proxy`): the token fetch and the Live
 
 The browser remembers the settings (in `localStorage`) for the next visit, except uploaded files, branded voices and the resumption handle, which only the tab remembers (of several branded voices, the selected one). The microphone, camera and speaker you picked come back too. While one isn't connected, its menu shows the default, and it is selected again once you plug it in (a microphone or camera in use stays until you turn it off). **Reset all settings**, at the end of **Advanced Settings**, puts them back to their defaults; it is unavailable during a session.
 
-The page is light or dark, as the system or the browser is set.
+The page is light or dark, as the system or the browser is set, and its text follows the browser's font size setting.
 
 A session keeps the settings it was connected with. A setting changed meanwhile applies from the next connection, and the chat says so at the first such change. The exceptions are **System Instructions** (when you leave the field; clearing them waits for the next connection) and the uploaded function declarations, which `gemini-3.8-live` gets at once, except while translating; **Show input and avatar side by side** and **Speaker**, which act at once; and the sampling rates, which the next start of the microphone, camera or screen share uses.
 

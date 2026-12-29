@@ -19,3 +19,11 @@ test("every font is served by the app", () => {
     assert.ok(files.includes("roboto-latin.woff2"));
     for (const file of files) assert.ok(fs.existsSync(path.join(__dirname, "../vendor", file)), file);
 });
+
+test("text follows the browser's font size setting", () => {
+    const styles = fs.readFileSync(path.join(__dirname, "../styles.css"), "utf8").replace(/\/\*[^]*?\*\//g, "");
+    const inPx = [...styles.matchAll(/([^{}]+)\{[^{}]*font-size: \d+px/g)].map((match) => match[1].trim());
+    assert.deepEqual(inPx, [".metrics-icon", ".nav-item .material-icons", ".close-button"]); // Icons.
+    const page = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
+    assert.doesNotMatch(page, /font-size: \d+px/);
+});
