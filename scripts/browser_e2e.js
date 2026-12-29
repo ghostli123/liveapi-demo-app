@@ -1875,12 +1875,17 @@ const scenarios = {
         await say(page, "Hello.");
         await waitForHandle(page);
         const oldId = await getSessionId(page);
+        await page.evaluate(() => document.getElementById("video_player").pause());
         // Only the media stops, as when UDP does; the WebSocket stays up. The
         // browser takes 15-30 s to give up on the connection.
         await page.evaluate(() => window.answerers.at(-1).close());
         await waitForNewSession(page, oldId, 45000);
         await waitForMedia();
         await waitForCamera();
+        check(
+            await page.evaluate(() => document.getElementById("video_player").paused),
+            "the resume started the avatar that the user had paused"
+        );
         // Firefox logs an error for it.
         page.errors = page.errors.filter((text) => !/WebRTC: ICE failed/.test(text));
         await checkResumedAfterLoss(page);

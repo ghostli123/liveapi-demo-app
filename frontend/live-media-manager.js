@@ -808,6 +808,15 @@ function getAvatarVideoElement() {
     return /** @type {HTMLVideoElement | null} */ (document.getElementById("video_player"));
 }
 
+/**
+ * Whether the user paused the avatar with the player's controls, which a resume
+ * mustn't undo. Phones also pause it themselves while the page is hidden.
+ * @param {HTMLVideoElement} video
+ */
+function pausedByUser(video) {
+    return video.paused && !document.hidden;
+}
+
 /** @returns {HTMLImageElement | null} Shows avatar JPEG frames (WebSocket mode). */
 function getAvatarFrameElement() {
     return /** @type {HTMLImageElement | null} */ (document.getElementById("avatar_frame_img"));
@@ -893,6 +902,7 @@ class LiveVideoOutputManager {
             return;
         }
 
+        const keepPaused = !!this.objectUrl && pausedByUser(video); // A resume.
         if (this.objectUrl) {
             URL.revokeObjectURL(this.objectUrl);
         }
@@ -926,6 +936,10 @@ class LiveVideoOutputManager {
         video.style.display = "block";
         video.src = this.objectUrl;
         this.attachVideoListeners(video);
+        if (keepPaused) {
+            video.pause(); // Or the autoplay attribute starts the new source.
+            return;
+        }
         video.play().catch((err) => {
             if (err.name === "NotAllowedError") this.onAutoplayBlocked();
         });
@@ -1255,6 +1269,7 @@ class G3RtcWebRtcManager {
         this.audioSender = null;
         this.videoSender = null;
         this.remoteStream = null;
+        this.keepPaused = false; // For the next completeSession(); see close().
         this.micStream = null;
         this.micGeneration = 0;
         // Called by close(), which closes pc and drops the senders; wakes
@@ -1452,14 +1467,20 @@ class G3RtcWebRtcManager {
         if (videoEl && this.remoteStream) {
             // Not `src = ""`, which makes Firefox try to load the page as media.
             videoEl.removeAttribute("src");
+            // Pressing play while the resume was under way counts too.
+            const keepPaused = this.keepPaused && videoEl.paused;
             videoEl.srcObject = this.remoteStream;
             // Leave `muted` alone: Connect unmutes in its click (script.js),
             // and a resume renegotiates, so unmuting here would undo a mute
-            // the user set from the player's controls.
-            videoEl.play().catch((err) => {
-                console.warn("[WebRTC] Auto-play warning on video_player:", err);
-                if (err.name === "NotAllowedError") this.onAutoplayBlocked();
-            });
+            // the user set from the player's controls. The same goes for a pause.
+            if (keepPaused) {
+                videoEl.pause(); // Or the autoplay attribute starts the new stream.
+            } else {
+                videoEl.play().catch((err) => {
+                    console.warn("[WebRTC] Auto-play warning on video_player:", err);
+                    if (err.name === "NotAllowedError") this.onAutoplayBlocked();
+                });
+            }
         }
         this.startStatsPolling();
 
@@ -1730,7 +1751,13 @@ class G3RtcWebRtcManager {
         this.stopStatsPolling();
         this.clearConnectTimer();
         this.hasConnected = false;
+        const videoEl =
+            this.videoPlayerElement || document.getElementById("video_player");
+        // Read before the stream goes, which pauses the element by itself. A
+        // resume closes more than once, but only the first time with a stream.
+        if (videoEl?.srcObject) this.keepPaused = pausedByUser(videoEl);
         if (!keepLocalMedia) {
+            this.keepPaused = false;
             this.stopMicrophone();
             this.detachVideoStream();
         }
@@ -1746,8 +1773,6 @@ class G3RtcWebRtcManager {
         this.videoSender = null;
         this.onSendersDropped.forEach((markDropped) => markDropped());
         this.remoteStream = null;
-        const videoEl =
-            this.videoPlayerElement || document.getElementById("video_player");
         if (videoEl && videoEl.srcObject) {
             videoEl.srcObject = null;
         }

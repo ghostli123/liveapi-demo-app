@@ -932,7 +932,7 @@ test("completeSession after close() starts no stats polling or connect timer", a
     assert.equal(timers.size, 0);
 });
 
-test("a WebRTC renegotiation keeps the avatar muted if the user muted it", async () => {
+test("a WebRTC renegotiation keeps the avatar muted or paused if the user did that", async () => {
     class FakePeerConnection {
         constructor() {
             this.iceGatheringState = "complete";
@@ -945,8 +945,9 @@ test("a WebRTC renegotiation keeps the avatar muted if the user muted it", async
         async setRemoteDescription() {}
         close() {}
     }
+    const document = { getElementById: () => null, hidden: false };
     const context = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
-        document: { getElementById: () => null },
+        document,
         RTCPeerConnection: FakePeerConnection,
         MediaStream: class { addTrack() {} },
         randomId: () => "id",
@@ -958,13 +959,21 @@ test("a WebRTC renegotiation keeps the avatar muted if the user muted it", async
     });
     const video = {
         muted: false,
-        srcObject: null,
         plays: 0,
+        paused: true,
+        stream: null,
+        get srcObject() { return this.stream; },
+        set srcObject(stream) {
+            this.stream = stream;
+            this.paused = true; // As in browsers, until play() or autoplay.
+        },
         removeAttribute() {},
         play() {
             this.plays++;
+            this.paused = false;
             return Promise.resolve();
         },
+        pause() { this.paused = true; },
     };
     const manager = new context.G3RtcWebRtcManager(video);
     await manager.initiateSession();
@@ -976,6 +985,29 @@ test("a WebRTC renegotiation keeps the avatar muted if the user muted it", async
     assert.equal(video.muted, true);
     assert.equal(video.plays, 2);
     assert.equal(video.srcObject, manager.remoteStream);
+
+    // The same goes for a pause, also when a resume takes two tries.
+    video.pause();
+    manager.close({ keepLocalMedia: true });
+    await manager.initiateSession();
+    await manager.completeSession("v=0\r\n");
+    assert.equal(video.paused, true);
+    video.play();
+    await manager.initiateSession();
+    await manager.completeSession("v=0\r\n");
+    assert.equal(video.paused, false);
+
+    // Not for the next session, nor for a pause by a phone that hid the page.
+    video.pause();
+    manager.close();
+    await manager.initiateSession();
+    await manager.completeSession("v=0\r\n");
+    assert.equal(video.paused, false);
+    document.hidden = true;
+    video.pause();
+    await manager.initiateSession();
+    await manager.completeSession("v=0\r\n");
+    assert.equal(video.paused, false);
 });
 
 // A WebRTC manager with a negotiated session whose timers the test fires.
@@ -1408,6 +1440,21 @@ test("saving the avatar video stops at maxRecordedBytes and keeps what was recor
     manager.playVideoChunk(VIDEO_CHUNK, "video/mp4");
     assert.equal(manager.recordedChunks.length, 1);
     assert.equal(manager.recordedBytes, chunkBytes);
+});
+
+test("a resume keeps the avatar paused if the user paused it", () => {
+    const { manager, video } = videoOutputWithFakeMediaSource();
+    manager.initMediaSource();
+    assert.equal(video.paused, false);
+    manager.initMediaSource(); // A resume.
+    assert.equal(video.paused, false);
+    video.pause();
+    manager.initMediaSource();
+    manager.initMediaSource();
+    assert.equal(video.paused, true);
+    manager.resetPlayer(); // Disconnect; the next session plays.
+    manager.initMediaSource();
+    assert.equal(video.paused, false);
 });
 
 test("the recording cap counts streams finished earlier in the session", () => {
