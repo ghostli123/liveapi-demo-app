@@ -531,6 +531,53 @@ test("a turn that ends without its answer says why, unless the model chose to st
     assert.deepEqual(chat.text(), lines);
 });
 
+test("a translation that streams while the user talks gets a line per sentence, and so does the user", () => {
+    const { context, element, at } = loadLatencySession();
+    Object.assign(context.AppState.geminiLiveApi, { enableS2ST: true, s2stTargetLanguage: "es" });
+    const chat = recordChat(element);
+    at(0, "INPUT_TRANSCRIPTION", "Good morning. It is 3");
+    at(1, "OUTPUT_TRANSCRIPTION", "Buenos días.");
+    at(2, "INPUT_TRANSCRIPTION", ".5 degrees. Today I");
+    at(3, "OUTPUT_TRANSCRIPTION", "Hace 3,5"); // The space after a sentence is sometimes missing.
+    at(4, "INPUT_TRANSCRIPTION", " want to talk.");
+    at(5, "OUTPUT_TRANSCRIPTION", " grados. Hoy quiero hablar.");
+    assert.deepEqual(chat.text(), [
+        "You: Good morning. It is 3.5 degrees. ",
+        "Gemini: Buenos días. ",
+        "You: Today I want to talk.",
+        "Gemini: Hace 3,5 grados. Hoy quiero hablar.", // Nothing came after it yet.
+    ]);
+});
+
+test("a translation that waits for the end of the user's turn gets one line per turn", () => {
+    for (const end of ["END_OF_TURN", "INTERRUPT"]) {
+        const { context, element, at } = loadLatencySession();
+        Object.assign(context.AppState.geminiLiveApi, { enableS2ST: true, s2stTargetLanguage: "es" });
+        context.AppState.liveAudioOutputManager.clear = () => {};
+        const chat = recordChat(element);
+        at(0, "INPUT_TRANSCRIPTION", "Good morning. How");
+        at(1, "INPUT_TRANSCRIPTION", " are you");
+        at(2, "GENERATION_STARTED");
+        at(3, "OUTPUT_TRANSCRIPTION", "Buenos días.");
+        at(4, "OUTPUT_TRANSCRIPTION", " ¿Cómo está?");
+        at(5, end);
+        at(6, "INPUT_TRANSCRIPTION", "fine");
+        const lines = chat.text().filter((line) => line !== "Interrupted.");
+        assert.deepEqual(lines, ["You: Good morning. How are you", "Gemini: Buenos días. ¿Cómo está?", "You: fine"], end);
+    }
+});
+
+test("a translation of speech without punctuation still moves on to new lines", () => {
+    const { context, element, at } = loadLatencySession();
+    Object.assign(context.AppState.geminiLiveApi, { enableS2ST: true, s2stTargetLanguage: "en" });
+    const chat = recordChat(element);
+    for (let i = 0; i < 30; i++) {
+        at(i, "INPUT_TRANSCRIPTION", "สวัสดีตอนเช้า ");
+        at(i, "OUTPUT_TRANSCRIPTION", "good morning ");
+    }
+    assert.deepEqual(chat.lines.map((line) => line.textContent), ["You: ", "Gemini: ", "You: ", "Gemini: "]);
+});
+
 test("only a translation's chat lines are marked with its language", () => {
     for (const [enableS2ST, target, lang] of [
         [true, "ar", "ar"],

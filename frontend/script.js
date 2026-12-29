@@ -1413,7 +1413,7 @@ function handleReceiveResponse(messageResponse) {
             if (isWebRtcTransport() && !AppState.geminiLiveApi.enableOutputTranscript) {
                 markModelResponse("generation start");
             }
-            closeTranscriptLine("input");
+            endUserLine();
             setModelSpeaking(true);
             break;
         case "AUDIO":
@@ -1432,7 +1432,7 @@ function handleReceiveResponse(messageResponse) {
             break;
         case "TEXT":
             markModelResponse();
-            closeTranscriptLine("input");
+            endUserLine();
             setModelSpeaking(true);
             // Model text is exact, unlike transcripts; leave its spacing alone.
             appendTranscript("output", messageResponse.data, { fixSpacing: false });
@@ -1472,7 +1472,7 @@ function handleReceiveResponse(messageResponse) {
             break;
         case "OUTPUT_TRANSCRIPTION":
             markModelResponse();
-            closeTranscriptLine("input");
+            endUserLine();
             setModelSpeaking(true);
             appendTranscript("output", messageResponse.data);
             if (messageResponse.finished) closeTranscriptLine("output");
@@ -1488,6 +1488,7 @@ function handleReceiveResponse(messageResponse) {
         }
         case "END_OF_TURN":
             closeTranscriptLine("output");
+            if (isTranslating()) closeTranscriptLine("input");
             setModelSpeaking(false);
             endModelResponse();
             if (messageResponse.reason && !QUIET_TURN_ENDS.has(messageResponse.reason)) {
@@ -1499,6 +1500,7 @@ function handleReceiveResponse(messageResponse) {
             AppState.liveAudioOutputManager.clear();
             endModelResponse();
             closeTranscriptLine("output");
+            if (isTranslating()) closeTranscriptLine("input");
             setModelSpeaking(false);
             newSystemMessage("Interrupted.");
             break;
@@ -1976,8 +1978,31 @@ function newTranscriptLine(stream, lang) {
     return words;
 }
 
+function isTranslating() {
+    return AppState.geminiLiveApi.enableS2ST;
+}
+
+/** The model has begun to answer. A translation can begin while the user still talks. */
+function endUserLine() {
+    if (!isTranslating()) closeTranscriptLine("input");
+}
+
+// Speech without punctuation (Thai has none) moves to a new line after this much.
+const LONG_TRANSCRIPT_CHARS = 200;
+
+/** Where in `text`, which follows `shown`, the next sentence starts; -1 if it doesn't. */
+function nextSentenceStart(shown, text) {
+    const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(shown + text);
+    for (const { index } of sentences) {
+        if (index >= shown.length) return index - shown.length;
+    }
+    return shown.length > LONG_TRANSCRIPT_CHARS ? 0 : -1;
+}
+
 /**
- * Streams transcript text into one chat line per utterance.
+ * Streams transcript text into one chat line per utterance. In a translation,
+ * the user and the model can talk at once: a line that isn't the chat's last
+ * any more ends with its sentence, so that new text stays at the bottom.
  * @param {"input"|"output"} stream
  * @param {string} text
  * @param {{fixSpacing?: boolean}} [options] - fixSpacing: add the space that
@@ -1987,19 +2012,34 @@ function appendTranscript(stream, text, { fixSpacing = true } = {}) {
     const textChat = AppUI.getElement("text-chat");
     if (!text || !textChat) return;
     let words = ChatState.transcriptLines[stream];
-    if (!words || !words.isConnected) {
-        const api = AppState.geminiLiveApi;
+    if (words?.isConnected) {
+        // Fragments don't always carry the space after a sentence ("dog.She").
+        if (fixSpacing && /[.!?]$/.test(words.textContent) && /^\p{L}/u.test(text)) {
+            text = " " + text;
+        }
+        if (isTranslating() && words.parentElement !== textChat.lastElementChild) {
+            const start = nextSentenceStart(words.textContent, text);
+            if (start >= 0) {
+                addWords(textChat, words, text.slice(0, start));
+                words = null;
+                text = text.slice(start).trimStart();
+            }
+        }
+    }
+    if (!words?.isConnected) {
         // Tells a screen reader which voice to use. The canonical form of the
         // menu's "cmn" is "zh", the usual tag for Mandarin voices.
-        const translated = stream === "output" && api.enableS2ST;
-        words = newTranscriptLine(stream, translated ? Intl.getCanonicalLocales(api.s2stTargetLanguage)[0] : "");
+        const translated = stream === "output" && isTranslating();
+        const language = AppState.geminiLiveApi.s2stTargetLanguage;
+        words = newTranscriptLine(stream, translated ? Intl.getCanonicalLocales(language)[0] : "");
         ChatState.transcriptLines[stream] = words;
     }
+    addWords(textChat, words, text);
+}
+
+/** Adds text to a chat line and keeps the chat at the bottom if it is there. */
+function addWords(textChat, words, text) {
     const atBottom = textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight < 24;
-    // Fragments don't always carry the space after a sentence ("dog.She").
-    if (fixSpacing && /[.!?]$/.test(words.textContent) && /^\p{L}/u.test(text)) {
-        text = " " + text;
-    }
     // A new text node, not `textContent +=`: replacing the line's text can make
     // a screen reader read it all again, and drops the user's selection in it.
     words.append(text);

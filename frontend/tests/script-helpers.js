@@ -171,6 +171,7 @@ function recordChat(element) {
             };
         };
         lines.push(line);
+        element("text-chat").lastElementChild = line;
     };
     return { lines, text: () => lines.map((line) => line.textContent + line.added.join("")) };
 }

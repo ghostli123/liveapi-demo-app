@@ -1449,6 +1449,26 @@ const scenarios = {
             check(period < first, `${selector}: the period is at ${period}, right of the first letter at ${first}`);
         }
         check((await box()) === "ltr", "the emptied message box is still right to left");
+        // A translation that doesn't wait for the user to finish.
+        const streamed = await page.evaluate(() => {
+            window.handleReceiveResponse({ type: "END_OF_TURN" });
+            const chat = document.getElementById("text-chat");
+            const before = chat.children.length;
+            for (let i = 1; i <= 30; i++) {
+                window.handleReceiveResponse({ type: "INPUT_TRANSCRIPTION", data: `Sentence ${i} is` });
+                window.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: `Translation ${i} is` });
+                window.handleReceiveResponse({ type: "INPUT_TRANSCRIPTION", data: " here. " });
+                window.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: " here. " });
+            }
+            const lines = [...chat.children].slice(before).map((line) => line.textContent.trim());
+            return { lines, below: chat.scrollHeight - chat.scrollTop - chat.clientHeight };
+        });
+        const pairs = Array.from({ length: 30 }, (_, i) => [
+            `You: Sentence ${i + 1} is here.`,
+            `Gemini: Translation ${i + 1} is here.`,
+        ]);
+        check(streamed.lines.join() === pairs.join(), `the streamed translation's lines: ${streamed.lines.join(" | ")}`);
+        check(streamed.below < 24, `the chat stopped following the translation ${streamed.below} px above its end`);
     },
 
     async "an answer from Google Search lists its sources, also after a reload"(browser, run) {
