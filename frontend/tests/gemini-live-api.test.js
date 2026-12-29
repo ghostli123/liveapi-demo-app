@@ -881,6 +881,32 @@ test("a resume tries again for 30 s while the backend can't reach the Live API",
     assert.deepEqual(plain(api.errors), ["Connection closed (code 1014): Could not connect"]);
 });
 
+test("a resume tries again when its own connection is lost", async () => {
+    // Before the WebSocket opens, before setup, or because the backend restarts.
+    for (const [opened, code] of [[false, 1006], [true, 1006], [true, 1001]]) {
+        const { api, fake, wait } = await openedResume();
+        const connects = [];
+        api.sendPostRequest = async (url, body) => {
+            if (body.command === "connect") connects.push(body);
+            return {};
+        };
+        api.webSocket.onclose({ code: 1006, reason: "" });
+        await wait();
+        if (opened) await api.webSocket.onopen();
+        const lostId = api.sessionId;
+        api.webSocket.onclose({ code, reason: "" });
+        assert.deepEqual(plain(api.errors), []);
+        await wait();
+        assert.notEqual(api.sessionId, lostId);
+        assert.equal(api.resumptionHandle, "h1");
+        // The backend may still hold the lost one's record.
+        assert.equal(connects.at(-1).replaces, code === 1006 ? lostId : undefined);
+        fake.now = 30000;
+        api.webSocket.onclose({ code: 1006, reason: "" });
+        assert.deepEqual(plain(api.errors), ["Lost the connection to the server."]);
+    }
+});
+
 test("Disconnect stops a resume that waits to try again", async () => {
     const { api, failToReach, wait } = await openedResume();
     failToReach();

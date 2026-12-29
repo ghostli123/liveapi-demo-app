@@ -856,11 +856,15 @@ async def _end_replaced_session(session_id: object) -> None:
     ping goes unanswered. After a GoAway the browser closes it, but this
     request can arrive before that close. The slot frees at once; closing
     upstream can take UPSTREAM_CLOSE_TIMEOUT_S, so that isn't waited for.
+
+    A resume cut off before its /ws arrived leaves a pending record, which
+    would hold the slot until it expires.
     """
     if not _is_valid_session_id(session_id):
         return
     record = await SESSION_MANAGER.take_connected(session_id)
     if record is None:
+        await SESSION_MANAGER.remove_pending(session_id)
         return
     logging.info("Ending session %s: its browser is replacing it", session_id)
     task = asyncio.create_task(record.del_session())

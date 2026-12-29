@@ -168,7 +168,7 @@ const SHORT_TRY_MS = 4000;
 const CONNECT_TRIES_MS = [CONTROL_TIMEOUT_MS, ...Array(14).fill(SHORT_TRY_MS), CONTROL_TIMEOUT_MS];
 const RESUME_TRIES_MS = Array(27).fill(SHORT_TRY_MS);
 // How long after its start a resume tries again, every TRY_INTERVAL_MS, when
-// the backend is there but can't reach the Live API.
+// the backend can't reach the Live API or the connection drops again.
 const RESUME_RETRY_MS = 30000;
 
 // The longest delay setTimeout supports (a signed 32-bit millisecond count).
@@ -782,7 +782,7 @@ class GeminiLiveAPI {
      * `handle`, e.g. after a GoAway. The old connection is closed quietly.
      * @param {string} handle - Session resumption handle.
      * @param {number} [retryUntil] - performance.now() until which to try again
-     *     while the backend can't reach the Live API.
+     *     if the connection is lost before the session is set up.
      * @returns {Promise<void>} Rejects if the new session could not be prepared.
      */
     async resume(handle, retryUntil = performance.now() + RESUME_RETRY_MS) {
@@ -1215,16 +1215,18 @@ class GeminiLiveAPI {
                 // The handshake failed (e.g. a proxy that drops upgrades), so
                 // the server may still hold the record waiting for it.
                 this.abandonSession(sessionId);
-            } else if (event.code === 1006) {
+            }
+            if (event.code === 1006) {
+                // Also if it never opened: without a network, the request
+                // above is lost too.
                 this.lostSessionId = sessionId;
             }
-            const retrying =
-                event.code === LIVE_API_LOST_CODE && !wasSetUp && performance.now() < this.retryResumeUntil;
+            const lost = LOST_CONNECTION_CODES.includes(event.code);
+            // A resume that was cut off itself, e.g. by a network that comes and goes.
+            const retrying = lost && !wasSetUp && performance.now() < this.retryResumeUntil;
             // Resume the session on a new connection if this one worked and
             // we aren't already resuming in a loop.
-            const resumable =
-                retrying ||
-                (LOST_CONNECTION_CODES.includes(event.code) && wasSetUp && this.canResume() && this.takeAutoResume());
+            const resumable = retrying || (lost && wasSetUp && this.canResume() && this.takeAutoResume());
             if (!resumable) {
                 this.clearIdleTimer();
             }

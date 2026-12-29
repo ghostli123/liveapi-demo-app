@@ -2927,6 +2927,25 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                     await main.SESSION_MANAGER.search_item("s-resumed")
                 )
 
+    async def test_connect_ends_the_pending_session_it_replaces(self):
+        # The network dropped again before the resume's /ws got here, and took
+        # the browser's "disconnect" for it along.
+        with flagsaver.flagsaver(max_sessions=1):
+            status, body = await self.connect_session("s-lost")
+            self.assertEqual(status, 200, body)
+            resp = await self.client.post(
+                "/api/control",
+                json={
+                    "command": "connect",
+                    "session_id": "s-resumed",
+                    "endpoint": "autopush-common",
+                    "location": "us-central1",
+                    "replaces": "s-lost",
+                },
+            )
+            self.assertEqual(resp.status, 200, await resp.text())
+            self.assertIsNone(await main.SESSION_MANAGER.search_item("s-lost"))
+
     async def test_slot_frees_when_browser_leaves_during_handshake(self):
         # Nothing read the browser socket until the proxy started, so its
         # Close went unanswered and the slot stayed held until the upstream
