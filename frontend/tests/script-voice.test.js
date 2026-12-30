@@ -545,6 +545,29 @@ test("the avatar image and the selected voice come back after a reload, until an
     assert.equal(third.context.AppState.customVoiceBase64, "");
 });
 
+test("a screen reader hears of an avatar the user picks, and of a file only while it takes long to read", async () => {
+    const timers = [];
+    const { context } = loadApp({
+        FileReader: FakeFileReader,
+        setTimeout: (callback, ms) => timers.push({ callback, ms }),
+    });
+    const announced = [];
+    context.announce = (text) => announced.push(text);
+    const pick = (file) => context.handleAvatarFileInputChange({ target: { value: file.name, files: [file] } });
+    const slow = pick(imageFile("slow.jpg", JPEG));
+    assert.equal(timers[0].ms, 1000);
+    timers[0].callback();
+    await slow;
+    await pick(imageFile("quick.jpg", JPEG));
+    timers[1].callback();
+    context.useStockAvatar();
+    assert.deepEqual(announced, [
+        "Reading slow.jpg...", "Avatar: slow.jpg", "Avatar: quick.jpg", "Avatar: Piper (stock)",
+    ]);
+    context.showCustomAvatar({ image: "", mimeType: "image/png" }, "Avatar: kept.jpg"); // As after a reload.
+    assert.equal(announced.length, 4);
+});
+
 test("the last avatar choice wins over a slower earlier one, which shows no dialog", async () => {
     let download = Promise.withResolvers();
     const { context, element } = loadApp({ FileReader: FakeFileReader, fetch: () => download.promise });

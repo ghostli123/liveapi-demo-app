@@ -57,35 +57,56 @@ test("the layout follows the avatar's shape, and keeps it while a resume empties
 });
 
 test("connection changes are announced once each; model turns aren't", () => {
-    const { context, element } = loadApp({
+    const { context } = loadApp({
         LiveVideoOutputManager: class {
             getRecordings = () => [];
             clearRecordedChunks() {}
         },
     });
     const announced = [];
-    element("announcer").appendChild = (line) => announced.push(line.textContent);
+    context.announce = (text) => announced.push(text);
     for (const status of ["connecting", "connected", "speaking", "connected", "speaking", "connecting", "connected"]) {
         context.setAppStatus(status);
     }
     context.setAppStatus("disconnected");
     context.setAppStatus("disconnected");
-    assert.deepEqual(announced, ["Connecting", "Connected", "Connecting", "Connected", "Disconnected"]);
+    assert.deepEqual(announced, ["Connecting.", "Connected.", "Connecting.", "Connected.", "Disconnected."]);
 });
 
-test("announced lines go together, 10 s after the last one", () => {
+test("lines announced together are one paragraph, wait for an open dialog to close, and go after 10 s", () => {
     const timers = new Map();
+    let ids = 0;
     const { context, element } = loadApp({
-        setTimeout: (callback, ms) => timers.set(timers.size + 1, { callback, ms }).size,
+        setTimeout: (callback, ms) => (timers.set(++ids, { callback, ms }), ids),
         clearTimeout: (id) => timers.delete(id),
     });
+    const fire = (delay) => {
+        const due = [...timers].filter(([, { ms }]) => ms === delay);
+        assert.equal(due.length, 1, `timers of ${delay} ms`);
+        timers.delete(due[0][0]);
+        due[0][1].callback();
+    };
+    const said = () => element("announcer").children.map((line) => line.textContent);
     context.newSystemMessage("One.");
     context.newSystemMessage("Two.");
-    assert.deepEqual(element("announcer").children.map((line) => line.textContent), ["One.", "Two."]);
-    const [{ callback, ms }, ...others] = timers.values();
-    assert.deepEqual([ms, others.length], [10000, 0]);
-    callback();
-    assert.deepEqual(element("announcer").children, []);
+    fire(100);
+    assert.deepEqual(said(), ["One. Two."]);
+    context.newSystemMessage("Three.");
+    fire(100);
+    assert.deepEqual(said(), ["One. Two.", "Three."]);
+
+    element("dialog").open = true;
+    context.newSystemMessage("Four.");
+    fire(100);
+    assert.deepEqual(said(), ["One. Two.", "Three."]);
+    context.clearAnnouncer(); // The dialog's "close" event, then "closed".
+    element("dialog").open = false;
+    context.sayAnnouncedSoon();
+    fire(100);
+    assert.deepEqual(said(), ["Four."]);
+
+    fire(10000);
+    assert.deepEqual(said(), []);
 });
 
 test("text typed before the server confirms setup stays in the box", () => {
@@ -483,6 +504,7 @@ test("a reload keeps the chat log for as long as the handle", async () => {
         );
         assert.equal(kept[1].words.lang, "ar");
         assert.deepEqual(kept[3].links.map((link) => link.href), [uri, `${uri}b`]);
+        app.context.sayAnnounced();
         const announced = app.element("announcer").children.map((line) => line.textContent);
         assert.match(announced.join("\n"), /^Connect will continue.*$/); // Not the restored lines.
         app.context.saveChatLogOnLeaving();

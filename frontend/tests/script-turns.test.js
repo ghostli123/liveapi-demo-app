@@ -566,13 +566,13 @@ test("a screen reader gets a text answer once, when it's complete, and no transc
         recordChat(element);
         context.AppState.liveAudioOutputManager.clear = () => {};
         const announced = [];
-        element("announcer").appendChild = (line) => announced.push(line.textContent);
+        context.announce = (text) => announced.push(text);
         api.responseModalities = [modality];
         const answer = modality === "TEXT" ? "TEXT" : "OUTPUT_TRANSCRIPTION";
         at(0, "INPUT_TRANSCRIPTION", "Tell me about your dog.");
         at(500, answer, "She is ");
         at(600, answer, "three. ");
-        assert.deepEqual(announced.splice(0), ["Connected"]); // The session's state, not the answer.
+        assert.deepEqual(announced.splice(0), ["Connected."]); // The session's state, not the answer.
         context.newErrorMessage("Function f failed.");
         at(700, answer, "And small."); // Goes to a new line, below the error.
         at(800, "END_OF_TURN");

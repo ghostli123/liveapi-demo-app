@@ -738,6 +738,8 @@ function initDOMEventListeners() {
         ["#endPause", "change", (event) => showIntervalUsed(event.target, END_PAUSE_MS)],
         ["#enableS2ST", "change", toggleTargetLanguageDisable],
         ["#resetSettingsBtn", "click", resetSettings],
+        ["#dialog", "close", clearAnnouncer],
+        ["#dialog", "closed", sayAnnouncedSoon],
         [".right-sidebar", "change", settingChanged],
         ["#handle", "input", saveHandle],
         ["#text-message", "input", () => matchTextDirection("text-message")],
@@ -1177,7 +1179,11 @@ function setFileNote(id, text) {
 
 /** Decoding a long voice file or scaling a large image can take seconds. */
 function showReading(id, name) {
-    AppUI.setText(id, `Reading ${name}...`);
+    const note = `Reading ${name}...`;
+    AppUI.setText(id, note);
+    setTimeout(() => {
+        if (AppUI.getElement(id)?.textContent === note) announce(note);
+    }, 1000); // A quick one has its result said, not this.
 }
 
 /** Puts back the note from before showReading(), for a file that isn't used. */
@@ -1341,6 +1347,7 @@ async function setAvatarImage(blob, name, attempt) {
     const avatar = { image: base64, mimeType: scaled ? scaled.blob.type : mimeType };
     const note = `Avatar: ${name}${scaled ? ` (scaled to ${scaled.size})` : ""}`;
     showCustomAvatar(avatar, note);
+    announce(note);
     keepInTab(AVATAR_KEY, JSON.stringify({ avatar, note }));
 }
 
@@ -1391,6 +1398,7 @@ function useStockAvatar() {
     AppState.customAvatar = { image: "", mimeType: "image/png" };
     keepInTab(AVATAR_KEY, "");
     setFileNote("avatarName", STOCK_AVATAR_NOTE);
+    announce(STOCK_AVATAR_NOTE);
     AppUI.passFocus("avatarStockLink", "avatarSampleLink");
     AppUI.setHidden("avatarStockLink", true);
 }
@@ -2047,9 +2055,12 @@ const ChatState = {
 
 const TRANSCRIPT_LABELS = { input: "You: ", output: "Gemini: " };
 
+const ANNOUNCER_BATCH_MS = 100;
 const ANNOUNCER_QUIET_MS = 10000;
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let announcerTimer;
+/** @type {string[]} */
+let linesToAnnounce = [];
 
 /**
  * Has a screen reader say `text`. The chat log isn't a live region itself: Chrome
@@ -2057,14 +2068,33 @@ let announcerTimer;
  * read a spoken answer from its start again and again, over the model's voice.
  */
 function announce(text) {
+    linesToAnnounce.push(text);
+    if (linesToAnnounce.length === 1) sayAnnouncedSoon();
+}
+
+/** Not at once: more lines may follow, and Firefox misses one added just as a dialog closes. */
+function sayAnnouncedSoon() {
+    setTimeout(sayAnnounced, ANNOUNCER_BATCH_MS);
+}
+
+/** Says the waiting lines as one paragraph: Chrome reports two added together one by one and then both again. */
+function sayAnnounced() {
     const announcer = AppUI.getElement("announcer");
-    if (!announcer) return;
+    // An open dialog hides the page from screen readers: they are said when it closes.
+    const dialog = /** @type {HTMLDialogElement | null} */ (AppUI.getElement("dialog"));
+    if (!announcer || !linesToAnnounce.length || dialog?.open) return;
     const line = document.createElement("p");
-    line.textContent = text;
+    line.textContent = linesToAnnounce.join(" ");
+    linesToAnnounce = [];
     announcer.appendChild(line);
     // Not while adding a line: Chrome would report the lines that stay as new, too.
     clearTimeout(announcerTimer);
-    announcerTimer = setTimeout(() => announcer.replaceChildren(), ANNOUNCER_QUIET_MS);
+    announcerTimer = setTimeout(clearAnnouncer, ANNOUNCER_QUIET_MS);
+}
+
+/** Also when a dialog closes: Chrome would report the lines from before it as new. */
+function clearAnnouncer() {
+    AppUI.getElement("announcer")?.replaceChildren();
 }
 
 /** Announces a finished line of the model's answer if it is text. An audio answer is heard. */
@@ -2903,9 +2933,9 @@ async function refreshDeviceLists() {
 
 // --- App Lifecycle Handlers (Connect / Disconnect) ---
 const CONNECTION_ANNOUNCEMENTS = {
-    disconnected: "Disconnected",
-    connecting: "Connecting",
-    connected: "Connected",
+    disconnected: "Disconnected.",
+    connecting: "Connecting.",
+    connected: "Connected.",
 };
 let lastConnectionAnnouncement = "";
 

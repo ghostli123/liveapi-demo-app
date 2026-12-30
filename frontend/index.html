@@ -86,9 +86,6 @@
         </div>
       </div>
 
-      <!-- What announce() in script.js has screen readers say. No role="status" here or below: Orca ignores text in it. -->
-      <div id="announcer" class="visually-hidden" aria-live="polite"></div>
-
       <div id="video-preview-container" class="avatar-mode">
         <div class="input-container">
           <h2>Input (Camera/Screen)</h2>
@@ -100,7 +97,7 @@
         </div>
         <div class="avatar-output-container">
           <h2>Avatar Output</h2>
-          <video id="video_player" autoplay playsinline controls disableRemotePlayback></video>
+          <video id="video_player" aria-label="Avatar" autoplay playsinline controls disableRemotePlayback></video>
         </div>
       </div>
 
@@ -270,7 +267,7 @@
             <md-outlined-button id="audioUploadBtn">Upload audio file
             </md-outlined-button>
           </div>
-          <span id="fileName" class="file-note" aria-live="polite"></span>
+          <span id="fileName" class="file-note"></span>
         </div>
 
       </div>
@@ -332,7 +329,7 @@
           <md-outlined-button id="avatarUploadBtn">Custom avatar image
           </md-outlined-button>
         </div>
-        <span id="avatarName" class="file-note" aria-live="polite">Avatar: Piper (stock)</span>
+        <span id="avatarName" class="file-note">Avatar: Piper (stock)</span>
         <button type="button" id="avatarSampleLink" class="create-voice-link">Use the sample image</button>
         <button type="button" id="avatarStockLink" class="create-voice-link" hidden>Use the stock avatar</button>
         <p class="file-note">Custom images need a project allowlisted for custom avatars; they apply from the next
@@ -571,9 +568,9 @@
     </div>
   </div>
 
-
-
-
+  <!-- What announce() in script.js has screen readers say; outside the container, which the branded-voice dialog makes
+       inert, and last, or it is read with the header. No role="status" here or above: Orca ignores text in it. -->
+  <div id="announcer" class="visually-hidden" aria-live="polite"></div>
 
 </body>
 

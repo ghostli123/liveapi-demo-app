@@ -22,7 +22,7 @@
 // scenario that passes with some of its checks left out prints "PASS*" and
 // says which.
 
-/* global window, document, requestAnimationFrame, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, MediaDevices, WakeLock, AppState, handleSessionResumptionReconnect,
+/* global window, document, requestAnimationFrame, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, MediaDevices, WakeLock, AppState, AppUI, announce, handleSessionResumptionReconnect,
    addMessageToChat, axe -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox, webkit } = require("playwright-core");
 const fs = require("fs");
@@ -1527,8 +1527,9 @@ const scenarios = {
             const lines = await modelLines(page);
             await endSession(page);
             const announced = await page.evaluate(() => window.announced);
-            for (const state of ["Connecting", "Connected", "Disconnected"]) {
-                check(announced.includes(state), `${modality}: "${state}" was not announced: ${announced}`);
+            for (const state of ["Connecting.", "Connected.", "Disconnected."]) {
+                const times = announced.join(" ").split(state).length - 1;
+                check(times === 1, `${modality}: "${state}" was announced ${times} times: ${announced}`);
             }
             const answer = lines.at(-1).text.replace("Gemini: ", "");
             const times = announced.join("\n").split(answer).length - 1;
@@ -1539,6 +1540,26 @@ const scenarios = {
         // Orca ignores text put directly into a role="status" element.
         const ignored = await page.evaluate(() => [...document.querySelectorAll("[role=status]")].map(({ id }) => id));
         check(ignored.length === 0, `Orca doesn't read ${ignored}`);
+        // Chrome reports what a live region holds as new at page load and whenever a dialog closes.
+        const reread = await page.evaluate(() =>
+            [...document.querySelectorAll("[aria-live=polite]:not(#announcer)")].filter((e) => e.textContent.trim()).map(({ id }) => id)
+        );
+        check(reread.length === 0, `${reread} would be read again after each dialog`);
+        await page.evaluate(() => {
+            announce("Before the dialog.");
+            setTimeout(() => AppUI.showModal("A message."), 300);
+        });
+        await page.waitForFunction(() => document.getElementById("dialog").open);
+        const beforeDialog = await page.textContent("#announcer");
+        await page.evaluate(() => announce("During the dialog."));
+        await page.waitForTimeout(500);
+        await page.locator("#dialogOkBtn").click();
+        await page.waitForFunction(() => document.getElementById("announcer").textContent.includes("During"));
+        const afterDialog = await page.textContent("#announcer");
+        check(
+            beforeDialog.endsWith("Before the dialog.") && afterDialog === "During the dialog.",
+            `announced before the dialog: ${beforeDialog}; after it: ${afterDialog}`
+        );
     },
 
     async "Arabic text runs right to left, and a translation has its language"(browser, run) {
