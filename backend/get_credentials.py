@@ -12,7 +12,8 @@ The source that worked last is tried first the next time, and one whose token
 the upstream rejected is tried last.
 
 The token is cached and shared by every session until shortly before it
-expires, so opening a session doesn't cost a token fetch.
+expires, so opening a session doesn't cost a token fetch. A new
+`gcloud auth application-default login` replaces it at the next session.
 """
 
 import asyncio
@@ -29,7 +30,9 @@ import threading
 
 from absl import logging
 import google.auth
+import google.auth._cloud_sdk
 import google.auth.credentials
+import google.auth.environment_vars
 import google.auth.transport.requests
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -78,6 +81,22 @@ _cache_lock = threading.Lock()
 _failed_fetches = 0
 _last_failure = ""
 _adc_credentials: google.auth.credentials.Credentials | None = None
+
+
+def _adc_file_mtime() -> int | None:
+    """When the ADC file was last written, in ns; None if there is none."""
+    path = (
+        os.environ.get(google.auth.environment_vars.CREDENTIALS)
+        or google.auth._cloud_sdk.get_application_default_credentials_path()
+    )
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+# _adc_file_mtime() of the login that _cached_token and _sources come from.
+_login_mtime = _adc_file_mtime()
 
 
 def _utcnow() -> datetime.datetime:
@@ -213,9 +232,32 @@ def _fallback_token(error: str) -> AccessToken:
 
 def _fresh_cached_token() -> AccessToken | None:
     token = _cached_token
-    if token and token.expiry - _utcnow() > _EXPIRY_MARGIN:
+    if (
+        token
+        and token.expiry - _utcnow() > _EXPIRY_MARGIN
+        and _adc_file_mtime() == _login_mtime
+    ):
         return token
     return None
+
+
+def _forget_replaced_login() -> None:
+    """Starts over if the ADC file changed since the last fetch.
+
+    The old account's token can still be valid, but the user may have logged in
+    again because that account has no access to the project.
+    """
+    global _adc_credentials, _cached_token, _login_mtime, _sources
+    # Read before the fetch, so that a login during it counts as a new one.
+    mtime = _adc_file_mtime()
+    if mtime == _login_mtime:
+        return
+    logging.info("The Application Default Credentials file changed; reloading it")
+    with _cache_lock:
+        _login_mtime = mtime
+        _cached_token = None
+        _adc_credentials = None
+        _sources = _SOURCES
 
 
 def _timeout_error() -> str:
@@ -230,6 +272,7 @@ def get_access_token() -> AccessToken:
     if not _lock.acquire(timeout=FETCH_TIMEOUT_S):
         return _fallback_token(_timeout_error())
     try:
+        _forget_replaced_login()
         if token := _fresh_cached_token():
             return token
         # A fetch failed while this call waited. The sources' timeouts (30 s

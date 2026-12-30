@@ -299,6 +299,37 @@ class GetAccessTokenTest(unittest.TestCase):
         self.assertIsNone(get_credentials._cached_token)
         self.assertFalse(get_credentials.invalidate(cached))
 
+    def test_new_login_replaces_the_cached_token(self):
+        with tempfile.TemporaryDirectory() as config_dir:
+            adc_file = os.path.join(config_dir, "application_default_credentials.json")
+
+            def adc():
+                with open(adc_file) as f:
+                    return _token(60, f.read())
+
+            def log_in(account, mtime):
+                with open(adc_file, "w") as f:
+                    f.write(account)
+                os.utime(adc_file, (mtime, mtime))
+
+            env = {"CLOUDSDK_CONFIG": config_dir, "GOOGLE_APPLICATION_CREDENTIALS": ""}
+            sources = (("ADC", adc), ("LOAS", lambda: _token(60, "loas")))
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(get_credentials, "_SOURCES", sources),
+                mock.patch.object(get_credentials, "_sources", sources),
+            ):
+                self.assertEqual(get_credentials.get_access_token().source, "loas")
+                # A first login is tried before the source that worked without one.
+                log_in("first", 1000)
+                self.assertEqual(get_credentials.get_access_token().source, "first")
+                log_in("second", 2000)
+                self.assertEqual(
+                    asyncio.run(get_credentials.fetch_access_token()).source, "second"
+                )
+                token = get_credentials.cached_token()
+                self.assertIs(get_credentials.get_access_token(), token)
+
     def test_invalidated_token_is_not_reused_when_refresh_fails(self):
         cached = _token(60, "cached")
         get_credentials._cached_token = cached

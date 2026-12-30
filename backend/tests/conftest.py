@@ -18,6 +18,7 @@ def _reset_credentials_state() -> None:
         get_credentials._cached_token = None
         get_credentials._adc_credentials = None
         get_credentials._sources = get_credentials._SOURCES
+        get_credentials._login_mtime = get_credentials._adc_file_mtime()
 
 
 @pytest.fixture(autouse=True)
