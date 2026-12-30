@@ -790,8 +790,8 @@ test("a server restart (1001) resumes when the session has a handle", () => {
     assert.equal(api.latestResumptionHandle, "h1");
 });
 
-test("a dropped connection (1006, or 1014 for the server's) resumes when the session has a handle", () => {
-    for (const code of [1006, 1014]) {
+test("a dropped connection (1006, or 4014 for the server's) resumes when the session has a handle", () => {
+    for (const code of [1006, 4014]) {
         const api = connectedApi();
         const codes = [];
         api.onReconnectNeeded = (code) => codes.push(code);
@@ -958,7 +958,7 @@ async function openedResume() {
     api.sendInitialSetupMessages = async () => {};
     await api.resume("h1");
     await api.webSocket.onopen();
-    const failToReach = () => api.webSocket.onclose({ code: 1014, reason: "Could not connect" });
+    const failToReach = () => api.webSocket.onclose({ code: 4014, reason: "Could not connect" });
     const wait = async () => {
         const { fn, ms } = waits.at(-1);
         assert.equal(ms, 1000);
@@ -983,7 +983,7 @@ test("a resume tries again for 30 s while the backend can't reach the Live API",
     assert.equal(ids.size, 31); // Each try is a session of its own.
     assert.equal(api.autoResumeTimes.length, 0);
     failToReach();
-    assert.deepEqual(plain(api.errors), ["Connection closed (code 1014): Could not connect"]);
+    assert.deepEqual(plain(api.errors), ["Connection closed (code 4014): Could not connect"]);
 });
 
 test("a resume tries again when its own connection is lost", async () => {
@@ -1070,7 +1070,7 @@ test("a Connect that can't reach the Live API says so at once", async () => {
     await api.connect();
     await api.webSocket.onopen();
     failToReach();
-    assert.deepEqual(plain(api.errors), ["Connection closed (code 1014): Could not connect"]);
+    assert.deepEqual(plain(api.errors), ["Connection closed (code 4014): Could not connect"]);
 });
 
 test("the connect after a dropped connection names the lost session until one succeeds", async () => {

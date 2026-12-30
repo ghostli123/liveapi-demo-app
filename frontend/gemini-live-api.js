@@ -179,8 +179,8 @@ const RESUME_RETRY_MS = 30000;
 // The longest delay setTimeout supports (a signed 32-bit millisecond count).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 // The backend lost its connection to the Live API, or couldn't open one because
-// of the network.
-const LIVE_API_LOST_CODE = 1014;
+// of the network. The backend's own code, from the range for applications.
+const LIVE_API_LOST_CODE = 4014;
 // Close codes for a lost connection rather than an error: the server is going
 // away (e.g. the backend restarts for a deploy), the connection to the backend
 // dropped (a crash, a network change), and the backend's to the Live API did.

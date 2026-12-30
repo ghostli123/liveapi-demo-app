@@ -244,7 +244,7 @@ function initApplicationManagers() {
         const causes = {
             1001: "The server restarted.",
             1006: "Lost the connection to the server.",
-            1014: "The server lost its connection to the Live API.",
+            4014: "The server lost its connection to the Live API.",
         };
         newSystemMessage(`${causes[closeCode]} Resuming the session...`);
         if (isTurnUnfinished()) sayTurnLost();

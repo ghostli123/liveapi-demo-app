@@ -303,7 +303,7 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         await ws.send_json(text_turn("/drop"))
         msg = await asyncio.wait_for(ws.receive(), TIMEOUT_S)
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
-        self.assertEqual(ws.close_code, 1014)
+        self.assertEqual(ws.close_code, 4014)
 
     async def test_drop_command_with_an_outage(self):
         ws = await self.open_session(setup_message())
@@ -313,7 +313,7 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         ws = await self.connect_websocket()
         msg = await asyncio.wait_for(ws.receive(), TIMEOUT_S)
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
-        self.assertEqual(ws.close_code, 1014)
+        self.assertEqual(ws.close_code, 4014)
         self.upstream.down_until = 0
         await self.open_session(setup_message())
 

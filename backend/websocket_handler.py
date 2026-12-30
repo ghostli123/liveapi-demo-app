@@ -38,8 +38,9 @@ UPSTREAM_OPEN_TIMEOUT_S = 10
 _RESERVED_CLOSE_CODES = frozenset({1005, 1006, 1015})
 # Tells the page that the connection to the Live API was lost or, for a new one,
 # that the network failed, so it can resume the session or try again; 1011 is an
-# error of the Live API's or ours.
-_BAD_GATEWAY_CLOSE_CODE = 1014
+# error of the Live API's or ours. Not 1014 (bad gateway): WebKit on Linux reports
+# that as 1006, without the reason.
+_UPSTREAM_LOST_CLOSE_CODE = 4014
 # A close frame carries at most 123 bytes of reason after the 2-byte code.
 _MAX_CLOSE_REASON_BYTES = 123
 _DEBUG_PREVIEW_CHARS = 300
@@ -416,7 +417,7 @@ class WebsocketHandler:
             # No answer at all: the host wasn't reached, or the connection
             # broke before its reply.
             unreachable = isinstance(e, (OSError, websockets.InvalidMessage))
-            self.close_code = _BAD_GATEWAY_CLOSE_CODE if unreachable else 1011
+            self.close_code = _UPSTREAM_LOST_CLOSE_CODE if unreachable else 1011
             self.close_reason = describe_connect_error(e)
             logging.warning(
                 "Upstream connection failed for session %s: %s",
@@ -679,7 +680,7 @@ class WebsocketHandler:
         if code is None or code == 1005:
             code = 1000
         elif code in _RESERVED_CLOSE_CODES:
-            code = _BAD_GATEWAY_CLOSE_CODE
+            code = _UPSTREAM_LOST_CLOSE_CODE
             reason = reason or "Upstream connection lost"
         return code, truncate_close_reason(reason)
 
