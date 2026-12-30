@@ -28,6 +28,7 @@ async function start() {
   // 1. Create the peer connection and the offer. Add every transceiver first,
   // so the microphone permission prompt appears when the user clicks Start.
   mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
+  document.getElementById("stop").disabled = false;
   const peer = pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
   peer.addTransceiver(mic.getAudioTracks()[0], { direction: "sendonly" });  // Your voice.
   const modelAudio = peer.addTransceiver("audio", { direction: "recvonly" });  // Model's voice.
@@ -42,6 +43,7 @@ async function start() {
       setTimeout(resolve, 2000);
     });
   }
+  if (peer !== pc) return;  // Stopped while gathering.
 
   // 2. Send the offer in setup, and apply the answer from setupComplete.
   const socket = ws = new WebSocket(WS_URL);
@@ -68,7 +70,6 @@ async function start() {
       const player = document.getElementById("player");
       player.srcObject = new MediaStream([modelAudio.receiver.track]);
       await player.play();
-      document.getElementById("stop").disabled = false;
     }
     // Everything except media still arrives on the WebSocket. Transcripts
     // arrive in small chunks; append them to the current speaker's line.

@@ -132,12 +132,24 @@ const media = ({ tracks, pcs }) => ({
     video: pcs.at(-1).senders[1].track.name,
 });
 
-test("avatar-camera-tools.html offers Stop only once there is something to stop", async () => {
-    const { elements } = loadPage("avatar-camera-tools.html");
-    const started = elements.start.onclick();
-    assert.notEqual(elements.stop.disabled, false);
+for (const file of ["voice-quickstart.html", "avatar-camera-tools.html"]) {
+    test(`${file} offers Stop only once there is something to stop`, async () => {
+        const { elements } = loadPage(file);
+        const started = elements.start.onclick();
+        assert.notEqual(elements.stop.disabled, false);
+        await started;
+        assert.equal(elements.stop.disabled, false);
+    });
+}
+
+test("voice-quickstart.html opens no session after Stop while it connects", async () => {
+    const page = loadPage("voice-quickstart.html");
+    const started = page.elements.start.onclick();
+    while (page.pcs.length === 0) await Promise.resolve();
+    page.elements.stop.onclick();
     await started;
-    assert.equal(elements.stop.disabled, false);
+    assert.equal(page.sockets.length, 0);
+    assert.deepEqual(page.tracks.filter((track) => track.live), []);
 });
 
 test("avatar-camera-tools.html opens no session after Stop during a reconnect", async () => {
