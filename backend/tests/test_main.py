@@ -24,6 +24,7 @@ import aiohttp
 from aiohttp import test_utils, web
 from absl import flags
 from absl.testing import flagsaver
+import google.oauth2.credentials
 import websockets
 
 import get_credentials
@@ -4442,6 +4443,70 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                     json={"command": "disconnect", "session_id": sid},
                 )
                 self.assertEqual(resp.status, 200)
+
+
+class SimulatorProxyTest(unittest.IsolatedAsyncioTestCase):
+    """The function-response simulator honors the README's proxy settings."""
+
+    def environ(self, **proxies):
+        cleared = {key: "" for key in os.environ if key.lower().endswith("_proxy")}
+        return mock.patch.dict("os.environ", {**cleared, **proxies})
+
+    async def test_calls_go_through_the_proxy(self):
+        requests = []
+
+        async def refuse(reader, writer):
+            requests.append((await reader.readuntil(b"\r\n\r\n")).decode())
+            writer.write(b"HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n")
+            writer.close()
+
+        proxy = await asyncio.start_server(refuse, "127.0.0.1", 0)
+        self.addAsyncCleanup(proxy.wait_closed)
+        self.addCleanup(proxy.close)
+        self.addCleanup(main._genai_client.cache_clear)
+        address = f"127.0.0.1:{proxy.sockets[0].getsockname()[1]}"
+        login = "Basic " + base64.b64encode(b"user:p@ss").decode()
+        for env, authorization in (
+            ({"https_proxy": f"http://{address}"}, None),
+            ({"https_proxy": address}, None),
+            ({"all_proxy": f"http://{address}"}, None),
+            ({"all_proxy": address}, None),
+            ({"https_proxy": f"http://user:p%40ss@{address}"}, login),
+            ({"all_proxy": f"user:p%40ss@{address}"}, login),
+        ):
+            requests.clear()
+            main._genai_client.cache_clear()
+            with (
+                self.subTest(env=env),
+                self.environ(**env),
+                mock.patch.object(
+                    get_credentials,
+                    "ChainCredentials",
+                    lambda: google.oauth2.credentials.Credentials("secret-token"),
+                ),
+            ):
+                chat = main.initialize_gemini_chat_session()
+                with self.assertRaises(aiohttp.ClientHttpProxyError) as caught:
+                    await chat.send_message("hi")
+                # The log gets this text.
+                self.assertNotIn("p%40ss", str(caught.exception))
+                self.assertEqual(len(requests), 1)
+                head, _, headers = requests[0].partition("\r\n")
+                self.assertEqual(head, "CONNECT aiplatform.googleapis.com:443 HTTP/1.1")
+                sent = dict(
+                    line.split(": ", 1) for line in headers.splitlines() if line
+                )
+                self.assertEqual(sent.get("Proxy-Authorization"), authorization)
+                self.assertNotIn("secret-token", requests[0])
+
+    def test_no_proxy_exempts_the_simulator(self):
+        for env in (
+            {},
+            {"https_proxy": "corp:3128", "no_proxy": ".googleapis.com"},
+            {"all_proxy": "corp:3128", "no_proxy": "*"},
+        ):
+            with self.subTest(env=env), self.environ(**env):
+                self.assertIsNone(main._simulator_http_options())
 
 
 class MainAsyncTest(unittest.IsolatedAsyncioTestCase):

@@ -188,19 +188,27 @@ def upstream_proxy(url: str) -> str | None:
     Matches websockets' priority (wss_proxy, socks_proxy, https_proxy) and
     no_proxy bypass, and also falls back to all_proxy as requests (google-auth)
     does. An HTTP proxy gets a CONNECT tunnel, so the token stays inside TLS; a
-    SOCKS one needs the python-socks package. Whitespace-only settings are
-    treated as unset; a proxy without a scheme (proxy.corp:3128) defaults to
-    http://, or socks5h:// when it came from socks_proxy.
+    SOCKS one needs the python-socks package.
     """
     uri = websockets.uri.parse_uri(url)
-    if urllib.request.proxy_bypass(f"{uri.host}:{uri.port}"):
-        return None
-    proxies = urllib.request.getproxies()
     schemes = (
         ("wss", "socks", "https", "all")
         if uri.secure
         else ("ws", "socks", "https", "http", "all")
     )
+    return environment_proxy(uri.host, uri.port, schemes)
+
+
+def environment_proxy(host: str, port: int, schemes: tuple[str, ...]) -> str | None:
+    """The first of the <scheme>_proxy settings, unless no_proxy exempts the host.
+
+    Whitespace-only settings are treated as unset; a proxy without a scheme
+    (proxy.corp:3128) defaults to http://, or socks5h:// when it came from
+    socks_proxy.
+    """
+    if urllib.request.proxy_bypass(f"{host}:{port}"):
+        return None
+    proxies = urllib.request.getproxies()
     for scheme in schemes:
         proxy = (proxies.get(scheme) or "").strip()
         if not proxy:

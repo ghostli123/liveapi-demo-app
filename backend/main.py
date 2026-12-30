@@ -15,11 +15,12 @@ import threading
 from typing import Any, TypeGuard
 import urllib.parse
 
-from aiohttp import web
+from aiohttp import encode_basic_auth, web
 from absl import app, flags, logging
 from google import genai
 from google.genai import errors as genai_errors
 import websockets
+import yarl
 
 import get_credentials
 import session_management
@@ -53,6 +54,7 @@ DEFAULT_PORT = 8080
 # Preview models are served from the global endpoint only, whatever the
 # Live API session's location.
 FR_SIMULATOR_LOCATION = "global"
+FR_SIMULATOR_HOST = "aiplatform.googleapis.com"
 FR_SIMULATOR_PROMPT = """
 You're a function response simulator, your job is to provide a simulated function response, you'll be provided with all function names and their descriptions.
 
@@ -1021,6 +1023,27 @@ async def _remove_if_never_connected(
         await SESSION_MANAGER.delete_if_pending(session_id, session)
 
 
+def _simulator_http_options() -> genai.types.HttpOptions | None:
+    """Sends the simulator's calls through the proxy the token fetch uses.
+
+    By itself the genai client ignores all_proxy and fails on an https_proxy
+    without a scheme. The proxy's user and password go in a header: aiohttp
+    repeats the proxy URL in its errors, which are logged.
+    """
+    proxy = websocket_handler.environment_proxy(
+        FR_SIMULATOR_HOST, 443, ("https", "all")
+    )
+    if proxy is None:
+        return None
+    url = yarl.URL(proxy)
+    request_args: dict[str, Any] = {"proxy": str(url.with_user(None))}
+    if url.user or url.password:
+        request_args["proxy_headers"] = {
+            "Proxy-Authorization": encode_basic_auth(url.user or "", url.password or "")
+        }
+    return genai.types.HttpOptions(async_client_args=request_args)
+
+
 class _GenaiClientCache:
     """Thread-safe lazy cache for the shared function-response genai.Client."""
 
@@ -1039,6 +1062,7 @@ class _GenaiClientCache:
                     project=project_id(),
                     location=FR_SIMULATOR_LOCATION,
                     credentials=get_credentials.ChainCredentials(),
+                    http_options=_simulator_http_options(),
                 )
             return self._client
 
