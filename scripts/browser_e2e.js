@@ -1612,6 +1612,9 @@ const scenarios = {
         const lines = (await chat(page)).map((l) => l.text);
         const answer = lines.findIndex((text) => text.startsWith("Gemini: "));
         check(lines[answer + 1].startsWith("Sources: "), `the sources don't follow the answer: ${lines}`);
+        const [download] = await Promise.all([page.waitForEvent("download"), page.click("#saveChatBtn")]);
+        const saved = fs.readFileSync(await download.path(), "utf8");
+        check(saved.includes("\nSources: example.com <https://example.com/found>\n"), `the saved chat says: ${saved}`);
         const violations = await accessibilityViolations(page);
         check(violations.length === 0, `axe: ${violations}`);
         const hidden = await page.evaluate(() => {

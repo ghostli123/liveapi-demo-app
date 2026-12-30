@@ -2076,9 +2076,19 @@ function addMessageToChat(text, kind = "system", more = []) {
     return line;
 }
 
-/** Downloads the chat log as a text file, each message starting on a new line. */
+/**
+ * Downloads the chat log as a text file, each message starting on a new line and
+ * each web link followed by its address.
+ */
 function saveChat() {
-    const lines = [...document.querySelectorAll("#text-chat > .chat-line")].map((line) => `${line.textContent}\n`);
+    const lines = [...document.querySelectorAll("#text-chat > .chat-line")].map((line) => {
+        const parts = [...line.childNodes].map((node) => {
+            // Saved avatar videos are links too, without a target: their addresses end with the page.
+            const { target, href, textContent } = /** @type {HTMLAnchorElement} */ (node);
+            return target && href !== textContent ? `${textContent} <${href}>` : textContent;
+        });
+        return `${parts.join("")}\n`;
+    });
     downloadBlob(new Blob(lines, { type: "text/plain;charset=utf-8" }), `chat_${Date.now()}.txt`);
 }
 

@@ -697,7 +697,7 @@ test("only a translation's chat lines are marked with its language", () => {
     }
 });
 
-test("Save chat is available from the first message and saves every line", () => {
+test("Save chat is available from the first message and saves every line, with the addresses of its web links", () => {
     const blobs = [];
     const { context, element, document } = loadApp({
         Blob: class {
@@ -710,17 +710,34 @@ test("Save chat is available from the first message and saves every line", () =>
     context.window.URL = context.URL;
     element("saveChatBtn").softDisabled = true;
     const lines = [];
-    element("text-chat").appendChild = (line) => lines.push(line);
+    element("text-chat").appendChild = (line) => {
+        lines.push({ childNodes: [{ textContent: line.textContent }, ...line.links] });
+    };
     context.addMessageToChat("You: Hi.\nBye.", "user");
     assert.equal(element("saveChatBtn").softDisabled, false);
     context.addMessageToChat("Disconnected.", "system");
+    const link = (textContent, href, target = "") => ({ textContent, href, target });
+    const page = "https://example.org/b";
+    lines.push({
+        childNodes: [
+            { textContent: "Sources: " },
+            link("example.com", "https://example.com/a", "_blank"),
+            { textContent: ", " },
+            link(page, page, "_blank"), // Without a title, the address is the text.
+        ],
+    });
+    lines.push({ childNodes: [{ textContent: "Download the avatar video: " }, link("part 1", "blob:video")] });
 
     const links = [];
     document.body = { appendChild: (link) => links.push(link), removeChild() {} };
     document.createElement = () => ({ style: {}, click() {} });
     document.querySelectorAll = (selector) => (selector === "#text-chat > .chat-line" ? lines : []);
     context.saveChat();
-    assert.deepEqual(blobs, ["You: Hi.\nBye.\nDisconnected.\n"]);
+    assert.deepEqual(blobs, [
+        "You: Hi.\nBye.\nDisconnected.\n" +
+            "Sources: example.com <https://example.com/a>, https://example.org/b\n" +
+            "Download the avatar video: part 1\n",
+    ]);
     assert.match(links[0].download, /^chat_\d+\.txt$/);
 });
 
