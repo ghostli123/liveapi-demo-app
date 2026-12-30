@@ -26,7 +26,6 @@
    addMessageToChat, axe -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox, webkit } = require("playwright-core");
 const fs = require("fs");
-const os = require("os");
 const path = require("path");
 const { usedIcons } = require("./build_fonts.js");
 
@@ -322,20 +321,21 @@ async function checkResumedAfterLoss(page, cause = "Lost the connection to the s
 // API would. window.answerers holds the peers, the newest last. With blocked,
 // they can't be reached, as on a network without UDP.
 async function answerWebRtcInPage(page, { blocked = false } = {}) {
-    const addresses = Object.values(os.networkInterfaces()).flat();
-    const { address } = addresses.find((a) => a.family === "IPv4" && !a.internal) ?? { address: "127.0.0.1" };
-    await page.evaluate(async ({ blocked, address }) => {
-        // Browsers hide local addresses behind .local names, which not every
-        // machine can look up, from pages that don't use the microphone. The
-        // stand-in microphone in WebKit doesn't count, so put the address back,
-        // except for a blocked peer, which could connect before it closes.
-        const showAddress = (sdp) => (blocked ? sdp : sdp.replace(/[\w-]+\.local\b/g, address));
+    // Browsers hide local addresses behind .local names from pages that don't use
+    // the microphone, and WebKit's stand-in one doesn't count. Not every machine
+    // can look the names up, and a Mac in CI may never finish making one, which
+    // leaves the page without any address. Playwright has no public call for this.
+    if (BROWSER === "webkit" && !blocked) {
+        const { delegate } = page._connection.toImpl(page);
+        await delegate._session.send("Page.overrideSetting", { setting: "ICECandidateFilteringEnabled", value: false });
+    }
+    await page.evaluate(async (blocked) => {
         window.capture = await navigator.mediaDevices.getUserMedia({ audio: true });
         window.answerers = [];
         const answer = async (offerSdp) => {
             const peer = new RTCPeerConnection();
             window.answerers.push(peer);
-            await peer.setRemoteDescription({ type: "offer", sdp: showAddress(offerSdp) });
+            await peer.setRemoteDescription({ type: "offer", sdp: offerSdp });
             await peer.setLocalDescription();
             // At most 3 s, like the app: WebKit on macOS may never say that it's complete.
             for (let i = 0; i < 60 && peer.iceGatheringState !== "complete"; i++) {
@@ -343,14 +343,17 @@ async function answerWebRtcInPage(page, { blocked = false } = {}) {
             }
             const { sdp } = peer.localDescription;
             if (blocked) peer.close();
-            return showAddress(sdp);
+            return sdp;
         };
         const api = AppState.geminiLiveApi;
         let answerSdp;
         const sendMessage = api.sendMessage.bind(api);
         api.sendMessage = (message) => {
             const offerSdp = message.setup?.rtc_setup?.offer_sdp;
-            if (offerSdp) answerSdp = answer(offerSdp);
+            if (offerSdp) {
+                window.offerer = api.webRtcManager.pc;
+                answerSdp = answer(offerSdp);
+            }
             return sendMessage(message);
         };
         const receive = api.onReceiveMessage.bind(api);
@@ -360,14 +363,14 @@ async function answerWebRtcInPage(page, { blocked = false } = {}) {
             message.setupComplete.rtcSetupComplete = { answerSdp: await answerSdp };
             receive({ data: JSON.stringify(message) });
         };
-    }, { blocked, address });
+    }, blocked);
 }
 
 // Both ends of the newest connection of answerWebRtcInPage, for the error when it doesn't connect.
 const describePeers = (page) =>
     page.evaluate(() => {
         const candidates = (sdp) => (sdp?.match(/^a=candidate:.*/gm) ?? []).map((c) => c.split(" ").slice(2, 8).join(" "));
-        return [AppState.geminiLiveApi.webRtcManager.pc, window.answerers.at(-1)]
+        return [window.offerer, window.answerers.at(-1)]
             .map((pc) => pc && [pc.iceGatheringState, pc.iceConnectionState, pc.connectionState, ...candidates(pc.localDescription?.sdp)])
             .map((state, i) => `${i ? "answerer" : "app"}: ${state?.join(", ")}`)
             .join("; ");

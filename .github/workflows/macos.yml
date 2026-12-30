@@ -53,13 +53,14 @@ jobs:
       - name: Unit tests
         if: ${{ !cancelled() }}
         timeout-minutes: 8 # Less than the job's, so that the logs are still reported.
-        run: python -m pytest -q --durations=8 -o faulthandler_timeout=60 2>&1 | tee pytest.log
+        run: python -m pytest -v --durations=8 -o faulthandler_timeout=60 2>&1 | tee pytest.log
       - name: Server, mock and unit test logs
         if: failure()
         # One annotation per log, as GitHub shows at most ten of a step. For pytest
-        # also the slowest tests, and the stack of one that was stuck for a minute.
+        # also the slowest tests, and one that was stuck for a minute: -v puts its name
+        # before "Timeout", as the stack of an async test has only asyncio's frames.
         run: |
-          lines='^([EW][0-9]{4}|FAILED|ERROR|[0-9]+ (passed|failed)|[0-9.]+s (call|setup|teardown)|  File .*/backend/)'
+          lines='^([EW][0-9]{4}|(SUB)?FAILED|ERROR|(=+ )?[0-9]+ (passed|failed)|[0-9.]+s (call|setup|teardown)|.*::.* Timeout \(|  File .*/backend/)'
           for log in server.log mock.log pytest.log; do
             found=$(grep -E "$lines" "$log" | tail -n 25 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}') || true
             if [ -n "$found" ]; then
