@@ -794,6 +794,10 @@ const VIDEO_MAX_LAG_S = 2;
 // this close to the newest video: what's left covers the next short stall.
 const VIDEO_CATCH_UP_RATE = 1.25;
 const VIDEO_CATCH_UP_LAG_S = 1;
+// Video that arrives this much later than it did at first, and is still falling
+// behind VIDEO_SLOW_CHECK_S later, needs more than the connection can carry.
+const VIDEO_SLOW_DELAY_S = 5;
+const VIDEO_SLOW_CHECK_S = 15;
 const VIDEO_UNSUPPORTED_MESSAGE =
     "This browser can't play the avatar video over the WebSocket transport. " +
     "Audio and transcripts still work; try the WebRTC transport or another browser.";
@@ -858,6 +862,16 @@ class LiveVideoOutputManager {
         this.videoListenersAttached = false;
         // Playing faster to get back to the newest video (see catchUp).
         this.catchingUp = false;
+        // How late the video arrives (see watchDelay).
+        this.leastDelay = Infinity;
+        /** @type {?{now: number, delay: number, bytes: number}} */
+        this.lateSince = null;
+        this.receivedBytes = 0;
+        this.slowReported = false;
+        // Called once per session, with a message for the user, when the video
+        // needs more than the connection can carry.
+        /** @type {(message: string) => void} */
+        this.onSlowConnection = () => {};
         // Called when the browser refuses to start playback without a click.
         this.onAutoplayBlocked = () => {};
         // Set once the current stream can't be played; its chunks are then
@@ -896,6 +910,8 @@ class LiveVideoOutputManager {
         this.playbackFailed = false;
         this.unplayableDetail = null;
         this.catchingUp = false; // A new source plays at normal speed.
+        this.leastDelay = Infinity;
+        this.lateSince = null;
         this.hideAvatarFrame();
 
         const video = getAvatarVideoElement();
@@ -957,27 +973,6 @@ class LiveVideoOutputManager {
         if (this.videoListenersAttached) return;
         this.videoListenersAttached = true;
 
-        // The element is shared, so these also fire while it plays a WebRTC
-        // stream (srcObject), which this readout isn't for.
-        video.addEventListener('waiting', () => {
-            if (this.playbackFailed || video.srcObject) return;
-            const downloadSpeedElement = document.getElementById('download-speed');
-            const downloadKBps = downloadSpeedElement ? Number(downloadSpeedElement.textContent) || 0 : 0;
-            const bitrate = downloadKBps * 1024 * 8 * 0.5;
-            const recommendedBitrateElement = document.getElementById('recommended-video-bitrate');
-            if (recommendedBitrateElement) {
-                recommendedBitrateElement.textContent = bitrate.toFixed(2);
-            }
-        });
-
-        video.addEventListener('playing', () => {
-            if (this.playbackFailed || video.srcObject) return;
-            const recommendedBitrateElement = document.getElementById('recommended-video-bitrate');
-            if (recommendedBitrateElement) {
-                recommendedBitrateElement.textContent = "0";
-            }
-        });
-
         // After a pause (or blocked autoplay) the playhead is behind the
         // stream; jump to the live edge instead of playing stale video.
         video.addEventListener('play', () => {
@@ -1027,6 +1022,7 @@ class LiveVideoOutputManager {
         const arrayBuffer = base64ToArrayBuffer(base64Chunk);
         // Recording is the user's choice and doesn't need the player.
         if (this.recordingEnabled && !this.recordingLimitReached) this.recordChunk(arrayBuffer);
+        this.receivedBytes += arrayBuffer.byteLength;
         if (this.playbackFailed) return;
         if (this.unplayableDetail) {
             this.failPlayback(this.unplayableDetail, VIDEO_UNSUPPORTED_MESSAGE);
@@ -1104,6 +1100,7 @@ class LiveVideoOutputManager {
 
         try {
             this.catchUp(this.sourceBuffer);
+            this.watchDelay(this.sourceBuffer);
             // Trim in batches of VIDEO_BACK_BUFFER_S rather than on every append.
             if (this.trimBufferIfLarge()) return;
             if (this.chunkQueue.length > 0) this.appendNextChunk(this.sourceBuffer);
@@ -1133,6 +1130,42 @@ class LiveVideoOutputManager {
             this.catchingUp = false;
             video.playbackRate = 1;
         }
+    }
+
+    /**
+     * Tells the user when the video needs more than the connection can carry:
+     * it then arrives later and later, and every answer with it. After a stall
+     * the video that waited comes in one burst, so its delay goes away again.
+     * @param {SourceBuffer} sourceBuffer - this.sourceBuffer.
+     */
+    watchDelay(sourceBuffer) {
+        const buffered = sourceBuffer.buffered;
+        if (this.slowReported || buffered.length === 0) return;
+        const now = performance.now() / 1000;
+        const delay = now - buffered.end(buffered.length - 1);
+        this.leastDelay = Math.min(this.leastDelay, delay);
+        if (delay - this.leastDelay < VIDEO_SLOW_DELAY_S) {
+            this.lateSince = null;
+            return;
+        }
+        this.lateSince ||= { now, delay, bytes: this.receivedBytes };
+        const seconds = now - this.lateSince.now;
+        if (seconds < VIDEO_SLOW_CHECK_S) return;
+        if (delay - this.lateSince.delay < 1) {
+            this.lateSince = null; // Late, but keeping up.
+            return;
+        }
+        this.slowReported = true;
+        // Leaves a quarter of what got through for sound and slower moments.
+        const bitsPerSecond = ((this.receivedBytes - this.lateSince.bytes) * 8) / seconds;
+        const bitrate = Math.max(1, Math.floor((bitsPerSecond * 0.75) / 100000)) * 100000;
+        const readout = document.getElementById("recommended-video-bitrate");
+        if (readout) readout.textContent = String(bitrate);
+        this.onSlowConnection(
+            "Your connection is too slow for the avatar's video, so answers come later and later. Disconnect, set " +
+                `Video Bitrate in Advanced Settings to ${bitrate} or less, and connect again. ` +
+                "The WebRTC transport adapts to slow connections by itself, if your network allows it."
+        );
     }
 
     /**
@@ -1270,7 +1303,7 @@ class LiveVideoOutputManager {
         this.chunkQueue = [];
         this.queuedBytes = 0;
         this.clearRecordedChunks();
-        // Derived from the ended stream's stalls; the next one starts fresh.
+        this.slowReported = false;
         const recommendedBitrateElement = document.getElementById("recommended-video-bitrate");
         if (recommendedBitrateElement) recommendedBitrateElement.textContent = "--";
         this.sourceBuffer = null;

@@ -253,6 +253,7 @@ function initApplicationManagers() {
     AppState.liveVideoOutputManager.onAutoplayBlocked = showAutoplayBlocked;
     AppState.liveVideoOutputManager.onPlaybackError = (message) => newErrorMessage(message);
     AppState.liveVideoOutputManager.onRecordingLimit = (message) => newSystemMessage(message);
+    AppState.liveVideoOutputManager.onSlowConnection = (message) => newSystemMessage(message);
     AppState.liveAudioOutputManager.onPlayerError = (message) => {
         if (AppUI.isHidden("disconnected")) newErrorMessage(message);
     };

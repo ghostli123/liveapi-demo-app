@@ -1359,6 +1359,7 @@ function videoOutputWithFakeMediaSource({ codecSupported = true, addSourceBuffer
     };
     fake.revoked = [];
     fake.bitrate = { textContent: "--" }; // The recommended bitrate readout.
+    fake.now = 0; // performance.now(), in ms.
     let urls = 0;
     const elementsById = { video_player: video, "recommended-video-bitrate": fake.bitrate };
     video.parentElement = {
@@ -1380,6 +1381,7 @@ function videoOutputWithFakeMediaSource({ codecSupported = true, addSourceBuffer
             }),
         },
         URL: { createObjectURL: () => `blob:${++urls}`, revokeObjectURL: (url) => fake.revoked.push(url) },
+        performance: { now: () => fake.now },
     });
     const manager = new context.LiveVideoOutputManager();
     const errors = [];
@@ -1829,18 +1831,56 @@ test("an append that finishes after the queue overflowed doesn't trim the failed
     assert.deepEqual(sb.removed, []);
 });
 
-test("the recommended bitrate ignores the video element's events while it plays a WebRTC stream", () => {
-    const { manager, fake, video } = videoOutputWithFakeMediaSource();
-    manager.initMediaSource(); // Attaches the listeners, which stay on.
-    manager.resetPlayer();
-    video.srcObject = {}; // The next session uses WebRTC.
-    video.emit("waiting");
-    video.emit("playing");
-    assert.equal(fake.bitrate.textContent, "--");
-    video.srcObject = null;
+test("video that keeps arriving later is reported once, with a bitrate that fits the connection", () => {
+    const { manager, fake } = videoOutputWithFakeMediaSource();
+    const chunk = Buffer.alloc(50000).toString("base64"); // 100 ms of video at 4 Mbit/s.
+    const messages = [];
+    manager.onSlowConnection = (message) => messages.push(message);
+    let videoS = 0;
+    /** Receives video for some seconds, at `pace` seconds of it per second. */
+    const receive = (seconds, pace) => {
+        const end = fake.now + seconds * 1000;
+        while (fake.now < end) {
+            fake.now += 100 / pace;
+            videoS += 0.1;
+            fake.buffered = [0, videoS];
+            manager.playVideoChunk(chunk, "video/mp4");
+            fake.mediaSources.at(-1).sourceBuffer.finishUpdate();
+        }
+    };
     manager.initMediaSource();
-    video.emit("playing");
-    assert.equal(fake.bitrate.textContent, "0");
+    fake.mediaSources[0].open();
+    receive(60, 1);
+    // Stalls of 6 s, whose video then comes in a burst.
+    for (let i = 0; i < 5; i++) {
+        fake.now += 6000;
+        receive(0.6, 11);
+        receive(5, 1);
+    }
+    // A gap in the stream itself: later than before, but no later with time.
+    fake.now += 6000;
+    receive(60, 1);
+    assert.deepEqual(messages, []);
+    assert.equal(fake.bitrate.textContent, "--");
+
+    manager.initMediaSource();
+    fake.mediaSources[1].open();
+    receive(60, 0.7); // 2.8 Mbit/s get through.
+    assert.equal(messages.length, 1);
+    assert.match(messages[0], /too slow for the avatar's video.*Video Bitrate in Advanced Settings to 2100000 or less/);
+    assert.equal(fake.bitrate.textContent, "2100000");
+
+    // Not again after a resume, but in the next session.
+    manager.initMediaSource();
+    fake.mediaSources[2].open();
+    receive(60, 0.7);
+    assert.equal(messages.length, 1);
+    manager.resetPlayer();
+    assert.equal(fake.bitrate.textContent, "--");
+    manager.initMediaSource();
+    fake.mediaSources[3].open();
+    receive(60, 0.7);
+    assert.equal(messages.length, 2);
 });
 
 test("the video queue cap defaults to 16 MiB and drains queuedBytes as chunks append", () => {
