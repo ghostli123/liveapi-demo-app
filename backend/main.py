@@ -1640,8 +1640,11 @@ async def main_async():
     # port is in use) also stops it.
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, on_signal)
-            registered_signals.append(sig)
+            try:
+                loop.add_signal_handler(sig, on_signal)
+                registered_signals.append(sig)
+            except NotImplementedError:  # Windows.
+                signal.signal(sig, lambda *_: loop.call_soon_threadsafe(on_signal))
 
         if os.path.exists(COMMON_BAG_PROXY_PAR):
             logging.info(

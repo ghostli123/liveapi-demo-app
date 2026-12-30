@@ -4604,6 +4604,33 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
         )
         self.gateway.kill.assert_not_called()
 
+    async def test_runs_and_stops_where_asyncio_has_no_signal_handlers(self):
+        # As on Windows, where the server used to fail at startup.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        serving = asyncio.Event()
+        with (
+            mock.patch.object(
+                asyncio.get_running_loop(),
+                "add_signal_handler",
+                side_effect=NotImplementedError,
+            ),
+            mock.patch.object(
+                main.web.TCPSite, "start", side_effect=lambda: serving.set()
+            ),
+            mock.patch.dict("os.environ", {"PORT": "0"}),
+        ):
+            server = asyncio.create_task(main.main_async())
+            waiter = asyncio.create_task(serving.wait())
+            await asyncio.wait(
+                {server, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+            )
+            waiter.cancel()
+            self.assertFalse(server.done(), "the server didn't start")
+            signal.raise_signal(signal.SIGINT)  # os.kill() on Windows is a kill.
+            await asyncio.wait_for(server, timeout=10)
+        self.gateway.terminate.assert_called_once()
+
     async def test_gateway_escalates_to_kill_when_sigterm_times_out(self):
         self.gateway.wait.side_effect = [
             subprocess.TimeoutExpired("gw", main.GATEWAY_SHUTDOWN_TIMEOUT_S),
