@@ -1,4 +1,5 @@
 import os
+import socket
 import sys
 
 from absl import flags
@@ -26,3 +27,9 @@ def _isolate_credentials_state():
     _reset_credentials_state()
     yield
     _reset_credentials_state()
+
+
+@pytest.fixture(autouse=True)
+def _fast_fqdn(monkeypatch):
+    # A reverse DNS lookup, which took 35 s on the Macs in CI.
+    monkeypatch.setattr(socket, "getfqdn", lambda name="": name or socket.gethostname())

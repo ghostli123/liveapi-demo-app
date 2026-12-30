@@ -363,6 +363,16 @@ async function answerWebRtcInPage(page, { blocked = false } = {}) {
     }, { blocked, address });
 }
 
+// Both ends of the newest connection of answerWebRtcInPage, for the error when it doesn't connect.
+const describePeers = (page) =>
+    page.evaluate(() => {
+        const candidates = (sdp) => (sdp?.match(/^a=candidate:.*/gm) ?? []).map((c) => c.split(" ").slice(2, 8).join(" "));
+        return [AppState.geminiLiveApi.webRtcManager.pc, window.answerers.at(-1)]
+            .map((pc) => pc && [pc.iceGatheringState, pc.iceConnectionState, pc.connectionState, ...candidates(pc.localDescription?.sdp)])
+            .map((state, i) => `${i ? "answerer" : "app"}: ${state?.join(", ")}`)
+            .join("; ");
+    });
+
 // Runs axe-core in the page and returns its WCAG 2.1 A/AA and best-practice
 // violations, one line each. With colorsOnly, only the rules that a change of
 // colors can break, which takes about half the time.
@@ -1723,7 +1733,8 @@ const scenarios = {
         };
         check(JSON.stringify(setup) === JSON.stringify(expected), `setup: ${JSON.stringify(setup)}`);
         const greeting = (await chat(page)).map(({ text }) => text).join();
-        check(greeting.includes("into Chinese (Traditional)."), `the chat doesn't name the language: ${greeting}`);
+        const picked = await page.evaluate(() => document.getElementById("translatorLanguage").displayText);
+        check(greeting.includes(`into ${picked.replace(" (zh-Hant)", "")}.`), `the chat doesn't name ${picked}: ${greeting}`);
         const usable = await page.evaluate(() =>
             ["micOffBtn", "cameraOffBtn", "screenBtn"].filter(
                 (id) => !document.getElementById(id).querySelector("md-filled-icon-button").softDisabled
@@ -2185,9 +2196,11 @@ const scenarios = {
         await answerWebRtcInPage(page);
         await startSession(page, { transport: "webrtc", modality: "AUDIO" });
         const waitForMedia = () =>
-            page.waitForFunction(() => document.getElementById("webrtc-state").textContent === "connected", null, {
-                timeout: 15000,
-            });
+            page
+                .waitForFunction(() => document.getElementById("webrtc-state").textContent === "connected", null, {
+                    timeout: 15000,
+                })
+                .catch(async () => check(false, `WebRTC didn't connect: ${await describePeers(page)}`));
         // The newest peer gets the camera's frames.
         const waitForCamera = () =>
             page.waitForFunction(
