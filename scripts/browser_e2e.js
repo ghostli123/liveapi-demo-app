@@ -1352,6 +1352,7 @@ const scenarios = {
         check(/^Gemini: ./.test(log[log.indexOf("You: My favorite color is teal.") + 1]), "the answer is gone from the chat");
         // Firefox closes the WebSocket before the page is gone.
         check(!log.some((text) => /closed by the server/.test(text)), "the chat blames the server for the reload");
+        check(!log.some((text) => /may be lost/.test(text)), "the chat says that a finished turn may be lost");
         await startSession(page, { transport: "websocket", modality: "TEXT" });
         const keptAvatar = await page.evaluate(() => AppState.geminiLiveApi.customizedAvatarData);
         check(avatar && keptAvatar === avatar, "the session lost its avatar image");
@@ -1359,6 +1360,17 @@ const scenarios = {
         check(JSON.stringify(tools) === JSON.stringify(FC_DEFINITION), "the session lost its function declarations");
         const answered = await reply(page, "What is my favorite color?");
         check(/teal/i.test(answered), `the conversation didn't go on after the reload: ${answered}`);
+
+        // Without the answer, however fast it comes.
+        await page.evaluate(() => (AppState.geminiLiveApi.onReceiveResponse = () => {}));
+        await send(page, "My favorite animal is the otter.");
+        await page.reload();
+        await loaded();
+        await page.waitForFunction(() => document.getElementById("handle").value, null, { timeout: 5000 });
+        const [lost, last] = (await chat(page)).slice(-2).map(({ text }) => text);
+        check(/may be lost/.test(lost), `the chat doesn't say that the reload cut off a turn: ${lost}`);
+        check(last.startsWith("Connect will continue"), `the last line after a reload during a turn: ${last}`);
+        await startSession(page, { transport: "websocket", modality: "TEXT" });
         await endSession(page);
         await page.reload();
         await loaded();

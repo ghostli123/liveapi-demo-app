@@ -536,8 +536,11 @@ function saveHandle() {
     saveChatLog();
 }
 
-/** Remembers the chat log for as long as the handle that continues the conversation. */
-function saveChatLog() {
+/**
+ * Remembers the chat log for as long as the handle that continues the conversation.
+ * @param {{kind: string, text: string}[]} [more] Lines to add to it.
+ */
+function saveChatLog(more = []) {
     const lines = [...document.querySelectorAll("#text-chat > .chat-line:not([data-passing])")]
         .slice(-KEPT_CHAT_LINES)
         .map((line) => ({
@@ -547,7 +550,15 @@ function saveChatLog() {
             links: [.../** @type {NodeListOf<HTMLAnchorElement>} */ (line.querySelectorAll("a[target]"))]
                 .map((link) => [link.href, link.textContent]),
         }));
-    keepInTab(CHAT_KEY, keptInTab(HANDLE_KEY) ? JSON.stringify(lines) : "");
+    keepInTab(CHAT_KEY, keptInTab(HANDLE_KEY) ? JSON.stringify([...lines, ...more]) : "");
+}
+
+/**
+ * For the lines since the last handle. If leaving cuts off a turn, the log also
+ * gets a line about it, which only the reloaded page shows: the user can still stay.
+ */
+function saveChatLogOnLeaving() {
+    saveChatLog(isTurnUnfinished() && connectContinues() ? [{ kind: "system", text: TURN_LOST_MESSAGE }] : []);
 }
 
 function restoreChatLog() {
@@ -683,9 +694,9 @@ window.addEventListener("load", () => {
     fillVoices();
     restoreSettings();
     refreshDeviceLists();
-    // With the lines since the last handle. Not on pagehide: by then Firefox has
-    // closed the WebSocket, and the chat says that the server ended the session.
-    window.addEventListener("beforeunload", saveChatLog);
+    // Not on pagehide: by then Firefox has closed the WebSocket, and the chat
+    // says that the server ended the session.
+    window.addEventListener("beforeunload", saveChatLogOnLeaving);
     if (navigator.mediaDevices) {
         navigator.mediaDevices.addEventListener("devicechange", refreshDeviceLists);
         // Phone browsers mostly can't share a screen.
@@ -1813,10 +1824,11 @@ function isTurnUnfinished() {
     return !isTranslating() && !(answered && AppUI.isHidden("hearing"));
 }
 
+const TURN_LOST_MESSAGE =
+    "The model hadn't finished answering, so what you said last may be lost. Repeat it once you're connected.";
+
 function sayTurnLost() {
-    newSystemMessage(
-        "The model hadn't finished answering, so what you said last may be lost. Repeat it once you're connected."
-    );
+    newSystemMessage(TURN_LOST_MESSAGE);
 }
 
 /** @param {string} [handle] - "" starts the conversation over. */

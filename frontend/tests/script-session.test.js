@@ -425,17 +425,20 @@ test("a reload during a session keeps its handle and says so; one after Disconne
     assert.deepEqual(third.chat.text(), []);
 });
 
+/** The page as (re)loaded in a tab that has `storage`. */
+async function loadTab(storage) {
+    const app = loadSession({ sessionStorage: storage });
+    const chat = recordChat(app.element);
+    showChat(app.document, chat);
+    app.element("resumption").checked = true;
+    app.element("hearing").hidden = true;
+    await app.context.restoreSettings();
+    return { ...app, chat, receive: (type, data) => app.context.handleReceiveResponse({ type, data }) };
+}
+
 test("a reload keeps the chat log for as long as the handle", async () => {
     const storage = fakeStorage();
-    const load = async () => {
-        const app = loadSession({ sessionStorage: storage });
-        const chat = recordChat(app.element);
-        showChat(app.document, chat);
-        app.element("resumption").checked = true;
-        await app.context.restoreSettings();
-        return { ...app, chat, receive: (type, data) => app.context.handleReceiveResponse({ type, data }) };
-    };
-    const first = await load();
+    const first = await loadTab(storage);
     Object.assign(first.api, { enableS2ST: true, s2stTargetLanguage: "ar" });
     first.receive("INPUT_TRANSCRIPTION", "Good morning.");
     first.receive("OUTPUT_TRANSCRIPTION", "صباح ");
@@ -447,12 +450,12 @@ test("a reload keeps the chat log for as long as the handle", async () => {
     const said = ["You: Good morning.", "Gemini: صباح الخير.", "Function f failed.", "Sources: example.com, B: b"];
     first.receive("RESUMPTION", "handle-1");
     first.context.newSystemMessage("After the handle.");
-    first.context.saveChatLog(); // What beforeunload runs.
+    first.context.saveChatLogOnLeaving();
 
     // Twice: "Connect will continue" isn't kept, so it doesn't pile up.
     let app;
     for (let i = 0; i < 2; i++) {
-        app = await load();
+        app = await loadTab(storage);
         const lines = app.chat.text();
         assert.match(lines.pop(), /^Connect will continue/);
         assert.deepEqual(lines, [...said, "After the handle."]);
@@ -464,13 +467,39 @@ test("a reload keeps the chat log for as long as the handle", async () => {
         assert.equal(kept[1].words.lang, "ar");
         assert.deepEqual(kept[3].links.map((link) => link.href), [uri, `${uri}b`]);
         assert.ok(kept.every((line) => line.attributes["aria-live"] === "off"));
-        app.context.saveChatLog();
+        app.context.saveChatLogOnLeaving();
     }
 
     app.element("handle").value = ""; // As Disconnect leaves it.
     app.context.saveHandle();
     assert.equal(storage.items.get("liveapi-demo-chat"), "");
-    assert.deepEqual((await load()).chat.text(), []);
+    assert.deepEqual((await loadTab(storage)).chat.text(), []);
+});
+
+test("after a reload during a turn the chat says that it may be lost, but not if the user stayed", async () => {
+    const storage = fakeStorage();
+    const { context, element, chat, receive } = await loadTab(storage);
+    receive("RESUMPTION", "handle-1");
+    receive("TEXT", "X is");
+    context.saveChatLogOnLeaving();
+    assert.deepEqual(chat.text(), ["Gemini: X is"]); // The user can still stay.
+    for (let i = 0; i < 2; i++) {
+        const app = await loadTab(storage); // Still there after another reload, once.
+        const [answer, lost, continues, ...more] = app.chat.text();
+        assert.equal(answer, "Gemini: X is");
+        assert.match(lost, /may be lost/);
+        assert.match(continues, /^Connect will continue/);
+        assert.deepEqual(more, []);
+        app.context.saveChatLogOnLeaving();
+    }
+
+    element("resumption").checked = false; // Connect would start over.
+    context.saveChatLogOnLeaving();
+    assert.doesNotMatch(storage.items.get("liveapi-demo-chat"), /may be lost/);
+    element("resumption").checked = true;
+    receive("END_OF_TURN");
+    context.saveChatLogOnLeaving();
+    assert.doesNotMatch(storage.items.get("liveapi-demo-chat"), /may be lost/);
 });
 
 test("after a reload the chat names the uploads the session used that didn't fit in the tab's storage", async () => {
