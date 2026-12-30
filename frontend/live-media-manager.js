@@ -788,7 +788,12 @@ class LiveScreenManager extends LiveFrameSource {
 // removed so a long session doesn't fill the buffer quota (~1 MB/s of video).
 const VIDEO_BACK_BUFFER_S = 10;
 // When playback starts this far behind the newest video, skip to the newest.
+// When it falls this far behind while playing, catch up.
 const VIDEO_MAX_LAG_S = 2;
+// Catching up plays this much faster, which skips no speech, until playback is
+// this close to the newest video: what's left covers the next short stall.
+const VIDEO_CATCH_UP_RATE = 1.25;
+const VIDEO_CATCH_UP_LAG_S = 1;
 const VIDEO_UNSUPPORTED_MESSAGE =
     "This browser can't play the avatar video over the WebSocket transport. " +
     "Audio and transcripts still work; try the WebRTC transport or another browser.";
@@ -851,6 +856,8 @@ class LiveVideoOutputManager {
         /** @type {(message: string) => void} */
         this.onRecordingLimit = () => {};
         this.videoListenersAttached = false;
+        // Playing faster to get back to the newest video (see catchUp).
+        this.catchingUp = false;
         // Called when the browser refuses to start playback without a click.
         this.onAutoplayBlocked = () => {};
         // Set once the current stream can't be played; its chunks are then
@@ -888,6 +895,7 @@ class LiveVideoOutputManager {
         this.initialized = false;
         this.playbackFailed = false;
         this.unplayableDetail = null;
+        this.catchingUp = false; // A new source plays at normal speed.
         this.hideAvatarFrame();
 
         const video = getAvatarVideoElement();
@@ -1095,6 +1103,7 @@ class LiveVideoOutputManager {
         }
 
         try {
+            this.catchUp(this.sourceBuffer);
             // Trim in batches of VIDEO_BACK_BUFFER_S rather than on every append.
             if (this.trimBufferIfLarge()) return;
             if (this.chunkQueue.length > 0) this.appendNextChunk(this.sourceBuffer);
@@ -1103,6 +1112,26 @@ class LiveVideoOutputManager {
             // take data any more (removed from its MediaSource, or the video
             // element has an error), so later chunks would fail the same way.
             this.failPlayback(`Error appending video: ${e}`, VIDEO_STOPPED_MESSAGE);
+        }
+    }
+
+    /**
+     * Plays faster while playback is far behind the newest video. The server
+     * sends video in real time, so after a network stall every later answer
+     * would come late by the length of the stall.
+     * @param {SourceBuffer} sourceBuffer - this.sourceBuffer.
+     */
+    catchUp(sourceBuffer) {
+        const video = getAvatarVideoElement();
+        const buffered = sourceBuffer.buffered;
+        if (!video || buffered.length === 0) return;
+        const lag = buffered.end(buffered.length - 1) - video.currentTime;
+        if (!this.catchingUp && lag > VIDEO_MAX_LAG_S) {
+            this.catchingUp = true;
+            video.playbackRate = VIDEO_CATCH_UP_RATE;
+        } else if (this.catchingUp && lag <= VIDEO_CATCH_UP_LAG_S) {
+            this.catchingUp = false;
+            video.playbackRate = 1;
         }
     }
 

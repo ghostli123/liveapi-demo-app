@@ -1657,6 +1657,32 @@ test("a SourceBuffer removed from an open MediaSource is reported once without t
     assert.match(errors[0], /stopped after a playback error/);
 });
 
+test("playback that falls behind plays faster until it is close to the newest video", () => {
+    const { manager, fake, video } = videoOutputWithFakeMediaSource();
+    const rateAt = (currentTime, bufferedEnd) => {
+        video.currentTime = currentTime;
+        fake.buffered = [0, bufferedEnd];
+        manager.playVideoChunk(VIDEO_CHUNK, "video/mp4");
+        return video.playbackRate;
+    };
+    video.playbackRate = 1;
+    manager.initMediaSource();
+    fake.mediaSources[0].open();
+    assert.equal(rateAt(5, 5.3), 1);
+    assert.equal(rateAt(5, 6.9), 1); // A short stall's delay is left alone.
+    assert.equal(rateAt(5, 8), 1.25);
+    assert.equal(rateAt(10, 11.5), 1.25);
+    assert.equal(rateAt(12, 13), 1);
+    assert.equal(rateAt(13, 14.5), 1);
+
+    // A resume while catching up: the browser resets the speed for a new source.
+    assert.equal(rateAt(14, 17), 1.25);
+    manager.initMediaSource();
+    video.playbackRate = 1;
+    fake.mediaSources[1].open();
+    assert.equal(rateAt(1, 4), 1.25);
+});
+
 test("a full buffer with the playhead stopped drops stale video and keeps the live chunk", () => {
     const { manager, fake, video, errors } = videoOutputWithFakeMediaSource();
     manager.initMediaSource();
