@@ -391,6 +391,7 @@ test("a session that ends by itself keeps its handle, and the chat says that Con
 test("a reload during a session keeps its handle and says so; one after Disconnect doesn't", async () => {
     const items = new Map();
     const load = async ({ resumption = true } = {}) => {
+        items.delete("liveapi-demo-settings"); // Or the last load's checkbox comes back.
         const app = loadSession({ sessionStorage: fakeStorage(items) });
         const chat = recordChat(app.element);
         app.element("resumption").checked = resumption;

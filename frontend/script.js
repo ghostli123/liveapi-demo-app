@@ -313,7 +313,9 @@ initApplicationManagers();
 
 // --- Settings Persistence ---
 // Fields restored on reload, kept in localStorage (not cookies, which went to
-// the server with every request). Every setting in the sidebar except the
+// the server with every request) for new tabs, and in the tab for its own
+// reload: another tab may have other settings, and the resumption handle needs
+// the ones it was made with. Every setting in the sidebar except the
 // resumption handle and the uploads, which only this tab remembers, like the
 // chat (keepInTab), and the speaker, which is in DEVICE_MENUS.
 const PERSISTED_FIELDS = [
@@ -368,7 +370,7 @@ const KEPT_CHAT_LINES = 500;
 function loadSavedSettings() {
     let saved = {};
     try {
-        saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "{}");
+        saved = JSON.parse(keptInTab(SETTINGS_KEY) || (localStorage.getItem(SETTINGS_KEY) ?? "{}"));
     } catch {
         // Corrupt, or storage is blocked; start from the page defaults.
     }
@@ -406,8 +408,12 @@ function saveSettings() {
     // Kept apart from transportMode, which a WebSocket-only environment overrides.
     if (AppState.preferredTransport) settings.preferredTransport = AppState.preferredTransport;
     if (AppState.conversationEndpoint) settings.conversationEndpoint = AppState.conversationEndpoint;
+    const json = JSON.stringify(settings);
+    // A reload changes nothing, so new tabs still get what another tab saved since.
+    if (json === keptInTab(SETTINGS_KEY)) return;
+    keepInTab(SETTINGS_KEY, json);
     try {
-        localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+        localStorage.setItem(SETTINGS_KEY, json);
     } catch (error) {
         console.warn("Could not save settings:", error);
     }

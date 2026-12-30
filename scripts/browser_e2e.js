@@ -83,7 +83,10 @@ async function newPage(browser, pages) {
         try {
             await page.goto(`${SERVER}/`);
             await page.waitForFunction(() => customElements.get("md-outlined-select"));
-            await page.evaluate(() => localStorage.clear());
+            await page.evaluate(() => {
+                localStorage.clear();
+                sessionStorage.clear();
+            });
             return page;
         } catch (error) {
             if (!isTimeoutError(error) || attempt === MAX_PAGE_LOAD_ATTEMPTS) {

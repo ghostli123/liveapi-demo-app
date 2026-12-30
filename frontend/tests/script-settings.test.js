@@ -290,6 +290,31 @@ test("settings of every kind come back after a reload, with what depends on them
     assert.notEqual(element("handle").value, "an-old-session"); // It belongs to one conversation.
 });
 
+test("each tab keeps its own settings over a reload; a new one gets those changed last", async () => {
+    const shared = fakeStorage();
+    const open = async (tab) => {
+        const app = loadApp({ localStorage: shared, sessionStorage: tab });
+        await app.context.restoreSettings();
+        const instructions = app.element("systemInstructions");
+        return {
+            instructions,
+            type: (text) => {
+                instructions.value = text;
+                for (const listener of instructions.listeners.input) listener();
+            },
+        };
+    };
+    const [first, second] = [fakeStorage(), fakeStorage()];
+    (await open(first)).type("Answer in French.");
+    const other = await open(second);
+    assert.equal(other.instructions.value, "Answer in French.");
+    other.type("Answer in German.");
+
+    assert.equal((await open(first)).instructions.value, "Answer in French.");
+    // The reload changed no setting, so it isn't the last change.
+    assert.equal((await open(fakeStorage())).instructions.value, "Answer in German.");
+});
+
 test("Reset all settings goes back to the page's defaults, once confirmed", async () => {
     const storage = fakeStorage();
     const radios = ["VIDEO", "AUDIO"].map((value) => ({ ...fakeElement(`${value}-radio`), value }));
