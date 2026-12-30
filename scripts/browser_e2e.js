@@ -59,6 +59,21 @@ if (!["chromium", "firefox", "webkit"].includes(BROWSER)) {
 const FC_DEFINITION = require(path.join(__dirname, "..", "fc_definition.json"));
 
 const MAX_PAGE_LOAD_ATTEMPTS = 3;
+// Some of Playwright's calls wait forever for a browser that hangs: page.evaluate(),
+// newPage() and close(). A busy machine can take over 3 minutes for a scenario.
+const EVALUATE_TIMEOUT_MS = 60000;
+const SCENARIO_TIMEOUT_MS = 240000;
+const CLOSE_TIMEOUT_MS = 10000;
+
+// Rejects if the promise takes longer than ms. The error is made at the call, so
+// that its stack says who called caller.
+function within(ms, what, promise, caller = within) {
+    const error = new Error(`${what} took longer than ${ms / 1000} s`);
+    Error.captureStackTrace(error, caller);
+    let timer;
+    const late = new Promise((_, reject) => (timer = setTimeout(() => reject(error), ms)));
+    return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
 
 function isTimeoutError(error) {
     return Boolean(error && (error.name === "TimeoutError" || /Timeout \d+ms exceeded/.test(String(error.message))));
@@ -106,6 +121,8 @@ async function newPage(browser, pages) {
     for (let attempt = 1; attempt <= MAX_PAGE_LOAD_ATTEMPTS; attempt++) {
         const page = await browser.newPage();
         pages.push(page); // Closed by the runner, which ends a session a failed check left running.
+        const evaluate = page.evaluate.bind(page);
+        page.evaluate = (...params) => within(EVALUATE_TIMEOUT_MS, "page.evaluate()", evaluate(...params), page.evaluate);
         page.errors = [];
         page.on("console", (m) => {
             // Retried requests log while a server restarts; everything else is a bug.
@@ -451,7 +468,8 @@ class Run {
 async function annotateFailure(name, error, pages) {
     if (process.env.GITHUB_ACTIONS !== "true") return;
     const lines = [...(error.stack || "").matchAll(/browser_e2e\.js:(\d+)/g)].map((match) => match[1]);
-    const dialogs = (await Promise.all(pages.map((page) => dialog(page).catch(() => null)))).filter(Boolean);
+    const readDialog = (page) => within(CLOSE_TIMEOUT_MS, "reading the dialog", dialog(page)).catch(() => null);
+    const dialogs = (await Promise.all(pages.map(readDialog))).filter(Boolean);
     const consoleErrors = pages.flatMap((page) => page.errors || []).slice(0, 3);
     let message = error.message.slice(0, 1000);
     if (lines.length) message += `\nat browser_e2e.js lines ${[...new Set(lines)].join(", ")}`;
@@ -2364,7 +2382,7 @@ const scenarios = {
 };
 
 (async () => {
-    const browser = await launch();
+    let browser = await launch();
     console.log(`${BROWSER} ${browser.version()}`);
     const counts = { PASS: 0, "PASS*": 0, SKIP: 0, FAIL: 0 };
     for (const [name, scenario] of Object.entries(scenarios)) {
@@ -2372,19 +2390,26 @@ const scenarios = {
         const run = new Run();
         let line;
         try {
-            await scenario(browser, run);
+            await within(SCENARIO_TIMEOUT_MS, "the scenario", scenario(browser, run));
             const ms = ` (${Date.now() - started} ms)`;
             line = run.notes.length ? ["PASS*", `${ms}; not checked: ${run.notes.join("; ")}`] : ["PASS", ms];
         } catch (error) {
             line = [error instanceof Skip ? "SKIP" : "FAIL", `: ${error.message}`];
             if (!(error instanceof Skip)) await annotateFailure(name, error, run.pages);
-        } finally {
-            await run.close();
+        }
+        const closed = await within(CLOSE_TIMEOUT_MS, "closing the pages", run.close()).then(
+            () => true,
+            () => false
+        );
+        if (line[0] === "FAIL" || !closed) {
+            // It may hang, and the next scenarios with it.
+            await within(CLOSE_TIMEOUT_MS, "closing the browser", browser.close()).catch(() => {});
+            browser = await launch();
         }
         counts[line[0]]++;
         console.log(`${line[0].padEnd(5)} ${name}${line[1]}`);
     }
-    await browser.close();
+    await within(CLOSE_TIMEOUT_MS, "closing the browser", browser.close()).catch(() => {});
     console.log(
         `${counts.PASS + counts["PASS*"]} passed (${counts["PASS*"]} partly), ` +
             `${counts.SKIP} skipped, ${counts.FAIL} failed`
