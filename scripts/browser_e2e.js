@@ -1,14 +1,15 @@
-// End-to-end checks of the app in headless Chrome or Firefox against a running
+// End-to-end checks of the app in headless Chrome, Firefox or WebKit against a running
 // server and a real Live API endpoint. Needs credentials on the server and
 // `npm install` (for playwright-core). Usage:
 //
 //   node scripts/browser_e2e.js [--server=http://localhost:8080]
 //       [--environment=prod-us-rep] [--model=gemini-3.8-live]
-//       [--browser=chromium|firefox] [--chrome=/usr/bin/google-chrome]
+//       [--browser=chromium|firefox|webkit] [--chrome=/usr/bin/google-chrome]
 //       [--speech=sample.wav] [--mock]
 //
 // --browser=firefox runs Playwright's Firefox build (`npx playwright-core
-// install firefox`) instead of the Chrome at --chrome.
+// install firefox`) instead of the Chrome at --chrome, and --browser=webkit its
+// WebKit build, the engine of Safari, or the one at $WEBKIT_PATH.
 // --speech feeds a WAV file to Chrome's fake microphone to test voice turns.
 // --mock runs against scripts/mock_live_api.py instead, which needs no
 // credentials: start the server with --common_bag_ws_port set to the mock's
@@ -21,9 +22,9 @@
 // scenario that passes with some of its checks left out prints "PASS*" and
 // says which.
 
-/* global window, document, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, AppState, handleSessionResumptionReconnect,
+/* global window, document, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, AppState, handleSessionResumptionReconnect,
    addMessageToChat, axe -- used in page.evaluate() callbacks, which run in the app page */
-const { chromium, firefox } = require("playwright-core");
+const { chromium, firefox, webkit } = require("playwright-core");
 const fs = require("fs");
 const path = require("path");
 const { usedIcons } = require("./build_fonts.js");
@@ -50,8 +51,8 @@ const ENVIRONMENT = args.environment || (MOCK ? "autopush-common" : "prod-us-rep
 const MODEL = args.model || "gemini-3.8-live";
 const CHROME = args.chrome || process.env.CHROME_PATH || "/usr/bin/google-chrome";
 const BROWSER = args.browser || "chromium";
-if (!["chromium", "firefox"].includes(BROWSER)) {
-    console.error(`unknown --browser=${BROWSER}; use chromium or firefox`);
+if (!["chromium", "firefox", "webkit"].includes(BROWSER)) {
+    console.error(`unknown --browser=${BROWSER}; use chromium, firefox or webkit`);
     process.exit(2);
 }
 const FC_DEFINITION = require(path.join(__dirname, "..", "fc_definition.json"));
@@ -60,6 +61,43 @@ const MAX_PAGE_LOAD_ATTEMPTS = 3;
 
 function isTimeoutError(error) {
     return Boolean(error && (error.name === "TimeoutError" || /Timeout \d+ms exceeded/.test(String(error.message))));
+}
+
+// Playwright's WebKit has no fake devices and refuses the real ones, so the page
+// gets a moving picture and a tone. As in Safari, the devices have no IDs or
+// names until a page load's first request.
+function fakeWebKitDevices() {
+    let granted = false;
+    navigator.mediaDevices.enumerateDevices = async () =>
+        ["audioinput", "videoinput"].map((kind) => {
+            const name = granted ? `fake ${kind}` : "";
+            return { kind, deviceId: name, label: name, groupId: "", toJSON: () => ({}) };
+        });
+    navigator.mediaDevices.getUserMedia = async ({ audio, video }) => {
+        granted = true;
+        const stream = new MediaStream();
+        if (audio) {
+            const context = new AudioContext();
+            const tone = context.createOscillator();
+            const output = context.createMediaStreamDestination();
+            tone.connect(output);
+            tone.start();
+            stream.addTrack(output.stream.getAudioTracks()[0]);
+        }
+        if (video) {
+            const canvas = document.createElement("canvas");
+            canvas.width = 640;
+            canvas.height = 480;
+            const context = canvas.getContext("2d");
+            let frame = 0;
+            setInterval(() => {
+                context.fillStyle = `hsl(${(frame += 7) % 360} 80% 50%)`;
+                context.fillRect(0, 0, canvas.width, canvas.height);
+            }, 50);
+            stream.addTrack(canvas.captureStream(20).getVideoTracks()[0]);
+        }
+        return stream;
+    };
 }
 
 async function newPage(browser, pages) {
@@ -80,6 +118,7 @@ async function newPage(browser, pages) {
                 console.error(`CSP violation: ${e.effectiveDirective} ${e.blockedURI}`)
             )
         );
+        if (BROWSER === "webkit") await page.addInitScript(fakeWebKitDevices);
         try {
             await page.goto(`${SERVER}/`);
             await page.waitForFunction(() => customElements.get("md-outlined-select"));
@@ -334,6 +373,7 @@ function launch(chromeArgs = []) {
             },
         });
     }
+    if (BROWSER === "webkit") return webkit.launch({ executablePath: process.env.WEBKIT_PATH });
     return chromium.launch({
         executablePath: CHROME,
         args: [
@@ -623,7 +663,7 @@ const scenarios = {
                     chat: box("#text-chat").width,
                     messageBottom: box(".text-input-area").bottom,
                     covered: [".media-controls", ".input-container", "#chat-container"].filter((selector) => {
-                        if (getComputedStyle(document.querySelector(selector)).visibility === "hidden") return false;
+                        if (getComputedStyle(document.querySelector(selector)).opacity === "0") return false;
                         const other = box(selector);
                         return (
                             Math.min(other.right, avatar.right) - Math.max(other.left, avatar.left) > 1 &&
@@ -689,7 +729,9 @@ const scenarios = {
                     video: box("#video_player").height,
                     chat: box("#text-chat").height,
                     messageBottom: box(".text-input-area").bottom,
-                    preview: getComputedStyle(document.getElementById("video")).visibility,
+                    preview: getComputedStyle(document.querySelector(".input-container")).opacity,
+                    // WebKit loads no picture in a video with visibility: hidden.
+                    loads: getComputedStyle(document.getElementById("video")).visibility === "visible",
                     previewCard: preview.height - box("#video").height,
                     clear: [".media-controls", "#chat-container"].every(
                         (selector) => box(selector).top >= avatar.bottom || box(selector).right <= avatar.left,
@@ -732,7 +774,8 @@ const scenarios = {
                 check(shown.messageBottom <= size.height, `the message box is below the window ${at}`);
                 check(shown.video >= (size.minVideo ?? minVideo) && shown.chat >= minChat, `the avatar or the chat is squashed ${at}`);
                 check(shown.clear, `the avatar covers the controls or the chat ${at}`);
-                check(shown.preview === (camera === "on" ? "visible" : "hidden"), `wrong preview state ${at}`);
+                check(shown.preview === (camera === "on" ? "1" : "0"), `wrong preview state ${at}`);
+                check(shown.loads, `the camera's picture won't load in WebKit ${at}`);
                 check(shown.inAvatar, `the preview is outside the avatar's card ${at}`);
                 check(shown.previewCard < 5, `the preview's card is bigger than its picture ${at}`);
             }
@@ -821,6 +864,11 @@ const scenarios = {
                 return parts;
             }, size);
             check(outside.length === 0, `at ${size.width}x${size.height}, out of reach: ${outside.join(", ")}`);
+        }
+        if (BROWSER === "webkit") {
+            run.notChecked("a recording (Playwright's WebKit has no MediaRecorder on Linux)");
+            checkNoErrors(page);
+            return;
         }
         // A tap on a button that is only half in view doesn't scroll to it, unlike Playwright's click.
         await page.setViewportSize({ width: 667, height: 375 });
@@ -992,6 +1040,7 @@ const scenarios = {
     },
 
     async "the mic level and the recording dialog show in forced colors"(browser, run) {
+        if (BROWSER === "webkit") skip("WebKit has no forced colors");
         const page = await run.newPage(browser);
         await page.emulateMedia({ forcedColors: "active" });
         // Chrome can match the media query before it replaces the colors.
@@ -1187,9 +1236,9 @@ const scenarios = {
         // Starting the microphone is what lets the page see the speakers.
         await page.click("#micOffBtn md-filled-icon-button");
         await page.waitForFunction(() => !document.getElementById("micBtn").hidden);
-        if (BROWSER === "firefox") {
+        if (BROWSER !== "chromium") {
             await page.waitForFunction(() => document.getElementById("audioSource").options.length > 0);
-            check(!(await page.isVisible("#speaker")), "the menu shows, but Firefox can't switch the audio player");
+            check(!(await page.isVisible("#speaker")), `the menu shows, but ${BROWSER} can't switch the audio player`);
             return;
         }
         await page.click("#speaker");
@@ -1268,8 +1317,8 @@ const scenarios = {
         const menus = () =>
             page.evaluate(() => ["audioSource", "speaker"].map((id) => document.getElementById(id).value));
         await micOn();
-        // Firefox has one fake microphone, and no Speaker menu.
-        const menuIds = BROWSER === "firefox" ? ["audioSource"] : ["audioSource", "speaker"];
+        // Firefox and WebKit have one fake microphone, and no Speaker menu.
+        const menuIds = BROWSER !== "chromium" ? ["audioSource"] : ["audioSource", "speaker"];
         await page.evaluate((menuIds) => {
             for (const id of menuIds) {
                 const menu = document.getElementById(id);
@@ -1282,11 +1331,11 @@ const scenarios = {
         await reload();
         await micOn();
         check(JSON.stringify(await menus()) === JSON.stringify(picked), `picked ${picked}, now ${await menus()}`);
-        // Firefox doesn't list its devices before the first request.
+        // Firefox and WebKit don't list their devices before the first request.
         const asked = await page.evaluate(() => /** @type {any} */ (window).askedFor.audio.deviceId);
-        const expected = { [BROWSER === "firefox" ? "ideal" : "exact"]: picked[0] };
+        const expected = { [BROWSER !== "chromium" ? "ideal" : "exact"]: picked[0] };
         check(JSON.stringify(asked) === JSON.stringify(expected), `asked for ${JSON.stringify(asked)}`);
-        if (BROWSER !== "firefox") {
+        if (BROWSER === "chromium") {
             const sinkId = await page.evaluate(
                 () => /** @type {any} */ (AppState.liveAudioOutputManager.audioContext).sinkId
             );

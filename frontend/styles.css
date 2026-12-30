@@ -184,10 +184,10 @@ details .details-content {
   display: none;
 }
 
+/* No height: it stretches. WebKit takes 100% of the 16:9 height, not of max-height. */
 #video-preview-container:not(.avatar-mode) .input-container {
   width: 100%;
   max-width: 600px;
-  height: 100%;
   margin: 0 auto;
   border-radius: 8px;
   background-color: #000;
@@ -904,8 +904,10 @@ body {
     overflow: hidden;
   }
 
+  /* Not visibility: hidden: WebKit loads no picture then, so it would never show. */
   .avatar-mode .input-container:has(#previewPlaceholder:not([hidden])) {
-    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
   }
 
   #video-preview-container.avatar-mode #video {
@@ -1297,7 +1299,8 @@ body {
     margin: 8px 0 0;
     padding: 8px;
     border-radius: 12px;
-    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
   }
 
   #video-preview-container.avatar-mode.landscape #video {
@@ -1369,7 +1372,8 @@ body {
   }
 
   .avatar-mode.landscape .input-container:has(#previewPlaceholder:not([hidden])) {
-    visibility: hidden;
+    opacity: 0; /* As above. */
+    pointer-events: none;
   }
 
   #video-preview-container.avatar-mode.landscape #video {
