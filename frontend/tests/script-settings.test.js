@@ -179,8 +179,9 @@ test("the translation model goes to its own endpoint, and leaving it goes back, 
     const app = await load(new Map([[SETTINGS_KEY, JSON.stringify(saved)]]));
     app.pick("liveApiModel", translator);
     assert.equal(app.endpoint(), "prod,global,websocket");
-    const languageMenus = ({ element }) => ["s2stTargetLanguage", "translatorLanguage", "echoTargetLanguageRow"].filter((id) => !element(id).hidden);
-    assert.deepEqual(languageMenus(app), ["translatorLanguage", "echoTargetLanguageRow"]);
+    const own = ["translatorLanguage", "translatorVoice", "echoTargetLanguageRow"];
+    const translationSettings = ({ element }) => ["s2stTargetLanguage", ...own].filter((id) => !element(id).hidden);
+    assert.deepEqual(translationSettings(app), own);
     assert.equal(app.element("voiceName").disabled, true);
     app.context.handleModelChange(); // As Connect does.
 
@@ -188,7 +189,7 @@ test("the translation model goes to its own endpoint, and leaving it goes back, 
     assert.equal(reloaded.element("voiceName").disabled, true);
     reloaded.pick("liveApiModel", "gemini-3.8-live");
     assert.equal(reloaded.endpoint(), "prod-us-rep,us,webrtc");
-    assert.deepEqual(languageMenus(reloaded), ["s2stTargetLanguage"]);
+    assert.deepEqual(translationSettings(reloaded), ["s2stTargetLanguage"]);
     assert.equal(reloaded.element("voiceName").disabled, false);
 
     // Another environment has another model.

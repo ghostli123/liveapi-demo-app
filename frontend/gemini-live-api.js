@@ -478,7 +478,8 @@ class GeminiLiveAPI {
 
     /**
      * Sets the preferred TTS voice name and locale.
-     * @param {string} name - TTS voice name (e.g., 'Aoede').
+     * @param {string} name - TTS voice name (e.g., 'Aoede'). Empty for TRANSLATION_MODEL to
+     *     speak in the user's own voice.
      * @param {string} locale - Voice language/locale code (e.g., 'en-US').
      */
     setVoice(name, locale) {
@@ -1542,11 +1543,17 @@ class GeminiLiveAPI {
             if (this.echoTargetLanguage) {
                 translationConfig.echo_target_language = true;
             }
-            // Without a voice, it speaks in the user's own.
-            return {
+            const config = {
                 response_modalities: this.responseModalities,
                 translation_config: translationConfig,
             };
+            // Without a voice, it speaks in the user's own. It refuses a recorded one.
+            if (this.voiceName) {
+                config.speech_config = {
+                    voice_config: { prebuilt_voice_config: { voice_name: this.voiceName } },
+                };
+            }
+            return config;
         }
         const voiceConfig = this.customVoiceSample
             ? {

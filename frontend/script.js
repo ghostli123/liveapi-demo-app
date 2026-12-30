@@ -327,6 +327,7 @@ const PERSISTED_FIELDS = [
     "fcScheduling",
     "s2stTargetLanguage",
     "translatorLanguage",
+    "translatorVoice",
     "audioInterval",
     "videoInterval",
     "audioBitrate",
@@ -660,6 +661,7 @@ window.addEventListener("load", () => {
     initDOMEventListeners();
     keepChatAtBottom();
     fillTranslatorLanguages();
+    fillTranslatorVoices();
     restoreSettings();
     refreshDeviceLists();
     // With the lines since the last handle. Not on pagehide: by then Firefox has
@@ -1008,9 +1010,7 @@ function fillTranslatorLanguages() {
     const languages = TRANSLATOR_LANGUAGES.map((code) => ({ code, name: languageName(code) }));
     languages.sort((a, b) => a.name.localeCompare(b.name, "en"));
     const options = languages.map(({ code, name }) => {
-        const option = newSelectOption(code);
-        const headline = /** @type {Element} */ (option.firstElementChild);
-        headline.textContent = `${name} (${code})`;
+        const option = newSelectOption(code, `${name} (${code})`);
         // "Reset all settings" goes back to the option with this attribute.
         if (code === DEFAULT_TRANSLATOR_LANGUAGE) option.setAttribute("selected", "");
         return option;
@@ -1020,6 +1020,23 @@ function fillTranslatorLanguages() {
     menu.append(...options);
     // The attribute alone picks nothing if the menu has already rendered without options.
     selectNewOption(menu, DEFAULT_TRANSLATOR_LANGUAGE);
+}
+
+// The preset voices and their tone (from the Live API's page on voices in the Vertex docs).
+const PRESET_VOICES = (
+    "Achernar soft, Achird friendly, Algenib gravelly, Algieba smooth, Alnilam firm, Aoede breezy, Autonoe bright, " +
+    "Callirrhoe easy-going, Charon informative, Despina smooth, Enceladus breathy, Erinome clear, Fenrir excitable, " +
+    "Gacrux mature, Iapetus clear, Kore firm, Laomedeia upbeat, Leda youthful, Orus firm, Puck upbeat, " +
+    "Pulcherrima forward, Rasalgethi informative, Sadachbia lively, Sadaltager knowledgeable, Schedar even, " +
+    "Sulafat warm, Umbriel easy-going, Vindemiatrix gentle, Zephyr bright, Zubenelgenubi casual"
+).split(", ");
+
+function fillTranslatorVoices() {
+    const options = PRESET_VOICES.map((voice) => {
+        const [name, tone] = voice.split(" ");
+        return newSelectOption(name, `${name} (${tone})`);
+    });
+    AppUI.getControl("translatorVoice")?.append(...options);
 }
 
 /**
@@ -1032,8 +1049,7 @@ function syncTranslationModel() {
     for (const radio of getResponseModalityRadios()) radio.disabled = picked;
     AppUI.setDisabled("enableS2ST", picked);
     AppUI.setHidden("translationModelNote", !picked);
-    AppUI.setHidden("translatorLanguage", !picked);
-    AppUI.setHidden("echoTargetLanguageRow", !picked);
+    for (const id of ["translatorLanguage", "translatorVoice", "echoTargetLanguageRow"]) AppUI.setHidden(id, !picked);
     AppUI.setHidden("s2stTargetLanguage", picked);
     toggleTargetLanguageDisable();
 
@@ -2697,11 +2713,12 @@ async function getAvailableDevices(deviceType, fallbackName) {
 }
 
 /** @param {string} value */
-function newSelectOption(value) {
+function newSelectOption(value, text = "") {
     const option = /** @type {FormControl} */ (document.createElement("md-select-option"));
     option.value = value;
     const headline = document.createElement("div");
     headline.slot = "headline";
+    headline.textContent = text;
     option.appendChild(headline);
     return option;
 }
@@ -3007,7 +3024,7 @@ function connectBtnClick() {
     if (translator) {
         newSystemMessage(
             `${TRANSLATION_MODEL} translates what you say into ${languageName(AppUI.getValue("translatorLanguage"))}. ` +
-            "To change the language, pick it under Translation and reconnect."
+            "To change the language or the voice, pick it under Translation and reconnect."
         );
     }
     AppState.geminiLiveApi.responseModalities = [translator ? "AUDIO" : getSelectedResponseModality()];
@@ -3030,7 +3047,7 @@ function connectBtnClick() {
         AppUI.getValue("videoBitrate")
     );
     AppState.geminiLiveApi.setVoice(
-        AppUI.getValue("voiceName"),
+        AppUI.getValue(translator ? "translatorVoice" : "voiceName"),
         AppUI.getValue("voiceLocale")
     );
     AppState.geminiLiveApi.setVad(

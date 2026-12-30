@@ -434,15 +434,20 @@
             <div slot="headline">Cantonese (yue)</div>
           </md-select-option>
         </md-outlined-select>
-        <!-- For gemini-4-live-translate, which has its own languages: script.js lists them. -->
+        <!-- For gemini-4-live-translate, which has its own languages and voices: script.js lists them. -->
         <md-outlined-select label="Target Language" id="translatorLanguage" hidden></md-outlined-select>
+        <md-outlined-select label="Voice" id="translatorVoice" hidden>
+          <md-select-option selected value="">
+            <div slot="headline">Your own voice</div>
+          </md-select-option>
+        </md-outlined-select>
         <div class="checkbox-row" id="echoTargetLanguageRow" hidden>
           <md-checkbox id="echoTargetLanguage" touch-target="wrapper" aria-label="Repeat Speech Already in the Target Language"></md-checkbox>
           <label for="echoTargetLanguage">Repeat Speech Already in the Target Language</label>
         </div>
-        <p class="file-note" id="translationModelNote" hidden>gemini-4-live-translate always translates, in your own
-          voice. It hears only the microphone and, besides these two settings, uses only the system instructions and
-          the transcripts.</p>
+        <p class="file-note" id="translationModelNote" hidden>gemini-4-live-translate always translates. It hears
+          only the microphone and, besides these three settings, uses only the system instructions and the
+          transcripts.</p>
 
       </div>
       <details class="config-section">

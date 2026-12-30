@@ -1494,6 +1494,11 @@ const scenarios = {
         await page.click('#translatorLanguage md-select-option:has-text("Chinese (Traditional)")');
         await page.waitForFunction(() => document.getElementById("translatorLanguage").value === "zh-Hant");
         await page.click("label[for=echoTargetLanguage]");
+        const voice = () => page.evaluate(() => document.getElementById("translatorVoice").displayText);
+        check((await voice()) === "Your own voice", `the voice at first: ${await voice()}`);
+        await page.click("#translatorVoice");
+        await page.click('#translatorVoice md-select-option:has-text("Kore")');
+        await page.waitForFunction(() => document.getElementById("translatorVoice").displayText === "Kore (firm)");
 
         const requested = [];
         const setups = [];
@@ -1521,6 +1526,7 @@ const scenarios = {
             generation_config: {
                 response_modalities: ["AUDIO"],
                 translation_config: { target_language_code: "zh-Hant", echo_target_language: true },
+                speech_config: { voice_config: { prebuilt_voice_config: { voice_name: "Kore" } } },
             },
             input_audio_transcription: {},
             output_audio_transcription: {},
@@ -1545,7 +1551,9 @@ const scenarios = {
         await endSession(page);
         await pick("liveApiModel", MODEL);
         check((await endpoint()) === before, `the endpoint after leaving the model: ${await endpoint()}, not ${before}`);
-        check(!(await page.isVisible("#echoTargetLanguage")), "another model has the translator's checkbox");
+        for (const id of ["echoTargetLanguage", "translatorVoice"]) {
+            check(!(await page.isVisible(`#${id}`)), `another model has the translator's ${id}`);
+        }
     },
 
     async "an answer from Google Search lists its sources, also after a reload"(browser, run) {

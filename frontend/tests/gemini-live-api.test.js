@@ -2159,7 +2159,6 @@ test("the translation model gets only what it takes, whatever else is set", asyn
     const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
     Object.assign(api, { transportMode: "websocket", projectId: "p", location: "global", responseModalities: ["AUDIO"] });
     api.setModel("gemini-4-live-translate");
-    api.setVoice("puck", "en-US");
     api.setCustomVoice("UklGRg==");
     api.setResumption(true, "h1");
     api.setContextCompression(true);
@@ -2170,9 +2169,14 @@ test("the translation model gets only what it takes, whatever else is set", asyn
     api.googleSearchEnabled = true;
     api.setTranscript(true, true);
     api.systemInstructions = "Keep product names.";
-    for (const [language, echo, extra] of [["es", false, {}], ["zh-Hans", true, { echo_target_language: true }]]) {
+    const kore = { speech_config: { voice_config: { prebuilt_voice_config: { voice_name: "Kore" } } } };
+    for (const [language, echo, extra, voice, speech] of [
+        ["es", false, {}, "", {}],
+        ["zh-Hans", true, { echo_target_language: true }, "Kore", kore],
+    ]) {
         api.webSocket = new FakeWebSocket();
         api.setS2ST(true, language, echo);
+        api.setVoice(voice, "en-US");
         await api.sendInitialSetupMessages();
         assert.deepEqual(plain(api.webSocket.sent), [{
             setup: {
@@ -2180,6 +2184,7 @@ test("the translation model gets only what it takes, whatever else is set", asyn
                 generation_config: {
                     response_modalities: ["AUDIO"],
                     translation_config: { target_language_code: language, ...extra },
+                    ...speech,
                 },
                 input_audio_transcription: {},
                 output_audio_transcription: {},
