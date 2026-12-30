@@ -160,6 +160,7 @@ function recordChat(element) {
     const lines = [];
     element("text-chat").appendChild = (line) => {
         line.added = [];
+        line.matches = (selectors) => selectors.split(", ").some((s) => ` ${line.className}`.includes(s.replace(".", " ")));
         line.append = (words) => {
             words.isConnected = true;
             words.textContent = "";

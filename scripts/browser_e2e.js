@@ -1713,21 +1713,22 @@ const scenarios = {
                 "2026-12-01 at 15:30:00, location Main Street Salon, duration 30 minutes. " +
                 "Do not ask questions."
         );
-        // A model may end its turn at the call and answer in another one.
-        await page
+        // The answer gets a line of its own below the result, also when the model
+        // spoke before the call. It may end its turn there and answer in another one.
+        const answered = await page
             .waitForFunction(() => {
                 const lines = [...document.querySelectorAll("#text-chat > *")];
                 const result = lines.findIndex((l) => l.textContent.startsWith("Simulated result of"));
                 return result >= 0 && lines.slice(result).some((l) => l.classList.contains("chat-model"));
             }, null, { timeout: 15000 })
-            .catch(() => {}); // The checks below say what is missing.
+            .catch(() => null); // The checks below say what is missing.
         const lines = await chat(page);
         check(lines.some((l) => l.text.startsWith("Function call: create_appointment")), "no function call");
         check(!lines.some((l) => l.kind.includes("chat-error")), "function call failed");
         const result = lines.find((l) => l.text.startsWith("Simulated result of create_appointment: "));
         check(result && (!MOCK || result.text.includes("APT-1234")), `simulated result: ${result?.text || "none"}`);
+        check(answered, "no reply below the function's result");
         const replies = await modelLines(page);
-        check(replies.length > 0, "no reply after the function response");
         // The mock's reply quotes the function response it got.
         check(!MOCK || /APT-1234/.test(replies.pop().text), "the reply doesn't use the function response");
         await endSession(page);

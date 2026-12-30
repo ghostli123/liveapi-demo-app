@@ -95,6 +95,13 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(msg.type, aiohttp.WSMsgType.TEXT, msg)
         return json.loads(msg.data)
 
+    async def receive_call(self, ws):
+        """What the model says before its function call, and the call."""
+        messages = [await self.receive(ws)]
+        while "toolCall" not in messages[-1]:
+            messages.append(await self.receive(ws))
+        return self.transcript(messages), messages[-1]["toolCall"]["functionCalls"][0]
+
     async def receive_turn(self, ws):
         """Messages up to turnComplete, and the resumption update after it."""
         messages = []
@@ -211,7 +218,8 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         ]
         ws = await self.open_session(setup_message(tools=tools))
         await ws.send_json(text_turn("Call get_weather for Paris"))
-        call = (await self.receive(ws))["toolCall"]["functionCalls"][0]
+        words, call = await self.receive_call(ws)
+        self.assertEqual(words, "Let me check.")
         self.assertEqual(call["name"], "get_weather")
         # The browser sends tool responses in camelCase.
         await ws.send_json(
@@ -242,7 +250,7 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         await ws.send_json(text_turn("search the news"))
         self.assertNotIn("groundingMetadata", str(await self.receive_turn(ws)))
         await ws.send_json(text_turn("Call get_weather"))
-        call = (await self.receive(ws))["toolCall"]["functionCalls"][0]
+        _, call = await self.receive_call(ws)
         self.assertEqual(call["name"], "get_weather")
 
         await ws.send_json({"context_update": {"tools": {"tools": []}}})

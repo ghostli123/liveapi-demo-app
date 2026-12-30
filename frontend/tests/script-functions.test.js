@@ -54,7 +54,7 @@ test("calls cancelled before or after their simulation get no response", async (
         plainJson(api.sent.map((m) => m.toolResponse.functionResponses.map((r) => r.id))),
         [["c2"]]
     );
-    assert.ok(chat.includes("Function calls cancelled: c1, c3"));
+    assert.ok(chat.includes("Function calls cancelled: first, third"));
 
     // Once every call is cancelled, nothing is sent.
     const all = context.handleFunctionCallRequest([{ id: "c4", name: "fourth" }]);
@@ -120,6 +120,49 @@ test("the chat shows the simulated results that are sent, on one line and cut to
     const sent = plainJson(api.sent[0].toolResponse.functionResponses);
     assert.equal(sent[0].response.result.response, pretty);
     assert.equal(sent[2].response.result.response.length, 301);
+});
+
+test("what the model says before a function call and its answer are separate chat lines", async () => {
+    for (const [text, before, after] of [
+        ["OUTPUT_TRANSCRIPTION", "Let me check", " It is sunny."],
+        ["TEXT", "Let me check.", "It is sunny."],
+    ]) {
+        const { context, element, posts } = loadFunctionCalls();
+        const chat = recordChat(element);
+        context.handleReceiveResponse({ type: text, data: before });
+        const done = context.handleFunctionCallRequest([{ id: "c1", name: "weather" }]);
+        posts[0].resolve({ response: "sunny" });
+        await done;
+        context.handleReceiveResponse({ type: text, data: after });
+        assert.deepEqual(chat.text(), [
+            `Gemini: ${before}`,
+            "Function call: weather({})",
+            "Simulated result of weather: sunny",
+            `Gemini: ${after}`,
+        ]);
+    }
+});
+
+test("an answer that goes on during a NON_BLOCKING call moves below its result after the sentence", async () => {
+    const { context, api, element, posts } = loadFunctionCalls();
+    api.toolBehavior = "NON_BLOCKING";
+    const chat = recordChat(element);
+    const say = (data) => context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data });
+    const story = `Here is a story. ${"It goes on. ".repeat(20)}`; // Over 200 characters, all in whole sentences.
+    say(`${story}Once upon`);
+    const done = context.handleFunctionCallRequest([{ id: "c1", name: "weather" }]);
+    say(" a time");
+    posts[0].resolve({ response: "sunny" });
+    await done;
+    say(" there was a cat.");
+    say(" It slept.");
+    say(" The end.");
+    assert.deepEqual(chat.text(), [
+        `Gemini: ${story}Once upon a time there was a cat. `,
+        "Function call: weather({})",
+        "Simulated result of weather: sunny",
+        "Gemini: It slept. The end.",
+    ]);
 });
 
 test("endSession() aborts in-flight function-simulator calls, clears timers, and posts no failure", async () => {
@@ -296,7 +339,7 @@ test("cancelling every call after an earlier call timed out sends no toolRespons
         replaced.chat.filter((line) => /connection was replaced/i.test(line)),
         []
     );
-    assert.ok(chat.includes("Function calls cancelled: c1, c2"));
+    assert.ok(chat.includes("Function calls cancelled: hung, next"));
 });
 
 test("cancelling a call after its timeout fired but before rejection settles suppresses failure and response", async () => {

@@ -1881,7 +1881,7 @@ const FUNCTION_RESULT_CHARS = 300;
 // (including calls without an ID) so endSession() and resume stop all of them.
 // Cancellation is tracked on the entry because AbortController.abort() is a
 // no-op once a call has already been aborted by its timeout.
-/** @typedef {{controller: AbortController, cancelled: boolean}} PendingFunctionCall */
+/** @typedef {{name: string, controller: AbortController, cancelled: boolean}} PendingFunctionCall */
 /** @type {Map<string, PendingFunctionCall>} */
 const pendingFunctionCalls = new Map();
 /** @type {Set<AbortController>} */
@@ -1903,14 +1903,14 @@ function abortPendingFunctionCalls(reason) {
 /** Handles a toolCallCancellation: the calls with these IDs get no response. */
 function cancelFunctionCalls(ids) {
     if (!ids.length) return;
-    for (const id of ids) {
+    const names = ids.map((id) => {
         const call = pendingFunctionCalls.get(id);
-        if (call) {
-            call.cancelled = true;
-            call.controller.abort("cancelled");
-        }
-    }
-    newSystemMessage("Function calls cancelled: " + ids.join(", "));
+        if (!call) return id; // Already answered.
+        call.cancelled = true;
+        call.controller.abort("cancelled");
+        return call.name;
+    });
+    newSystemMessage("Function calls cancelled: " + names.join(", "));
 }
 
 /**
@@ -1974,7 +1974,7 @@ async function handleFunctionCallRequest(functionCalls) {
     try {
         for (const funcCall of functionCalls) {
             newSystemMessage(`Function call: ${funcCall.name}(${JSON.stringify(funcCall.args || {})})`);
-            const call = { controller: new AbortController(), cancelled: false };
+            const call = { name: funcCall.name, controller: new AbortController(), cancelled: false };
             calls.push(call);
             activeFunctionCalls.add(call.controller);
             if (funcCall.id) {
@@ -2025,6 +2025,8 @@ async function handleFunctionCallRequest(functionCalls) {
         const shown = text.length > FUNCTION_RESULT_CHARS ? `${text.slice(0, FUNCTION_RESULT_CHARS)}…` : text;
         newSystemMessage(`Simulated result of ${name}: ${shown}`);
     }
+    // The model waited, so what it says now isn't the rest of what it said before the call.
+    if (!schedulingVal) closeTranscriptLine("output");
     AppState.geminiLiveApi.sendMessage({ toolResponse: { functionResponses } });
 }
 
@@ -2155,22 +2157,25 @@ function endUserLine() {
     if (!isTranslating()) closeTranscriptLine("input");
 }
 
-// Speech without punctuation (Thai has none) moves to a new line after this much.
+// A sentence without an end (Thai has no punctuation) moves to a new line after this much.
 const LONG_TRANSCRIPT_CHARS = 200;
 
 /** Where in `text`, which follows `shown`, the next sentence starts; -1 if it doesn't. */
 function nextSentenceStart(shown, text) {
     const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(shown + text);
+    let start = 0;
     for (const { index } of sentences) {
         if (index >= shown.length) return index - shown.length;
+        start = index;
     }
-    return shown.length > LONG_TRANSCRIPT_CHARS ? 0 : -1;
+    return shown.length - start > LONG_TRANSCRIPT_CHARS ? 0 : -1;
 }
 
 /**
- * Streams transcript text into one chat line per utterance. In a translation,
- * the user and the model can talk at once: a line that isn't the chat's last
- * any more ends with its sentence, so that new text stays at the bottom.
+ * Streams transcript text into one chat line per utterance. A line that isn't
+ * the chat's last any more ends with its sentence, so that new text stays at the
+ * bottom: below a system message (e.g. a function's result), and in a
+ * translation, where the user and the model can talk at once, below any line.
  * @param {"input"|"output"} stream
  * @param {string} text
  * @param {{fixSpacing?: boolean}} [options] - fixSpacing: add the space that
@@ -2185,7 +2190,8 @@ function appendTranscript(stream, text, { fixSpacing = true } = {}) {
         if (fixSpacing && /[.!?]$/.test(words.textContent) && /^\p{L}/u.test(text)) {
             text = " " + text;
         }
-        if (isTranslating() && words.parentElement !== textChat.lastElementChild) {
+        const last = textChat.lastElementChild;
+        if (words.parentElement !== last && (isTranslating() || !last?.matches(".chat-user, .chat-model"))) {
             const start = nextSentenceStart(words.textContent, text);
             if (start >= 0) {
                 addWords(textChat, words, text.slice(0, start));

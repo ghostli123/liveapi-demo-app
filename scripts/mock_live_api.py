@@ -19,8 +19,8 @@ It speaks enough of BidiGenerateContent for the frontend:
   turns, so tests can tell whether resumption kept the conversation.
 - With session_resumption in the setup, a sessionResumptionUpdate follows each
   turn; a later setup with that handle restores the conversation.
-- A turn that names a declared function gets a toolCall for it, and the reply
-  follows the toolResponse, quoting it.
+- A turn that names a declared function gets a few words and a toolCall for it.
+  The reply follows the toolResponse, quoting it, in the same turn.
 - With the googleSearch tool, the reply to a turn that has the word "search" has
   groundingMetadata: a web page and a search query.
 - Models named no-such-* are rejected with close code 1008, like an unknown
@@ -267,6 +267,7 @@ class MockSession:
         called = next((name for name in self.functions if name in text), None)
         if called:
             self.pending_turn = text
+            await self.speak("Let me check.")
             await self.send(
                 {
                     "toolCall": {
@@ -293,10 +294,10 @@ class MockSession:
             reply += " Earlier you said: " + " | ".join(self.history)
         return reply
 
-    async def reply(self, user_text: str, reply_text: str) -> None:
+    async def speak(self, words: str) -> None:
         if self.text_only:
             await self.send(
-                {"serverContent": {"modelTurn": {"parts": [{"text": reply_text}]}}}
+                {"serverContent": {"modelTurn": {"parts": [{"text": words}]}}}
             )
         else:
             for index in range(REPLY_AUDIO_CHUNKS):
@@ -310,8 +311,11 @@ class MockSession:
                 )
             if self.transcribe:
                 await self.send(
-                    {"serverContent": {"outputTranscription": {"text": reply_text}}}
+                    {"serverContent": {"outputTranscription": {"text": words}}}
                 )
+
+    async def reply(self, user_text: str, reply_text: str) -> None:
+        await self.speak(reply_text)
         if self.can_search and "search" in user_text.lower().split():
             await self.send(
                 {
