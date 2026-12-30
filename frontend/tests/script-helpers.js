@@ -17,6 +17,7 @@ class FakeGeminiLiveAPI {
         this.args = args;
         this.webRtcManager = { micStream: null, videoTrack: null, stopMicrophone() {} };
         this.sent = [];
+        this.responseModalities = ["VIDEO"];
     }
     sendAudioMessage(data) {
         this.sent.push(["audio", data]);
@@ -284,6 +285,8 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         sessionStorage: fakeStorage(),
         navigator: {}, // No devices; Connect lists them.
         requestAnimationFrame: () => 0,
+        setTimeout: () => 0,
+        clearTimeout() {},
         customElements: { whenDefined: () => Promise.resolve() },
         ResizeObserver: class {
             observe() {}
@@ -378,7 +381,7 @@ function sessionWithBufferedAudio() {
 
 /**
  * A connected session whose function-response simulator answers when the test
- * says; `timers` holds the callbacks script.js scheduled.
+ * says; `timers` holds the callbacks script.js scheduled for the calls' time limits.
  */
 function loadFunctionCalls({ abortRejects = true } = {}) {
     const timers = [];
@@ -393,7 +396,8 @@ function loadFunctionCalls({ abortRejects = true } = {}) {
     const app = loadApp({
         AbortController: TrackedAbortController,
         clearInterval() {},
-        setTimeout: (callback, ms) => timers.push({ callback, ms }) - 1,
+        // announce() has a timer too.
+        setTimeout: (callback, ms) => (ms === 30000 ? timers.push({ callback, ms }) - 1 : undefined),
         clearTimeout: (id) => {
             if (timers[id]) timers[id].cleared = true;
         },

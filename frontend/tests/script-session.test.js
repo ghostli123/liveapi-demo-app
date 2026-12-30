@@ -63,19 +63,29 @@ test("connection changes are announced once each; model turns aren't", () => {
             clearRecordedChunks() {}
         },
     });
-    const announcer = element("connection-announcer");
     const announced = [];
-    Object.defineProperty(announcer, "textContent", {
-        set: (text) => {
-            announced.push(text);
-        },
-    });
+    element("announcer").appendChild = (line) => announced.push(line.textContent);
     for (const status of ["connecting", "connected", "speaking", "connected", "speaking", "connecting", "connected"]) {
         context.setAppStatus(status);
     }
     context.setAppStatus("disconnected");
     context.setAppStatus("disconnected");
     assert.deepEqual(announced, ["Connecting", "Connected", "Connecting", "Connected", "Disconnected"]);
+});
+
+test("announced lines go together, 10 s after the last one", () => {
+    const timers = new Map();
+    const { context, element } = loadApp({
+        setTimeout: (callback, ms) => timers.set(timers.size + 1, { callback, ms }).size,
+        clearTimeout: (id) => timers.delete(id),
+    });
+    context.newSystemMessage("One.");
+    context.newSystemMessage("Two.");
+    assert.deepEqual(element("announcer").children.map((line) => line.textContent), ["One.", "Two."]);
+    const [{ callback, ms }, ...others] = timers.values();
+    assert.deepEqual([ms, others.length], [10000, 0]);
+    callback();
+    assert.deepEqual(element("announcer").children, []);
 });
 
 test("text typed before the server confirms setup stays in the box", () => {
@@ -473,7 +483,8 @@ test("a reload keeps the chat log for as long as the handle", async () => {
         );
         assert.equal(kept[1].words.lang, "ar");
         assert.deepEqual(kept[3].links.map((link) => link.href), [uri, `${uri}b`]);
-        assert.ok(kept.every((line) => line.attributes["aria-live"] === "off"));
+        const announced = app.element("announcer").children.map((line) => line.textContent);
+        assert.match(announced.join("\n"), /^Connect will continue.*$/); // Not the restored lines.
         app.context.saveChatLogOnLeaving();
     }
 

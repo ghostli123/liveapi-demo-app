@@ -560,6 +560,30 @@ test("a streamed reply adds each fragment to its chat line once", () => {
     assert.deepEqual(chat.lines[1].added, ["I have a dog.", " She is 3", ".5."]);
 });
 
+test("a screen reader gets a text answer once, when it's complete, and no transcripts of speech", () => {
+    for (const modality of ["AUDIO", "TEXT"]) {
+        const { api, context, element, at } = loadLatencySession();
+        recordChat(element);
+        context.AppState.liveAudioOutputManager.clear = () => {};
+        const announced = [];
+        element("announcer").appendChild = (line) => announced.push(line.textContent);
+        api.responseModalities = [modality];
+        const answer = modality === "TEXT" ? "TEXT" : "OUTPUT_TRANSCRIPTION";
+        at(0, "INPUT_TRANSCRIPTION", "Tell me about your dog.");
+        at(500, answer, "She is ");
+        at(600, answer, "three. ");
+        assert.deepEqual(announced.splice(0), ["Connected"]); // The session's state, not the answer.
+        context.newErrorMessage("Function f failed.");
+        at(700, answer, "And small."); // Goes to a new line, below the error.
+        at(800, "END_OF_TURN");
+        at(900, answer, "And small.");
+        at(1000, "INTERRUPT");
+        const said = modality === "TEXT" ? ["She is three. ", "And small.", "And small."] : [];
+        const expected = ["Function f failed.", ...said, "Interrupted."];
+        assert.deepEqual(announced, expected, modality);
+    }
+});
+
 test("the sources of an answer are listed once after it, as links", () => {
     const { context, element } = loadSession();
     const chat = recordChat(element);

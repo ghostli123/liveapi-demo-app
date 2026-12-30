@@ -569,18 +569,14 @@ function restoreChatLog() {
     if (!textChat) return;
     textChat.hidden = true; // Adding a line measures the chat, which takes ~1 s for 500 shown ones.
     for (const { kind, text, lang, links } of JSON.parse(keptInTab(CHAT_KEY) || "[]")) {
-        let line;
         if (kind === "user" || kind === "model") {
             const stream = kind === "user" ? "input" : "output";
-            const words = newTranscriptLine(stream, lang);
-            words.append(text.slice(TRANSCRIPT_LABELS[stream].length));
-            line = words.parentElement;
+            newTranscriptLine(stream, lang).append(text.slice(TRANSCRIPT_LABELS[stream].length));
         } else if (links?.length) {
-            line = addLinksToChat(text.slice(0, text.indexOf(": ") + 2), links);
+            addLinksToChat(text.slice(0, text.indexOf(": ") + 2), links);
         } else {
-            line = addMessageToChat(text, kind);
+            addMessageToChat(text, kind);
         }
-        line?.setAttribute("aria-live", "off"); // Or a screen reader reads out the whole log.
     }
     textChat.hidden = false;
     textChat.scrollTop = textChat.scrollHeight;
@@ -953,7 +949,7 @@ function shortcutPressed(event) {
     if (event.repeat) return;
     shortcutButton(id)?.click(); // Ignored while the button is disabled.
     // The focus is elsewhere, so a screen reader wouldn't notice the change.
-    if (!event.shiftKey) AppUI.setText("connection-announcer", isMicOn() ? "Microphone on" : "Microphone off");
+    if (!event.shiftKey) announce(isMicOn() ? "Microphone on" : "Microphone off");
 }
 
 const COMMON_ONLY_MODELS = new Set([
@@ -2051,6 +2047,31 @@ const ChatState = {
 
 const TRANSCRIPT_LABELS = { input: "You: ", output: "Gemini: " };
 
+const ANNOUNCER_QUIET_MS = 10000;
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let announcerTimer;
+
+/**
+ * Has a screen reader say `text`. The chat log isn't a live region itself: Chrome
+ * reports a line as new each time a transcript fragment is added to it, so Orca
+ * read a spoken answer from its start again and again, over the model's voice.
+ */
+function announce(text) {
+    const announcer = AppUI.getElement("announcer");
+    if (!announcer) return;
+    const line = document.createElement("p");
+    line.textContent = text;
+    announcer.appendChild(line);
+    // Not while adding a line: Chrome would report the lines that stay as new, too.
+    clearTimeout(announcerTimer);
+    announcerTimer = setTimeout(() => announcer.replaceChildren(), ANNOUNCER_QUIET_MS);
+}
+
+/** Announces a finished line of the model's answer if it is text. An audio answer is heard. */
+function announceAnswer(words) {
+    if (words && AppState.geminiLiveApi.responseModalities.includes("TEXT")) announce(words.textContent);
+}
+
 /**
  * Appends a line to the chat log and keeps it scrolled to the bottom, unless
  * the user has scrolled up to read earlier messages.
@@ -2073,6 +2094,8 @@ function addMessageToChat(text, kind = "system", more = []) {
     if (atBottom) {
         textChat.scrollTop = textChat.scrollHeight;
     }
+    // Not what was said, nor the lines a reload restores while the log is hidden.
+    if (kind !== "user" && kind !== "model" && !textChat.hidden) announce(line.textContent);
     return line;
 }
 
@@ -2119,6 +2142,7 @@ function newSystemMessage(message) {
     if (last && last.classList.contains("chat-system") && last.dataset.message === message) {
         last.dataset.count = String(Number(last.dataset.count || 1) + 1);
         last.textContent = `${message} (×${last.dataset.count})`;
+        announce(message);
         return last;
     }
     const line = addMessageToChat(message, "system");
@@ -2205,6 +2229,7 @@ function appendTranscript(stream, text, { fixSpacing = true } = {}) {
             const start = nextSentenceStart(words.textContent, text);
             if (start >= 0) {
                 addWords(textChat, words, text.slice(0, start));
+                if (stream === "output") announceAnswer(words);
                 words = null;
                 text = text.slice(start).trimStart();
             }
@@ -2224,8 +2249,7 @@ function appendTranscript(stream, text, { fixSpacing = true } = {}) {
 /** Adds text to a chat line and keeps the chat at the bottom if it is there. */
 function addWords(textChat, words, text) {
     const atBottom = textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight < 24;
-    // A new text node, not `textContent +=`: replacing the line's text can make
-    // a screen reader read it all again, and drops the user's selection in it.
+    // A new text node, not `textContent +=`, which drops the user's selection in the line.
     words.append(text);
     if (atBottom) {
         textChat.scrollTop = textChat.scrollHeight;
@@ -2234,6 +2258,7 @@ function addWords(textChat, words, text) {
 
 /** Ends the current utterance, so the next transcript text starts a new line. */
 function closeTranscriptLine(stream) {
+    if (stream === "output") announceAnswer(ChatState.transcriptLines.output);
     ChatState.transcriptLines[stream] = null;
     if (stream === "output") showSources();
 }
@@ -2885,7 +2910,7 @@ const CONNECTION_ANNOUNCEMENTS = {
 let lastConnectionAnnouncement = "";
 
 /**
- * Puts a connection change in the status live region for screen readers.
+ * Tells screen readers about a connection change; the badges only change visibility.
  * "Model speaking" counts as connected: announcing every model turn would
  * talk over the model.
  */
@@ -2893,7 +2918,7 @@ function announceConnectionStatus(status) {
     const text = CONNECTION_ANNOUNCEMENTS[status === "speaking" ? "connected" : status];
     if (!text || text === lastConnectionAnnouncement) return;
     lastConnectionAnnouncement = text;
-    AppUI.setText("connection-announcer", text);
+    announce(text);
 }
 
 /** Downloads the avatar video of the session that ended, if it was recorded. */

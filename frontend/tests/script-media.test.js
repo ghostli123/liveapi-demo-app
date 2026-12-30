@@ -64,11 +64,12 @@ test("the chat says so for as long as the system mutes the microphone", async ()
         /** @type {string[]} */
         const chat = [];
         document.createElement = () => {
-            const line = { ...fakeElement("p"), textContent: "" };
-            line.remove = () => chat.splice(chat.indexOf(line.textContent), 1);
-            return line;
+            return { ...fakeElement("p"), textContent: "" };
         };
-        element("text-chat").appendChild = (line) => chat.push(line.textContent);
+        element("text-chat").appendChild = (line) => {
+            chat.push(line.textContent);
+            line.remove = () => chat.splice(chat.indexOf(line.textContent), 1);
+        };
         const { AppState } = context;
         api.transportMode = transport;
         let track;

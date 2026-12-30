@@ -1492,18 +1492,8 @@ const scenarios = {
     async "text turn over WebSocket with avatar video"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket" });
-        // The chat is a live region: a screen reader reads what's added to it.
-        await page.evaluate(() => {
-            window.announced = "";
-            new MutationObserver((records) => {
-                for (const { addedNodes } of records) for (const node of addedNodes) window.announced += node.textContent;
-            }).observe(document.getElementById("text-chat"), { childList: true, subtree: true });
-        });
         await say(page, "Say hello in one short sentence.");
-        const replies = (await modelLines(page)).length;
-        check(replies > 0, "no model reply");
-        const heard = await page.evaluate(() => window.announced);
-        check(heard.split("Gemini: ").length - 1 === replies, `a reply was announced twice: ${heard}`);
+        check((await modelLines(page)).length > 0, "no model reply");
         if (MOCK) {
             run.notChecked("avatar video (the mock sends none)");
         } else {
@@ -1519,6 +1509,36 @@ const scenarios = {
         await endSession(page);
         const ended = await page.evaluate(() => document.getElementById("webrtc-state").textContent);
         check(ended === "n/a", `WebRTC state after a WebSocket session: ${ended}`);
+    },
+
+    async "a screen reader gets the session's state and text answers, not transcripts of speech"(browser, run) {
+        const page = await run.newPage(browser);
+        for (const modality of ["AUDIO", "TEXT"]) {
+            await page.evaluate(() => {
+                window.announced = [];
+                window.announcerWatch?.disconnect();
+                window.announcerWatch = new MutationObserver((records) => {
+                    for (const { addedNodes } of records) window.announced.push(...[...addedNodes].map((node) => node.textContent));
+                });
+                window.announcerWatch.observe(document.querySelector("[aria-live=polite]#announcer"), { childList: true });
+            });
+            await startSession(page, { transport: "websocket", modality });
+            await say(page, "Say hello in one short sentence.");
+            const lines = await modelLines(page);
+            await endSession(page);
+            const announced = await page.evaluate(() => window.announced);
+            for (const state of ["Connecting", "Connected", "Disconnected"]) {
+                check(announced.includes(state), `${modality}: "${state}" was not announced: ${announced}`);
+            }
+            const answer = lines.at(-1).text.replace("Gemini: ", "");
+            const times = announced.join("\n").split(answer).length - 1;
+            check(times === (modality === "TEXT" ? 1 : 0), `${modality}: the answer was announced ${times} times: ${announced}`);
+        }
+        const live = await page.evaluate(() => document.getElementById("text-chat").getAttribute("aria-live"));
+        check(live === "off", "the chat log is a live region, which reads out every transcript fragment");
+        // Orca ignores text put directly into a role="status" element.
+        const ignored = await page.evaluate(() => [...document.querySelectorAll("[role=status]")].map(({ id }) => id));
+        check(ignored.length === 0, `Orca doesn't read ${ignored}`);
     },
 
     async "Arabic text runs right to left, and a translation has its language"(browser, run) {
