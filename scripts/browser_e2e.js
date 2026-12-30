@@ -337,7 +337,10 @@ async function answerWebRtcInPage(page, { blocked = false } = {}) {
             window.answerers.push(peer);
             await peer.setRemoteDescription({ type: "offer", sdp: showAddress(offerSdp) });
             await peer.setLocalDescription();
-            while (peer.iceGatheringState !== "complete") await new Promise((resolve) => setTimeout(resolve, 50));
+            // At most 3 s, like the app: WebKit on macOS may never say that it's complete.
+            for (let i = 0; i < 60 && peer.iceGatheringState !== "complete"; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+            }
             const { sdp } = peer.localDescription;
             if (blocked) peer.close();
             return showAddress(sdp);
@@ -1666,7 +1669,8 @@ const scenarios = {
         });
         check(JSON.stringify(menu) === '{"count":78,"displayText":"Spanish (es)","shown":true}', `languages: ${JSON.stringify(menu)}`);
         await page.click("#translatorLanguage");
-        await page.click('#translatorLanguage md-select-option:has-text("Chinese (Traditional)")');
+        // By code: the names are the browser's, and macOS has its own.
+        await page.click('#translatorLanguage md-select-option:has-text("(zh-Hant)")');
         await page.waitForFunction(() => document.getElementById("translatorLanguage").value === "zh-Hant");
         await page.click("label[for=echoTargetLanguage]");
         const voice = () => page.evaluate(() => document.getElementById("translatorVoice").displayText);

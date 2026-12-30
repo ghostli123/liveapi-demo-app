@@ -52,13 +52,17 @@ jobs:
         run: npm run e2e -- --mock --server=http://localhost:8080 --browser=webkit
       - name: Unit tests
         if: ${{ !cancelled() }}
-        run: python -m pytest -q 2>&1 | tee pytest.log
+        timeout-minutes: 8 # Less than the job's, so that the logs are still reported.
+        run: python -m pytest -q --durations=8 -o faulthandler_timeout=60 2>&1 | tee pytest.log
       - name: Server, mock and unit test logs
         if: failure()
+        # One annotation per log, as GitHub shows at most ten of a step. For pytest
+        # also the slowest tests, and the stack of one that was stuck for a minute.
         run: |
+          lines='^([EW][0-9]{4}|FAILED|ERROR|[0-9]+ (passed|failed)|[0-9.]+s (call|setup|teardown)|  File .*/backend/)'
           for log in server.log mock.log pytest.log; do
-            if [ -f "$log" ]; then
-              grep -E '^([EW][0-9]{4}|FAILED|ERROR|[0-9]+ (passed|failed)) ?' "$log" | tail -n 5 |
-                sed "s/%/%25/g; s/^/::warning title=$log::/" || true
+            found=$(grep -E "$lines" "$log" | tail -n 25 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}') || true
+            if [ -n "$found" ]; then
+              echo "::warning title=$log::$found"
             fi
           done

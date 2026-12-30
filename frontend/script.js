@@ -161,8 +161,6 @@ const AppState = {
     /** @type {(() => void) | null} */
     cancelRecording: null, // Stops the voice recording in progress, if any
     recordingAttempt: 0, // Advanced by each Record click and by closing the dialog
-    /** @type {HTMLElement | null} */
-    modalOpener: null, // Had focus when the branded-voice dialog opened; gets it back on close
     turnStarting: false, // "Start speaking" is waiting for the microphone
     turnAttempt: 0, // Advanced by each "Start speaking" wait, mic stop/switch, resume, or session end
     /** @type {string | null} */
@@ -3272,16 +3270,13 @@ function isModalOpen() {
 function setModalOpen(open) {
     const modal = AppUI.getElement("brandedVoiceModal");
     if (!modal || open === isModalOpen()) return;
-    if (open) AppState.modalOpener = /** @type {HTMLElement | null} */ (document.activeElement);
     modal.style.display = open ? "flex" : "none";
     for (const id of MODAL_BACKGROUND_IDS) {
         const element = AppUI.getElement(id);
         if (element) element.inert = open;
     }
-    if (!open && AppState.modalOpener) {
-        AppState.modalOpener.focus();
-        AppState.modalOpener = null;
-    }
+    // The button that opened it, which has no focus to restore in Safari: a click doesn't give it any there.
+    if (!open) AppUI.getElement("createVoiceBtn")?.focus();
 }
 
 function openModal() {

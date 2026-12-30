@@ -108,6 +108,17 @@ test("a double-click on Record leaves one recording, and closing the dialog free
     assert.equal(context.AppState.isRecording, false);
 });
 
+test("closing the voice dialog focuses the button that opened it, also in Safari, where a click doesn't", () => {
+    const { context, element, document } = loadApp();
+    context.openModal();
+    assert.equal(document.activeElement, element("newVoiceName"));
+    context.closeModal();
+    assert.equal(document.activeElement, element("createVoiceBtn"));
+    element("text-message").focus();
+    context.closeModal(); // Already closed: leaves the focus alone.
+    assert.equal(document.activeElement, element("text-message"));
+});
+
 test("a branded voice is recorded with the microphone picked in the menu, or any before one can be picked", async () => {
     const devices = fakeRecordingDevices();
     const { context, element } = loadApp(devices.globals);
