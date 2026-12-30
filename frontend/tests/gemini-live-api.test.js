@@ -353,6 +353,25 @@ test("function declarations go in the setup message and to the simulator, or now
     ]);
 });
 
+test("the translation model, which has no tools, connects without uploading the function declarations", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.onErrorMessage = () => {};
+    const uploads = [];
+    api.sendPostRequest = async (url, body) => {
+        if (url !== "/api/post_endpoint") return {};
+        uploads.push(body.objective);
+        throw Object.assign(new Error("HTTP 400: refused"), { status: 400 });
+    };
+    api.setFunctionCall([{ name: "f" }]);
+    api.setModel("gemini-4-live-translate");
+    assert.equal(await api.prepare(), true);
+    assert.deepEqual(uploads, []);
+
+    api.setModel("gemini-3.8-live");
+    await assert.rejects(api.prepare(), /Could not set up function declarations: HTTP 400: refused/);
+    assert.deepEqual(uploads, ["fc_definition"]);
+});
+
 test("realtime input is dropped until the server confirms setup", () => {
     const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
     api.webSocket = new FakeWebSocket();

@@ -973,7 +973,8 @@ class GeminiLiveAPI {
      * @returns {Promise<void>}
      */
     async setupFuncDeclarationToService(sessionId = this.sessionId, signal = undefined, attempts = 1) {
-        if (!this.functionCallDefinition) {
+        // TRANSLATION_MODEL has no tools, so a failed upload mustn't stop it.
+        if (!this.functionCallDefinition || this.model === TRANSLATION_MODEL) {
             return;
         }
         const funcDeclarationMessage = {

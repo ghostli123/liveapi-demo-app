@@ -1508,6 +1508,17 @@ const scenarios = {
         await page.click('#translatorVoice md-select-option:has-text("Kore")');
         await page.waitForFunction(() => document.getElementById("translatorVoice").displayText === "Kore (firm)");
 
+        // The model has no tools, so a server that refuses the declarations doesn't matter.
+        const uploads = [];
+        await page.route("**/api/post_endpoint", (route) => {
+            uploads.push(route.request().postDataJSON().objective);
+            return route.fulfill({ status: 500, json: { error: "refused" } });
+        });
+        await page.setInputFiles("#fcFileInput", path.join(__dirname, "..", "fc_definition.json"));
+        await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 5000 });
+        await page.click("#dialogOkBtn");
+        await page.waitForFunction(() => !document.getElementById("dialog").open, null, { timeout: 5000 });
+
         const requested = [];
         const setups = [];
         page.on("websocket", (socket) =>
@@ -1556,6 +1567,7 @@ const scenarios = {
             await waitForNewSession(page, oldId);
             check(JSON.stringify(setups[1]) === JSON.stringify(setups[0]), `setup after GoAway: ${JSON.stringify(setups[1])}`);
         }
+        check(uploads.length === 0, `uploaded to the function call service: ${uploads.join()}`);
         await endSession(page);
         await pick("liveApiModel", MODEL);
         check((await endpoint()) === before, `the endpoint after leaving the model: ${await endpoint()}, not ${before}`);
