@@ -2,6 +2,7 @@ import asyncio
 import base64
 import concurrent.futures
 import datetime
+import errno
 import gzip
 import hashlib
 import html.parser
@@ -4566,12 +4567,15 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_gateway_stopped_when_port_is_in_use(self):
         with socket.socket() as busy:
-            busy.bind(("", 0))
+            # The address the server listens on: with every interface ("") macOS
+            # lets the server have 127.0.0.1, and it would run forever.
+            busy.bind(("127.0.0.1", 0))
             busy.listen()
             port = busy.getsockname()[1]
             with mock.patch.dict("os.environ", {"PORT": str(port)}):
-                with self.assertRaises(OSError):
-                    await main.main_async()
+                with self.assertRaises(OSError) as raised:
+                    await asyncio.wait_for(main.main_async(), timeout=10)
+        self.assertEqual(raised.exception.errno, errno.EADDRINUSE)
         self.popen.assert_called_once()
         self.assertEqual(self.popen.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
         self.gateway.terminate.assert_called_once()
