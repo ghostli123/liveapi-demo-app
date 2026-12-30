@@ -518,7 +518,7 @@ async function cameraKeepsSending(page, run) {
     while (pictures.length < 4 && Date.now() < scrolledDeadline) await page.waitForTimeout(200);
     check(pictures.length >= 4, `${pictures.length} frames in 20 s with the preview out of view`);
     const different = new Set(pictures).size;
-    if (BROWSER === "webkit") {
+    if (BROWSER === "webkit" && process.platform === "linux") {
         // Its Linux build freezes about every third video of a stream from the start, in view or not, on any page.
         run.notChecked("that the camera's picture moves (WebKit's Linux video player can freeze)");
     } else {
@@ -902,7 +902,7 @@ const scenarios = {
             }, size);
             check(outside.length === 0, `at ${size.width}x${size.height}, out of reach: ${outside.join(", ")}`);
         }
-        if (BROWSER === "webkit") {
+        if (await page.evaluate(() => !("MediaRecorder" in window))) {
             run.notChecked("a recording (Playwright's WebKit has no MediaRecorder on Linux)");
             checkNoErrors(page);
             return;
@@ -2014,6 +2014,8 @@ const scenarios = {
             };
         });
         const isMicOn = () => page.evaluate(() => !document.getElementById("micBtn").hidden);
+        // Command on a Mac, where Ctrl+D deletes text.
+        const modifier = await page.evaluate(() => (/^Mac/.test(navigator.platform) ? "Meta" : "Control"));
         /** Resolves to whether the page left the key to the browser. */
         const press = async (key) => {
             await page.evaluate(() => {
@@ -2036,13 +2038,14 @@ const scenarios = {
                 return button.shadowRoot.querySelector("button").getAttribute("aria-keyshortcuts");
             })
         );
-        check(announced.join() === "Control+D,Control+D,Control+Shift+D", `shortcuts on the buttons: ${announced}`);
+        const expected = [`${modifier}+D`, `${modifier}+D`, `${modifier}+Shift+D`];
+        check(announced.join() === expected.join(), `shortcuts on the buttons: ${announced}`);
         await page.fill("#text-message textarea", "A draft");
-        check(!(await press("Control+d")), "Ctrl+D also went to the browser");
+        check(!(await press(`${modifier}+d`)), "Ctrl+D also went to the browser");
         check(await isMicOn(), "Ctrl+D in the message box didn't turn the microphone on");
         // A letter typed on a menu picks an option: D is de-DE here.
         await page.focus("#voiceLocale");
-        await press("Control+d");
+        await press(`${modifier}+d`);
         check(!(await isMicOn()), "Ctrl+D on a menu didn't turn the microphone off");
         const locale = await page.evaluate(() => document.getElementById("voiceLocale").value);
         check(locale !== "de-DE", "Ctrl+D on the Voice Locale menu picked de-DE");
@@ -2056,19 +2059,19 @@ const scenarios = {
         await page.keyboard.press("Escape");
         await page.waitForFunction(() => !document.getElementById("voiceLocale").open);
 
-        await press("Control+Shift+d");
+        await press(`${modifier}+Shift+d`);
         const turnShows = (text) =>
             page.waitForFunction((t) => document.getElementById("turnBtn").textContent === t, text, { timeout: 10000 });
         await turnShows("Done speaking");
         check(await isMicOn(), "Ctrl+Shift+D didn't turn the microphone on for the turn");
-        await press("Control+Shift+d");
+        await press(`${modifier}+Shift+d`);
         await turnShows("Start speaking");
         const turns = await page.evaluate(() => window.turns);
         check(turns.join() === "true,false", `activity messages: ${turns}`);
         const draft = await page.evaluate(() => document.getElementById("text-message").value);
         check(draft === "A draft", `the message box has: ${draft}`);
         await endSession(page);
-        check(await press("Control+d"), "Ctrl+D without a session was kept from the browser");
+        check(await press(`${modifier}+d`), "Ctrl+D without a session was kept from the browser");
         check(!(await isMicOn()), "Ctrl+D without a session turned the microphone on");
     },
 
