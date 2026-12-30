@@ -13,6 +13,7 @@ const {
     loadSession,
     sessionWithBufferedAudio,
     plainJson,
+    recordChat,
 } = require("./script-helpers");
 
 test("a microphone that stops on its own ends the turn, turns the mic off and says why", async () => {
@@ -1671,6 +1672,30 @@ test("the Speaker menu switches the audio player and the video element, and foll
     assert.equal(other.element("speaker").hidden, true);
 });
 
+test("Connect says that the avatar video can't be saved over WebRTC", () => {
+    for (const [transport, saved, notes] of [["webrtc", true, 1], ["webrtc", false, 0], ["websocket", true, 0]]) {
+        const { context, element } = loadApp({
+            getAvatarVideoElement: () => null, // From live-media-manager.js.
+            // connectBtnClick configures the session through many setters.
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                constructor(...args) {
+                    super(...args);
+                    return new Proxy(this, { get: (target, name) => (name in target ? target[name] : () => {}) });
+                }
+            },
+        });
+        context.AppState.liveAudioOutputManager.resume = () => {};
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        element("location").value = "us";
+        element("transportMode").value = transport;
+        element("saveAvatarVideo").checked = saved;
+        const chat = recordChat(element);
+        context.connectBtnClick();
+        const found = chat.text().filter((text) => /can't be saved over WebRTC/.test(text));
+        assert.equal(found.length, notes, `${transport}, box ticked: ${saved}`);
+    }
+});
+
 test("multi-part avatar recordings become links, released by the next Connect", () => {
     const urls = { created: [], revoked: [] };
     const { context, element, document } = loadApp({
@@ -1690,19 +1715,18 @@ test("multi-part avatar recordings become links, released by the next Connect", 
             }
         },
     });
-    document.createElement = () => {
-        const link = fakeElement("");
-        link.removeAttribute = (name) => {
-            delete link[name];
-        };
-        return link;
-    };
     const lines = [];
-    element("text-chat").appendChild = (line) => {
-        line.children = [];
-        line.append = (...nodes) => line.children.push(...nodes.filter((node) => typeof node !== "string"));
-        lines.push(line);
+    // addMessageToChat() fills the line before it adds it to the chat, to scroll all of it into view.
+    document.createElement = () => {
+        const node = fakeElement("");
+        node.children = [];
+        node.append = (...nodes) => node.children.push(...nodes.filter((child) => typeof child !== "string"));
+        node.removeAttribute = (name) => {
+            delete node[name];
+        };
+        return node;
     };
+    element("text-chat").appendChild = (line) => lines.push({ ...line, children: [...line.children] });
     let recordings = ["mp4 one", "mp4 two"];
     const { AppState } = context;
     AppState.liveVideoOutputManager.getRecordings = () => recordings;
@@ -1721,6 +1745,7 @@ test("multi-part avatar recordings become links, released by the next Connect", 
         ["blob:2", "part 2"],
     ]);
     assert.match(links[1].download, /^received_video_\d+_part2\.mp4$/);
+    assert.equal(lines[0].dataset.passing, ""); // A reload would restore the line without its links.
     assert.deepEqual(urls.revoked, []);
 
     // A second multi-part session gets its own line rather than collapsing
@@ -1734,7 +1759,7 @@ test("multi-part avatar recordings become links, released by the next Connect", 
     recordings = ["mp4 three", "mp4 four"];
     context.setAppStatus("disconnected");
     assert.equal(lines.length, 2);
-    assert.equal(lines[0].textContent, "Saved avatar video:");
+    assert.match(lines[0].textContent, /^Download the avatar video before you connect again/);
     assert.deepEqual(lines[1].children.map((link) => link.href), ["blob:3", "blob:4"]);
     context.connectBtnClick();
     assert.deepEqual(urls.revoked, ["blob:1", "blob:2", "blob:3", "blob:4"]);

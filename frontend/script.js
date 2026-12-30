@@ -1999,7 +1999,7 @@ const ChatState = {
     // Shown while the microphone is on but muted outside the page.
     /** @type {HTMLElement | null} */
     micMutedLine: null,
-    // The last session's "Saved avatar video" links. Each blob URL keeps its
+    // The last session's links to its avatar video. Each blob URL keeps its
     // MP4 in memory until revoked, so the next Connect releases them.
     /** @type {HTMLAnchorElement[]} */
     savedVideoLinks: [],
@@ -2847,17 +2847,21 @@ function saveAvatarRecordings() {
     } else if (recordings.length > 1) {
         // Several automatic downloads trigger the browser's
         // "download multiple files" prompt; offer links instead.
-        // Not newSystemMessage: collapsing into an earlier such
-        // line would replace its text, links included.
-        const line = addMessageToChat("Saved avatar video:", "system");
-        recordings.forEach((blob, i) => {
+        ChatState.savedVideoLinks = recordings.map((blob, i) => {
             const link = document.createElement("a");
             link.href = URL.createObjectURL(blob);
             link.download = `received_video_${stamp}_part${i + 1}.mp4`;
             link.textContent = `part ${i + 1}`;
-            if (line) line.append(" ", link);
-            ChatState.savedVideoLinks.push(link);
+            return link;
         });
+        // Not newSystemMessage: collapsing into an earlier such
+        // line would replace its text, links included.
+        const line = addMessageToChat(
+            "Download the avatar video before you connect again or leave the page:",
+            "system",
+            ChatState.savedVideoLinks.flatMap((link) => [" ", link])
+        );
+        if (line) line.dataset.passing = ""; // A reload loses the links.
     }
     AppState.liveVideoOutputManager.clearRecordedChunks();
 }
@@ -3045,6 +3049,12 @@ function connectBtnClick() {
         newSystemMessage(
             `${TRANSLATION_MODEL} translates what you say into ${languageName(AppUI.getValue("translatorLanguage"))}. ` +
             "To change the language or the voice, pick it under Translation and reconnect."
+        );
+    }
+    if (transportMode === "webrtc" && !translator && AppUI.getChecked("saveAvatarVideo")) {
+        newSystemMessage(
+            "The avatar video can't be saved over WebRTC. " +
+            "To save it, pick WebSocket in the Transport menu and reconnect."
         );
     }
     AppState.geminiLiveApi.responseModalities = [translator ? "AUDIO" : getSelectedResponseModality()];
