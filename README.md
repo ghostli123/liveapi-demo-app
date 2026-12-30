@@ -123,12 +123,13 @@ gcloud run deploy SERVICE_NAME \
   --project YOUR_PROJECT_ID \
   --set-env-vars PROJECT_ID=YOUR_PROJECT_ID \
   --timeout 3600 \
-  --concurrency 10 \
+  --concurrency 80 \
   --session-affinity
 ```
 
 - `--timeout 3600`: Cloud Run ends a request, including a WebSocket, after the timeout. The default of 300 seconds cuts every session at 5 minutes.
-- `--session-affinity`: keeps a browser's control request and WebSocket on the same instance, which holds the session state.
+- `--session-affinity`: keeps a browser's requests and its WebSocket on the same instance, which holds the session state.
+- `--concurrency 80`: the most requests an instance handles at once. Each session's WebSocket counts as one for as long as the session lasts, so keep this well above the number of sessions you expect on an instance (and above `--max_sessions`, if you set it). At the limit, or at its CPU limit, Cloud Run sends an instance's further requests to another one, which doesn't know the session: function calls then fail with "Unknown session". An avatar session over the WebSocket takes roughly a tenth of a CPU core, mostly to compress the video; over WebRTC the media bypasses the server.
 - The service account needs the Vertex AI User role (`roles/aiplatform.user`) in `PROJECT_ID`.
 - Anyone who can reach the service can start sessions billed to your project. Add `--no-allow-unauthenticated` or put it behind IAP unless the demo is meant to be public.
 - To open a service deployed with `--no-allow-unauthenticated`, run `gcloud run services proxy SERVICE_NAME --region us-central1 --project YOUR_PROJECT_ID` and go to http://localhost:8080. That proxy sends the service's own host name, so the server refuses the page unless you deploy with `--args=--allowed_hosts=localhost:8080`.
