@@ -242,6 +242,7 @@ function initApplicationManagers() {
             1014: "The server lost its connection to the Live API.",
         };
         newSystemMessage(`${causes[closeCode]} Resuming the session...`);
+        noteLostTurn();
         handleSessionResumptionReconnect();
     };
 
@@ -1569,6 +1570,7 @@ function handleReceiveResponse(messageResponse) {
             switch (AppState.geminiLiveApi.goAwayAction()) {
                 case "resume":
                     newSystemMessage("Connection expiring. Reconnecting for session resumption...");
+                    noteLostTurn();
                     handleSessionResumptionReconnect();
                     break;
                 case "limited":
@@ -1793,6 +1795,18 @@ function showUsage(usage) {
     const prompt = usage.promptTokenCount ?? usage.prompt_token_count ?? 0;
     const total = usage.totalTokenCount ?? usage.total_token_count ?? 0;
     AppUI.setText("usage-tokens", `${prompt.toLocaleString()} in / ${total.toLocaleString()} total`);
+}
+
+/**
+ * Says that a resume loses the turn in progress, if there is one: the server
+ * sends a handle after each turn, so the latest is from before this one.
+ */
+function noteLostTurn() {
+    const answered = LatencyState.turnEndedAt === null && !LatencyState.responding;
+    if (isTranslating() || (answered && AppUI.isHidden("hearing"))) return;
+    newSystemMessage(
+        "The model hadn't finished answering, so what you said last may be lost. Repeat it once you're connected."
+    );
 }
 
 /** @param {string} [handle] - "" starts the conversation over. */

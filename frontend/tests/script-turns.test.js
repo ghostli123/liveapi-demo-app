@@ -220,6 +220,39 @@ test("'hearing you' clears when no ACTIVITY_END will come: Mic off, a GoAway res
     assert.equal(hearing(), false);
 });
 
+test("a resume says that the turn in progress may be lost, if there is one", () => {
+    const type = (session) => typeAt(session, 0, "What about X?");
+    const answer = ({ at }) => at(500, "TEXT", "X is");
+    const speak = ({ at }) => at(1000, "VOICE_ACTIVITY", "ACTIVITY_START");
+    const end = ({ at }) => at(1500, "END_OF_TURN");
+    for (const [how, lost, ...steps] of [
+        ["nothing said", false],
+        ["answered", false, type, answer, end],
+        ["not answered yet", true, type],
+        ["being answered", true, type, answer],
+        ["the user speaking", true, type, answer, end, speak],
+        ["a translation, which has no answers", false, ({ api }) => (api.enableS2ST = true), type],
+    ]) {
+        for (const resume of [
+            ({ at }) => at(2000, "GO_AWAY", "10s"),
+            ({ api }) => api.onReconnectNeeded(1006),
+        ]) {
+            const session = loadLatencySession();
+            const { context, element, api } = session;
+            context.initApplicationManagers();
+            context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+            api.goAwayAction = () => "resume";
+            api.resume = async () => {};
+            element("hearing").hidden = true;
+            element("micBtn").hidden = false; // The mic is on.
+            const { lines } = recordChat(element);
+            for (const step of steps) step(session);
+            resume(session);
+            assert.equal(lines.some(({ textContent }) => textContent.includes("may be lost")), lost, how);
+        }
+    }
+});
+
 test("late ACTIVITY_START after Mic off or Done speaking doesn't clear turnEndedAt or re-show hearing you", async () => {
     const { context, element, api, at, clock, latency } = loadLatencySession();
     const hearing = () => !element("hearing").hidden;
