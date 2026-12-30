@@ -250,6 +250,18 @@ class FakeFileReader {
     }
 }
 
+// How each kind of image starts. JPEG_BASE64 is JPEG as the page sends it.
+const JPEG = "\xff\xd8\xff";
+const PNG = "\x89PNG";
+const WEBP = "RIFF\0\0\0\0WEBP";
+const JPEG_BASE64 = "/9j/";
+
+/** An image file with this content (a character per byte); `more` can change its size. */
+function imageFile(name, content, more = {}) {
+    const bytes = Buffer.from(content, "latin1");
+    return { name, size: bytes.length, bytes, slice: (start, end) => new Blob([bytes.subarray(start, end)]), ...more };
+}
+
 /** An OfflineAudioContext whose decoded audio lasts `durationS`: silence for `silentS`, then samples of `level`. */
 function fakeOfflineAudioContext(durationS, silentS = 0, level = 0.5) {
     const decoded = new Float32Array(Math.round(durationS * 24000)).fill(level, Math.round(silentS * 24000));
@@ -355,17 +367,37 @@ test("an avatar image too large or of an unsupported type is refused and the pre
         return element("dialogMessage").textContent;
     };
     assert.equal(
-        await choose({ name: "big.png", type: "image/png", size: 20 * 1024 * 1024 + 1, bytes: "" }),
+        await choose(imageFile("big.png", PNG, { size: 20 * 1024 * 1024 + 1 })),
         'Could not use "big.png" as the avatar: it is 20.1 MB; images are limited to 20 MB.'
     );
     assert.equal(
-        await choose({ name: "face.gif", type: "image/gif", size: 1000, bytes: "" }),
-        'Could not use "face.gif" as the avatar: use a PNG, JPEG or WebP image.'
+        await choose(imageFile("face.gif", "GIF89a")),
+        'Could not use "face.gif" as the avatar: its content isn\'t a PNG, JPEG or WebP image.'
     );
     assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "", mimeType: "image/png" });
-    await choose({ name: "face.jpg", type: "image/jpeg", size: 3, bytes: "abc" });
-    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "YWJj", mimeType: "image/jpeg" });
+    await choose(imageFile("face.jpg", JPEG));
+    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: JPEG_BASE64, mimeType: "image/jpeg" });
     assert.equal(element("avatarName").textContent, "Avatar: face.jpg");
+});
+
+test("an avatar image's type comes from its content, not from its name", async () => {
+    const { context, element } = loadApp({ FileReader: FakeFileReader });
+    const dialogs = recordDialogs(context);
+    const type = "image/jpeg"; // What browsers say about any photo.jpg.
+    for (const [content, mimeType] of [[WEBP, "image/webp"], [PNG, "image/png"], [JPEG, "image/jpeg"]]) {
+        const file = imageFile("photo.jpg", content, { type });
+        await context.handleAvatarFileInputChange({ target: { files: [file] } });
+        assert.equal(context.AppState.customAvatar.mimeType, mimeType);
+    }
+    assert.deepEqual(dialogs, []);
+    for (const content of ["\0\0\0\x18ftypheic", "\0\0\0\x20ftypavif", "<!doctype html>", "RIFF\0\0\0\0WAVE"]) {
+        await context.handleAvatarFileInputChange({ target: { files: [imageFile("photo.jpg", content, { type })] } });
+        assert.deepEqual(dialogs.splice(0), [
+            'Could not use "photo.jpg" as the avatar: its content isn\'t a PNG, JPEG or WebP image.',
+        ]);
+        assert.equal(context.AppState.customAvatar.image, JPEG_BASE64);
+        assert.equal(element("avatarName").textContent, "Avatar: photo.jpg");
+    }
 });
 
 test("avatar images over 2 MB are scaled down to 1.2 megapixels; a JPEG stays one, others become PNG", async () => {
@@ -373,7 +405,7 @@ test("avatar images over 2 MB are scaled down to 1.2 megapixels; a JPEG stays on
     const { context, element } = loadApp({
         FileReader: FakeFileReader,
         createImageBitmap: async (blob) => {
-            if (blob.bytes === "bad") throw new Error("The source image could not be decoded.");
+            if (!blob.width) throw new Error("The source image could not be decoded.");
             return { width: blob.width, height: blob.height, close: () => calls.push("closed") };
         },
         OffscreenCanvas: class {
@@ -389,31 +421,31 @@ test("avatar images over 2 MB are scaled down to 1.2 megapixels; a JPEG stays on
         },
     });
     const dialogs = recordDialogs(context);
-    const choose = async (name, type, width, height, { size = 2_000_001, bytes = "big" } = {}) => {
-        const file = { name, type, size, bytes, width, height };
+    const choose = async (name, content, width, height, size = 2_000_001) => {
+        const file = imageFile(name, content, { size, width, height });
         await context.handleAvatarFileInputChange({ target: { value: name, files: [file] } });
         const { image, mimeType } = context.AppState.customAvatar;
-        return [Buffer.from(image, "base64").toString(), mimeType, element("avatarName").textContent];
+        return [Buffer.from(image, "base64").toString("latin1"), mimeType, element("avatarName").textContent];
     };
-    assert.deepEqual(await choose("photo.jpg", "image/jpeg", 3024, 4032), [
+    assert.deepEqual(await choose("photo.jpg", JPEG, 3024, 4032), [
         "abc", "image/jpeg", "Avatar: photo.jpg (scaled to 960x1280)",
     ]);
     assert.deepEqual(calls.splice(0), ["0,0,960,1280", "closed"]);
-    assert.deepEqual(await choose("wide.webp", "image/webp", 3840, 2160), [
+    assert.deepEqual(await choose("wide.webp", WEBP, 3840, 2160), [
         "abc", "image/png", "Avatar: wide.webp (scaled to 1478x831)",
     ]);
     // Never enlarged: a big file of few pixels is only encoded again.
-    assert.deepEqual(await choose("few.png", "image/png", 704, 1280), [
+    assert.deepEqual(await choose("few.png", PNG, 704, 1280), [
         "abc", "image/png", "Avatar: few.png (scaled to 704x1280)",
     ]);
     calls.length = 0;
-    assert.deepEqual(await choose("small.webp", "image/webp", 3840, 2160, { size: 2_000_000 }), [
-        "big", "image/webp", "Avatar: small.webp",
+    assert.deepEqual(await choose("small.webp", WEBP, 3840, 2160, 2_000_000), [
+        WEBP, "image/webp", "Avatar: small.webp",
     ]);
     assert.deepEqual(calls, []);
     assert.deepEqual(dialogs, []);
-    // A file that isn't an image keeps the avatar chosen before.
-    assert.deepEqual(await choose("bad.png", "image/png", 0, 0, { bytes: "bad" }), ["big", "image/webp", "Avatar: small.webp"]);
+    // A damaged image keeps the avatar chosen before.
+    assert.deepEqual(await choose("bad.png", PNG, 0, 0), [WEBP, "image/webp", "Avatar: small.webp"]);
     assert.deepEqual(dialogs, ['Could not use "bad.png" as the avatar: The source image could not be decoded.']);
 });
 
@@ -422,7 +454,7 @@ test("the sample avatar is a file in the repo, small enough to send in every set
         FileReader: FakeFileReader,
         fetch: async (url) => {
             const bytes = fs.readFileSync(path.join(__dirname, "../..", url));
-            return { ok: true, blob: async () => ({ type: "image/jpeg", size: bytes.length, bytes }) };
+            return { ok: true, blob: async () => new Blob([bytes]) };
         },
     });
     const dialogs = recordDialogs(context);
@@ -434,73 +466,27 @@ test("the sample avatar is a file in the repo, small enough to send in every set
     assert.ok(image.length < 300_000, `${image.length} characters of base64`); // 8 s at 300 kbit/s.
 });
 
-test("empty avatar images are refused and parameterized or uppercase MIME types are normalized", async () => {
-    let readerCalls = 0;
-    class CountingFileReader extends FakeFileReader {
-        readAsDataURL(blob) {
-            readerCalls++;
-            return super.readAsDataURL(blob);
-        }
-    }
-    let sampleBlob = { type: "IMAGE/PNG; charset=binary", size: 3, bytes: "png" };
-    const { context, element } = loadApp({
-        FileReader: CountingFileReader,
-        fetch: async () => ({ ok: true, blob: async () => sampleBlob }),
+test("an empty avatar image is refused and keeps the previous avatar", async () => {
+        const { context, element } = loadApp({
+        FileReader: FakeFileReader,
+        fetch: async () => ({ ok: true, blob: async () => new Blob([]) }),
     });
     const dialogs = recordDialogs(context);
     element("avatarStockLink").hidden = true;
     element("avatarName").textContent = "Avatar: Piper (stock)";
 
-    // A 0-byte file is refused before reading and leaves the stock avatar untouched.
-    await context.handleAvatarFileInputChange({
-        target: { value: "empty.png", files: [{ name: "empty.png", type: "image/png", size: 0, bytes: "" }] },
-    });
-    assert.equal(readerCalls, 0);
+    await context.handleAvatarFileInputChange({ target: { files: [imageFile("empty.png", "")] } });
     assert.deepEqual(dialogs.splice(0), ['Could not use "empty.png" as the avatar: the image is empty.']);
     assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "", mimeType: "image/png" });
     assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
     assert.equal(element("avatarStockLink").hidden, true);
 
-    // Parameterized uppercase MIME types (e.g. from fetch Content-Type) are accepted and normalized.
-    await context.useSampleAvatar();
-    assert.deepEqual(dialogs.splice(0), []);
-    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "cG5n", mimeType: "image/png" });
-    assert.equal(element("avatarName").textContent, "Avatar: sample image");
+    await context.handleAvatarFileInputChange({ target: { files: [imageFile("face.jpg", JPEG)] } });
     assert.equal(element("avatarStockLink").hidden, false);
-
-    await context.handleAvatarFileInputChange({
-        target: {
-            value: "pic.webp",
-            files: [{ name: "pic.webp", type: "  Image/WebP ; version=1 ", size: 3, bytes: "abc" }],
-        },
-    });
-    assert.deepEqual(dialogs.splice(0), []);
-    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "YWJj", mimeType: "image/webp" });
-    assert.equal(element("avatarName").textContent, "Avatar: pic.webp");
-
-    // Empty base64 (even with non-zero reported size) is refused and keeps the previous avatar.
-    await context.handleAvatarFileInputChange({
-        target: { value: "blank.png", files: [{ name: "blank.png", type: "image/png", size: 4, bytes: "" }] },
-    });
-    assert.deepEqual(dialogs.splice(0), ['Could not use "blank.png" as the avatar: the image is empty.']);
-    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "YWJj", mimeType: "image/webp" });
-    assert.equal(element("avatarName").textContent, "Avatar: pic.webp");
-
-    // A 0-byte sample response is refused and keeps the previous avatar.
-    sampleBlob = { type: "image/png; charset=binary", size: 0, bytes: "" };
     await context.useSampleAvatar();
     assert.deepEqual(dialogs.splice(0), ["Could not load the sample avatar image: the image is empty."]);
-    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "YWJj", mimeType: "image/webp" });
-    assert.equal(element("avatarName").textContent, "Avatar: pic.webp");
-
-    // A file whose type the browser can't tell is rejected with the unsupported-type message.
-    await context.handleAvatarFileInputChange({
-        target: { value: "notype.png", files: [{ name: "notype.png", type: "", size: 3, bytes: "abc" }] },
-    });
-    assert.deepEqual(dialogs.splice(0), [
-        'Could not use "notype.png" as the avatar: use a PNG, JPEG or WebP image.',
-    ]);
-    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "YWJj", mimeType: "image/webp" });
+    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: JPEG_BASE64, mimeType: "image/jpeg" });
+    assert.equal(element("avatarName").textContent, "Avatar: face.jpg");
 });
 
 test("an empty voice file, or one over the size limit, is refused before it is read", async () => {
@@ -537,18 +523,19 @@ test("the avatar image and the selected voice come back after a reload, until an
         return app;
     };
     const first = await load();
-    const image = { name: "face.jpg", type: "image/jpeg", size: 3, bytes: "abc" };
+    const image = imageFile("face.jpg", JPEG);
     await first.context.handleAvatarFileInputChange({ target: { files: [image] } });
     const voice = { name: "ann.wav", arrayBuffer: async () => new ArrayBuffer(8) };
     await first.context.handleAudioFileInputChange({ target: { files: [voice] } });
 
     const second = await load();
-    assert.deepEqual(plainJson(second.context.AppState.customAvatar), { image: "YWJj", mimeType: "image/jpeg" });
+    assert.deepEqual(plainJson(second.context.AppState.customAvatar), { image: JPEG_BASE64, mimeType: "image/jpeg" });
     assert.equal(second.element("avatarName").textContent, "Avatar: face.jpg");
     assert.equal(second.element("avatarStockLink").hidden, false);
     assert.ok(second.context.AppState.customVoiceBase64.length > 0);
     assert.equal(second.context.AppState.customVoiceBase64, first.context.AppState.customVoiceBase64);
     assert.equal(second.element("voice-dropdown").value, "custom-1");
+    assert.equal(second.element("fileName").textContent, "File: ann.wav (12.0 s)");
 
     second.context.useStockAvatar();
     second.element("voice-dropdown").value = "";
@@ -566,13 +553,13 @@ test("the last avatar choice wins over a slower earlier one, which shows no dial
     // "Use the sample image", then a file picked while the sample downloads.
     const sample = context.useSampleAvatar();
     assert.equal(element("avatarName").textContent, "Reading the sample image...");
-    const file = { name: "face.jpg", type: "image/jpeg", size: 3, bytes: "abc" };
+    const file = imageFile("face.jpg", JPEG);
     const upload = context.handleAvatarFileInputChange({ target: { value: file.name, files: [file] } });
     assert.equal(element("avatarName").textContent, "Reading face.jpg...");
     await upload;
-    download.resolve({ ok: true, blob: async () => ({ type: "image/png", size: 3, bytes: "png" }) });
+    download.resolve({ ok: true, blob: async () => new Blob([Buffer.from(PNG, "latin1")]) });
     await sample;
-    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "YWJj", mimeType: "image/jpeg" });
+    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: JPEG_BASE64, mimeType: "image/jpeg" });
     assert.equal(element("avatarName").textContent, "Avatar: face.jpg");
 
     // A sample that fails after "Use the stock avatar" says nothing.
@@ -609,13 +596,13 @@ test("an avatar chosen while connected applies from the next Connect, not the cu
     assert.deepEqual(plainJson(avatars), [["", "image/png"]]);
     // resume() rebuilds the setup from the API object, so a choice made now
     // must not reach it until the user connects again.
-    const file = { name: "face.jpg", type: "image/jpeg", size: 3, bytes: "abc" };
+    const file = imageFile("face.jpg", JPEG);
     await context.handleAvatarFileInputChange({ target: { value: file.name, files: [file] } });
     assert.equal(element("avatarName").textContent, "Avatar: face.jpg");
     assert.equal(avatars.length, 1);
 
     context.connectBtnClick();
-    assert.deepEqual(plainJson(avatars.slice(1)), [["YWJj", "image/jpeg"]]);
+    assert.deepEqual(plainJson(avatars.slice(1)), [[JPEG_BASE64, "image/jpeg"]]);
     context.useStockAvatar();
     assert.equal(avatars.length, 2);
     context.connectBtnClick();
@@ -651,19 +638,24 @@ test("a voice file superseded by another file or a dropdown choice while it is r
     const later = slowFile("later.wav");
     const second = pick(later.file);
     assert.equal(note(), "Reading later.wav...");
-    dropdown.value = "Puck";
-    for (const listener of dropdown.listeners.change) listener({ target: dropdown });
-    assert.equal(note(), "File: fast.wav (12.0 s)");
+    const choose = (value) => {
+        dropdown.value = value;
+        for (const listener of dropdown.listeners.change) listener({ target: dropdown });
+    };
+    choose("");
+    assert.equal(note(), ""); // The note is about the selected voice.
     later.read.resolve(new ArrayBuffer(8));
     await second;
     assert.deepEqual(added, ["fast.wav"]);
-    assert.equal(dropdown.value, "Puck");
+    assert.equal(dropdown.value, "");
     assert.equal(context.AppState.customVoiceBase64, "");
     assert.equal(dialogs.length, 1);
     assert.match(dialogs[0], /^Branded voice "fast.wav" is selected/);
+    assert.equal(note(), "");
+    choose("custom-1");
     assert.equal(note(), "File: fast.wav (12.0 s)");
 
-    // So does the note after a file that can't be read, or a take recorded meanwhile.
+    // A file that can't be read puts the note back; a take recorded meanwhile has none.
     const bad = slowFile("bad.wav");
     const third = pick(bad.file);
     bad.read.reject(new Error("gone"));
@@ -671,7 +663,7 @@ test("a voice file superseded by another file or a dropdown choice while it is r
     assert.equal(note(), "File: fast.wav (12.0 s)");
     pick(slowFile("never.wav").file);
     context.addBrandedVoice("Kai", "take");
-    assert.equal(note(), "File: fast.wav (12.0 s)");
+    assert.equal(note(), "");
 });
 
 test("a recording stops itself at the sample limit and is kept, cut to the limit", async () => {
@@ -767,7 +759,11 @@ test("closing the dialog cancels the recording's timer", async () => {
     assert.notEqual(element("recordStatus").textContent, "Processing recorded sample...");
 });
 
-test("Stop works after the voice name is cleared, and the voice keeps the name it started with", async () => {
+test("a take gets the name as corrected meanwhile, or the one it started with if that was cleared", async () => {
+    for (const [typed, saved] of [["  ", "Kai"], [" Kai 2 ", "Kai 2"]]) await recordRenamed(typed, saved);
+});
+
+async function recordRenamed(typed, saved) {
     const devices = fakeRecordingDevices();
     const OfflineAudioContext = fakeOfflineAudioContext(12);
     const { context, element } = loadApp({ ...devices.globals, OfflineAudioContext, FileReader: FakeFileReader, Blob });
@@ -780,22 +776,22 @@ test("Stop works after the voice name is cleared, and the voice keeps the name i
     await click;
     context.AppState.recordingStartTime -= 11000; // Past the 10 s minimum.
 
-    element("newVoiceName").value = "  ";
+    element("newVoiceName").value = typed;
     await context.handleRecordClick();
     assert.equal(devices.recorders[0].state, "inactive");
     assert.equal(context.AppState.isRecording, false);
     await flush();
     assert.equal(devices.prompts[0].track.stopped, true);
     assert.ok(context.AppState.customVoiceBase64.length > 0);
-    assert.deepEqual(voices, ["Kai"]);
-    assert.match(element("dialogMessage").textContent, /^New branded voice "Kai" has been created/);
+    assert.deepEqual(voices, [saved]);
+    assert.ok(element("dialogMessage").textContent.startsWith(`New branded voice "${saved}" has been created`));
 
     // Starting a take still needs a name.
     context.openModal();
     await context.handleRecordClick();
     assert.equal(devices.prompts.length, 1);
     assert.equal(element("dialogMessage").textContent, "Please enter a name for the reference voice.");
-});
+}
 
 test("recording a branded voice ends an open turn and silences the session's mic until the take ends", async () => {
     for (const transport of ["websocket", "webrtc"]) {

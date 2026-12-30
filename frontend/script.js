@@ -796,7 +796,6 @@ function initDOMEventListeners() {
     if (voiceDropdown) {
         voiceDropdown.addEventListener("change", () => {
             AppState.voiceAttempt++; // A voice file still being read doesn't replace this choice.
-            endReading("fileName");
             selectBrandedVoice();
         });
     }
@@ -1145,8 +1144,7 @@ const SCALED_AVATAR_PIXELS = 1280 * 960;
 // for the JSON envelope and rejects oversized files at pick time rather than
 // failing every Connect with HTTP 413.
 const MAX_FC_FILE_BYTES = 512 * 1024;
-const AVATAR_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
-const BrandedVoices = new Map(); // voice-dropdown value -> { name, base64 }, a WAV file
+const BrandedVoices = new Map(); // voice-dropdown value -> { name, base64, note }, a WAV file
 const STOCK_AVATAR_NOTE = "Avatar: Piper (stock)";
 // What the voice file's and the avatar's notes say while no file is being read.
 const fileNotes = { fileName: "", avatarName: STOCK_AVATAR_NOTE };
@@ -1239,14 +1237,13 @@ function formatKilobytes(bytes) {
     return `${Math.ceil(bytes / 1024)} KB`;
 }
 
-/** Adds a voice to the Branded Voice dropdown and selects it. */
-function addBrandedVoice(name, base64) {
+/** Adds a voice to the Branded Voice dropdown and selects it. `note` is shown while it is selected. */
+function addBrandedVoice(name, base64, note = "") {
     const dropdown = AppUI.getControl("voice-dropdown");
     if (!dropdown) return;
     AppState.voiceAttempt++; // Supersedes voice files still being read.
-    endReading("fileName");
     const id = `custom-${BrandedVoices.size + 1}`;
-    BrandedVoices.set(id, { name, base64 });
+    BrandedVoices.set(id, { name, base64, note });
     const option = document.createElement("option");
     option.value = id;
     option.textContent = name;
@@ -1259,6 +1256,7 @@ function selectBrandedVoice() {
     const dropdown = AppUI.getControl("voice-dropdown");
     const voice = dropdown && BrandedVoices.get(dropdown.value);
     AppState.customVoiceBase64 = voice ? voice.base64 : "";
+    setFileNote("fileName", voice ? voice.note : "");
     keepInTab(VOICE_KEY, voice ? JSON.stringify(voice) : "");
 }
 
@@ -1266,8 +1264,8 @@ function selectBrandedVoice() {
 function restoreBrandedVoice() {
     const kept = keptInTab(VOICE_KEY);
     if (!kept) return;
-    const { name, base64 } = JSON.parse(kept);
-    addBrandedVoice(name, base64);
+    const { name, base64, note } = JSON.parse(kept);
+    addBrandedVoice(name, base64, note);
 }
 
 // --- Custom avatar image ---
@@ -1289,12 +1287,21 @@ async function scaleAvatarImage(blob, mimeType) {
     return { blob: await canvas.convertToBlob({ type, quality: 0.95 }), size: `${canvas.width}x${canvas.height}` };
 }
 
+/**
+ * The type of an image the Live API takes, or "" for any other file. Read from
+ * its first bytes: the browser goes by the name, and a saved "photo.jpg" can
+ * be WebP, AVIF or HEIC.
+ * @param {Blob} blob
+ */
+async function avatarImageType(blob) {
+    const start = String.fromCharCode(...new Uint8Array(await blob.slice(0, 12).arrayBuffer()));
+    if (start.startsWith("\x89PNG")) return "image/png";
+    if (start.startsWith("\xff\xd8\xff")) return "image/jpeg";
+    return start.startsWith("RIFF") && start.endsWith("WEBP") ? "image/webp" : "";
+}
+
 /** Sets the avatar image, unless a later avatar choice than `attempt` was made meanwhile. */
 async function setAvatarImage(blob, name, attempt) {
-    const mimeType = blob.type.split(";", 1)[0].trim().toLowerCase();
-    if (!AVATAR_IMAGE_TYPES.has(mimeType)) {
-        throw new Error("use a PNG, JPEG or WebP image.");
-    }
     if (blob.size === 0) {
         throw new Error("the image is empty.");
     }
@@ -1303,12 +1310,13 @@ async function setAvatarImage(blob, name, attempt) {
             `it is ${formatMegabytes(blob.size)}; images are limited to ${formatMegabytes(MAX_AVATAR_IMAGE_BYTES)}.`
         );
     }
+    const mimeType = await avatarImageType(blob);
+    if (!mimeType) {
+        throw new Error("its content isn't a PNG, JPEG or WebP image.");
+    }
     const scaled = blob.size > MAX_UNSCALED_AVATAR_BYTES ? await scaleAvatarImage(blob, mimeType) : null;
     const base64 = await blobToBase64(scaled ? scaled.blob : blob);
     if (attempt !== AppState.avatarAttempt) return;
-    if (!base64) {
-        throw new Error("the image is empty.");
-    }
     const avatar = { image: base64, mimeType: scaled ? scaled.blob.type : mimeType };
     const note = `Avatar: ${name}${scaled ? ` (scaled to ${scaled.size})` : ""}`;
     showCustomAvatar(avatar, note);
@@ -1384,8 +1392,7 @@ async function handleAudioFileInputChange(event) {
         }
         const { base64, durationS, originalS, skippedS } = await toVoiceSample(await file.arrayBuffer());
         if (attempt !== AppState.voiceAttempt) return;
-        addBrandedVoice(file.name, base64);
-        setFileNote("fileName", `File: ${file.name} (${durationS.toFixed(1)} s)`);
+        addBrandedVoice(file.name, base64, `File: ${file.name} (${durationS.toFixed(1)} s)`);
         let cutNote = "";
         if (skippedS > 0) {
             cutNote = `The ${durationS.toFixed(1)} s after the silence at its start are used as the sample. `;
@@ -3202,8 +3209,7 @@ function recordedSeconds() {
 
 async function handleRecordClick() {
     if (AppState.isRecording) {
-        // The take is saved under the name it started with, so Stop works
-        // even if the name box has since been cleared. It is shown as
+        // Works even if the name box has since been cleared. It is shown as
         // unavailable until the take is long enough.
         if (recordedSeconds() >= MIN_VOICE_SAMPLE_S) stopRecording();
     } else {
@@ -3296,13 +3302,15 @@ async function handleRecordClick() {
                         );
                         return;
                     }
-                    addBrandedVoice(voiceName, base64);
+                    // The name may have been corrected during the take.
+                    const name = nameInput?.value.trim() || voiceName;
+                    addBrandedVoice(name, base64);
                     // Close first, so the message dialog returns focus to the page.
                     closeModal();
                     AppUI.showModal(
                         (reachedLimit ? `Recording stopped at the ${MAX_VOICE_SAMPLE_S} s limit. ` : "") +
                         micStopped +
-                        `New branded voice "${voiceName}" has been created and selected. ` +
+                        `New branded voice "${name}" has been created and selected. ` +
                         "It applies from the next connection."
                     );
                 } catch (error) {
