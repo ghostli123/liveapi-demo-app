@@ -1562,6 +1562,30 @@ const scenarios = {
         );
     },
 
+    async "a screen reader gets each menu's choice, and Tab skips the input preview"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.waitForFunction(() => AppState.preferredTransport);
+        const picked = "Kore";
+        await page.evaluate((voice) => (document.getElementById("voiceName").value = voice), picked);
+        await framesDrawn(page);
+        const menus = await page.evaluate(() =>
+            [...document.querySelectorAll("md-outlined-select")].map((select) => {
+                const id = select.shadowRoot.querySelector("[role=combobox]").getAttribute("aria-describedby");
+                const description = select.shadowRoot.getElementById(id)?.textContent.trim();
+                return { id: select.id, description, shown: select.displayText.trim() };
+            })
+        );
+        check(menus.find(({ id }) => id === "voiceName").shown.startsWith(picked), `the voice menu doesn't show ${picked}`);
+        // Chrome says the choice by itself, and would say it again.
+        const wrong = menus.filter(({ description, shown }) => description !== (BROWSER === "firefox" ? shown : ""));
+        check(wrong.length === 0, `descriptions of menus: ${JSON.stringify(wrong)}`);
+
+        await page.locator("#metrics-icon").focus();
+        await page.keyboard.press("Tab");
+        const next = await page.evaluate(() => document.activeElement.id);
+        check(next === "video_player", `Tab goes from the metrics to ${next}`);
+    },
+
     async "Arabic text runs right to left, and a translation has its language"(browser, run) {
         const page = await run.newPage(browser);
         await page.evaluate(() => {

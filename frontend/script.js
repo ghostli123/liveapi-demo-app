@@ -864,6 +864,7 @@ function initDOMEventListeners() {
 
     initMetricsDisclosure();
     initShortcuts();
+    if (/Firefox\//.test(navigator.userAgent)) document.querySelectorAll("md-outlined-select").forEach(describeByValue);
 }
 
 /** Opens or closes the metrics panel and tells assistive technology which. */
@@ -930,6 +931,12 @@ async function showShortcut(id, label, ariaKeys) {
     button.title += ` (${label})`;
     await button.updateComplete;
     button.shadowRoot?.querySelector("button")?.setAttribute("aria-keyshortcuts", ariaKeys);
+}
+
+/** Firefox tells screen readers only a menu's label, so its choice becomes the description. Chrome would say it twice. */
+async function describeByValue(select) {
+    await select.updateComplete;
+    select.shadowRoot?.querySelector("#field")?.setAttribute("aria-describedby", "label"); // The shown choice's ID.
 }
 
 /** On a layout without Latin letters (Russian, Arabic...) the key's place counts, as for the browser's own shortcuts. */
