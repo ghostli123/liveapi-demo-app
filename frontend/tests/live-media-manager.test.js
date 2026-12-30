@@ -1019,10 +1019,14 @@ async function webRtcSessionWithManualTimers({ onSetRemote } = {}) {
             pc = this;
             this.iceGatheringState = "complete";
             this.connectionState = "new";
+            this.transport = { state: "new" };
             this.localDescription = { sdp: "v=0\r\n" };
         }
         createDataChannel() { return { close() {} }; }
-        addTransceiver() { return { sender: fakeSender(), receiver: { track: {} }, mid: null }; }
+        addTransceiver() {
+            const sender = { ...fakeSender(), transport: this.transport };
+            return { sender, receiver: { track: {} }, mid: null };
+        }
         async setLocalDescription() {}
         async setRemoteDescription() {
             if (onSetRemote) onSetRemote(this);
@@ -1099,6 +1103,22 @@ test("completeSession doesn't arm connectTimer if connected already fired during
     assert.deepEqual(failures, []);
     setState("failed");
     assert.deepEqual(failures, ["failed after connecting"]);
+});
+
+test("a WebRTC session whose transports connected counts as connected while Safari says connecting", async () => {
+    for (const state of ["connected", "connecting"]) {
+        const { stateEl, failures, connectTimers, setState } = await webRtcSessionWithManualTimers({
+            onSetRemote(pc) {
+                pc.connectionState = "connecting";
+                pc.onconnectionstatechange();
+                pc.transport.state = state;
+            },
+        });
+        assert.equal(stateEl.textContent, state);
+        assert.equal(connectTimers().length, state === "connected" ? 0 : 1);
+        setState("failed");
+        assert.deepEqual(failures, [state === "connected" ? "failed after connecting" : "failed"]);
+    }
 });
 
 test("completeSession doesn't arm connectTimer if connected then disconnected fired during setRemoteDescription", async () => {

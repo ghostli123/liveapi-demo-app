@@ -19,7 +19,7 @@ Two transports are available:
 - **WebSocket**: audio, camera frames (JPEG), and the model's audio and MP4 video all travel as JSON over the WebSocket.
 - **WebRTC**: the WebSocket only carries setup and control messages; media flows over a WebRTC peer connection, which gives lower latency. Not every endpoint supports it. If it can't connect within 15 seconds, e.g. because the network blocks UDP, the app reconnects with media over the WebSocket for the rest of the session and says so in the chat log. The conversation continues if the server had already sent a resumption handle, otherwise it starts over. Later connections use the WebSocket right away, until you pick WebRTC in the Transport menu again, reload the page, or the computer goes offline and back online.
 
-Both transports are tested in Chrome and Firefox. Safari support is intended but untested in Safari itself; the browser checks also run in WebKit, its engine (see [Development](#development)).
+Both transports are tested in Chrome and Firefox. Safari support is intended but untested in Safari itself; the browser checks also run in WebKit, its engine, on Linux and macOS (see [Development](#development)).
 
 ## Coding agent skill
 
@@ -177,7 +177,7 @@ npx playwright-core install firefox  # once, for --browser=firefox
 npm run e2e -- --server=http://localhost:8080 --browser=firefox
 ```
 
-WebKit is Safari's engine, but Playwright's build of it isn't Safari: on Linux it has no camera, microphone or `MediaRecorder`, so the script gives the page a stand-in picture and tone, and the audio, video and permission code of macOS and iOS stays untested. Install it with `npx playwright-core install --with-deps webkit`.
+WebKit is Safari's engine, but Playwright's build of it isn't Safari: on Linux it has no camera, microphone or `MediaRecorder`, so the script gives the page a stand-in picture and tone on every system. GitHub Actions also runs it on Macs, with Apple's audio and video code; Apple's camera, microphone and permission code, and all of iOS, stay untested. Install it with `npx playwright-core install --with-deps webkit`.
 
 `scripts/mock_live_api.py` stands in for the Live API, so sessions run without credentials or quota. The backend reaches the `autopush-common` environment over plain `ws://127.0.0.1:--common_bag_ws_port`, so point that port at the mock and run the e2e checks with `--mock`, which selects that environment:
 

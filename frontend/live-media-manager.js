@@ -1550,6 +1550,17 @@ class G3RtcWebRtcManager {
         }
         this.startStatsPolling();
 
+        // Safari can leave connectionState at "connecting" for good when the media
+        // connected before the answer was fully applied (a WebKit bug, seen with
+        // round trips of a few ms), so ask the transports.
+        if (
+            pc.connectionState === "connecting" &&
+            [this.audioSender, this.videoSender].every((sender) => sender?.transport?.state === "connected")
+        ) {
+            G3RtcWebRtcManager.showState("connected");
+            this.hasConnected = true;
+        }
+
         // If no candidate pair works, the connection can sit in "connecting"
         // without ever reaching "failed", so give up after a timeout. Cleared
         // once connected (see onconnectionstatechange above), and skipped if
