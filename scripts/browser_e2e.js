@@ -22,10 +22,11 @@
 // scenario that passes with some of its checks left out prints "PASS*" and
 // says which.
 
-/* global window, document, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, AppState, handleSessionResumptionReconnect,
+/* global window, document, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, MediaDevices, WakeLock, AppState, handleSessionResumptionReconnect,
    addMessageToChat, axe -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox, webkit } = require("playwright-core");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { usedIcons } = require("./build_fonts.js");
 
@@ -65,15 +66,16 @@ function isTimeoutError(error) {
 
 // Playwright's WebKit has no fake devices and refuses the real ones, so the page
 // gets a moving picture and a tone. As in Safari, the devices have no IDs or
-// names until a page load's first request.
+// names until a page load's first request. On the prototype, as WebKit may drop
+// what is set on navigator.mediaDevices itself before the app uses it.
 function fakeWebKitDevices() {
     let granted = false;
-    navigator.mediaDevices.enumerateDevices = async () =>
+    MediaDevices.prototype.enumerateDevices = async () =>
         ["audioinput", "videoinput"].map((kind) => {
             const name = granted ? `fake ${kind}` : "";
             return { kind, deviceId: name, label: name, groupId: "", toJSON: () => ({}) };
         });
-    navigator.mediaDevices.getUserMedia = async ({ audio, video }) => {
+    MediaDevices.prototype.getUserMedia = async ({ audio, video }) => {
         granted = true;
         const stream = new MediaStream();
         if (audio) {
@@ -303,20 +305,25 @@ async function checkResumedAfterLoss(page, cause = "Lost the connection to the s
 // API would. window.answerers holds the peers, the newest last. With blocked,
 // they can't be reached, as on a network without UDP.
 async function answerWebRtcInPage(page, { blocked = false } = {}) {
-    await page.evaluate(async (blocked) => {
+    const addresses = Object.values(os.networkInterfaces()).flat();
+    const { address } = addresses.find((a) => a.family === "IPv4" && !a.internal) ?? { address: "127.0.0.1" };
+    await page.evaluate(async ({ blocked, address }) => {
         // Browsers hide local addresses behind .local names, which not every
-        // machine can look up, from pages that don't use the microphone.
+        // machine can look up, from pages that don't use the microphone. The
+        // stand-in microphone in WebKit doesn't count, so put the address back,
+        // except for a blocked peer, which could connect before it closes.
+        const showAddress = (sdp) => (blocked ? sdp : sdp.replace(/[\w-]+\.local\b/g, address));
         window.capture = await navigator.mediaDevices.getUserMedia({ audio: true });
         window.answerers = [];
         const answer = async (offerSdp) => {
             const peer = new RTCPeerConnection();
             window.answerers.push(peer);
-            await peer.setRemoteDescription({ type: "offer", sdp: offerSdp });
+            await peer.setRemoteDescription({ type: "offer", sdp: showAddress(offerSdp) });
             await peer.setLocalDescription();
             while (peer.iceGatheringState !== "complete") await new Promise((resolve) => setTimeout(resolve, 50));
             const { sdp } = peer.localDescription;
             if (blocked) peer.close();
-            return sdp;
+            return showAddress(sdp);
         };
         const api = AppState.geminiLiveApi;
         let answerSdp;
@@ -333,7 +340,7 @@ async function answerWebRtcInPage(page, { blocked = false } = {}) {
             message.setupComplete.rtcSetupComplete = { answerSdp: await answerSdp };
             receive({ data: JSON.stringify(message) });
         };
-    }, blocked);
+    }, { blocked, address });
 }
 
 // Runs axe-core in the page and returns its WCAG 2.1 A/AA and best-practice
@@ -1295,11 +1302,10 @@ const scenarios = {
     async "the picked microphone and speaker come back after a reload"(browser, run) {
         const page = await run.newPage(browser);
         await page.addInitScript(() => {
-            const { mediaDevices } = navigator;
-            const getUserMedia = mediaDevices.getUserMedia.bind(mediaDevices);
-            mediaDevices.getUserMedia = (constraints) => {
+            const { getUserMedia } = MediaDevices.prototype;
+            MediaDevices.prototype.getUserMedia = function (constraints) {
                 /** @type {any} */ (window).askedFor = constraints;
-                return getUserMedia(constraints);
+                return getUserMedia.call(this, constraints);
             };
         });
         const reload = async () => {
@@ -1798,12 +1804,13 @@ const scenarios = {
     async "GoAway resumes the session"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
-        // The screen stays on from Connect to Disconnect.
+        // The screen stays on from Connect to Disconnect. On the prototype, as
+        // WebKit may drop what is set on navigator.wakeLock itself.
         await page.evaluate(() => {
             window.wakeLocks = [];
-            const request = navigator.wakeLock.request.bind(navigator.wakeLock);
-            navigator.wakeLock.request = async (type) => {
-                const lock = await request(type);
+            const { request } = WakeLock.prototype;
+            WakeLock.prototype.request = async function (type) {
+                const lock = await request.call(this, type);
                 window.wakeLocks.push(lock);
                 return lock;
             };
@@ -2143,7 +2150,10 @@ const scenarios = {
         );
         check(mic === "live", `the WebSocket's microphone is ${mic}`);
         // Firefox processes no audio on a machine without a sound device, as in CI.
-        if (BROWSER !== "firefox") check(received.audio > 0, "no audio went over the WebSocket");
+        // WebKit starts the microphone's AudioContext this long after a click only
+        // while the page uses a real one.
+        if (BROWSER === "webkit") run.notChecked("the audio sent over the WebSocket (WebKit has a stand-in microphone)");
+        else if (BROWSER !== "firefox") check(received.audio > 0, "no audio went over the WebSocket");
         const shown = await page.evaluate(() => [
             document.getElementById("active-transport").textContent,
             document.getElementById("webrtc-state").textContent,
