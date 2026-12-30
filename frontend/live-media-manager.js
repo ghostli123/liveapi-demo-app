@@ -988,6 +988,10 @@ class LiveVideoOutputManager {
             if (buffered.length === 0) return;
             const liveEdge = buffered.end(buffered.length - 1);
             if (liveEdge - video.currentTime > VIDEO_MAX_LAG_S) {
+                // Before the jump: WebKit on Linux goes on at the old speed
+                // when the rate changes during a seek, and runs out of video.
+                this.catchingUp = false;
+                video.playbackRate = 1;
                 video.currentTime = liveEdge - 0.3;
             }
         });

@@ -1685,6 +1685,28 @@ test("playback that falls behind plays faster until it is close to the newest vi
     assert.equal(rateAt(1, 4), 1.25);
 });
 
+test("playing after a pause is back at normal speed before it jumps to the newest video", () => {
+    const { manager, fake, video } = videoOutputWithFakeMediaSource();
+    manager.initMediaSource();
+    fake.mediaSources[0].open();
+    let position = 5;
+    const jumps = [];
+    Object.defineProperty(video, "currentTime", {
+        get: () => position,
+        set: (value) => {
+            position = value;
+            jumps.push([value, video.playbackRate]);
+        },
+    });
+    fake.buffered = [0, 20]; // Video that came during the pause.
+    manager.playVideoChunk(VIDEO_CHUNK, "video/mp4");
+    assert.equal(video.playbackRate, 1.25);
+    video.emit("play");
+    assert.deepEqual(jumps, [[19.7, 1]]); // WebKit ignores a new rate during a seek.
+    manager.playVideoChunk(VIDEO_CHUNK, "video/mp4");
+    assert.equal(video.playbackRate, 1);
+});
+
 test("a full buffer with the playhead stopped drops stale video and keeps the live chunk", () => {
     const { manager, fake, video, errors } = videoOutputWithFakeMediaSource();
     manager.initMediaSource();
