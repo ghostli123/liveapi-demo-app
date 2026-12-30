@@ -334,6 +334,8 @@ class GeminiLiveAPI {
         // Handles webSocket's connection as lost, though it hasn't closed.
         /** @type {(reason: string) => void} */
         this.loseConnection = () => {};
+        // Resumes the session soon if webSocket's connection no longer works.
+        this.checkConnection = () => {};
         this.transportMode = "webrtc";
         this.webRtcManager = new G3RtcWebRtcManager();
         this.webRtcManager.onConnectionFailed = (hadConnected) => {
@@ -1344,6 +1346,16 @@ class GeminiLiveAPI {
             }, Math.min(ms, MAX_TIMEOUT_MS));
         };
         expectAnswer(SHORT_TRY_MS);
+        // For when the network is back: with another address the connection is
+        // dead, but Chrome doesn't say so, and the watch above takes 20-30 s.
+        this.checkConnection = () => {
+            if (this.webSocket !== webSocket || !this.isSetupComplete || !this.heartbeatMs || !this.canResume()) return;
+            this.sendMessage({ ping: {} }); // Answered with a heartbeat; any message clears the timer.
+            clearTimeout(quietTimer);
+            quietTimer = setTimeout(() => {
+                if (this.webSocket === webSocket) lose("no answer since the network came back");
+            }, SHORT_TRY_MS);
+        };
 
         // An error is always followed by a close event, which reports it.
         webSocket.onerror = (event) => {

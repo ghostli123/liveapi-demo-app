@@ -887,6 +887,44 @@ test("a connection with no heartbeats is treated as dropped, though no close arr
     assert.deepEqual(plain(api.errors), []);
 });
 
+test("when the network is back, a connection that no longer answers resumes soon", async () => {
+    for (const answered of [true, false]) {
+        const { api, waits } = await openedResume();
+        api.onReconnectNeeded = () => (api.reconnects = (api.reconnects ?? 0) + 1);
+        const { webSocket } = api;
+        const sent = [];
+        webSocket.readyState = 1;
+        webSocket.send = (data) => sent.push(data);
+        const count = waits.length;
+        api.heartbeatMs = 10000;
+        api.latestResumptionHandle = "h1";
+        api.checkConnection(); // Not set up yet: the resume has its own limits.
+        api.latestResumptionHandle = "";
+        webSocket.onmessage({ data: '{"setupComplete": {}}' });
+        api.checkConnection(); // Without a handle, a loss would end the session.
+        webSocket.onmessage({ data: '{"sessionResumptionUpdate": {"newHandle": "h2"}}' });
+        api.heartbeatMs = 0;
+        api.checkConnection(); // The server doesn't send heartbeats.
+        assert.deepEqual(sent, []);
+
+        api.heartbeatMs = 10000;
+        api.checkConnection();
+        assert.deepEqual(sent, ['{"ping":{}}']); // What the backend looks for.
+        const wait = waits.at(-1);
+        assert.ok(waits.length > count);
+        assert.equal(wait.ms, 4000);
+        if (answered) {
+            webSocket.onmessage({ data: '{"heartbeat": {}}' });
+            assert.equal(wait.cleared, true);
+        } else {
+            assert.ok(!wait.cleared);
+            wait.fn();
+        }
+        assert.equal(api.reconnects, answered ? undefined : 1);
+        assert.deepEqual(plain(api.errors), []);
+    }
+});
+
 test("a server that sends no heartbeats isn't expected to", async () => {
     const { api, tick } = await heartbeatSession(0);
     assert.equal(api.heartbeatMs, 0);

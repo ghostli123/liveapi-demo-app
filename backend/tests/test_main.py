@@ -3423,6 +3423,25 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 await ws.close()
         self.assertEqual(upstream.received, ["still there?"])
 
+    async def test_ping_gets_a_heartbeat_at_once(self):
+        ping = '{"ping":{}}'
+        async with FakeUpstream() as upstream:
+            with flagsaver.flagsaver(
+                common_bag_ws_port=upstream.port, ws_heartbeat_s=600
+            ):
+                await self.connect_session("s-ping")
+                ws = await self.client.ws_connect("/ws?session_id=s-ping")
+                await ws.send_str("setup")
+                self.assertEqual(await ws.receive_json(timeout=5), {"echo": "setup"})
+                for _ in range(2):
+                    await ws.send_str(ping)
+                    self.assertEqual(
+                        await ws.receive_json(timeout=5), {"heartbeat": {}}
+                    )
+                await ws.close()
+        # Only the proxy hears about it.
+        self.assertEqual(upstream.received, ["setup"])
+
     async def test_video_frames_are_acknowledged(self):
         frame = '{"realtime_input":{"video":{"mime_type":"image/jpeg","data":"AAA="}}}'
         audio = '{"realtime_input":{"media_chunks":[{"data":"AAA="}]}}'

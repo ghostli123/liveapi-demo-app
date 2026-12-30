@@ -472,6 +472,11 @@ def _is_valid_session_id(session_id: Any) -> TypeGuard[str]:
 # --- ADAPTER CLASS ---
 
 
+# The page asks for a heartbeat now, to see if its connection still works
+# (checkConnection() in gemini-live-api.js).
+_PING_MESSAGE = '{"ping":{}}'
+
+
 class AiohttpToWebsocketsAdapter:
     """Gives an aiohttp WebSocketResponse the send/recv interface of a websockets connection."""
 
@@ -479,6 +484,7 @@ class AiohttpToWebsocketsAdapter:
         self.aio_ws = aio_ws
         self._path = request_path
         self.received_any = False
+        self.pinged = asyncio.Event()
 
     async def send(self, data):
         if isinstance(data, bytes):
@@ -488,6 +494,9 @@ class AiohttpToWebsocketsAdapter:
 
     async def recv(self):
         msg = await self.aio_ws.receive()
+        while msg.type == web.WSMsgType.TEXT and msg.data == _PING_MESSAGE:
+            self.pinged.set()  # Not for the Live API.
+            msg = await self.aio_ws.receive()
         if msg.type in (web.WSMsgType.TEXT, web.WSMsgType.BINARY):
             self.received_any = True
             return msg.data
@@ -533,7 +542,7 @@ def _browser_heartbeat_s() -> float:
 async def _send_heartbeats(
     client: AiohttpToWebsocketsAdapter, interval_s: float
 ) -> None:
-    """Sends the browser a small message every interval_s until it's gone.
+    """Sends the browser a small message every interval_s, or sooner if it asks.
 
     Page scripts can't see WebSocket pings, so without these a connection that
     died without a close (a VPN or Wi-Fi loss) looks like a quiet session. Nor
@@ -541,7 +550,11 @@ async def _send_heartbeats(
     first one the page sends, hasn't arrived in full.
     """
     while True:
-        await asyncio.sleep(interval_s)
+        try:
+            await asyncio.wait_for(client.pinged.wait(), interval_s)
+        except TimeoutError:
+            pass
+        client.pinged.clear()
         try:
             await client.send(
                 '{"heartbeat": {}}'

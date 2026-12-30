@@ -321,6 +321,9 @@ test("after WebRTC couldn't connect, Connect uses the WebSocket until WebRTC is 
     };
     const fire = (type, detail) => menu.listeners[type].forEach((listener) => listener({ target: menu, detail }));
 
+    let checks = 0;
+    app.api.checkConnection = () => checks++;
+
     app.api.onTransportFallback(); // The endpoint has no WebRTC; another one may.
     assert.equal(connect(), "webrtc");
     for (const retry of [
@@ -337,6 +340,7 @@ test("after WebRTC couldn't connect, Connect uses the WebSocket until WebRTC is 
         retry();
         assert.equal(connect(), "webrtc");
     }
+    assert.equal(checks, 1); // A session's connection may not have survived.
 });
 
 /** A `loadSession()` app with `handle` in the field, its chat, and Disconnect. */

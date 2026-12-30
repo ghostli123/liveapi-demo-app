@@ -845,7 +845,10 @@ function initDOMEventListeners() {
         });
     }
     // Perhaps on another network.
-    window.addEventListener("online", () => (AppState.webRtcBlocked = false));
+    window.addEventListener("online", () => {
+        AppState.webRtcBlocked = false;
+        AppState.geminiLiveApi.checkConnection();
+    });
 
     const textMessage = AppUI.getControl("text-message");
     if (textMessage) {

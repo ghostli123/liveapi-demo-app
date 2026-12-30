@@ -1992,6 +1992,31 @@ const scenarios = {
         await checkResumedAfterLoss(page);
     },
 
+    async "the network coming back resumes the session only if its connection is dead"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        const answers = [];
+        let asked = false;
+        page.on("websocket", (socket) => {
+            socket.on("framesent", ({ payload }) => (asked ||= payload === '{"ping":{}}'));
+            socket.on("framereceived", ({ payload }) => asked && answers.push(payload));
+        });
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        const sessionId = await getSessionId(page);
+        await say(page, "Hello.");
+        await waitForHandle(page);
+        const comeBack = () => page.evaluate(() => void window.dispatchEvent(new Event("online")));
+        await comeBack();
+        await page.waitForTimeout(5000); // The page gives the server 4 s.
+        check(answers[0] === '{"heartbeat": {}}', `the server answered with ${answers[0]}`);
+        check((await getSessionId(page)) === sessionId, "a connection that still works was replaced");
+        // Without a close, as when the computer's address changed.
+        await page.evaluate(() => (AppState.geminiLiveApi.webSocket.onmessage = null));
+        await comeBack();
+        await waitForNewSession(page, sessionId, 9000); // The heartbeats alone take 20 s or more.
+        await checkResumedAfterLoss(page);
+    },
+
     async "a WebRTC connection that fails resumes the session"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
