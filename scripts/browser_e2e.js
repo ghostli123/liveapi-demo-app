@@ -22,7 +22,7 @@
 // scenario that passes with some of its checks left out prints "PASS*" and
 // says which.
 
-/* global window, document, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, MediaDevices, WakeLock, AppState, handleSessionResumptionReconnect,
+/* global window, document, requestAnimationFrame, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, MediaDevices, WakeLock, AppState, handleSessionResumptionReconnect,
    addMessageToChat, axe -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox, webkit } = require("playwright-core");
 const fs = require("fs");
@@ -465,8 +465,14 @@ async function annotateFailure(name, error, pages) {
     console.log(`::error ${properties.join(",")}::${data(message)}`);
 }
 
+// The page follows size changes when it draws, which a busy machine may not do for a second.
+async function framesDrawn(page) {
+    await page.waitForTimeout(300);
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+}
+
 // Camera frames reach the server, and show new pictures also while the preview is out of view.
-async function cameraKeepsSending(page) {
+async function cameraKeepsSending(page, run) {
     // The page sends a frame only once the server has the one before.
     let received = 0;
     let pictures = [];
@@ -492,8 +498,14 @@ async function cameraKeepsSending(page) {
     pictures = [];
     const scrolledDeadline = Date.now() + 20000;
     while (pictures.length < 4 && Date.now() < scrolledDeadline) await page.waitForTimeout(200);
+    check(pictures.length >= 4, `${pictures.length} frames in 20 s with the preview out of view`);
     const different = new Set(pictures).size;
-    check(different >= 3, `${different} different pictures in ${pictures.length} frames with the preview out of view`);
+    if (BROWSER === "webkit") {
+        // Its Linux build freezes about every third video of a stream from the start, in view or not, on any page.
+        run.notChecked("that the camera's picture moves (WebKit's Linux video player can freeze)");
+    } else {
+        check(different >= 3, `${different} different pictures in ${pictures.length} frames with the preview out of view`);
+    }
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.click("#cameraBtn md-filled-icon-button");
     await endSession(page);
@@ -615,14 +627,14 @@ const scenarios = {
         await page.evaluate(() => {
             for (let i = 0; i < 60; i++) addMessageToChat(`Line ${i}`, "model");
         });
-        await page.waitForTimeout(300);
+        await framesDrawn(page);
         // The input preview takes the room as a line arrives, so the line's
         // scroll event comes after the chat has shrunk.
         await page.evaluate(() => {
             addMessageToChat("The newest line", "model");
             document.querySelector(".input-container").style.height = "400px";
         });
-        await page.waitForTimeout(300);
+        await framesDrawn(page);
         const short = await chat();
         check(short.height < tall.height, "a taller input preview didn't shrink the chat");
         check(short.hidden < 24, `the newest line is ${short.hidden} px below the chat's view`);
@@ -631,7 +643,7 @@ const scenarios = {
             document.querySelector(".input-container").style.height = "";
             document.getElementById("text-chat").style.height = "120px";
         });
-        await page.waitForTimeout(300);
+        await framesDrawn(page);
         const dragged = await chat();
         check(dragged.height < 150, `the chat is ${dragged.height} px high after being dragged to 120 px`);
         check(dragged.hidden < 24, "the newest line went out of view after dragging the chat's handle");
@@ -2191,7 +2203,7 @@ const scenarios = {
         // Chrome's own autoplay rules, unlike in the other scenarios: they pause a preview that is out of view.
         const browser = await launch(["--autoplay-policy=document-user-activation-required"]);
         try {
-            await cameraKeepsSending(await run.newPage(browser));
+            await cameraKeepsSending(await run.newPage(browser), run);
         } finally {
             await browser.close();
         }
