@@ -144,7 +144,8 @@ class GeminiLiveResponseMessage {
     }
 }
 
-// How long to wait for setupComplete after the WebSocket opens.
+// How long to wait for the WebSocket to open and the setup message to be built,
+// and then for setupComplete, not counting the setup message's upload.
 const SETUP_TIMEOUT_MS = 30000;
 // How long to wait for the backend to answer a session POST (connect, function
 // declarations), so a server that accepts the connection and never answers
@@ -167,7 +168,8 @@ const TRY_INTERVAL_MS = 1000;
 const SHORT_TRY_MS = 4000;
 const CONNECT_TRIES_MS = [CONTROL_TIMEOUT_MS, ...Array(14).fill(SHORT_TRY_MS), CONTROL_TIMEOUT_MS];
 const RESUME_TRIES_MS = Array(27).fill(SHORT_TRY_MS);
-// Function declarations can be 512 KB, so their tries allow for an upload at
+// Function declarations can be 512 KB, and a setup message with a voice sample
+// and an avatar image 4 MB, so their time limits allow for an upload at
 // 250 kbit/s, less than the microphone needs.
 const SLOW_UPLOAD_BYTES_PER_MS = 250 / 8;
 // How long after its start a resume tries again, every TRY_INTERVAL_MS, when
@@ -1000,6 +1002,22 @@ class GeminiLiveAPI {
         }
     }
 
+    /**
+     * Ends the session if it isn't set up in time.
+     * @param {number} [uploadMs] - Extra time for sending the setup message.
+     */
+    startSetupTimer(uploadMs = 0) {
+        this.clearSetupTimer();
+        const webSocket = this.webSocket;
+        this.setupTimer = setTimeout(() => {
+            this.setupTimer = null;
+            if (this.webSocket === webSocket && !this.isSetupComplete) {
+                this._teardownSession();
+                this.onErrorMessage("Timed out waiting for the server to set up the session.");
+            }
+        }, SETUP_TIMEOUT_MS + uploadMs);
+    }
+
     /** Stops any pending setup timeout. */
     clearSetupTimer() {
         clearTimeout(this.setupTimer);
@@ -1225,14 +1243,7 @@ class GeminiLiveAPI {
         this.webSocket = webSocket;
         let opened = false;
         this.isSetupComplete = false;
-        this.clearSetupTimer();
-        this.setupTimer = setTimeout(() => {
-            this.setupTimer = null;
-            if (this.webSocket === webSocket && !this.isSetupComplete) {
-                this._teardownSession();
-                this.onErrorMessage("Timed out waiting for the server to set up the session.");
-            }
-        }, SETUP_TIMEOUT_MS);
+        this.startSetupTimer();
 
         /** @param {{code: number, reason: string}} event */
         const handleClose = (event) => {
@@ -1502,6 +1513,7 @@ class GeminiLiveAPI {
             )
         );
         this.sendMessage(sessionSetupMessage);
+        this.startSetupTimer(JSON.stringify(sessionSetupMessage).length / SLOW_UPLOAD_BYTES_PER_MS);
     }
 
     /** The setup fields that TRANSLATION_MODEL doesn't take. */

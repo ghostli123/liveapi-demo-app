@@ -1161,6 +1161,32 @@ test("setup times out if the server never confirms it", () => {
     assert.deepEqual(plain(api.errors), ["Timed out waiting for the server to set up the session."]);
 });
 
+test("the setup timeout allows for a slow upload of the voice sample and avatar image", async () => {
+    const api = connectingApi();
+    api.webSocket.readyState = FakeWebSocket.OPEN;
+    const opening = timers[timers.length - 1];
+    api.setCustomVoice("v".repeat(1_300_000));
+    api.setCustomizedAvatar("a".repeat(2_700_000), "image/jpeg");
+    api.responseModalities = ["VIDEO"];
+    await api.webSocket.onopen();
+    const timer = timers[timers.length - 1];
+    assert.equal(opening.cleared, true);
+    // 4 MB at 250 kbit/s take 128 s.
+    assert.ok(timer.ms > 158000 && timer.ms < 159000, `${timer.ms} ms`);
+    timer.fn();
+    assert.deepEqual(plain(api.errors), ["Timed out waiting for the server to set up the session."]);
+});
+
+test("a setup message without uploads gets about 30 s", async () => {
+    const api = connectingApi();
+    api.webSocket.readyState = FakeWebSocket.OPEN;
+    api.setCustomizedAvatar("a".repeat(2_700_000), "image/jpeg"); // Not sent without video.
+    api.responseModalities = ["AUDIO"];
+    await api.webSocket.onopen();
+    const { ms } = timers[timers.length - 1];
+    assert.ok(ms >= 30000 && ms < 30500, `${ms} ms`);
+});
+
 test("setupComplete cancels the setup timeout", () => {
     const api = connectedApi();
     const timer = timers[timers.length - 1];
