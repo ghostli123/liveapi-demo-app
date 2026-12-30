@@ -383,6 +383,10 @@ function loadSavedSettings() {
             document.cookie = `CookieJar_${id}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`;
         }
     }
+    // Earlier versions had the voices in lowercase, not as the Live API's documentation writes them.
+    if (typeof saved.voiceName === "string") {
+        saved.voiceName = saved.voiceName.replace(/^./, (letter) => letter.toUpperCase());
+    }
     return saved;
 }
 
@@ -661,7 +665,7 @@ window.addEventListener("load", () => {
     initDOMEventListeners();
     keepChatAtBottom();
     fillTranslatorLanguages();
-    fillTranslatorVoices();
+    fillVoices();
     restoreSettings();
     refreshDeviceLists();
     // With the lines since the last handle. Not on pagehide: by then Firefox has
@@ -1031,12 +1035,14 @@ const PRESET_VOICES = (
     "Sulafat warm, Umbriel easy-going, Vindemiatrix gentle, Zephyr bright, Zubenelgenubi casual"
 ).split(", ");
 
-function fillTranslatorVoices() {
-    const options = PRESET_VOICES.map((voice) => {
+function fillVoices() {
+    const options = () => PRESET_VOICES.map((voice) => {
         const [name, tone] = voice.split(" ");
         return newSelectOption(name, `${name} (${tone})`);
     });
-    AppUI.getControl("translatorVoice")?.append(...options);
+    AppUI.getControl("translatorVoice")?.append(...options());
+    // index.html has the default, Puck.
+    AppUI.getControl("voiceName")?.append(...options().filter(({ value }) => value !== "Puck"));
 }
 
 /**

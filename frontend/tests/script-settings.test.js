@@ -102,6 +102,15 @@ async function loadWithSettings(storage) {
     return app;
 }
 
+test("a voice saved in lowercase by an earlier version stays picked", async () => {
+    for (const [saved, restored] of [["kore", "Kore"], ["Kore", "Kore"], ["retired", "Puck"]]) {
+        const app = loadApp({ localStorage: fakeStorage(new Map([[SETTINGS_KEY, JSON.stringify({ voiceName: saved })]])) });
+        Object.assign(app.element("voiceName"), { value: "Puck", options: [{ value: "Puck" }, { value: "Kore" }] });
+        await app.context.restoreSettings();
+        assert.equal(app.element("voiceName").value, restored, saved);
+    }
+});
+
 test("leaving a WebSocket-only environment returns to the default or restored transport", async () => {
     const storage = fakeStorage();
     const { context, element } = await loadWithSettings(storage);

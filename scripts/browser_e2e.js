@@ -1040,6 +1040,14 @@ const scenarios = {
                     }));
             });
         await restored();
+        const voices = await page.evaluate(() => {
+            const { displayText, options } = document.getElementById("voiceName");
+            return { displayText, count: new Set(options.map(({ value }) => value)).size, listed: options.length };
+        });
+        check(
+            voices.displayText === "Puck (upbeat)" && voices.count === 30 && voices.listed === 30,
+            `not Puck of 30 voices: ${JSON.stringify(voices)}`
+        );
         const before = await read();
         const saved = () => page.evaluate(() => localStorage.getItem("liveapi-demo-settings"));
         await page.evaluate(() => window.saveSettings()); // newPage() cleared them.
@@ -1088,16 +1096,16 @@ const scenarios = {
             (await chat(page)).filter(({ text }) => text.includes("applies from the next connection")).length;
         const pickVoice = async (name) => {
             await page.click("#voiceName");
-            await page.click(`#voiceName md-select-option[value="${name}"]`);
+            await page.click(`#voiceName md-select-option:has-text("${name}")`);
             await page.waitForFunction((name) => document.getElementById("voiceName").value === name, name);
         };
-        await pickVoice("kore");
+        await pickVoice("Kore");
         for (const session of ["first", "second"]) {
             await startSession(page, { transport: "websocket", modality: "TEXT" });
             await page.click("#enableAvatarMode"); // This one acts at once.
             check((await notes()) === (session === "first" ? 0 : 1), `a note too early in the ${session} session`);
             await page.click("#saveAvatarVideo");
-            await pickVoice(session === "first" ? "puck" : "kore");
+            await pickVoice(session === "first" ? "Puck" : "Kore");
             check((await notes()) === (session === "first" ? 1 : 2), `not one note in the ${session} session`);
             await endSession(page);
         }
