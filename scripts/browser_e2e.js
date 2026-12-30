@@ -1377,8 +1377,10 @@ const scenarios = {
         for (const ending of ["the first session", "the continued one"]) {
             await send(page, "/close 1011 Internal");
             await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 10000 });
-            const last = (await chat(page)).pop().text;
+            const [before, last] = (await chat(page)).slice(-2).map(({ text }) => text);
             check(last.startsWith("Connect will continue"), `the last line after ${ending} ended: ${last}`);
+            // "/close" itself had no answer.
+            check(/may be lost/.test(before), `the chat doesn't say that the last message may be lost: ${before}`);
             await page.evaluate(() => document.getElementById("dialog").close());
             await page.waitForTimeout(1000);
             await start();

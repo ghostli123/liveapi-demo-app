@@ -253,6 +253,32 @@ test("a resume says that the turn in progress may be lost, if there is one", () 
     }
 });
 
+test("an error during a turn says that Connect continues without it, if it continues", () => {
+    const type = (session) => typeAt(session, 0, "What about X?");
+    const speak = ({ at }) => at(1000, "VOICE_ACTIVITY", "ACTIVITY_START");
+    const end = ({ at }) => at(1500, "END_OF_TURN");
+    for (const [how, handle, lost, ...steps] of [
+        ["not answered yet", "handle-1", true, type],
+        ["the user speaking", "handle-1", true, speak],
+        ["answered", "handle-1", false, type, end],
+        ["a new conversation next", "", false, type],
+    ]) {
+        const session = loadLatencySession();
+        const { element, api } = session;
+        reconnect(session);
+        element("resumption").checked = true;
+        element("handle").value = handle;
+        element("hearing").hidden = true;
+        element("micBtn").hidden = false; // The mic is on.
+        const { lines } = recordChat(element);
+        for (const step of steps) step(session);
+        api.onErrorMessage("It ended.");
+        const said = lines.map(({ textContent }) => textContent);
+        const next = said.slice(said.indexOf("It ended.") + 1).map((text) => text.split(" ", 3).join(" "));
+        assert.deepEqual(next, [...(lost ? ["The model hadn't"] : []), ...(handle ? ["Connect will continue"] : [])], how);
+    }
+});
+
 test("late ACTIVITY_START after Mic off or Done speaking doesn't clear turnEndedAt or re-show hearing you", async () => {
     const { context, element, api, at, clock, latency } = loadLatencySession();
     const hearing = () => !element("hearing").hidden;

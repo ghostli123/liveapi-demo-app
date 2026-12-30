@@ -187,8 +187,10 @@ const AppState = {
 // --- Manager Callbacks ---
 function initApplicationManagers() {
     AppState.geminiLiveApi.onErrorMessage = (message) => {
+        const turnLost = isTurnUnfinished();
         endSession();
         newErrorMessage(message);
+        if (turnLost && connectContinues()) sayTurnLost();
         sayConnectContinues();
         AppUI.showModal(message);
     };
@@ -242,7 +244,7 @@ function initApplicationManagers() {
             1014: "The server lost its connection to the Live API.",
         };
         newSystemMessage(`${causes[closeCode]} Resuming the session...`);
-        noteLostTurn();
+        if (isTurnUnfinished()) sayTurnLost();
         handleSessionResumptionReconnect();
     };
 
@@ -594,9 +596,14 @@ function saveUploadsLost() {
     keepInTab(UPLOADS_LOST_KEY, lost.join(" and "));
 }
 
+/** Whether the next Connect continues a conversation. */
+function connectContinues() {
+    return AppUI.getChecked("resumption") && AppUI.getValue("handle") !== "" && !isTranslationModelPicked();
+}
+
 /** Says in the chat that the next Connect continues a conversation, if it does. */
 function sayConnectContinues() {
-    if (!AppUI.getChecked("resumption") || !AppUI.getValue("handle") || isTranslationModelPicked()) return;
+    if (!connectContinues()) return;
     newPassingMessage(
         "Connect will continue your last conversation. To start a new one, first clear Resumption Handle in " +
         "Advanced Settings."
@@ -1570,7 +1577,7 @@ function handleReceiveResponse(messageResponse) {
             switch (AppState.geminiLiveApi.goAwayAction()) {
                 case "resume":
                     newSystemMessage("Connection expiring. Reconnecting for session resumption...");
-                    noteLostTurn();
+                    if (isTurnUnfinished()) sayTurnLost();
                     handleSessionResumptionReconnect();
                     break;
                 case "limited":
@@ -1798,12 +1805,15 @@ function showUsage(usage) {
 }
 
 /**
- * Says that a resume loses the turn in progress, if there is one: the server
- * sends a handle after each turn, so the latest is from before this one.
+ * Whether the user is speaking or waits for (the rest of) an answer. The server
+ * sends a handle after each turn, so continuing from the latest loses this one.
  */
-function noteLostTurn() {
+function isTurnUnfinished() {
     const answered = LatencyState.turnEndedAt === null && !LatencyState.responding;
-    if (isTranslating() || (answered && AppUI.isHidden("hearing"))) return;
+    return !isTranslating() && !(answered && AppUI.isHidden("hearing"));
+}
+
+function sayTurnLost() {
     newSystemMessage(
         "The model hadn't finished answering, so what you said last may be lost. Repeat it once you're connected."
     );
