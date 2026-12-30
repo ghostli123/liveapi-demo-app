@@ -53,15 +53,16 @@ jobs:
           fi
 
   e2e:
-    # The app in headless Chrome and Firefox against scripts/mock_live_api.py,
-    # which needs no credentials. The runner image ships /usr/bin/google-chrome;
-    # Firefox is Playwright's build, matching the pinned playwright-core.
+    # The app in headless Chrome, Firefox and WebKit against
+    # scripts/mock_live_api.py, which needs no credentials. The runner image ships
+    # /usr/bin/google-chrome; Firefox and WebKit are Playwright's builds, matching
+    # the pinned playwright-core.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, firefox]
+        browser: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -75,8 +76,8 @@ jobs:
           cache: npm
       - run: pip install -r backend/requirements.txt
       - run: npm ci
-      - name: Install Playwright Firefox system deps
-        if: matrix.browser == 'firefox'
+      - name: Install Playwright browser system deps
+        if: matrix.browser != 'chromium'
         run: |
           sudo tee /etc/apt/apt.conf.d/99-ci-playwright > /dev/null <<'EOF'
           DPkg::Lock::Timeout "120";
@@ -85,7 +86,7 @@ jobs:
           Acquire::Retries "3";
           EOF
           for attempt in 1 2 3; do
-            if sudo env "PATH=$PATH" timeout -k 15 180 ./node_modules/.bin/playwright-core install-deps firefox > /tmp/pw-deps.log 2>&1; then
+            if sudo env "PATH=$PATH" timeout -k 15 180 ./node_modules/.bin/playwright-core install-deps ${{ matrix.browser }} > /tmp/pw-deps.log 2>&1; then
               cat /tmp/pw-deps.log
               exit 0
             fi
@@ -98,11 +99,11 @@ jobs:
             sudo dpkg --configure -a || true
             sleep $((attempt * 5))
           done
-      - name: Install Playwright Firefox
-        if: matrix.browser == 'firefox'
+      - name: Install Playwright browser
+        if: matrix.browser != 'chromium'
         run: |
           for attempt in 1 2 3; do
-            if timeout -k 15 180 npx playwright-core install --no-progress firefox > /tmp/pw-install.log 2>&1; then
+            if timeout -k 15 180 npx playwright-core install --no-progress ${{ matrix.browser }} > /tmp/pw-install.log 2>&1; then
               cat /tmp/pw-install.log
               exit 0
             fi
