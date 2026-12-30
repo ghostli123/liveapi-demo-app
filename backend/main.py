@@ -478,6 +478,7 @@ class AiohttpToWebsocketsAdapter:
     def __init__(self, aio_ws: web.WebSocketResponse, request_path="/ws"):
         self.aio_ws = aio_ws
         self._path = request_path
+        self.received_any = False
 
     async def send(self, data):
         if isinstance(data, bytes):
@@ -488,6 +489,7 @@ class AiohttpToWebsocketsAdapter:
     async def recv(self):
         msg = await self.aio_ws.receive()
         if msg.type in (web.WSMsgType.TEXT, web.WSMsgType.BINARY):
+            self.received_any = True
             return msg.data
         # CLOSE, CLOSING, CLOSED or ERROR: the browser side is gone.
         raise websockets.exceptions.ConnectionClosed(None, None)
@@ -528,16 +530,24 @@ def _browser_heartbeat_s() -> float:
     return WS_HEARTBEAT_S.value / 2
 
 
-async def _send_heartbeats(ws: web.WebSocketResponse, interval_s: float) -> None:
+async def _send_heartbeats(
+    client: AiohttpToWebsocketsAdapter, interval_s: float
+) -> None:
     """Sends the browser a small message every interval_s until it's gone.
 
     Page scripts can't see WebSocket pings, so without these a connection that
-    died without a close (a VPN or Wi-Fi loss) looks like a quiet session.
+    died without a close (a VPN or Wi-Fi loss) looks like a quiet session. Nor
+    can they see how far an upload is, so these say while the setup message, the
+    first one the page sends, hasn't arrived in full.
     """
     while True:
         await asyncio.sleep(interval_s)
         try:
-            await ws.send_str('{"heartbeat": {}}')
+            await client.send(
+                '{"heartbeat": {}}'
+                if client.received_any
+                else '{"heartbeat": {"awaiting_setup": true}}'
+            )
         except ConnectionError:
             return
 
@@ -569,10 +579,11 @@ async def aiohttp_websocket_handler(request: web.Request) -> web.StreamResponse:
     # in ws.prepare, and that cleanup ends the browser's pending session.
     if not ws.can_prepare(request).ok:
         return web.Response(text="Expected a WebSocket upgrade request", status=400)
+    client = AiohttpToWebsocketsAdapter(ws, request_path=request.path_qs)
     wb_handler = websocket_handler.WebsocketHandler(
         upstream_url(session_handler.ws_host),
         session_id,
-        AiohttpToWebsocketsAdapter(ws, request_path=request.path_qs),
+        client,
         debug_mode=DEBUG.value,
         keepalive_s=heartbeat_s,
         # Frees the slot under --max_sessions without waiting for the upstream
@@ -617,7 +628,7 @@ async def aiohttp_websocket_handler(request: web.Request) -> web.StreamResponse:
         return ws
 
     heartbeats = (
-        asyncio.create_task(_send_heartbeats(ws, _browser_heartbeat_s()))
+        asyncio.create_task(_send_heartbeats(client, _browser_heartbeat_s()))
         if heartbeat_s
         else None
     )

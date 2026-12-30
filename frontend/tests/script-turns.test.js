@@ -253,6 +253,21 @@ test("a resume says that the turn in progress may be lost, if there is one", () 
     }
 });
 
+test("the chat names the files that take long to upload, until a reload", () => {
+    const { context, element, api } = loadLatencySession();
+    context.initApplicationManagers();
+    const { lines } = recordChat(element);
+    api.onSlowUpload(["voice sample", "avatar image"]);
+    api.onSlowUpload(["avatar image"]);
+    assert.deepEqual(
+        lines.map(({ textContent, dataset }) => [textContent, dataset.passing]),
+        [
+            ["The connection is slow: still sending the voice sample and the avatar image...", ""],
+            ["The connection is slow: still sending the avatar image...", ""],
+        ]
+    );
+});
+
 test("an error during a turn says that Connect continues without it, if it continues", () => {
     const type = (session) => typeAt(session, 0, "What about X?");
     const speak = ({ at }) => at(1000, "VOICE_ACTIVITY", "ACTIVITY_START");

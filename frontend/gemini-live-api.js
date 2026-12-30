@@ -371,6 +371,9 @@ class GeminiLiveAPI {
         // one is still on its way; see sendImageMessage().
         this.acknowledgesFrames = false;
         this.frameInFlight = false;
+        // The files in the setup message on its way, until onSlowUpload() names them.
+        /** @type {string[]} */
+        this.filesInSetup = [];
         // From the server's --idle_timeout_s; 0 means sessions never time out.
         this.idleTimeoutMs = 0;
         this.lastActivityAt = 0; // performance.now() of the last noteActivity()
@@ -386,6 +389,10 @@ class GeminiLiveAPI {
         // a new connection, with the handle to resume() from ("" if none).
         /** @type {(reconnectFrom?: string) => void} */
         this.onTransportFallback = () => {};
+        // Called once per connection if a heartbeat says that the server is still
+        // waiting for a setup message with files.
+        /** @type {(files: string[]) => void} */
+        this.onSlowUpload = () => {};
         console.log("Created Gemini Live API object: ", this);
     }
 
@@ -1113,6 +1120,10 @@ class GeminiLiveAPI {
         try {
             const raw = JSON.parse(messageEvent.data);
             if (raw?.frame_received) this.frameInFlight = false;
+            if (raw?.heartbeat?.awaiting_setup && this.filesInSetup.length) {
+                this.onSlowUpload(this.filesInSetup);
+                this.filesInSetup = [];
+            }
             events = GeminiLiveResponseMessage.parseAll(raw);
         } catch (error) {
             console.error("Failed to parse incoming WebSocket message as JSON:", error);
@@ -1243,6 +1254,7 @@ class GeminiLiveAPI {
         this.webSocket = webSocket;
         let opened = false;
         this.isSetupComplete = false;
+        this.filesInSetup = [];
         this.startSetupTimer();
 
         /** @param {{code: number, reason: string}} event */
@@ -1513,6 +1525,8 @@ class GeminiLiveAPI {
             )
         );
         this.sendMessage(sessionSetupMessage);
+        if (this.customVoiceSample && this.model !== TRANSLATION_MODEL) this.filesInSetup.push("voice sample");
+        if (avatarConfig?.customized_avatar) this.filesInSetup.push("avatar image");
         this.startSetupTimer(JSON.stringify(sessionSetupMessage).length / SLOW_UPLOAD_BYTES_PER_MS);
     }
 

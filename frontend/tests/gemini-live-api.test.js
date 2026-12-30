@@ -1177,6 +1177,33 @@ test("the setup timeout allows for a slow upload of the voice sample and avatar 
     assert.deepEqual(plain(api.errors), ["Timed out waiting for the server to set up the session."]);
 });
 
+test("a slow upload of the voice sample and avatar image is reported once", async () => {
+    for (const [voice, avatar, modality, expected, model = "gemini-3.8-live"] of [
+        ["v", "a", "VIDEO", [["voice sample", "avatar image"]]],
+        ["", "a", "VIDEO", [["avatar image"]]],
+        ["v", "a", "AUDIO", [["voice sample"]]], // The image isn't sent without video.
+        ["v", "", "AUDIO", [], "gemini-4-live-translate"], // Nor the sample to this model.
+        ["", "", "VIDEO", []],
+    ]) {
+        const api = connectingApi();
+        api.setModel(model);
+        const reports = [];
+        api.onSlowUpload = (files) => reports.push(files);
+        api.webSocket.readyState = FakeWebSocket.OPEN;
+        api.setCustomVoice(voice);
+        api.setCustomizedAvatar(avatar, "image/jpeg");
+        api.responseModalities = [modality];
+        const awaiting = { data: '{"heartbeat": {"awaiting_setup": true}}' };
+        api.webSocket.onmessage(awaiting); // Nothing is being sent yet.
+        await api.webSocket.onopen();
+        api.webSocket.onmessage({ data: '{"heartbeat": {}}' }); // It has arrived.
+        assert.deepEqual(plain(reports), []);
+        api.webSocket.onmessage(awaiting);
+        api.webSocket.onmessage(awaiting);
+        assert.deepEqual(plain(reports), expected);
+    }
+});
+
 test("a setup message without uploads gets about 30 s", async () => {
     const api = connectingApi();
     api.webSocket.readyState = FakeWebSocket.OPEN;

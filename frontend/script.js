@@ -237,6 +237,9 @@ function initApplicationManagers() {
         AppState.liveVideoManager.startSendingFrames();
         AppState.liveScreenManager.startSendingFrames();
     };
+    AppState.geminiLiveApi.onSlowUpload = (files) => {
+        newPassingMessage(`The connection is slow: still sending the ${files.join(" and the ")}...`);
+    };
     AppState.geminiLiveApi.onReconnectNeeded = (closeCode) => {
         const causes = {
             1001: "The server restarted.",

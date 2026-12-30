@@ -3409,15 +3409,17 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 # aiohttp's client answers pings only while receive() is
                 # pending; browsers always do. Both peers answer pings, so
                 # five intervals with nothing but heartbeats are fine.
+                awaiting_setup = {"heartbeat": {"awaiting_setup": True}}
                 for _ in range(10):
-                    msg = await asyncio.wait_for(ws.receive(), 5)
-                    self.assertEqual(json.loads(msg.data), {"heartbeat": {}})
+                    self.assertEqual(await ws.receive_json(timeout=5), awaiting_setup)
                 await ws.send_str("still there?")
-                while (msg := await asyncio.wait_for(ws.receive(), 5)).data == (
-                    '{"heartbeat": {}}'
-                ):
+                while (reply := await ws.receive_json(timeout=5)) == awaiting_setup:
                     pass
-                self.assertEqual(json.loads(msg.data), {"echo": "still there?"})
+                # Heartbeats no longer say it once a message has arrived.
+                replies = [reply, await ws.receive_json(timeout=5)]
+                self.assertCountEqual(
+                    replies, [{"echo": "still there?"}, {"heartbeat": {}}]
+                )
                 await ws.close()
         self.assertEqual(upstream.received, ["still there?"])
 
@@ -3470,7 +3472,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 ws = await self.client.ws_connect("/ws?session_id=s18")
                 async with asyncio.timeout(5):
                     while (msg := await ws.receive()).type == aiohttp.WSMsgType.TEXT:
-                        self.assertEqual(json.loads(msg.data), {"heartbeat": {}})
+                        self.assertIn("heartbeat", json.loads(msg.data))
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
         self.assertEqual(msg.data, 1014)
         await self.wait_for_session_end("s18")
