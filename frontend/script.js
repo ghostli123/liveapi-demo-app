@@ -1788,7 +1788,7 @@ function stopConnectionTimer() {
 }
 
 // Keeps a phone from locking its screen, which suspends the page, in a voice
-// session without touches. Set from the first connection to the session's end;
+// session without touches. Set from the click on Connect to the session's end;
 // the promise gives undefined if the browser refuses (e.g. on a low battery).
 /** @type {Promise<WakeLockSentinel | undefined> | null | undefined} */
 let wakeLock = null;
@@ -3059,6 +3059,9 @@ function connectBtnClick() {
         avatarVideo.muted = false;
         avatarVideo.play().catch(() => {}); // No source yet; this only unlocks.
     }
+    // Safari refuses the first wake lock from 5 s after the click, which a slow
+    // connection can take, but not later ones.
+    keepScreenOn();
     // Chrome may not report that a speaker is gone (seen on Linux), and a video
     // that starts on a missing one stays silent, even once switched.
     refreshDeviceLists();
@@ -3169,7 +3172,6 @@ function connectBtnClick() {
         setMediaButtonsEnabled(true);
         AppUI.setHidden("turnBtnWrap", !AppState.geminiLiveApi.disableDetection);
         setAppStatus("connected");
-        if (!wakeLock) keepScreenOn(); // A resume keeps the one it has.
         window.addEventListener("beforeunload", askBeforeLeaving);
     };
     AppState.geminiLiveApi.connect();

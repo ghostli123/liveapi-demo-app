@@ -225,7 +225,10 @@ test("the screen stays on from Connect to the session's end, also after the page
     await flush();
     assert.equal(locks.length, 0); // No session yet.
 
-    app.connect();
+    app.context.connectBtnClick(); // Safari grants it only soon after the click.
+    await flush();
+    assert.deepEqual(held(), ["screen"]);
+    app.api.onConnectionStarted();
     app.api.onConnectionStarted(); // A resume.
     await flush();
     assert.deepEqual(held(), ["screen"]);
