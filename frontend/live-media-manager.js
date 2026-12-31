@@ -351,9 +351,10 @@ function stopStreamTracks(stream) {
 // How often WebSocket mode sends buffered microphone audio and camera or
 // screen frames, in ms. Below the minimums the app sends a frame per audio
 // render quantum or a 1024 px JPEG every few ms; above the audio maximum the
-// model hears the user late. The Live API's documentation recommends 20-40 ms.
+// model hears the user late. The Live API's documentation recommends 20-40 ms
+// for audio, and a frame per second.
 const AUDIO_INTERVAL_MS = { min: 20, max: 1000, fallback: 40 };
-const VIDEO_INTERVAL_MS = { min: 100, max: 60000, fallback: 400 };
+const VIDEO_INTERVAL_MS = { min: 100, max: 60000, fallback: 1000 };
 // The WebSocket microphone's capture rate, in samples per second.
 const MIC_SAMPLE_RATE = 16000;
 
@@ -649,13 +650,21 @@ class LiveFrameSource {
     }
 
     /**
-     * Sends JPEG frames every intervalMs from the running source, e.g. one
-     * started for WebRTC when media moves to the WebSocket. No-op if stopped.
+     * Sends JPEG frames from the running source, one now and then every
+     * intervalMs, e.g. from one started for WebRTC when media moves to the
+     * WebSocket. No-op if stopped.
      */
     startSendingFrames() {
-        if (this.stream && !this.interval) {
-            this.interval = setInterval(() => this.newFrame(), this.intervalMs);
-        }
+        if (!this.stream || this.interval) return;
+        const interval = setInterval(() => this.newFrame(), this.intervalMs);
+        this.interval = interval;
+        // The preview has no picture before it plays.
+        this.previewVideoElement.play().then(
+            () => {
+                if (this.interval === interval) this.newFrame();
+            },
+            () => {} // Stopped before it played.
+        );
     }
 
     _detach() {

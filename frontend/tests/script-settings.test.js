@@ -111,22 +111,27 @@ test("a voice saved in lowercase by an earlier version stays picked", async () =
     }
 });
 
-test("an audio interval saved as the earlier default of 200 ms gives way to the new one, unless picked since", async () => {
+test("an interval saved as an earlier default gives way to the new one, unless picked since", async () => {
     const load = async (saved) => {
         const storage = fakeStorage(new Map([[SETTINGS_KEY, JSON.stringify(saved)]]));
         const app = loadApp({ localStorage: storage });
         app.element("audioInterval").value = "40"; // As in index.html.
+        app.element("videoInterval").value = "1000";
         await app.context.restoreSettings();
         app.context.saveSettings();
-        return { storage, value: app.element("audioInterval").value };
+        const values = [app.element("audioInterval").value, app.element("videoInterval").value];
+        return { storage, values };
     };
-    assert.equal((await load({ audioInterval: "200" })).value, "40");
-    assert.equal((await load({ audioInterval: "100" })).value, "100");
+    assert.deepEqual((await load({ audioInterval: "200", videoInterval: "400" })).values, ["40", "1000"]);
+    assert.deepEqual((await load({ audioInterval: "100", videoInterval: "500" })).values, ["100", "500"]);
+    // Version 2 had the new audio default, but not yet the video one.
+    const version2 = { version: 2, audioInterval: "200", videoInterval: "400" };
+    assert.deepEqual((await load(version2)).values, ["200", "1000"]);
 
-    // Picked in this version: 200 stays, also after another reload.
+    // Picked in this version: they stay, also after another reload.
     const { storage } = await load({});
-    const picked = { ...JSON.parse(storage.getItem(SETTINGS_KEY)), audioInterval: "200" };
-    assert.equal((await load(picked)).value, "200");
+    const picked = { ...JSON.parse(storage.getItem(SETTINGS_KEY)), audioInterval: "200", videoInterval: "400" };
+    assert.deepEqual((await load(picked)).values, ["200", "400"]);
 });
 
 test("leaving a WebSocket-only environment returns to the default or restored transport", async () => {
@@ -527,6 +532,6 @@ test("a typed interval is replaced by the one the app will use", () => {
     assert.equal(change("audioInterval", "5000"), "1000");
     assert.equal(change("audioInterval", "1e2"), "100");
     assert.equal(change("audioInterval", ""), "40");
-    assert.equal(change("videoInterval", "-5"), "400");
+    assert.equal(change("videoInterval", "-5"), "1000");
     assert.equal(change("videoInterval", "7"), "100");
 });

@@ -1330,21 +1330,21 @@ test("camera and screen frames are sent at the clamped video interval", async ()
             }
         },
     });
-    // parseInt read "-5" as -5 and "1e3" as 1: a 1024 px JPEG every few ms.
-    for (const typed of ["-5", "1e3", "3", ""]) {
+    // parseInt read "-5" as -5 and "2e3" as 2: a 1024 px JPEG every few ms.
+    for (const typed of ["-5", "2e3", "3", ""]) {
         element("videoInterval").value = typed;
         await context.startCameraCapture();
         await context.startScreenCapture();
     }
     assert.deepEqual(plainJson(started), [
-        ["camera", 400],
-        ["screen", 400],
         ["camera", 1000],
         ["screen", 1000],
+        ["camera", 2000],
+        ["screen", 2000],
         ["camera", 100],
         ["screen", 100],
-        ["camera", 400],
-        ["screen", 400],
+        ["camera", 1000],
+        ["screen", 1000],
     ]);
 });
 

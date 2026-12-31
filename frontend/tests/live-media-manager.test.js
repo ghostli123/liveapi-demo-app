@@ -743,7 +743,7 @@ test("parseIntervalMs clamps typed intervals and falls back on unusable ones", (
     assert.equal(audio("2147483647"), 1000); // Never fired while the mic showed on.
     assert.equal(audio("99.6"), 100);
     assert.equal(audio(" 300 "), 300);
-    assert.equal(video("-5"), 400);
+    assert.equal(video("-5"), 1000);
     assert.equal(video("3"), 100);
     assert.equal(video("1500"), 1500);
     assert.equal(video("1e9"), 60000);
@@ -879,6 +879,39 @@ test("a camera opened for WebRTC starts sending frames once media moves to the W
     assert.equal(intervals.size, 1);
     manager.stopWebcam();
     assert.equal(intervals.size, 0);
+});
+
+test("the first frame is sent once the preview plays, not an interval later", async () => {
+    const { manager, requests, video } = cameraManagerWithPendingCamera();
+    let frames = 0;
+    manager.newFrame = () => frames++;
+    const plays = [];
+    video.play = () => new Promise((resolve) => plays.push(resolve));
+    const start = async (options) => {
+        plays.length = 0;
+        const starting = manager.startWebcam(options);
+        requests.at(-1).grant();
+        await starting;
+    };
+    const played = async () => {
+        for (const resolve of plays) resolve();
+        await new Promise(setImmediate);
+        return frames;
+    };
+    await start();
+    assert.equal(frames, 0);
+    assert.equal(await played(), 1);
+    manager.stopWebcam();
+
+    await start({ sendFrames: false }); // WebRTC sends the camera's track.
+    assert.equal(await played(), 1);
+    manager.startSendingFrames(); // Media moved to the WebSocket.
+    assert.equal(await played(), 2);
+    manager.stopWebcam();
+
+    await start();
+    manager.stopWebcam();
+    assert.equal(await played(), 2);
 });
 
 test("a camera refused after stopWebcam() doesn't throw or touch the newer one", async () => {
