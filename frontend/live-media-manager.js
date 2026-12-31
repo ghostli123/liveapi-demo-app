@@ -351,8 +351,8 @@ function stopStreamTracks(stream) {
 // How often WebSocket mode sends buffered microphone audio and camera or
 // screen frames, in ms. Below the minimums the app sends a frame per audio
 // render quantum or a 1024 px JPEG every few ms; above the audio maximum the
-// model hears the user late.
-const AUDIO_INTERVAL_MS = { min: 20, max: 1000, fallback: 200 };
+// model hears the user late. The Live API's documentation recommends 20-40 ms.
+const AUDIO_INTERVAL_MS = { min: 20, max: 1000, fallback: 40 };
 const VIDEO_INTERVAL_MS = { min: 100, max: 60000, fallback: 400 };
 // The WebSocket microphone's capture rate, in samples per second.
 const MIC_SAMPLE_RATE = 16000;

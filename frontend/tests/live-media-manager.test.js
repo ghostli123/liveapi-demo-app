@@ -733,13 +733,13 @@ test("parseIntervalMs clamps typed intervals and falls back on unusable ones", (
     // parseInt read "1e3" as 1 and "-5" as -5: an audio frame per render quantum.
     assert.equal(audio("1e3"), 1000);
     assert.equal(audio("1"), 20);
-    assert.equal(audio("-5"), 200);
-    assert.equal(audio("0"), 200);
-    assert.equal(audio(""), 200);
-    assert.equal(audio(null), 200);
-    assert.equal(audio(undefined), 200);
-    assert.equal(audio("abc"), 200);
-    assert.equal(audio("Infinity"), 200);
+    assert.equal(audio("-5"), 40);
+    assert.equal(audio("0"), 40);
+    assert.equal(audio(""), 40);
+    assert.equal(audio(null), 40);
+    assert.equal(audio(undefined), 40);
+    assert.equal(audio("abc"), 40);
+    assert.equal(audio("Infinity"), 40);
     assert.equal(audio("2147483647"), 1000); // Never fired while the mic showed on.
     assert.equal(audio("99.6"), 100);
     assert.equal(audio(" 300 "), 300);
@@ -754,7 +754,7 @@ test("updateAudioInterval sends audio at the clamped interval", async () => {
     const cases = [
         ["1e3", 1000],
         ["1", 20],
-        ["-5", 200],
+        ["-5", 40],
         ["2147483647", 1000],
     ];
     for (const [i, [typed, ms]] of cases.entries()) {

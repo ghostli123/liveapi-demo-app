@@ -394,11 +394,13 @@ function loadSavedSettings() {
     if (typeof saved.voiceName === "string") {
         saved.voiceName = saved.voiceName.replace(/^./, (letter) => letter.toUpperCase());
     }
+    // Before settings had a version, 200 was the default, saved whether or not the user had picked it.
+    if (!saved.version && saved.audioInterval === "200") delete saved.audioInterval;
     return saved;
 }
 
 function saveSettings() {
-    const settings = {};
+    const settings = { version: 2 };
     for (const id of PERSISTED_FIELDS) {
         const element = AppUI.getControl(id);
         if (element) settings[id] = element.value;
