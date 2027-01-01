@@ -76,7 +76,7 @@ The model speaks in a voice from a sample. The project must be allowlisted for r
     - A sample should be 10 to 20 seconds long. Recording stops by itself at 20.
     - Of a longer file (up to 200 MB), the first 20 seconds after any silence at its start are used.
     - During a session the model doesn't hear the recording, and is muted until it ends.
-1. Pick it in the **Voice** menu. **None** goes back to the preset voice.
+1. Pick it in the **Voice** menu. It replaces the one under **Voice Name**, which is disabled meanwhile; **None** goes back to that.
 1. Connect.
 
 ### Custom avatar
@@ -158,7 +158,7 @@ On a shared computer, disconnect and close the tab when you are done.
 
 WebRTC adapts to the connection by itself. Over the WebSocket:
 
-- Avatar video has a fixed bitrate. If your connection can't carry it, answers come later and later; the chat then names a **Video Bitrate** to set before the next connection.
+- Avatar video has a fixed bitrate. If your connection can't carry it, answers come later and later; the chat then names a **Video Bitrate** to set before the next connection. The bitrates are for the avatar, so they are disabled when the model answers with Audio or Text.
 - Camera and screen frames go out once a second, or less often on a slow uplink, so that they don't delay your speech. **Video Interval** sets the time between them (100-60000 ms, default 1000). Shorter than a second mostly costs upload.
 - Microphone audio goes out every 40 ms. **Audio Interval** changes that (20-1000 ms). On an uplink under 300 kbit/s in a noisy place, 200 delays your speech less.
 

@@ -458,6 +458,7 @@ async function restoreSettings() {
     for (const radio of radios) {
         if (restoreModality) radio.checked = radio.value === saved.responseModality;
         radio.addEventListener("change", saveSettings);
+        radio.addEventListener("change", syncOutputSettings);
     }
     toggleAvatarMode(); // Apply the restored avatar-mode layout.
     for (const id of PERSISTED_FIELDS) {
@@ -1133,13 +1134,13 @@ function fillVoices() {
 /** Shows the settings that the picked model has, and goes to an endpoint that serves it. */
 function syncWithModel() {
     const picked = isTranslationModelPicked();
-    AppUI.setSelectDisabled("voiceName", picked);
     for (const radio of getResponseModalityRadios()) radio.disabled = picked;
     AppUI.setDisabled("enableS2ST", picked);
     AppUI.setHidden("translationModelNote", !picked);
     for (const id of ["translatorLanguage", "translatorVoice", "echoTargetLanguageRow"]) AppUI.setHidden(id, !picked);
     AppUI.setHidden("s2stTargetLanguage", picked);
     syncLanguageMenus();
+    syncOutputSettings();
     syncEndpointWithModel();
 }
 
@@ -1353,6 +1354,7 @@ function selectBrandedVoice() {
     AppState.customVoiceBase64 = voice ? voice.base64 : "";
     setFileNote("fileName", voice ? voice.note : "");
     keepInTab(VOICE_KEY, voice ? JSON.stringify(voice) : "");
+    syncOutputSettings();
 }
 
 /** Puts the voice that was selected back after a reload. */
@@ -3766,6 +3768,15 @@ function syncLanguageMenus() {
     const translates = AppUI.getChecked("enableS2ST");
     AppUI.setSelectDisabled("s2stTargetLanguage", !translates);
     AppUI.setSelectDisabled("voiceLocale", translates || isTranslationModelPicked());
+}
+
+/** The setup has one voice, the branded one if there is one, and bitrates only for an avatar. */
+function syncOutputSettings() {
+    const translator = isTranslationModelPicked();
+    AppUI.setSelectDisabled("voiceName", translator || AppState.customVoiceBase64 !== "");
+    const hasAvatar = !translator && AppUI.getValue("liveApiModel") !== NATIVE_AUDIO_MODEL;
+    const disabled = !hasAvatar || getSelectedResponseModality() !== "VIDEO";
+    for (const id of ["audioBitrate", "videoBitrate"]) AppUI.setSelectDisabled(id, disabled);
 }
 
 /** These tune the server's detection of speech, so they have no effect without it. */

@@ -1214,6 +1214,20 @@ const scenarios = {
             await page.reload();
             await restored();
         }
+
+        // What the setup leaves out can't be changed.
+        const unused = () =>
+            page.evaluate(() => ["voiceName", "audioBitrate", "videoBitrate"].filter((id) => AppUI.getControl(id).disabled).join());
+        await page.evaluate(() => {
+            document.getElementById("audio-radio").closest("details").open = true;
+        });
+        await page.click("#audio-radio");
+        check((await unused()) === "audioBitrate,videoBitrate", `disabled without an avatar: ${await unused()}`);
+        await page.click("#video-radio");
+        await page.evaluate(() => window.addBrandedVoice("Ann", "UklGRg=="));
+        check((await unused()) === "voiceName", `disabled with a branded voice: ${await unused()}`);
+        await page.selectOption("#voice-dropdown", "");
+        check((await unused()) === "", `disabled by default: ${await unused()}`);
     },
 
     async "a setting changed during a session says when it applies"(browser, run) {

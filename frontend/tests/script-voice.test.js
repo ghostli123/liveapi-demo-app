@@ -546,6 +546,7 @@ test("the avatar image and the selected voice come back after a reload, until an
     assert.ok(second.context.AppState.customVoiceBase64.length > 0);
     assert.equal(second.context.AppState.customVoiceBase64, first.context.AppState.customVoiceBase64);
     assert.equal(second.element("voice-dropdown").value, "custom-1");
+    assert.equal(second.element("voiceName").disabled, true);
     assert.equal(second.element("fileName").textContent, "File: ann.wav (12.0 s)");
 
     second.context.useStockAvatar();

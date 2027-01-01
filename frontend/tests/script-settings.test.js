@@ -91,8 +91,8 @@ test("the metrics icon toggles its panel from the keyboard and closes on Escape 
 const SETTINGS_KEY = "liveapi-demo-settings";
 
 /** Loads the app with the page's transport and environment selects and restores `storage`. */
-async function loadWithSettings(storage) {
-    const app = loadApp({ localStorage: storage });
+async function loadWithSettings(storage, page) {
+    const app = loadApp({ localStorage: storage }, page);
     const select = (id, value, values) =>
         Object.assign(app.element(id), { value, options: values.map((v) => ({ value: v })) });
     select("transportMode", "webrtc", ["webrtc", "websocket"]);
@@ -416,6 +416,33 @@ test("the settings of the speech detection can be changed only while it is on", 
     element("disableDetection").checked = false;
     context.syncDetectionSettings();
     assert.deepEqual(disabled(), [false, false, false]);
+});
+
+test("the preset voice and the bitrates can be changed only while the setup uses them", async () => {
+    const radios = ["VIDEO", "AUDIO"].map((value) => ({ ...fakeElement(`${value}-radio`), value }));
+    const saved = JSON.stringify({ responseModality: "AUDIO", videoBitrate: "500000" });
+    const { context, element } = await loadWithSettings(fakeStorage(new Map([[SETTINGS_KEY, saved]])), { radios });
+    const usable = () => ["voiceName", "audioBitrate", "videoBitrate"].filter((id) => !element(id).disabled).join();
+    assert.equal(usable(), "voiceName"); // Also after a reload.
+    assert.equal(element("videoBitrate").value, "500000"); // Kept for the next avatar.
+    [radios[0].checked, radios[1].checked] = [true, false];
+    for (const listener of radios[0].listeners.change) listener();
+    assert.equal(usable(), "voiceName,audioBitrate,videoBitrate");
+    const pickModel = (model) => {
+        element("liveApiModel").value = model;
+        context.handleModelChange();
+    };
+    pickModel("gemini-live-2.5-flash-native-audio"); // It has no avatar.
+    assert.equal(usable(), "voiceName");
+    pickModel("gemini-4-live-translate");
+    assert.equal(usable(), "");
+    // Leaving the model doesn't bring back a voice that the branded one replaces.
+    context.addBrandedVoice("Ann", "UklGRg==");
+    pickModel("gemini-3.8-live");
+    assert.equal(usable(), "audioBitrate,videoBitrate");
+    element("voice-dropdown").value = "";
+    context.selectBrandedVoice();
+    assert.equal(usable(), "voiceName,audioBitrate,videoBitrate");
 });
 
 test("a right-to-left draft the browser restored by itself keeps its direction", async () => {
