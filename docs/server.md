@@ -107,6 +107,14 @@ If an option itself needs a comma, choose another separator between carets:
 "--args=^@^--allowed_hosts=demo.example.com,localhost:8080@--max_sessions=10"
 ```
 
+The server writes its log there as JSON, so that the Logs Explorer can filter by severity and shows an error and its traceback as one entry. To read the last day's warnings and errors in a terminal, use this command; `gcloud run services logs read` prints only the time of such entries.
+
+```sh
+gcloud logging read --project YOUR_PROJECT_ID \
+  'resource.labels.service_name="SERVICE_NAME" AND logName:stderr AND severity>=WARNING' \
+  --format 'value(timestamp,severity,jsonPayload.message)'
+```
+
 To open a service deployed with `--no-allow-unauthenticated`, deploy it with `--args=--allowed_hosts=localhost:8080`, since the proxy below sends the service's own host name. Then run this and go to http://localhost:8080:
 
 ```sh

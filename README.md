@@ -87,6 +87,7 @@ Both are tested in Chrome and Firefox. Safari should work but is untested; the b
 | `backend/websocket_handler.py` | Proxy between the browser and Live API WebSockets. |
 | `backend/get_credentials.py` | Access token sources and caching. |
 | `backend/session_management.py` | Per-session state. |
+| `backend/cloud_logging.py` | Log format on Cloud Run. |
 | `frontend/index.html` | Page layout and settings. |
 | `frontend/script.js` | UI logic: connect, media controls, chat. |
 | `frontend/gemini-live-api.js` | Live API client: setup message, message parsing, reconnects. |

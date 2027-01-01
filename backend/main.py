@@ -22,6 +22,7 @@ from google.genai import errors as genai_errors
 import websockets
 import yarl
 
+import cloud_logging
 import get_credentials
 import session_management
 import websocket_handler
@@ -1738,6 +1739,8 @@ async def main_async():
 
 def serve(argv) -> None:
     """Runs the server until SIGINT or SIGTERM, then exits the process."""
+    if os.environ.get("K_SERVICE"):  # On Cloud Run.
+        logging.get_absl_handler().setFormatter(cloud_logging.JsonFormatter())
     # absl hands over what isn't a flag: the second host of
     # "--allowed_hosts=a b", or the "false" of "--debug false", which turns
     # debug on. Blank ones (a quoted empty shell variable) lose nothing.
