@@ -37,6 +37,17 @@ Browsers allow the microphone, camera, screen sharing and audio playback only on
 ssh -L 8080:localhost:8080 <server>
 ```
 
+A TLS proxy has to forward WebSocket upgrades, and the server has to know the public host name: start it with `--allowed_hosts=demo.example.com`. Caddy needs only `reverse_proxy 127.0.0.1:8080`. nginx needs these lines:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+}
+```
+
 The Docker image listens on every interface, so that `docker run -p` can reach it. Publish the port as `-p 127.0.0.1:8080:8080` to keep it local. Server options go after the image name, and the project comes from `$PROJECT_ID`, then `$GOOGLE_CLOUD_PROJECT`.
 
 ## Who can use the server
@@ -114,6 +125,8 @@ gcloud logging read --project YOUR_PROJECT_ID \
   'resource.labels.service_name="SERVICE_NAME" AND logName:stderr AND severity>=WARNING' \
   --format 'value(timestamp,severity,jsonPayload.message)'
 ```
+
+Behind IAP, an open page can't start or resume a session once its sign-in has expired. It then asks the user to reload, which signs in again and keeps the conversation.
 
 To open a service deployed with `--no-allow-unauthenticated`, deploy it with `--args=--allowed_hosts=localhost:8080`, since the proxy below sends the service's own host name. Then run this and go to http://localhost:8080:
 

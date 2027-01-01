@@ -1279,7 +1279,14 @@ class GeminiLiveAPI {
                 }
                 return;
             }
-            this.onErrorMessage(GeminiLiveAPI.describeClose(event));
+            // The server had just answered the connect request.
+            const neverOpened = event.code === 1006 && !opened && !this.retryResumeUntil;
+            this.onErrorMessage(
+                neverOpened
+                    ? "Could not open a WebSocket to the server. If the server is behind a proxy, " +
+                          "the proxy has to forward WebSocket upgrades."
+                    : GeminiLiveAPI.describeClose(event)
+            );
         };
         webSocket.onclose = handleClose;
 
@@ -1911,8 +1918,14 @@ class GeminiLiveAPI {
                 "Content-Type": "application/json",
             },
             body: JSON.stringify(data),
+            redirect: "manual",
             signal,
         });
+        // Not from the backend: a login proxy such as IAP answers so once its
+        // sign-in has expired. Only loading the page leads through its login.
+        if (response.type === "opaqueredirect" || response.status === 401) {
+            throw new Error("your sign-in has expired. Reload the page to sign in again.");
+        }
 
         /** @type {any} */
         let receivedData = null;

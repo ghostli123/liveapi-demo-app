@@ -1206,7 +1206,10 @@ test("a WebSocket that closes before it opens releases its session", () => {
     const api = connectingApi();
     api.webSocket.onclose({ code: 1006, reason: "" });
     assert.deepEqual(plain(api.posts), [["disconnect", "s-1"]]);
-    assert.deepEqual(plain(api.errors), ["Lost the connection to the server."]);
+    assert.deepEqual(plain(api.errors), [
+        "Could not open a WebSocket to the server. If the server is behind a proxy, " +
+            "the proxy has to forward WebSocket upgrades.",
+    ]);
 });
 
 test("disconnect() while the WebSocket is connecting releases its session", () => {
@@ -1396,7 +1399,7 @@ test("a control request that fails releases nothing", async () => {
 });
 
 // GeminiLiveAPI whose fetch() answers every POST with `reply(body)`:
-// {status, type, text}, never if it returns "hang" (until the request is
+// {status, type, text, redirected}, never if it returns "hang" (until the request is
 // aborted, like a real fetch), or a TypeError (unreachable server) for
 // "network". `posts` records the parsed request bodies;
 // `timers` records timeouts, which run only when a test fires them.
@@ -1417,7 +1420,12 @@ function apiWithFetch(reply) {
         if (answer === "network") {
             throw new TypeError("Failed to fetch");
         }
-        const { status = 200, statusText = "", type = null, text = "" } = answer;
+        const { status = 200, statusText = "", type = null, text = "", redirected = false } = answer;
+        if (redirected) {
+            // To another site, which a fetch that follows redirects can't read.
+            if (init.redirect !== "manual") throw new TypeError("Failed to fetch");
+            return { type: "opaqueredirect", ok: false, status: 0, statusText: "", headers: { get: () => null } };
+        }
         return {
             ok: status >= 200 && status < 300,
             status,
@@ -1880,6 +1888,22 @@ test("a 200 control reply that isn't JSON fails the connect instead of opening a
     ]);
     // Not retried: the same page would come back.
     assert.deepEqual(plain(posts.map((b) => b.command)), ["connect"]);
+});
+
+test("an expired sign-in at a login proxy is named, and not retried", async () => {
+    // IAP redirects to its login, or answers 401 if it takes the request for a script's.
+    for (const answer of [{ redirected: true }, { status: 401, statusText: "Unauthorized" }]) {
+        const { api, posts } = apiWithFetch(() => answer);
+        await assert.rejects(api.sendPostRequest("/api/control", {}), { message: /^your sign-in has expired/ });
+        posts.length = 0;
+        const errors = [];
+        api.onErrorMessage = (message) => errors.push(message);
+        await api.connect();
+        assert.deepEqual(errors, [
+            "Could not start the session: your sign-in has expired. Reload the page to sign in again.",
+        ]);
+        assert.equal(posts.length, 1);
+    }
 });
 
 test("sendPostRequest() returns a JSON object and rejects any other 2xx reply", async () => {

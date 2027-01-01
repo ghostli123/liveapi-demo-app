@@ -598,6 +598,11 @@ async def aiohttp_websocket_handler(request: web.Request) -> web.StreamResponse:
     # Refused before the claim: a plain GET (a link preview, a curl) would fail
     # in ws.prepare, and that cleanup ends the browser's pending session.
     if not ws.can_prepare(request).ok:
+        logging.warning(
+            "Session %s: /ws request without a WebSocket upgrade; a proxy in front of "
+            "the server has to forward the Upgrade and Connection headers",
+            session_id,
+        )
         return web.Response(text="Expected a WebSocket upgrade request", status=400)
     client = AiohttpToWebsocketsAdapter(ws, request_path=request.path_qs)
     wb_handler = websocket_handler.WebsocketHandler(

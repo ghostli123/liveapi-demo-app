@@ -535,9 +535,11 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         async with FakeUpstream() as upstream:
             with flagsaver.flagsaver(common_bag_ws_port=upstream.port):
                 await self.connect_session("s49")
-                resp = await self.client.get("/ws?session_id=s49")
+                with self.assertLogs("absl", level="WARNING") as logs:
+                    resp = await self.client.get("/ws?session_id=s49")
                 self.assertEqual(resp.status, 400)
                 self.assertIn("WebSocket", await resp.text())
+                self.assertIn("forward the Upgrade", logs.output[0])
                 record = await main.SESSION_MANAGER.search_item("s49")
                 assert record is not None
                 self.assertIsNone(record.websocket_handler)
