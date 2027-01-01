@@ -100,7 +100,7 @@ Hover over, click or tap 📊 for transport, bandwidth, frame rate, packet loss,
 Upload a JSON list of function declarations (up to 512 KB) with **Upload .json file**; [`fc_definition.json`](../fc_definition.json) is an example. No function really runs: when the model calls one, the backend asks another Gemini model for a plausible result. The chat shows each call and the start of its result.
 
 - **Tool Behavior**: with BLOCKING (the default), the model waits for the result; if you speak or type meanwhile, the Live API cancels the call. With NON_BLOCKING, the conversation goes on meanwhile. If the model then repeats a call that is still running, with the same arguments, the page ignores the second one and the chat says so.
-- **Scheduling** (NON_BLOCKING only): what the model does when the result arrives. It mentions it once it is idle (WHEN_IDLE), interrupts itself (INTERRUPT), or only remembers it (SILENT).
+- **Scheduling** (NON_BLOCKING only): what the model does when the result arrives. It mentions it once it is idle (WHEN_IDLE), interrupts itself (INTERRUPT), or only remembers it (SILENT). By the Live API's documentation, `gemini-3.8-live` treats INTERRUPT as WHEN_IDLE while you are speaking.
 - A `behavior` in the file's own declaration takes precedence. Not every model supports both: `gemini-3.1-flash-live-preview` always waits.
 - The declarations stay for later connections until you click **Remove**.
 - If the model keeps calling functions instead of answering, set a limit in **System Instructions**, as the Live API's documentation advises: "If a tool call returns no results, tell the user instead of trying other parameters. Never make more than two tool calls in a row without speaking to the user."
