@@ -1074,6 +1074,19 @@ test("an abandoned recording's delayed stop doesn't break or mix chunks into a n
     }
 });
 
+test("a refused recording prompt says how to allow the microphone", async () => {
+    const devices = fakeRecordingDevices();
+    const { context, element } = loadApp(devices.globals);
+    const dialogs = recordDialogs(context);
+    context.openModal();
+    element("newVoiceName").value = "Anna";
+    const click = context.handleRecordClick();
+    devices.prompts[0].deny();
+    await click;
+    assert.equal(dialogs.length, 1);
+    assert.match(dialogs[0], /^Could not start recording: access to the microphone is blocked\. Allow it in /);
+});
+
 test("a superseded or closed recording prompt rejection shows no error dialog", async () => {
     // Closed before denial.
     {

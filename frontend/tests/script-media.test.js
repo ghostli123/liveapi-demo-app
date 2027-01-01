@@ -372,6 +372,43 @@ test("a microphone that isn't available says so, though Chrome's error has no me
     assert.equal(dialogText(), "Could not start the microphone: NotReadableError");
 });
 
+test("a blocked or missing microphone or camera says what to do, whatever the browser's message", async () => {
+    let cameraError;
+    const { context, mic, dialogText } = loadSession({
+        LiveVideoManager: class extends FakeFrameSource {
+            stopWebcam() {}
+            async startWebcam() {
+                throw cameraError;
+            }
+        },
+        LiveScreenManager: class extends FakeFrameSource {
+            stopCapture() {}
+        },
+    });
+    // Firefox's messages.
+    const blocked = namedError("NotAllowedError", "The request is not allowed by the user agent or the platform.");
+    const missing = namedError("NotFoundError", "The object can not be found here.");
+    const allow =
+        "Allow it in the browser's settings for this site (beside the page's address) " +
+        "and in the system's privacy settings, then try again.";
+
+    context.micOffBtnClick();
+    mic.fails[0](blocked);
+    await flush();
+    assert.equal(dialogText(), `Could not start the microphone: access to the microphone is blocked. ${allow}`);
+    context.micOffBtnClick();
+    mic.fails[1](missing);
+    await flush();
+    assert.equal(dialogText(), "Could not start the microphone: no microphone was found. Connect one and try again.");
+
+    cameraError = blocked;
+    await context.startCameraCapture();
+    assert.equal(dialogText(), `Could not start the camera: access to the camera is blocked. ${allow}`);
+    cameraError = missing;
+    await context.startCameraCapture();
+    assert.equal(dialogText(), "Could not start the camera: no camera was found. Connect one and try again.");
+});
+
 test("the screen button is hidden where the browser can't share a screen", () => {
     const loadPage = (mediaDevices) => {
         let load = () => {};

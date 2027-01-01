@@ -2616,12 +2616,23 @@ function showScreenState(on) {
  * Why a getUserMedia/getDisplayMedia call failed, for an error dialog. Chrome's
  * OverconstrainedError has an empty message; the only exact constraint the app
  * sets is the picked deviceId, so it means that device is gone (e.g. unplugged).
- * On an insecure page navigator.mediaDevices is missing, so the error is a
- * TypeError that says nothing useful.
+ * Firefox's messages for a blocked or missing device are the specification's
+ * ("The object can not be found here."). On an insecure page
+ * navigator.mediaDevices is missing, so the error is a TypeError that says
+ * nothing useful.
+ * @param {*} err
+ * @param {"microphone" | "camera"} [device] What getUserMedia() was asked for.
  */
-function deviceErrorReason(err) {
+function deviceErrorReason(err, device) {
     if (window.isSecureContext === false) return INSECURE_PAGE_REASON;
     if (err.name === "OverconstrainedError") return "the selected device isn't available";
+    if (device && err.name === "NotFoundError") return `no ${device} was found. Connect one and try again.`;
+    if (device && err.name === "NotAllowedError") {
+        return (
+            `access to the ${device} is blocked. Allow it in the browser's settings for this site ` +
+            "(beside the page's address) and in the system's privacy settings, then try again."
+        );
+    }
     return errorReason(err);
 }
 
@@ -2674,7 +2685,7 @@ async function startAudioInput() {
     } catch (err) {
         if (attempt !== AppState.micAttempt) return false;
         console.error("Failed to start microphone:", err);
-        AppUI.showModal(`Could not start the microphone: ${deviceErrorReason(err)}`);
+        AppUI.showModal(`Could not start the microphone: ${deviceErrorReason(err, "microphone")}`);
         // E.g. switching to another mic mid-turn: like turning the mic off,
         // this ends the turn, or it stays open with nothing being sent.
         endUserTurn();
@@ -2887,7 +2898,7 @@ async function startCameraCapture() {
     } catch (err) {
         if (attempt !== AppState.videoAttempt) return;
         console.error("Failed to start camera:", err);
-        AppUI.showModal(`Could not start the camera: ${deviceErrorReason(err)}`);
+        AppUI.showModal(`Could not start the camera: ${deviceErrorReason(err, "camera")}`);
         camera.stopWebcam();
         showCameraState(false);
         // The screen share or previous camera was stopped above; the WebRTC
@@ -3696,11 +3707,7 @@ async function handleRecordClick() {
             if (recorder && AppState.mediaRecorder === recorder) AppState.mediaRecorder = null;
             if (stream) stream.getTracks().forEach((track) => track.stop());
             if (attempt !== AppState.recordingAttempt) return;
-            AppUI.showModal(
-                error.name === "NotAllowedError"
-                    ? "Could not access the microphone. Please check your browser permissions."
-                    : `Could not start recording: ${deviceErrorReason(error)}`
-            );
+            AppUI.showModal(`Could not start recording: ${deviceErrorReason(error, "microphone")}`);
         }
     }
 }
