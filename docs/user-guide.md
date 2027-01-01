@@ -47,7 +47,7 @@ The defaults for taking turns suit most conversations. To change them, set these
 | **Pause That Ends Your Turn** | How long you can stop to think before the model answers, 1-2000 ms. Longer pauses also delay its answers. |
 | **Start Sensitivity**, **End Sensitivity** | How readily the server decides that you started or stopped speaking. |
 | **Disable Interruption** | The model finishes its answer even if you speak over it. |
-| **Disable Audio Endpointing Detection** | You mark your turn yourself, with **Start speaking** and **Done speaking** or Ctrl+Shift+D (⇧⌘D). |
+| **Disable Audio Endpointing Detection** | You mark your turn yourself, with **Start speaking** and **Done speaking** or Ctrl+Shift+D (⇧⌘D). The pause and the sensitivities have no effect then and are disabled. |
 | **Enable Affective Dialog** | The model takes your tone of voice into account. Only for `gemini-live-2.5-flash-native-audio`; by the Live API's documentation, results can be unexpected. |
 
 ## Camera and screen

@@ -1187,6 +1187,9 @@ const scenarios = {
         const set = await read();
         const unchanged = set.filter(({ value }, i) => value === before[i].value).map(({ id }) => id);
         check(unchanged.length === 0, `not changed by the test: ${unchanged.join(", ")}`);
+        // The test checked "Disable Audio Endpointing Detection", which leaves these without effect.
+        const usable = set.filter(({ id, disabled }) => /^(startSensitivity|endSensitivity|endPause)$/.test(id) && !disabled);
+        check(usable.length === 0, `not disabled with the detection: ${usable.map(({ id }) => id).join(", ")}`);
         await page.reload();
         await restored();
         const after = await read();

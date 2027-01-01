@@ -83,9 +83,9 @@ const AppUI = {
         /** @type {HTMLElement} */ (to.querySelector("md-filled-icon-button") || to).focus();
     },
     /**
-     * Disables a Material select and says so in aria-disabled, which axe
-     * reads (it doesn't count a custom element's `disabled`), so the dimmed
-     * label of an inactive select isn't reported as low contrast.
+     * Disables a Material select or text field and says so in aria-disabled,
+     * which axe reads (it doesn't count a custom element's `disabled`), so the
+     * dimmed label of an inactive one isn't reported as low contrast.
      */
     setSelectDisabled(id, disabled) {
         const el = this.getControl(id);
@@ -501,6 +501,7 @@ async function restoreSettings() {
 function settingsReplaced(preferred, conversationEndpoint = null) {
     toggleAvatarMode();
     toggleSchedulingDisable();
+    syncDetectionSettings();
     matchTextDirection("systemInstructions");
     // The default or restored transport counts as the user's choice, so leaving
     // a WebSocket-only environment returns to it without a change event.
@@ -752,6 +753,7 @@ function initDOMEventListeners() {
         ["#videoInterval", "change", (event) => showIntervalUsed(event.target, VIDEO_INTERVAL_MS)],
         ["#endPause", "change", (event) => showIntervalUsed(event.target, END_PAUSE_MS)],
         ["#enableS2ST", "change", syncLanguageMenus],
+        ["#disableDetection", "change", syncDetectionSettings],
         ["#resetSettingsBtn", "click", resetSettings],
         ["#dialog", "close", clearAnnouncer],
         ["#dialog", "closed", sayAnnouncedSoon],
@@ -3764,6 +3766,12 @@ function syncLanguageMenus() {
     const translates = AppUI.getChecked("enableS2ST");
     AppUI.setSelectDisabled("s2stTargetLanguage", !translates);
     AppUI.setSelectDisabled("voiceLocale", translates || isTranslationModelPicked());
+}
+
+/** These tune the server's detection of speech, so they have no effect without it. */
+function syncDetectionSettings() {
+    const disabled = AppUI.getChecked("disableDetection");
+    for (const id of ["startSensitivity", "endSensitivity", "endPause"]) AppUI.setSelectDisabled(id, disabled);
 }
 
 function toggleAvatarMode() {

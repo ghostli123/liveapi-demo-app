@@ -406,6 +406,18 @@ test("only the menu whose language the setup uses can be changed", async () => {
     assert.equal(element("voiceLocale").disabled, true);
 });
 
+test("the settings of the speech detection can be changed only while it is on", async () => {
+    const storage = fakeStorage(new Map([[SETTINGS_KEY, JSON.stringify({ disableDetection: true, endPause: "800" })]]));
+    const { context, element } = await loadWithSettings(storage);
+    const ids = ["startSensitivity", "endSensitivity", "endPause"];
+    const disabled = () => ids.map((id) => element(id).disabled);
+    assert.deepEqual(disabled(), [true, true, true]); // Also after a reload.
+    assert.equal(element("endPause").value, "800"); // Kept for when it is on again.
+    element("disableDetection").checked = false;
+    context.syncDetectionSettings();
+    assert.deepEqual(disabled(), [false, false, false]);
+});
+
 test("a right-to-left draft the browser restored by itself keeps its direction", async () => {
     const { context, element } = loadApp();
     element("text-message").value = "\u0645\u0631\u062d\u0628\u0627"; // "Marhaba".
