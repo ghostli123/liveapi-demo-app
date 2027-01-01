@@ -92,6 +92,16 @@ test("speech over the model that it answers without an interruption gets its own
     assert.equal(latency(), "1,700 ms after end of speech");
 });
 
+test("an interruption drops the sound and the avatar's video that haven't played yet", () => {
+    const { context, at } = loadLatencySession();
+    const dropped = [];
+    context.AppState.liveAudioOutputManager.clear = () => dropped.push("sound");
+    context.AppState.liveVideoOutputManager.interrupt = () => dropped.push("video");
+    at(0, "OUTPUT_TRANSCRIPTION", "Once upon a time");
+    at(500, "INTERRUPT");
+    assert.deepEqual(dropped, ["sound", "video"]);
+});
+
 test("speech over the model whose end arrives before the interruption gets its own latency", () => {
     const { context, at, latency } = loadLatencySession();
     context.AppState.liveAudioOutputManager.clear = () => {};

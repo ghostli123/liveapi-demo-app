@@ -1827,6 +1827,24 @@ test("playing after a pause is back at normal speed before it jumps to the newes
     assert.equal(video.playbackRate, 1);
 });
 
+test("an interruption skips the avatar's old answer, unless playback is paused or close to the newest video", () => {
+    const { manager, fake, video } = videoOutputWithFakeMediaSource();
+    manager.interrupt(); // Before the first stream.
+    manager.initMediaSource();
+    manager.interrupt(); // Before it opened.
+    fake.mediaSources[0].open();
+    const interruptAt = (currentTime, bufferedEnd) => {
+        video.currentTime = currentTime;
+        fake.buffered = [0, bufferedEnd];
+        manager.interrupt();
+        return video.currentTime;
+    };
+    assert.equal(interruptAt(5, 5.4), 5);
+    assert.equal(interruptAt(5, 6.5), 6.2); // After a stall too short to catch up from.
+    video.pause();
+    assert.equal(interruptAt(5, 6.5), 5);
+});
+
 test("a full buffer with the playhead stopped drops stale video and keeps the live chunk", () => {
     const { manager, fake, video, errors } = videoOutputWithFakeMediaSource();
     manager.initMediaSource();

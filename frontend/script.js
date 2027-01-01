@@ -1668,6 +1668,7 @@ function handleReceiveResponse(messageResponse) {
             break;
         case "INTERRUPT":
             AppState.liveAudioOutputManager.clear();
+            AppState.liveVideoOutputManager.interrupt();
             endModelResponse();
             closeTranscriptLine("output");
             if (isTranslating()) closeTranscriptLine("input");

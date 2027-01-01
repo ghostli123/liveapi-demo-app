@@ -819,6 +819,9 @@ const VIDEO_BACK_BUFFER_S = 10;
 // When playback starts this far behind the newest video, skip to the newest.
 // When it falls this far behind while playing, catch up.
 const VIDEO_MAX_LAG_S = 2;
+// The same when the model is interrupted: what is left to play is its old answer.
+// Without a stall, playback is up to about 0.3 s behind.
+const VIDEO_INTERRUPTED_LAG_S = 0.5;
 // Catching up plays this much faster, which skips no speech, until playback is
 // this close to the newest video: what's left covers the next short stall.
 const VIDEO_CATCH_UP_RATE = 1.25;
@@ -1004,26 +1007,39 @@ class LiveVideoOutputManager {
 
         // After a pause (or blocked autoplay) the playhead is behind the
         // stream; jump to the live edge instead of playing stale video.
-        video.addEventListener('play', () => {
-            if (!this.sourceBuffer || this.playbackFailed || video.srcObject) return;
-            let buffered;
-            try {
-                buffered = this.sourceBuffer.buffered;
-            } catch {
-                // Chrome throws InvalidStateError if the SourceBuffer was
-                // removed from its MediaSource before processQueue() noticed.
-                return;
-            }
-            if (buffered.length === 0) return;
-            const liveEdge = buffered.end(buffered.length - 1);
-            if (liveEdge - video.currentTime > VIDEO_MAX_LAG_S) {
-                // Before the jump: WebKit on Linux goes on at the old speed
-                // when the rate changes during a seek, and runs out of video.
-                this.catchingUp = false;
-                video.playbackRate = 1;
-                video.currentTime = liveEdge - 0.3;
-            }
-        });
+        video.addEventListener('play', () => this.skipToLive(VIDEO_MAX_LAG_S));
+    }
+
+    /** Skips the speech that hasn't played yet when the model is interrupted. */
+    interrupt() {
+        this.skipToLive(VIDEO_INTERRUPTED_LAG_S);
+    }
+
+    /**
+     * Jumps to the newest video if playback is more than maxLag seconds behind it.
+     * @param {number} maxLag
+     */
+    skipToLive(maxLag) {
+        const video = getAvatarVideoElement();
+        // A paused video jumps when the user plays it again.
+        if (!video || video.paused || !this.sourceBuffer || this.playbackFailed || video.srcObject) return;
+        let buffered;
+        try {
+            buffered = this.sourceBuffer.buffered;
+        } catch {
+            // Chrome throws InvalidStateError if the SourceBuffer was
+            // removed from its MediaSource before processQueue() noticed.
+            return;
+        }
+        if (buffered.length === 0) return;
+        const liveEdge = buffered.end(buffered.length - 1);
+        if (liveEdge - video.currentTime > maxLag) {
+            // Before the jump: WebKit on Linux goes on at the old speed
+            // when the rate changes during a seek, and runs out of video.
+            this.catchingUp = false;
+            video.playbackRate = 1;
+            video.currentTime = liveEdge - 0.3;
+        }
     }
 
     playVideoChunk(base64Chunk, mimeType = "") {

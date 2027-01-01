@@ -62,6 +62,7 @@ class FakeManager {
     async setSpeaker(sinkId) {
         this.sinkId = sinkId;
     }
+    interrupt() {}
 }
 
 class FakeMicLevelMeter {
