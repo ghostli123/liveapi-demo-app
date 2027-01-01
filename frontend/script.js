@@ -1681,7 +1681,7 @@ function handleReceiveResponse(messageResponse) {
         case "INTERRUPT":
             AppState.liveAudioOutputManager.clear();
             AppState.liveVideoOutputManager.interrupt();
-            endModelResponse();
+            endModelResponse({ interrupted: true });
             closeTranscriptLine("output");
             if (isTranslating()) closeTranscriptLine("input");
             setModelSpeaking(false);
@@ -1734,6 +1734,8 @@ const LatencyState = {
     // The user spoke or typed while the model was responding, so a turn end
     // recorded during this response is for the model's next one.
     speechOverModel: false,
+    // The response was interrupted, and its END_OF_TURN is still to come.
+    interrupted: false,
 };
 
 // How exact each turn end is. A less exact one doesn't move a turn end already
@@ -1770,6 +1772,7 @@ function markModelResponse(what = "") {
     if (LatencyState.responding) return; // A later part of the same response.
     LatencyState.responding = true;
     LatencyState.speechOverModel = false;
+    LatencyState.interrupted = false;
     if (LatencyState.turnEndedAt === null) return;
     const ms = Math.round(performance.now() - LatencyState.turnEndedAt);
     LatencyState.turnEndedAt = null;
@@ -1787,17 +1790,21 @@ function resetLatencyTurn() {
     LatencyState.turnEndedAt = null;
     LatencyState.responding = false;
     LatencyState.speechOverModel = false;
+    LatencyState.interrupted = false;
 }
 
 /**
  * The model's response ended (turn complete or interrupted). Speech over it
  * that already ended is the turn the next response answers, e.g. with
- * interruption off, or when ACTIVITY_END arrives before INTERRUPT.
+ * interruption off. So is the input that interrupted it; the interrupted turn's
+ * own END_OF_TURN, which follows, doesn't end that one.
  */
-function endModelResponse() {
-    if (!LatencyState.speechOverModel) LatencyState.turnEndedAt = null;
+function endModelResponse({ interrupted = false } = {}) {
+    const answersNext = interrupted || LatencyState.interrupted || LatencyState.speechOverModel;
+    if (!answersNext) LatencyState.turnEndedAt = null;
     LatencyState.responding = false;
     LatencyState.speechOverModel = false;
+    LatencyState.interrupted = interrupted;
 }
 
 // --- Connection age ---

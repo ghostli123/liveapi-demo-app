@@ -169,6 +169,34 @@ test("text typed over the model's answer is timed when the model answers it afte
     assert.equal(latency(), "600 ms after text");
 });
 
+test("the end of an interrupted turn doesn't end the turn that interrupted it", () => {
+    const session = loadLatencySession();
+    const { context, element, at, latency } = session;
+    context.AppState.liveAudioOutputManager.clear = () => {};
+    element("hearing").hidden = true;
+    at(0, "TEXT", "Once upon a time");
+    typeAt(session, 1000, "wait, what about X?");
+    at(1100, "INTERRUPT");
+    at(1110, "END_OF_TURN"); // The Live API sends both.
+    assert.ok(context.isTurnUnfinished());
+    at(1600, "TEXT", "X is fine.");
+    assert.equal(latency(), "600 ms after text");
+    at(2000, "END_OF_TURN");
+    assert.ok(!context.isTurnUnfinished());
+
+    // The second message interrupts the answer to the first before any of it came.
+    typeAt(session, 3000, "and Y?");
+    typeAt(session, 3500, "no, Z");
+    at(3600, "INTERRUPT");
+    at(3610, "END_OF_TURN");
+    at(4300, "TEXT", "Z too.");
+    assert.equal(latency(), "800 ms after text");
+    at(4500, "END_OF_TURN");
+    typeAt(session, 5000, "thanks");
+    at(5500, "END_OF_TURN"); // A turn that the model ends without an answer.
+    assert.ok(!context.isTurnUnfinished());
+});
+
 test("text typed over the model's answer is timed when the model answers it after the old answer ends", () => {
     const session = loadLatencySession();
     const { context, at, latency } = session;

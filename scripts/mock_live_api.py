@@ -22,7 +22,9 @@ It speaks enough of BidiGenerateContent for the frontend:
 - With session_resumption in the setup, a sessionResumptionUpdate follows each
   turn; a later setup with that handle restores the conversation.
 - A turn that names a declared function gets a few words and a toolCall for it.
-  The reply follows the toolResponse, quoting it, in the same turn.
+  The reply follows the toolResponse, quoting it, in the same turn. A text turn
+  that comes before the toolResponse of a BLOCKING function cancels the call:
+  interrupted, toolCallCancellation and turnComplete, then the reply to the text.
 - With the googleSearch tool, the reply to a turn that has the word "search" has
   groundingMetadata: a web page and a search query.
 - Models named no-such-* are rejected with close code 1008, like an unknown
@@ -116,14 +118,15 @@ def declares_search(setup: dict) -> bool:
     return any("googleSearch" in tool for tool in setup.get("tools", []))
 
 
-def declared_functions(setup: dict) -> list[str]:
+def declared_functions(setup: dict) -> dict[str, bool]:
+    """The declared functions' names, and whether the model waits for each."""
     # The page only accepts declarations with a name; a googleSearch tool has none.
-    return [
-        declaration["name"]
+    return {
+        declaration["name"]: declaration.get("behavior") == "BLOCKING"
         for tool in setup.get("tools", [])
         for declaration in _field(tool, "functionDeclarations", "function_declarations")
         or []
-    ]
+    }
 
 
 def instruction_text(message: dict) -> str:
@@ -228,6 +231,7 @@ class MockSession:
         handle = (resumption or {}).get("handle") or ""
         self.history = list(api.conversations.get(handle, []))
         self.pending_turn: str | None = None
+        self.blocking_call: str | None = None  # The ID of the call it waits for.
         self.expiry: asyncio.Task | None = None
 
     async def send(self, message: dict) -> None:
@@ -275,21 +279,31 @@ class MockSession:
         if text.startswith("/"):
             await self.on_command(text)
             return
+        if self.blocking_call:
+            await self.cancel_call()
         called = next((name for name in self.functions if name in text), None)
         if called:
             self.pending_turn = text
+            call_id = self.api.next_call_id()
+            self.blocking_call = call_id if self.functions[called] else None
             await self.speak("Let me check.")
             await self.send(
                 {
                     "toolCall": {
-                        "functionCalls": [
-                            {"id": self.api.next_call_id(), "name": called, "args": {}}
-                        ]
+                        "functionCalls": [{"id": call_id, "name": called, "args": {}}]
                     }
                 }
             )
             return
         await self.reply(text, self.describe(text))
+
+    async def cancel_call(self) -> None:
+        """Ends the turn that waits for a function, as new input does."""
+        self.history.append(self.pending_turn or "")
+        call_id, self.blocking_call, self.pending_turn = self.blocking_call, None, None
+        await self.send({"serverContent": {"interrupted": True}})
+        await self.send({"toolCallCancellation": {"ids": [call_id]}})
+        await self.send({"serverContent": {"turnComplete": True}})
 
     async def on_tool_response(self, tool_response: dict) -> None:
         responses = _field(tool_response, "functionResponses", "function_responses")
@@ -297,6 +311,7 @@ class MockSession:
             f"{r['name']} returned {json.dumps(r['response'])}" for r in responses or []
         )
         text, self.pending_turn = self.pending_turn or "", None
+        self.blocking_call = None
         await self.reply(text, results)
 
     def describe(self, text: str) -> str:

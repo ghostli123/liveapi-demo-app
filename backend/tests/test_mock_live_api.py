@@ -245,6 +245,27 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         )
         await ws.close()
 
+    async def test_new_input_cancels_a_blocking_function_call(self):
+        weather = {"name": "get_weather", "behavior": "BLOCKING"}
+        tools = [{"function_declarations": [weather]}]
+        ws = await self.open_session(setup_message(tools=tools))
+        await ws.send_json(text_turn("Call get_weather"))
+        _, call = await self.receive_call(ws)
+        await ws.send_json(text_turn("Never mind"))
+        self.assertEqual(
+            await self.receive_turn(ws),
+            [
+                {"serverContent": {"interrupted": True}},
+                {"toolCallCancellation": {"ids": [call["id"]]}},
+                {"serverContent": {"turnComplete": True}},
+            ],
+        )
+        self.assertEqual(
+            self.transcript(await self.receive_turn(ws)),
+            "You said: Never mind Earlier you said: Call get_weather",
+        )
+        await ws.close()
+
     async def test_context_update_replaces_only_the_tools(self):
         functions = {"function_declarations": [{"name": "get_weather"}]}
         search = {"googleSearch": {}}

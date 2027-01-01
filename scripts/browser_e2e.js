@@ -23,7 +23,7 @@
 // says which.
 
 /* global window, document, requestAnimationFrame, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, MediaDevices, WakeLock, AppState, AppUI, announce, handleSessionResumptionReconnect,
-   addMessageToChat, axe -- used in page.evaluate() callbacks, which run in the app page */
+   addMessageToChat, axe, pendingFunctionCalls -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox, webkit } = require("playwright-core");
 const fs = require("fs");
 const path = require("path");
@@ -1948,6 +1948,42 @@ const scenarios = {
         const replies = await modelLines(page);
         // The mock's reply quotes the function response it got.
         check(!MOCK || /APT-1234/.test(replies.pop().text), "the reply doesn't use the function response");
+        await endSession(page);
+    },
+
+    async "text typed during a function call cancels it and gets its own answer"(browser, run) {
+        if (!MOCK) skip("needs --mock"); // A real function call may be answered before the text arrives.
+        const page = await run.newPage(browser);
+        await page.route("**/api/post_endpoint", async (route) => {
+            if (route.request().postDataJSON().objective !== "fr_generate") return route.continue();
+            await new Promise((resolve) => setTimeout(resolve, 3000));
+            // The page has given up on it by then.
+            await route.fulfill({ json: { response: '{"appointment_id": "APT-1234"}' } }).catch(() => {});
+        });
+        await startSession(page, {
+            transport: "websocket",
+            modality: "AUDIO",
+            before: `AppState.functionCallDefinition = ${JSON.stringify(FC_DEFINITION)};`,
+        });
+        await send(page, "Use create_appointment now.");
+        await page.waitForFunction(() => pendingFunctionCalls.size > 0, null, { timeout: 15000 });
+        // "Let me check." has set the latency already.
+        await page.evaluate(() => (document.getElementById("response-latency").textContent = "none"));
+        await send(page, "What time is it?");
+        const has = (text) =>
+            page.waitForFunction(
+                (text) => document.getElementById("text-chat").textContent.includes(text),
+                text,
+                { timeout: 15000 }
+            );
+        await has("Function calls cancelled: create_appointment");
+        await has("You said: What time is it?");
+        const latency = await page.evaluate(() => document.getElementById("response-latency").textContent);
+        check(/after text$/.test(latency), `the latency of the answer is ${latency}`);
+        await page.waitForTimeout(3500); // The simulator's answer comes too late to matter.
+        const late = (await chat(page)).filter((l) => /Simulated result|returned/.test(l.text));
+        check(late.length === 0, `the cancelled call was answered: ${late.map((l) => l.text).join()}`);
+        checkNoErrors(page);
         await endSession(page);
     },
 
