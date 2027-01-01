@@ -128,11 +128,17 @@ ws.send(JSON.stringify({
 ws.send(JSON.stringify({
   tool_response: {
     function_responses: msg.toolCall.functionCalls.map((call) => ({
-      id: call.id, name: call.name, response: { result: "..." },
+      id: call.id, name: call.name,
+      response: { status: "ok", retryable: false, result: "..." },
     })),
   },
 }));
 ```
+
+Put `status` and `retryable` in every response, and when there is no result, a
+`message` that says why and what to ask the user (`status: "no_results"` or
+`"invalid_argument"`, for example). Without them `gemini-3.8-live` may call the
+function again and again with other arguments before it answers.
 
 A function declared without a `behavior` runs as `NON_BLOCKING`: the
 conversation goes on while your code works, and the model uses the result once

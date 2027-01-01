@@ -1938,6 +1938,13 @@ const scenarios = {
         const result = lines.find((l) => l.text.startsWith("Simulated result of create_appointment: "));
         check(result && (!MOCK || result.text.includes("APT-1234")), `simulated result: ${result?.text || "none"}`);
         check(answered, "no reply below the function's result");
+        if (MOCK) {
+            // The mock's answer quotes the response as it arrived.
+            check(
+                lines.some((l) => l.text.includes('create_appointment returned {"appointment_id": "APT-1234"}')),
+                "the model didn't get the simulator's JSON object as the response"
+            );
+        }
         const replies = await modelLines(page);
         // The mock's reply quotes the function response it got.
         check(!MOCK || /APT-1234/.test(replies.pop().text), "the reply doesn't use the function response");

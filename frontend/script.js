@@ -2010,8 +2010,27 @@ function cancelFunctionCalls(ids) {
 }
 
 /**
- * Asks the backend's simulator for a function's response. Returns null if the
+ * The function response for the simulator's answer: its JSON object, so that the model
+ * sees the fields and not a string of JSON, or whatever else it wrote as `result`.
+ */
+function functionResponseFrom(text) {
+    let result = text;
+    try {
+        result = JSON.parse(text);
+    } catch {
+        // Plain text.
+    }
+    if (result && typeof result === "object" && !Array.isArray(result)) return result;
+    return { status: "ok", retryable: false, result };
+}
+
+/**
+ * Asks the backend's simulator for a function's response. Returns it with the
+ * simulator's text for the chat (none if the call failed), or null if the
  * server cancelled the call or the session ended/reconnected meanwhile.
+ *
+ * gemini-3.8-live may repeat a call with other arguments unless the response has
+ * `status`, `retryable` and `message`.
  * @param {PendingFunctionCall} call - Its controller is aborted with
  *     "cancelled", "disconnected", "replaced", or "timeout".
  */
@@ -2019,38 +2038,39 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     const { controller } = call;
     // The simulator needs a login, and the mock is for people without one.
     if (isMockAsked() && AppState.geminiLiveApi.environment === MOCK_ENVIRONMENT) {
-        return { result: { response: `${funcCall.name} succeeded (the same result for every call on the mock)` } };
+        const message = `${funcCall.name} succeeded (the same result for every call on the mock)`;
+        return { response: { status: "ok", retryable: false, message }, text: message };
     }
     const timer = setTimeout(() => controller.abort("timeout"), FUNCTION_RESPONSE_TIMEOUT_MS);
     try {
-        return {
-            result: await AppState.geminiLiveApi.sendPostRequest(
-                AppState.geminiLiveApi.frUrl,
-                {
-                    objective: "fr_generate",
-                    session_id: sessionId,
-                    functionName: funcCall.name,
-                    functionArgs: funcCall.args,
-                },
-                { signal: controller.signal }
-            ),
-        };
+        const { response: text } = await AppState.geminiLiveApi.sendPostRequest(
+            AppState.geminiLiveApi.frUrl,
+            {
+                objective: "fr_generate",
+                session_id: sessionId,
+                functionName: funcCall.name,
+                functionArgs: funcCall.args,
+            },
+            { signal: controller.signal }
+        );
+        return { response: functionResponseFrom(text), text };
     } catch (error) {
         const reason = controller.signal.reason;
         if (call.cancelled || reason === "cancelled" || reason === "disconnected" || reason === "replaced") {
             return null;
         }
-        const message =
+        const cause =
             reason === "timeout"
                 ? `the simulator didn't answer within ${FUNCTION_RESPONSE_TIMEOUT_MS / 1000} s`
                 : errorReason(error);
+        const message = `Function ${funcCall.name} failed: ${cause}`;
         console.error(`Simulating ${funcCall.name} failed:`, error);
         // After a disconnect or reconnect the old session is gone; that isn't the function's fault.
         if (AppState.geminiLiveApi.webSocket === webSocket && AppState.geminiLiveApi.sessionId === sessionId) {
-            newErrorMessage(`Function ${funcCall.name} failed: ${message}`);
+            newErrorMessage(message);
         }
         // Answer anyway: with BLOCKING tools the model waits for a response.
-        return { error: message };
+        return { response: { status: "error", retryable: false, message } };
     } finally {
         clearTimeout(timer);
     }
@@ -2084,12 +2104,12 @@ async function handleFunctionCallRequest(functionCalls) {
         for (const [i, funcCall] of functionCalls.entries()) {
             if (api.webSocket !== webSocket) break;
             if (calls[i].cancelled || calls[i].controller.signal.aborted) continue; // Cancelled before it started.
-            const response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
-            if (!response) continue;
-            const item = { id: funcCall.id, name: funcCall.name, response };
+            const simulated = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
+            if (!simulated) continue;
+            const item = { id: funcCall.id, name: funcCall.name, response: simulated.response };
             // Beside `response`, whose content is only data for the model.
             if (schedulingVal) item.scheduling = schedulingVal;
-            responses.push({ call: calls[i], item });
+            responses.push({ call: calls[i], item, text: simulated.text });
         }
     } finally {
         for (const [i, call] of calls.entries()) {
@@ -2099,9 +2119,7 @@ async function handleFunctionCallRequest(functionCalls) {
         }
     }
     // Calls cancelled while a later one ran aren't answered either.
-    const functionResponses = responses
-        .filter(({ call }) => !call.cancelled)
-        .map(({ item }) => item);
+    const answered = responses.filter(({ call }) => !call.cancelled);
     if (AppState.geminiLiveApi.webSocket !== webSocket) {
         // The connection that made these calls has closed or been replaced;
         // the new one doesn't know their IDs.
@@ -2118,15 +2136,16 @@ async function handleFunctionCallRequest(functionCalls) {
         }
         return;
     }
-    if (!functionResponses.length) return; // All cancelled.
-    for (const { name, response } of functionResponses) {
-        if (response.error) continue; // simulateFunctionResponse() has shown it.
-        const text = response.result.response.trim().replace(/\s+/g, " "); // Often pretty-printed JSON.
-        const shown = text.length > FUNCTION_RESULT_CHARS ? `${text.slice(0, FUNCTION_RESULT_CHARS)}…` : text;
-        newSystemMessage(`Simulated result of ${name}: ${shown}`);
+    if (!answered.length) return; // All cancelled.
+    for (const { item, text } of answered) {
+        if (text === undefined) continue; // It failed, and simulateFunctionResponse() has shown that.
+        const line = text.trim().replace(/\s+/g, " "); // Often pretty-printed JSON.
+        const shown = line.length > FUNCTION_RESULT_CHARS ? `${line.slice(0, FUNCTION_RESULT_CHARS)}…` : line;
+        newSystemMessage(`Simulated result of ${item.name}: ${shown}`);
     }
     // The model waited, so what it says now isn't the rest of what it said before the call.
     if (!schedulingVal) closeTranscriptLine("output");
+    const functionResponses = answered.map(({ item }) => item);
     AppState.geminiLiveApi.sendMessage({ toolResponse: { functionResponses } });
     // A NON_BLOCKING function's result is answered in a turn of its own. The function's
     // declaration can ask for that too; then the turn that called it has ended by now.

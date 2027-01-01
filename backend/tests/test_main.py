@@ -5183,6 +5183,8 @@ class FlagValidatorTest(unittest.TestCase):
                     with flagsaver.flagsaver(fr_simulator_thinking_level=flag_val):
                         main.initialize_gemini_chat_session()
                     config = fake_client.aio.chats.create.call_args.kwargs["config"]
+                    # The page hands the simulator's JSON object to the model.
+                    self.assertEqual(config.response_mime_type, "application/json")
                     if expected is None:
                         self.assertIsNone(config.thinking_config)
                     else:

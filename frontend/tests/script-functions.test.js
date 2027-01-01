@@ -75,7 +75,15 @@ test("a simulator that doesn't answer times out, and the model still gets a resp
         {
             toolResponse: {
                 functionResponses: [
-                    { id: "c1", name: "hung", response: { error: "the simulator didn't answer within 30 s" } },
+                    {
+                        id: "c1",
+                        name: "hung",
+                        response: {
+                            status: "error",
+                            retryable: false,
+                            message: "Function hung failed: the simulator didn't answer within 30 s",
+                        },
+                    },
                 ],
             },
         },
@@ -92,8 +100,10 @@ test("with ?mock, a call on the mock gets a fixed result without the simulator",
         posts[0]?.resolve({ response: "simulated" });
         await done;
         const [{ response }] = api.sent[0].toolResponse.functionResponses;
-        assert.ok(chat.includes(`Simulated result of book: ${response.result.response}`));
-        return `${posts.length} ${response.result.response}`;
+        assert.equal(`${response.status} ${response.retryable}`, "ok false");
+        const text = response.message ?? response.result;
+        assert.ok(chat.includes(`Simulated result of book: ${text}`));
+        return `${posts.length} ${text}`;
     };
     assert.match(await call("?mock", "autopush-common"), /^0 book succeeded/);
     // A real endpoint picked on that page, and a real gateway on the plain page.
@@ -108,8 +118,27 @@ test("an answered call clears its timeout", async () => {
     await done;
     assert.equal(timers[0].cleared, true);
     assert.deepEqual(plainJson(api.sent[0].toolResponse.functionResponses[0].response), {
-        result: { response: "ok" },
+        status: "ok",
+        retryable: false,
+        result: "ok",
     });
+});
+
+test("the model gets the simulator's JSON object itself, and any other answer as `result`", async () => {
+    const refusal = { status: "invalid_argument", retryable: false, message: "Ask for the date." };
+    for (const [text, expected] of [
+        [JSON.stringify(refusal), refusal],
+        ['["a", "b"]', { status: "ok", retryable: false, result: ["a", "b"] }],
+        ['"booked"', { status: "ok", retryable: false, result: "booked" }],
+        ["null", { status: "ok", retryable: false, result: null }],
+        ["It's booked.", { status: "ok", retryable: false, result: "It's booked." }],
+    ]) {
+        const { context, api, posts } = loadFunctionCalls();
+        const done = context.handleFunctionCallRequest([{ id: "c1", name: "book" }]);
+        posts[0].resolve({ response: text });
+        await done;
+        assert.deepEqual(plainJson(api.sent[0].toolResponse.functionResponses[0].response), expected);
+    }
 });
 
 test("the chat shows the simulated results that are sent, on one line and cut to 300 characters", async () => {
@@ -134,10 +163,10 @@ test("the chat shows the simulated results that are sent, on one line and cut to
         chat.filter((line) => line.startsWith("Simulated result")),
         ['Simulated result of book: { "id": "APT-1", "ok": true }', `Simulated result of long: ${"x".repeat(300)}…`]
     );
-    // The model gets the whole response, as the simulator wrote it.
+    // The model gets the whole response.
     const sent = plainJson(api.sent[0].toolResponse.functionResponses);
-    assert.equal(sent[0].response.result.response, pretty);
-    assert.equal(sent[2].response.result.response.length, 301);
+    assert.deepEqual(sent[0].response, { id: "APT-1", ok: true });
+    assert.equal(sent[2].response.result.length, 301);
 });
 
 test("what the model says before a function call and its answer are separate chat lines", async () => {
@@ -422,7 +451,7 @@ test("fcScheduling is snapshotted at Connect and ignores mid-session select chan
     assert.deepEqual(plainJson(api.sent[0].toolResponse.functionResponses[0]), {
         id: "c1",
         name: "lookup",
-        response: { result: { response: "ok" } },
+        response: { status: "ok", retryable: false, result: "ok" },
         scheduling: "INTERRUPT",
     });
     assert.equal(api.toolBehavior, "NON_BLOCKING");
@@ -442,7 +471,7 @@ test("fcScheduling is snapshotted at Connect and ignores mid-session select chan
     assert.deepEqual(plainJson(api.sent[1].toolResponse.functionResponses[0]), {
         id: "c2",
         name: "lookup",
-        response: { result: { response: "ok2" } },
+        response: { status: "ok", retryable: false, result: "ok2" },
         scheduling: "SILENT",
     });
 
@@ -460,7 +489,7 @@ test("fcScheduling is snapshotted at Connect and ignores mid-session select chan
     assert.deepEqual(plainJson(api.sent[2].toolResponse.functionResponses[0]), {
         id: "c3",
         name: "lookup",
-        response: { result: { response: "ok3" } },
+        response: { status: "ok", retryable: false, result: "ok3" },
     });
 });
 

@@ -116,7 +116,8 @@ async function connect() {
     if (msg.toolCall) {
       const functionResponses = msg.toolCall.functionCalls.map((call) => {
         log("[tool]", call.name, JSON.stringify(call.args));
-        return { id: call.id, name: call.name, response: { forecast: "sunny", temperature_c: 21 } };
+        const response = { status: "ok", retryable: false, forecast: "sunny", temperature_c: 21 };
+        return { id: call.id, name: call.name, response };
       });
       socket.send(JSON.stringify({ tool_response: { function_responses: functionResponses } }));
       answerDue = true;  // In this turn (BLOCKING), or in one of its own.

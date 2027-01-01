@@ -60,8 +60,14 @@ You're a function response simulator, your job is to provide a simulated functio
 
 Then you'll be given a function name to be triggered and input arguments. You should generate a function response based your understanding of the function.
 
-If a function response should follow a specific format, it will be described in the function description. If you cannot find any function response format, just return a string that you think best fit the function response.
-If there are any issues with the arguments, such as type is incorrect, required arguments not provided, in these kind of cases, you should return a string like raise Exception.
+Answer with one JSON object and nothing else. If a function response should follow a specific format, it will be described in the function description. If you cannot find any function response format, use the fields that you think best fit the function response.
+
+Always add these fields to the object, so that the model that called the function knows how to go on:
+- "status": "ok", "no_results", "invalid_argument" or another short code.
+- "retryable": false if the same call, or one with slightly different arguments, would give no better result, else true.
+- "message": one sentence that says what happened and, unless the status is "ok", what to tell or ask the user.
+
+If there are any issues with the arguments, such as type is incorrect, required arguments not provided, in these kind of cases, the status is "invalid_argument", "retryable" is false, and the message names the argument. Add "valid_options", a list, if only certain values are allowed.
 
 """
 # Deadline for one fr_generate request, waiting for its turn included. Under
@@ -1109,6 +1115,7 @@ def initialize_gemini_chat_session():
         model=model,
         config=genai.types.GenerateContentConfig(
             system_instruction=FR_SIMULATOR_PROMPT,
+            response_mime_type="application/json",
             thinking_config=(
                 genai.types.ThinkingConfig(thinking_level=thinking_level)
                 if thinking_level is not None
