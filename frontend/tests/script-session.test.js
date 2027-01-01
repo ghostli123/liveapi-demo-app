@@ -259,6 +259,20 @@ test("Connect moves a model from a multi-region location however the user typed 
     assert.equal(element("location").value, "us-central1");
 });
 
+test("Connect uses the WebSocket where WebRTC isn't served, though the user picked WebRTC", () => {
+    for (const [environment, transport] of [["prod", "websocket"], ["prod-us-rep", "webrtc"]]) {
+        const { context, connect, element, api } = loadWakeLockSession(undefined);
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        let used;
+        api.setTransportMode = (mode) => (used = mode);
+        element("envApiHost").value = environment;
+        element("transportMode").value = "webrtc";
+        connect();
+        assert.equal(used, transport, environment);
+        assert.equal(element("transportMode").value, transport, environment);
+    }
+});
+
 test("Text asks for an audio answer with its transcript, as the Live API refuses TEXT", () => {
     for (const [picked, modality, transcript] of [["VIDEO", "VIDEO", false], ["AUDIO", "AUDIO", false], ["TEXT", "AUDIO", true]]) {
         const app = loadWakeLockSession(undefined);

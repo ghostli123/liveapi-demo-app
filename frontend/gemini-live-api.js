@@ -61,9 +61,6 @@ class GeminiLiveResponseMessage {
             add("FUNCTION_CALL_CANCELLATION", list(cancellation.ids));
         }
 
-        if (field(raw, "voiceActivityDetectionSignal", "voice_activity_detection_signal")) {
-            add("VAD_SIGNAL");
-        }
         // The server's voice activity detection: {type: "ACTIVITY_START" or
         // "ACTIVITY_END", audioOffset: "20.640s"}, also echoed for the client's
         // own activity_start/activity_end when automatic detection is off.
@@ -203,6 +200,17 @@ const MAX_FRAME_PARTS_IN_FLIGHT = 32;
 // More parts go out at once while they wait less than this for each other.
 // The user's speech waits behind them as long.
 const MAX_FRAME_QUEUE_MS = 100;
+// The Live API endpoints in the Environment menu. The backend knows the others
+// (the mock's, autopush-common) by name, and they take a model without a project.
+/** @type {Record<string, string>} */
+const API_HOSTS = {
+    "autopush-us-rep": "autopush-aiplatform.us.rep.sandbox.googleapis.com",
+    "staging-us-rep": "staging-aiplatform.us.rep.sandbox.googleapis.com",
+    "prod-us-rep": "aiplatform.us.rep.googleapis.com",
+    "autopush": "autopush-aiplatform.sandbox.googleapis.com",
+    "staging": "staging-aiplatform.sandbox.googleapis.com",
+    "prod": "aiplatform.googleapis.com",
+};
 // Only translates: audio in, audio out, all the time rather than in turns.
 const TRANSLATION_MODEL = "gemini-4-live-translate";
 // Server events that mean a conversation is going on, for the idle timeout.
@@ -364,7 +372,6 @@ class GeminiLiveAPI {
         this.bytesIn = 0; // Total bytes received (download)
         this.bytesOut = 0; // Total bytes sent (upload)
         this.intervalId = null; // Timer ID for interval updates
-        this.history = []; // Array to store bandwidth history for display
         this.googleSearchEnabled = false; // Enable/disable Google Search tool
         this.isSetupComplete = false; // Whether the server confirmed the setup message
         this.latestResumptionHandle = ""; // Last handle the server sent this session
@@ -445,48 +452,12 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Configures the API hostname based on the execution environment.
-     * @param {string} environment - Target environment ('prod', 'staging', 'autopush', 'autopush-common', 'staging-common').
+     * Picks the Live API endpoint.
+     * @param {string} environment - A value of the Environment menu.
      */
     setApiHost(environment) {
         this.environment = environment;
-        switch (this.environment) {
-            case "autopush-common":
-            case "staging-common":
-            case "autopush-vertex-bidi":
-            case "autopush-vertex-us-bidi":
-                this.endPoint = this.environment;
-                break;
-            case "autopush-us-rep":
-            case "autopush-aiplatform.us.rep.sandbox.googleapis.com":
-                this.endPoint =
-                    "autopush-aiplatform.us.rep.sandbox.googleapis.com";
-                break;
-            case "staging-us-rep":
-            case "staging-aiplatform.us.rep.sandbox.googleapis.com":
-                this.endPoint =
-                    "staging-aiplatform.us.rep.sandbox.googleapis.com";
-                break;
-            case "prod-us-rep":
-            case "aiplatform.us.rep.googleapis.com":
-                this.endPoint = "aiplatform.us.rep.googleapis.com";
-                break;
-            case "autopush":
-                this.endPoint = "autopush-aiplatform.sandbox.googleapis.com";
-                break;
-            case "staging":
-                this.endPoint = "staging-aiplatform.sandbox.googleapis.com";
-                break;
-            case "prod":
-            default:
-                if (this.environment !== "prod") {
-                    console.error(
-                        `Unknown environment: ${this.environment}. Using production API host.`
-                    );
-                }
-                this.endPoint = "aiplatform.googleapis.com";
-                break;
-        }
+        this.endPoint = API_HOSTS[environment] ?? environment;
     }
 
     /**
@@ -1106,7 +1077,7 @@ class GeminiLiveAPI {
      * @param {MessageEvent} messageEvent - The WebSocket message event.
      */
     onReceiveMessage(messageEvent) {
-        this.bytesIn += this.calculateByteSize(messageEvent.data);
+        this.bytesIn += new Blob([messageEvent.data]).size;
 
         if (typeof messageEvent.data !== "string") {
             console.warn("Received binary message, ignoring: ", messageEvent.data);
@@ -1387,7 +1358,7 @@ class GeminiLiveAPI {
         // Override send to track outbound bandwidth
         const originalSend = webSocket.send.bind(webSocket);
         webSocket.send = (data) => {
-            this.bytesOut += this.calculateByteSize(data);
+            this.bytesOut += new Blob([data]).size;
             originalSend(data);
         };
 
@@ -1409,15 +1380,6 @@ class GeminiLiveAPI {
             // Convert to Kilobytes per second (KB/s)
             const uploadSpeed = (this.bytesOut / 1024) / timeSec;
             const downloadSpeed = (this.bytesIn / 1024) / timeSec;
-
-            const stats = {
-                uploadKbps: uploadSpeed,
-                downloadKbps: downloadSpeed,
-                totalKbps: uploadSpeed + downloadSpeed,
-            };
-
-            this.history.push(stats);
-            if (this.history.length > 60) this.history.shift(); // Keep last minute of history
 
             const uploadSpeedElement = document.getElementById("upload-speed");
             const downloadSpeedElement = document.getElementById("download-speed");
@@ -1447,7 +1409,6 @@ class GeminiLiveAPI {
         }
         this.bytesIn = 0;
         this.bytesOut = 0;
-        this.history = [];
         for (const id of ["upload-speed", "download-speed"]) {
             const element = document.getElementById(id);
             if (element) element.textContent = "0.00";
@@ -1460,30 +1421,9 @@ class GeminiLiveAPI {
     async sendInitialSetupMessages(webSocket = this.webSocket) {
         console.log("start setting up");
 
-        const isCommonBag =
-            this.environment === "autopush-common" ||
-            this.environment === "staging-common" ||
-            this.environment === "autopush-vertex-bidi" ||
-            this.environment === "autopush-vertex-us-bidi";
-        let resolvedModel = this.model;
-        if (
-            !isCommonBag &&
-            (resolvedModel === "live_avatar_rev23_rc4" ||
-                resolvedModel === "live_avatar_v2_rev25_rc2" ||
-                resolvedModel === "gemini_api_beyond_live_rev23_rc3" ||
-                resolvedModel === "gemini_live_rev25")
-        ) {
-            // On prod mREP, gemini-3.8-live is served by the GRoot "bidi" pool,
-            // which supports WebRTC; gemini-3.1 models go to "genai-rapid".
-            resolvedModel =
-                this.environment === "prod-us-rep"
-                    ? "gemini-3.8-live"
-                    : "gemini-3.1-flash-live-preview-04-2026";
-        }
-        this.resolvedModel = resolvedModel;
-        const modelUri = isCommonBag
-            ? `models/${resolvedModel}`
-            : `projects/${this.projectId}/locations/${this.location}/publishers/google/models/${resolvedModel}`;
+        const modelUri = this.environment in API_HOSTS
+            ? `projects/${this.projectId}/locations/${this.location}/publishers/google/models/${this.model}`
+            : `models/${this.model}`;
 
         const sessionSetupMessage = {
             setup: {
@@ -2126,24 +2066,6 @@ class GeminiLiveAPI {
                 );
             }
         }
-    }
-
-    /**
-     * Calculates the approximate byte size of a payload.
-     * @param {string|ArrayBuffer|ArrayBufferView|Blob} data - Payload to measure.
-     * @returns {number} Payload size in bytes.
-     */
-    calculateByteSize(data) {
-        if (typeof data === "string") {
-            return new Blob([data]).size;
-        }
-        if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-            return data.byteLength;
-        }
-        if (data instanceof Blob) {
-            return data.size;
-        }
-        return 0;
     }
 }
 

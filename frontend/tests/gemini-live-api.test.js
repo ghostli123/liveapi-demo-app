@@ -2133,7 +2133,6 @@ test("a session's end resets the speed readouts and counters for the next sessio
         assert.equal(element("download-speed").textContent, "0.00", how);
         assert.equal(api.bytesOut, 0, how);
         assert.equal(api.bytesIn, 0, how);
-        assert.equal(api.history.length, 0, how);
     }
 });
 
@@ -2237,7 +2236,9 @@ test("setApiHost maps environments to hosts", () => {
     const cases = {
         prod: "aiplatform.googleapis.com",
         staging: "staging-aiplatform.sandbox.googleapis.com",
+        autopush: "autopush-aiplatform.sandbox.googleapis.com",
         "prod-us-rep": "aiplatform.us.rep.googleapis.com",
+        "staging-us-rep": "staging-aiplatform.us.rep.sandbox.googleapis.com",
         "autopush-us-rep": "autopush-aiplatform.us.rep.sandbox.googleapis.com",
         "autopush-common": "autopush-common",
     };

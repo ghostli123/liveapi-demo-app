@@ -786,6 +786,34 @@ test("a camera that stops on its own stops the WebRTC video and says why; Stop s
     assert.equal(dialogText(), undefined); // The user ended the share themselves.
 });
 
+test("picking another camera switches to it at once if the camera is on", async () => {
+    const calls = [];
+    const { context, element } = loadSession({
+        LiveVideoManager: class extends FakeFrameSource {
+            stopWebcam() {
+                calls.push("stop");
+            }
+            async startWebcam() {
+                calls.push(`start ${this.deviceId?.exact}`);
+            }
+        },
+        LiveScreenManager: class extends FakeFrameSource {
+            stopCapture() {}
+        },
+    });
+    element("cameraBtn").hidden = true;
+    element("cameraSource").value = "front";
+    context.newCameraSelected();
+    await flush();
+    assert.deepEqual(calls, []);
+
+    context.cameraOffBtnClick();
+    element("cameraSource").value = "back";
+    context.newCameraSelected();
+    await flush();
+    assert.deepEqual(calls, ["stop", "start front", "stop", "start back"]);
+});
+
 test("a camera that fails to start stops the WebRTC video the screen share or old camera was sending", async () => {
     const tracks = { screen: { kind: "video", readyState: "live" }, camera: { kind: "video", readyState: "live" } };
     let cameraError = null;

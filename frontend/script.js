@@ -989,13 +989,6 @@ function shortcutPressed(event) {
     if (!event.shiftKey) announce(isMicOn() ? "Microphone on" : "Microphone off");
 }
 
-const COMMON_ONLY_MODELS = new Set([
-    "live_avatar_rev23_rc4",
-    "live_avatar_v2_rev25_rc2",
-    "gemini_api_beyond_live_rev23_rc3",
-    "gemini_live_rev25",
-]);
-
 // The server connects this one to its --common_bag_ws_port, where scripts/mock_live_api.py listens.
 const MOCK_ENVIRONMENT = "autopush-common";
 
@@ -1014,15 +1007,6 @@ function pickMockIfAsked() {
 }
 
 const US_CENTRAL1_MODEL = "gemini-3.5-live-early-exp"; // Served only there.
-
-function isCommonEnvironment(envVal) {
-    return (
-        envVal === "autopush-common" ||
-        envVal === "staging-common" ||
-        envVal === "autopush-vertex-bidi" ||
-        envVal === "autopush-vertex-us-bidi"
-    );
-}
 
 // Prod Vertex does not support WebRTC yet, so it always uses WebSocket.
 function isWebSocketOnlyEnvironment(envVal) {
@@ -1049,17 +1033,11 @@ function handleEnvironmentChange() {
     const envVal = AppUI.getValue("envApiHost");
     const modelSelect = AppUI.getControl("liveApiModel");
     if (!modelSelect) return;
-    const isCommon = isCommonEnvironment(envVal);
     const currentModel = modelSelect.value;
     if (envVal === "prod-us-rep") {
         modelSelect.value = PROD_US_REP_MODEL;
-    } else if (
-        !isCommon &&
-        (COMMON_ONLY_MODELS.has(currentModel) || (currentModel === TRANSLATION_MODEL && envVal !== "prod"))
-    ) {
+    } else if (currentModel === TRANSLATION_MODEL && envVal !== "prod" && envVal !== MOCK_ENVIRONMENT) {
         modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
-    } else if (isCommon && !COMMON_ONLY_MODELS.has(currentModel)) {
-        modelSelect.value = "live_avatar_v2_rev25_rc2";
     } else if (
         (currentModel === US_CENTRAL1_MODEL || currentModel === NATIVE_AUDIO_MODEL) &&
         (envVal === "autopush-us-rep" || envVal === "staging-us-rep")
@@ -1621,7 +1599,7 @@ function handleReceiveResponse(messageResponse) {
             // The server's session ID finds this session in server-side logs.
             const session = messageResponse.sessionId ? `, session ${messageResponse.sessionId}` : "";
             newSystemMessage(
-                `Setup complete: ${api.resolvedModel || api.model} on ${api.endPoint} over ${transport}${session}.`
+                `Setup complete: ${api.model} on ${api.endPoint} over ${transport}${session}.`
             );
             AppUI.setText("server-session-id", messageResponse.sessionId || "--");
             startConnectionTimer();
@@ -1707,9 +1685,6 @@ function handleReceiveResponse(messageResponse) {
             if (isTranslating()) closeTranscriptLine("input");
             setModelSpeaking(false);
             newSystemMessage("Interrupted.");
-            break;
-        case "VAD_SIGNAL":
-            console.log("VAD signal");
             break;
         case "VOICE_ACTIVITY":
             if (messageResponse.data === "ACTIVITY_START") {
