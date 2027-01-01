@@ -25,13 +25,13 @@
   <!-- Header -->
   <header class="header" id="appHeader">
     <div class="header-left">
-      <span class="material-icons" aria-hidden="true">menu</span>
+      <span class="material-icons" translate="no" aria-hidden="true">menu</span>
       <div class="logo">Google Cloud</div>
     </div>
     <div class="header-right">
-      <span class="material-icons" aria-hidden="true">help_outline</span>
-      <span class="material-icons" aria-hidden="true">notifications</span>
-      <span class="material-icons" aria-hidden="true">apps</span>
+      <span class="material-icons" translate="no" aria-hidden="true">help_outline</span>
+      <span class="material-icons" translate="no" aria-hidden="true">notifications</span>
+      <span class="material-icons" translate="no" aria-hidden="true">apps</span>
       <div class="user-avatar"></div>
     </div>
   </header>
@@ -40,33 +40,33 @@
   <div class="app-container" id="appContainer">
     <!-- Left Sidebar -->
     <nav class="left-sidebar">
-      <div class="nav-item"><span class="material-icons" aria-hidden="true">dashboard</span> Dashboard</div>
-      <div class="nav-item"><span class="material-icons" aria-hidden="true">interests</span> Model Garden</div>
+      <div class="nav-item"><span class="material-icons" translate="no" aria-hidden="true">dashboard</span> Dashboard</div>
+      <div class="nav-item"><span class="material-icons" translate="no" aria-hidden="true">interests</span> Model Garden</div>
       <div class="nav-header">Vertex AI Studio</div>
-      <div class="nav-item"><span class="material-icons" aria-hidden="true">edit</span> Create prompt</div>
-      <div class="nav-item"><span class="material-icons" aria-hidden="true">perm_media</span> Media Studio</div>
-      <div class="nav-item active"><span class="material-icons" aria-hidden="true">sensors</span> Stream realtime</div>
-      <div class="nav-item"><span class="material-icons" aria-hidden="true">collections_bookmark</span> Prompt gallery</div>
+      <div class="nav-item"><span class="material-icons" translate="no" aria-hidden="true">edit</span> Create prompt</div>
+      <div class="nav-item"><span class="material-icons" translate="no" aria-hidden="true">perm_media</span> Media Studio</div>
+      <div class="nav-item active"><span class="material-icons" translate="no" aria-hidden="true">sensors</span> Stream realtime</div>
+      <div class="nav-item"><span class="material-icons" translate="no" aria-hidden="true">collections_bookmark</span> Prompt gallery</div>
     </nav>
 
     <!-- Main Content -->
     <main class="main-content">
       <div class="main-header">
-        <span class="material-icons" aria-hidden="true">arrow_back</span>
+        <span class="material-icons" translate="no" aria-hidden="true">arrow_back</span>
         <h1>Gemini Live</h1>
       </div>
 
       <div id="model-state">
-        <div id="disconnected" class="state"><span class="material-symbols-outlined" aria-hidden="true">cloud_off</span><span
+        <div id="disconnected" class="state"><span class="material-symbols-outlined" translate="no" aria-hidden="true">cloud_off</span><span
             class="icon-text">disconnected</span></div>
-        <div id="connecting" class="state" hidden><span class="material-symbols-outlined" aria-hidden="true">hourglass_empty</span><span
+        <div id="connecting" class="state" hidden><span class="material-symbols-outlined" translate="no" aria-hidden="true">hourglass_empty</span><span
             class="icon-text">connecting...</span></div>
-        <div id="connected" class="state" hidden><span class="material-symbols-outlined" aria-hidden="true">cloud_done</span><span
+        <div id="connected" class="state" hidden><span class="material-symbols-outlined" translate="no" aria-hidden="true">cloud_done</span><span
             class="icon-text">connected</span></div>
-        <div id="speaking" class="state" hidden><span class="material-symbols-outlined" aria-hidden="true">graphic_eq</span><span
+        <div id="speaking" class="state" hidden><span class="material-symbols-outlined" translate="no" aria-hidden="true">graphic_eq</span><span
             class="icon-text">model speaking</span></div>
         <!-- Beside the status above, not one of them: the user can talk over the model. -->
-        <div id="hearing" class="state" hidden><span class="material-symbols-outlined" aria-hidden="true">hearing</span><span
+        <div id="hearing" class="state" hidden><span class="material-symbols-outlined" translate="no" aria-hidden="true">hearing</span><span
             class="icon-text">hearing you</span></div>
         <div class="metrics-container">
           <div class="metrics-icon" id="metrics-icon" tabindex="0" role="button" aria-label="Transport metrics"
@@ -106,29 +106,29 @@
         <!-- On phones it's at the right edge, so its menu has to open leftward. -->
         <md-outlined-select id="audioSource" label="Microphone" menu-align="end"></md-outlined-select>
         <span id="micBtn" hidden><md-filled-icon-button
-            aria-label="Turn microphone off" title="Turn microphone off"><md-icon>mic</md-icon></md-filled-icon-button></span>
+            aria-label="Turn microphone off" title="Turn microphone off"><md-icon translate="no">mic</md-icon></md-filled-icon-button></span>
         <span id="micOffBtn"><md-filled-icon-button soft-disabled
-            aria-label="Turn microphone on" title="Turn microphone on"><md-icon>mic_off</md-icon></md-filled-icon-button></span>
+            aria-label="Turn microphone on" title="Turn microphone on"><md-icon translate="no">mic_off</md-icon></md-filled-icon-button></span>
         <div id="micLevel" class="mic-level" hidden title="Microphone level"><div id="micLevelBar"></div></div>
         <span id="cameraBtn" hidden><md-filled-icon-button
-            aria-label="Turn camera off" title="Turn camera off"><md-icon>videocam</md-icon></md-filled-icon-button></span>
+            aria-label="Turn camera off" title="Turn camera off"><md-icon translate="no">videocam</md-icon></md-filled-icon-button></span>
         <span id="cameraOffBtn"><md-filled-icon-button soft-disabled
-            aria-label="Turn camera on" title="Turn camera on"><md-icon>videocam_off</md-icon></md-filled-icon-button></span>
+            aria-label="Turn camera on" title="Turn camera on"><md-icon translate="no">videocam_off</md-icon></md-filled-icon-button></span>
         <!-- Material buttons ignore the hidden attribute, so hide a wrapper. -->
         <span id="turnBtnWrap" hidden><md-filled-tonal-button id="turnBtn"
           title="Automatic speech detection is off: mark where your turn starts and ends">Start speaking</md-filled-tonal-button></span>
         <span id="stopScreenBtn" hidden><md-filled-icon-button
-            aria-label="Stop sharing" title="Stop sharing"><md-icon>cancel_presentation</md-icon></md-filled-icon-button></span>
+            aria-label="Stop sharing" title="Stop sharing"><md-icon translate="no">cancel_presentation</md-icon></md-filled-icon-button></span>
         <span id="screenBtn"><md-filled-icon-button soft-disabled
-            aria-label="Share screen" title="Share screen"><md-icon>present_to_all</md-icon></md-filled-icon-button></span>
+            aria-label="Share screen" title="Share screen"><md-icon translate="no">present_to_all</md-icon></md-filled-icon-button></span>
       </div>
 
       <div id="chat-container" style="margin-top: 18px; flex-grow: 1;">
         <div id="text-chat" role="log" aria-label="Chat messages" aria-live="off" tabindex="0"></div>
         <div class="text-input-area">
           <md-outlined-text-field id="text-message" type="textarea" rows="1" label="Send a text message"></md-outlined-text-field>
-          <md-icon-button id="sendMessageBtn" aria-label="Send message" title="Send message"><md-icon>send</md-icon></md-icon-button>
-          <md-icon-button id="saveChatBtn" soft-disabled aria-label="Save chat" title="Save chat"><md-icon>download</md-icon></md-icon-button>
+          <md-icon-button id="sendMessageBtn" aria-label="Send message" title="Send message"><md-icon translate="no">send</md-icon></md-icon-button>
+          <md-icon-button id="saveChatBtn" soft-disabled aria-label="Save chat" title="Save chat"><md-icon translate="no">download</md-icon></md-icon-button>
         </div>
       </div>
 
@@ -167,7 +167,7 @@
             <div slot="headline">prod (Vertex)</div>
           </md-select-option>
         </md-outlined-select>
-        <md-outlined-select label="Model" id="liveApiModel">
+        <md-outlined-select label="Model" id="liveApiModel" translate="no">
           <md-select-option value="gemini-live-2.5-flash-native-audio">
             <div slot="headline">gemini-live-2.5-flash-native-audio</div>
           </md-select-option>
@@ -205,7 +205,7 @@
       <details class="config-section">
         <summary>
           <h3>Model Behavior</h3>
-          <span class="material-icons" aria-hidden="true">expand_more</span>
+          <span class="material-icons" translate="no" aria-hidden="true">expand_more</span>
         </summary>
         <div class="details-content">
           <p class="md-typescale-body-medium" style="margin-top: 0; margin-bottom: 16px;">Model response type
@@ -227,7 +227,7 @@
       <div class="config-section">
         <h3>Outputs</h3>
         <!-- script.js adds the other preset voices. -->
-        <md-outlined-select label="Voice Name" id="voiceName">
+        <md-outlined-select label="Voice Name" id="voiceName" translate="no">
           <md-select-option selected value="Puck">
             <div slot="headline">Puck (upbeat)</div>
           </md-select-option>
@@ -280,7 +280,7 @@
           <button type="button" id="fcRemove" class="create-voice-link" hidden>Remove</button>
         </div>
         <div style="margin-top: 12px;">
-          <md-outlined-select label="Tool Behavior" id="toolBehavior">
+          <md-outlined-select label="Tool Behavior" id="toolBehavior" translate="no">
             <md-select-option selected value="BLOCKING">
               <div slot="headline">BLOCKING</div>
             </md-select-option>
@@ -288,7 +288,7 @@
               <div slot="headline">NON_BLOCKING</div>
             </md-select-option>
           </md-outlined-select>
-          <md-outlined-select label="Scheduling" id="fcScheduling" disabled aria-disabled="true">
+          <md-outlined-select label="Scheduling" id="fcScheduling" translate="no" disabled aria-disabled="true">
             <md-select-option value="SILENT">
               <div slot="headline">SILENT</div>
             </md-select-option>
@@ -422,7 +422,7 @@
       <details class="config-section">
           <summary>
             <h3>Advanced Settings</h3>
-            <span class="material-icons" aria-hidden="true">expand_more</span>
+            <span class="material-icons" translate="no" aria-hidden="true">expand_more</span>
           </summary>
           <div class="details-content">
             <b>Transcription</b><br />
@@ -547,7 +547,7 @@
             </p>
             <div class="record-controls" id="recordControls">
               <button id="recordButton">
-                <span class="material-icons" aria-hidden="true">mic</span>
+                <span class="material-icons" translate="no" aria-hidden="true">mic</span>
                 Record reference voice
               </button>
               <span id="recordTime"></span>

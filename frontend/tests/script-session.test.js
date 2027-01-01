@@ -562,6 +562,8 @@ test("a reload keeps the chat log for as long as the handle", async () => {
             kept.map((line) => line.className),
             ["user", "model", "error", "system", "system"].map((kind) => `chat-line chat-${kind}`)
         );
+        // The browser's page translation would change what the log keeps.
+        assert.deepEqual(kept.map((line) => line.translate !== false), [false, false, true, false, true]);
         assert.equal(kept[1].words.lang, "ar");
         assert.deepEqual(kept[3].links.map((link) => link.href), [uri, `${uri}b`]);
         app.context.sayAnnounced();

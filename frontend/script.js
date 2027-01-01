@@ -128,6 +128,7 @@ const AppUI = {
             const span = document.createElement("span");
             span.className = "material-icons";
             span.setAttribute("aria-hidden", "true"); // The ligature name isn't a label.
+            span.translate = false; // Translated, it names no icon and shows as text.
             span.textContent = iconName;
             button.appendChild(span);
         }
@@ -2378,6 +2379,7 @@ function newTranscriptLine(stream, lang) {
     const words = document.createElement("bdi");
     if (lang) words.lang = lang;
     const line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
+    keepOriginalText(line);
     line?.append(words);
     return words;
 }
@@ -2490,7 +2492,16 @@ function addLinksToChat(label, links) {
         link.rel = "noopener noreferrer";
         return i ? [", ", link] : [link];
     });
-    return addMessageToChat(label, "system", nodes);
+    return keepOriginalText(addMessageToChat(label, "system", nodes));
+}
+
+/**
+ * Has the browser's page translation leave a line alone. The chat log is read from the page, so a
+ * reload and "Save chat" would keep the translation instead, and cut it where the English label ends.
+ */
+function keepOriginalText(line) {
+    if (line) line.translate = false;
+    return line;
 }
 
 /**

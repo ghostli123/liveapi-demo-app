@@ -31,7 +31,7 @@ function usedIcons() {
         ],
         [
             ...names(page, /class="material-symbols-outlined"[^>]*>(\w+)</g),
-            ...names(page, /<md-icon>(\w+)</g),
+            ...names(page, /<md-icon[^>]*>(\w+)</g),
         ],
     ].map((icons) => [...new Set(icons)].sort());
 }

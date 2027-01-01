@@ -14,6 +14,14 @@ test("the icon fonts hold the icons the page uses", () => {
     assert.deepEqual(built, [icons, symbols], "run npm run build:fonts and commit the result");
 });
 
+// A translated name ("Mikrofon" for "mic") is no icon, and shows as text over the buttons beside it.
+test("the browser's page translation leaves the icons alone", () => {
+    const page = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
+    const icons = page.match(/<[^>]*class="material-[^>]*>|<md-icon\b(?!-)[^>]*>/g);
+    assert.ok(icons.length > 20);
+    assert.deepEqual(icons.filter((tag) => !tag.includes('translate="no"')), []);
+});
+
 test("every font is served by the app", () => {
     const files = [...css.matchAll(/url\(([^)]+)\)/g)].map((match) => match[1]);
     assert.ok(files.includes("roboto-latin.woff2"));

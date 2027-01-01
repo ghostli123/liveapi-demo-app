@@ -196,6 +196,7 @@ test("the branded-voice dialog takes focus, makes the page inert, and gives focu
     // The icon's ligature text ("mic") isn't part of the button's name.
     assert.equal(recordButtonParts[0].textContent, "mic");
     assert.equal(recordButtonParts[0].attributes["aria-hidden"], "true");
+    assert.equal(recordButtonParts[0].translate, false);
 
     // Reopened after a failed recording: focus still goes back to the opener.
     context.openModal();
