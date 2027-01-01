@@ -264,6 +264,20 @@ test("Text asks for an audio answer with its transcript, as the Live API refuses
     }
 });
 
+test("the model without an avatar is asked for audio when Video is picked, and the chat says so", () => {
+    for (const [model, modality] of [["gemini-live-2.5-flash-native-audio", "AUDIO"], ["gemini-3.8-live", "VIDEO"]]) {
+        const app = loadWakeLockSession(undefined);
+        app.document.querySelectorAll = (selector) =>
+            selector.startsWith("md-radio") ? [{ value: "VIDEO", checked: true }] : [];
+        const chat = recordChat(app.element);
+        app.element("liveApiModel").value = model;
+        app.element("envApiHost").value = "prod";
+        app.connect();
+        assert.deepEqual([...app.api.responseModalities], [modality]);
+        assert.equal(chat.text().join().includes("has no avatar"), modality === "AUDIO");
+    }
+});
+
 test("the screen stays on from Connect to the session's end, also after the page was hidden", async () => {
     const locks = [];
     const app = loadWakeLockSession({

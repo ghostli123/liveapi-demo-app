@@ -150,6 +150,15 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
             (msg.data, msg.extra), (1007, "response_modalities doesn't accept TEXT")
         )
 
+    async def test_refuses_video_for_the_model_without_an_avatar(self):
+        model = mock_live_api.AUDIO_ONLY_MODEL
+        ws = await self.connect_websocket()
+        await ws.send_json(setup_message(["VIDEO"], model=f"models/{model}"))
+        msg = await asyncio.wait_for(ws.receive(), TIMEOUT_S)
+        self.assertEqual(
+            (msg.data, msg.extra), (1007, f"{model} doesn't support VIDEO")
+        )
+
     async def test_resumption_restores_the_conversation(self):
         ws = await self.open_session(setup_message(session_resumption={}))
         await ws.send_json(text_turn("My favorite fruit is mango."))

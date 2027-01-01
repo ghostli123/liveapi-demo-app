@@ -7,7 +7,7 @@
 
 /* global GeminiLiveAPI, LiveAudioOutputManager, LiveVideoOutputManager, LiveAudioInputManager,
    MicLevelMeter, LiveVideoManager, LiveScreenManager, getAvatarVideoElement, parseIntervalMs,
-   AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS, errorReason, TRANSLATION_MODEL -- from
+   AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS, errorReason, TRANSLATION_MODEL, NATIVE_AUDIO_MODEL -- from
    gemini-live-api.js and live-media-manager.js, loaded before this script (see index.html) */
 
 // --- Application Configuration ---
@@ -166,7 +166,7 @@ const AppState = {
     /** @type {string | null} */
     preferredTransport: null, // The transport the user last picked
     /** @type {{location: string, environment: string} | null} */
-    conversationEndpoint: null, // What the user had before picking TRANSLATION_MODEL, which has its own
+    conversationEndpoint: null, // What the user had before picking a model that isn't served there
     webRtcBlocked: false, // WebRTC couldn't connect on this network, so Connect doesn't wait for it again
     recordingStartTime: 0, // performance.now() when the voice recording started
     // Advanced by each choice of that kind, so a slow read that a later choice
@@ -513,7 +513,7 @@ function settingsReplaced(preferred, conversationEndpoint = null) {
     }
     AppState.conversationEndpoint = conversationEndpoint;
     pickMockIfAsked();
-    syncTranslationModel();
+    syncWithModel();
     const restoredEnv = AppUI.getValue("envApiHost");
     if (isWebSocketOnlyEnvironment(restoredEnv)) {
         syncTransportForEnvironment(restoredEnv);
@@ -1049,12 +1049,12 @@ function handleEnvironmentChange() {
     } else if (isCommon && !COMMON_ONLY_MODELS.has(currentModel)) {
         modelSelect.value = "live_avatar_v2_rev25_rc2";
     } else if (
-        US_CENTRAL1_REGIONAL_ONLY_MODELS.has(currentModel) &&
+        (US_CENTRAL1_REGIONAL_ONLY_MODELS.has(currentModel) || currentModel === NATIVE_AUDIO_MODEL) &&
         (envVal === "autopush-us-rep" || envVal === "staging-us-rep")
     ) {
         modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
     }
-    syncTranslationModel();
+    syncWithModel();
     syncTransportForEnvironment(envVal);
     saveSettings(); // Programmatic changes don't fire change events.
 }
@@ -1112,11 +1112,8 @@ function fillVoices() {
     AppUI.getControl("voiceName")?.append(...options().filter(({ value }) => value !== "Puck"));
 }
 
-/**
- * TRANSLATION_MODEL is served only by the global endpoint of prod: picking it
- * goes there, and leaving it goes back. It also has settings of its own.
- */
-function syncTranslationModel() {
+/** Shows the settings that the picked model has, and goes to an endpoint that serves it. */
+function syncWithModel() {
     const picked = isTranslationModelPicked();
     for (const id of ["voiceName", "voiceLocale"]) AppUI.setSelectDisabled(id, picked);
     for (const radio of getResponseModalityRadios()) radio.disabled = picked;
@@ -1125,20 +1122,35 @@ function syncTranslationModel() {
     for (const id of ["translatorLanguage", "translatorVoice", "echoTargetLanguageRow"]) AppUI.setHidden(id, !picked);
     AppUI.setHidden("s2stTargetLanguage", picked);
     toggleTargetLanguageDisable();
+    syncEndpointWithModel();
+}
 
+/**
+ * TRANSLATION_MODEL is served only by the global endpoint of prod, and
+ * NATIVE_AUDIO_MODEL only in single regions, not in "us" or "eu" as a whole.
+ * Picking one goes to such an endpoint, and leaving it goes back.
+ */
+function syncEndpointWithModel() {
     const location = AppUI.getControl("location");
     const environment = AppUI.getControl("envApiHost");
     if (!location || !environment) return;
     const before = AppState.conversationEndpoint;
-    if (picked) {
-        AppState.conversationEndpoint = before ?? { location: location.value, environment: environment.value };
+    const now = { location: location.value, environment: environment.value };
+    const singleRegion = (name) => name.replace("-us-rep", "");
+    if (isTranslationModelPicked()) {
+        AppState.conversationEndpoint = before ?? now;
         location.value = "global";
         environment.value = "prod";
+    } else if (AppUI.getValue("liveApiModel") === NATIVE_AUDIO_MODEL) {
+        if (["us", "eu", "global"].includes(now.location)) location.value = "us-central1";
+        environment.value = singleRegion(now.environment);
+        if (location.value === now.location && environment.value === now.environment) return;
+        AppState.conversationEndpoint = before ?? now;
     } else if (before) {
         AppState.conversationEndpoint = null;
         location.value = before.location;
         // Unless the user left the model by picking another environment.
-        if (environment.value === "prod") environment.value = before.environment;
+        if (["prod", singleRegion(before.environment)].includes(now.environment)) environment.value = before.environment;
     } else {
         return;
     }
@@ -1147,7 +1159,7 @@ function syncTranslationModel() {
 }
 
 function handleModelChange() {
-    syncTranslationModel();
+    syncWithModel();
     const selectedModel = AppUI.getValue("liveApiModel");
     if (!US_CENTRAL1_REGIONAL_ONLY_MODELS.has(selectedModel)) {
         return;
@@ -3262,7 +3274,11 @@ function connectBtnClick() {
             "To save it, pick WebSocket in the Transport menu and reconnect."
         );
     }
-    const answerType = translator ? "AUDIO" : getSelectedResponseModality();
+    let answerType = translator ? "AUDIO" : getSelectedResponseModality();
+    if (answerType === "VIDEO" && AppUI.getValue("liveApiModel") === NATIVE_AUDIO_MODEL) {
+        answerType = "AUDIO";
+        newSystemMessage(`${NATIVE_AUDIO_MODEL} has no avatar, so it answers with audio only.`);
+    }
     // The Live API refuses TEXT, so a text answer is the transcript of an audio one.
     const textAnswers = answerType === "TEXT";
     AppState.geminiLiveApi.textAnswers = textAnswers;

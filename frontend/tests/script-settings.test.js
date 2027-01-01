@@ -273,6 +273,42 @@ test("the translation model goes to its own endpoint, and leaving it goes back, 
     assert.equal(app.endpoint(), "autopush,us,webrtc");
 });
 
+test("the model that only single regions serve leaves the multi-region endpoint, and another one goes back", async () => {
+    const model = "gemini-live-2.5-flash-native-audio";
+    const load = async (settings) => {
+        const app = await loadWithSettings(fakeStorage(new Map([[SETTINGS_KEY, JSON.stringify(settings)]])));
+        const endpoint = () => ["envApiHost", "location", "transportMode"].map((id) => app.element(id).value).join();
+        const pick = (value) => {
+            app.element("liveApiModel").value = value;
+            app.context.handleModelChange();
+            return endpoint();
+        };
+        return { ...app, endpoint, pick };
+    };
+    const saved = { envApiHost: "prod-us-rep", location: "us", transportMode: "webrtc", liveApiModel: "gemini-3.8-live" };
+    const app = await load(saved);
+    assert.equal(app.pick(model), "prod,us-central1,websocket");
+    assert.equal(app.pick("gemini-3.8-live"), "prod-us-rep,us,webrtc");
+
+    // Saved by a page that left the endpoint as it was.
+    assert.equal((await load({ ...saved, liveApiModel: model })).endpoint(), "prod,us-central1,websocket");
+
+    // An endpoint that has the model stays, and so does the mock.
+    const europe = await load({ ...saved, envApiHost: "prod", location: "europe-west4" });
+    assert.equal(europe.pick(model), "prod,europe-west4,websocket");
+    assert.equal(europe.pick("gemini-3.8-live"), "prod,europe-west4,websocket");
+    const mock = await load({ ...saved, location: "us-central1" });
+    mock.element("envApiHost").value = "autopush-common";
+    assert.equal(mock.pick(model), "autopush-common,us-central1,webrtc");
+
+    // Another multi-region environment has another model.
+    app.pick(model);
+    app.element("envApiHost").value = "staging-us-rep";
+    app.context.handleEnvironmentChange();
+    assert.equal(app.element("liveApiModel").value, "gemini-3.1-flash-live-preview-04-2026");
+    assert.equal(app.endpoint(), "staging-us-rep,us,webrtc");
+});
+
 test("restoreSettings reconciles a saved WebSocket-only environment with webrtc transport", async () => {
     const storage = fakeStorage(
         new Map([[SETTINGS_KEY, JSON.stringify({ envApiHost: "prod", transportMode: "webrtc" })]])

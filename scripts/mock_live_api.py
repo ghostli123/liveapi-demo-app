@@ -26,7 +26,8 @@ It speaks enough of BidiGenerateContent for the frontend:
 - With the googleSearch tool, the reply to a turn that has the word "search" has
   groundingMetadata: a web page and a search query.
 - Models named no-such-* are rejected with close code 1008, like an unknown
-  model, and the response modality TEXT with 1007.
+  model, and the response modality TEXT with 1007, as VIDEO is for the model
+  that has no avatar.
 - The turn "/goaway [seconds]" sends goAway, then closes with 1001 once the
   time is up; "/close <code> [reason]" closes with that code; "/drop [seconds]"
   drops the connection without a close, and new ones for that long, like a
@@ -55,6 +56,8 @@ AUDIO_MIME_TYPE = f"audio/pcm;rate={OUTPUT_RATE}"
 # Each reply is this many 100 ms chunks of a 440 Hz tone.
 REPLY_AUDIO_CHUNKS = 3
 DEFAULT_GOAWAY_S = 1.0
+# It answers with audio only.
+AUDIO_ONLY_MODEL = "gemini-live-2.5-flash-native-audio"
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 # Close codes allowed in RFC 6455 close frames (excluding 1004-1006 and 1015).
 VALID_STANDARD_CLOSE_CODES = frozenset(
@@ -190,6 +193,9 @@ class MockLiveApi:
         if "TEXT" in (modalities or []):
             # The Live API answers only with audio or video; text is its transcript.
             await connection.close(1007, "response_modalities doesn't accept TEXT")
+            return
+        if "VIDEO" in (modalities or []) and model == AUDIO_ONLY_MODEL:
+            await connection.close(1007, f"{model} doesn't support VIDEO")
             return
         session = MockSession(self, connection, setup)
         logging.info("Session started: model %s", model)

@@ -1672,6 +1672,33 @@ const scenarios = {
         check(streamed.below < 24, `the chat stopped following the translation ${streamed.below} px above its end`);
     },
 
+    async "a model without an avatar answers with audio, from an endpoint that has it"(browser, run) {
+        const page = await run.newPage(browser);
+        const requested = [];
+        if (MOCK) {
+            // The model's endpoint is a real one; the mock stands in for it.
+            await page.route("**/api/control", (route) => {
+                const request = route.request().postDataJSON();
+                if (request.command !== "connect") return route.continue();
+                requested.push(`${request.endpoint},${request.location}`);
+                return route.continue({ postData: JSON.stringify({ ...request, endpoint: ENVIRONMENT }) });
+            });
+        }
+        const model = "gemini-live-2.5-flash-native-audio";
+        await page.click("#liveApiModel");
+        await page.click(`#liveApiModel md-select-option[value="${model}"]`);
+        await page.waitForFunction(() => document.getElementById("envApiHost").value === "prod", null, { timeout: 5000 });
+        await page.click("#connectBtn"); // With Video picked, the default.
+        await waitConnected(page);
+        const asked = [...new Set(requested)].join(";");
+        if (MOCK) check(asked === "aiplatform.googleapis.com,us-central1", `asked for ${asked}`);
+        const lines = (await chat(page)).map(({ text }) => text).join("\n");
+        check(lines.includes(`${model} has no avatar`), `the chat doesn't say why there is no avatar: ${lines}`);
+        await say(page, "Say hello in one short sentence.");
+        check((await modelLines(page)).length > 0, "no answer");
+        await endSession(page);
+    },
+
     async "the translation model gets its own endpoint and setup, and goes on after a GoAway"(browser, run) {
         const page = await run.newPage(browser);
         const pick = async (id, value) => {

@@ -19,7 +19,7 @@ Controls on the page are in bold. Most are in the settings beside the chat (belo
 Click **Connect**. By default that is `gemini-3.8-live` over WebRTC, answering with avatar video.
 
 - **Transport**: WebRTC has lower latency, but not every environment supports it. If it can't connect within 15 seconds, e.g. because the network blocks UDP, the app goes on over the WebSocket and says so in the chat. Later connections then use the WebSocket until you pick WebRTC again, reload the page, or the computer goes offline and back online.
-- **Location**, **Environment** (the endpoint) and **Model**: changing the environment also picks a model it serves. Some environments and models need access your project may not have; the app then shows the Live API's reason.
+- **Location**, **Environment** (the endpoint) and **Model**: changing the environment also picks a model it serves, and picking `gemini-live-2.5-flash-native-audio` goes to an endpoint that has it. Some environments and models need access your project may not have; the app then shows the Live API's reason.
 
 A session keeps the settings it was connected with. If you change one meanwhile, the chat says that it applies from the next connection. These apply sooner:
 
@@ -60,7 +60,7 @@ The camera button sends your camera, and the screen button shares a screen or wi
 
 ## The model's answers
 
-Under **Model Behavior**, choose whether the model answers with Video (the avatar), Audio, or Text. The Live API always answers in speech: with Text, the page shows the transcript and plays no sound.
+Under **Model Behavior**, choose whether the model answers with Video (the avatar), Audio, or Text. The Live API always answers in speech: with Text, the page shows the transcript and plays no sound. `gemini-live-2.5-flash-native-audio` has no avatar, so Video gives you audio there.
 
 ### Voice
 

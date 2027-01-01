@@ -306,6 +306,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         ...intervalHelpers,
         errorReason,
         TRANSLATION_MODEL: "gemini-4-live-translate",
+        NATIVE_AUDIO_MODEL: "gemini-live-2.5-flash-native-audio",
         ...globals,
     });
     return { context, element: getElementById, document };

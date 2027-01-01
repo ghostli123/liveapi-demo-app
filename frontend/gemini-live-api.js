@@ -1,6 +1,6 @@
 // @ts-check
 /* global G3RtcWebRtcManager -- from live-media-manager.js (see index.html) */
-/* exported GeminiLiveAPI, randomId, errorReason, TRANSLATION_MODEL */
+/* exported GeminiLiveAPI, randomId, errorReason, TRANSLATION_MODEL, NATIVE_AUDIO_MODEL */
 
 /**
  * One event from a Gemini Live API server message. A single server message can
@@ -195,8 +195,8 @@ const MAX_QUIET_HEARTBEATS = 3;
 const RESUME_QUIET_HEARTBEATS = 1.5;
 // The only model documented to take a context_update during a session.
 const CONTEXT_UPDATE_MODEL = "gemini-3.8-live";
-// The only model documented to take enable_affective_dialog.
-const AFFECTIVE_DIALOG_MODEL = "gemini-live-2.5-flash-native-audio";
+// Has no avatar. The only model documented to take enable_affective_dialog.
+const NATIVE_AUDIO_MODEL = "gemini-live-2.5-flash-native-audio";
 // Characters of a camera or screen frame sent at once; see sendImageMessage().
 const FRAME_PART_CHARS = 8192;
 const MAX_FRAME_PARTS_IN_FLIGHT = 32;
@@ -610,7 +610,7 @@ class GeminiLiveAPI {
 
     /**
      * Enables or disables affective dialog: the model responds to the user's
-     * tone of voice. Only sent to AFFECTIVE_DIALOG_MODEL.
+     * tone of voice. Only sent to NATIVE_AUDIO_MODEL.
      * @param {boolean} enable - Whether to enable affective dialog.
      */
     setAffectiveDialog(enable) {
@@ -1637,7 +1637,7 @@ class GeminiLiveAPI {
                 language_code: languageCode,
             },
         };
-        if (this.enableAffectiveDialog && this.model === AFFECTIVE_DIALOG_MODEL) {
+        if (this.enableAffectiveDialog && this.model === NATIVE_AUDIO_MODEL) {
             config.enable_affective_dialog = true;
         }
         return config;
