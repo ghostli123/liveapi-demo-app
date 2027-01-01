@@ -91,7 +91,7 @@ Check **Save avatar video** and use the WebSocket transport. Video over WebRTC c
 
 ### Metrics
 
-Hover over, click or tap 📊 for transport, bandwidth, frame rate, packet loss, the last turn's tokens, and response latency. Latency runs from the end of your message or speech to the model's first audio or text.
+Hover over, click or tap 📊 for transport, bandwidth, frame rate, packet loss, the last turn's tokens, and response latency. Latency runs from the end of your message or speech, or from the result of a NON_BLOCKING function, to the model's first audio or text.
 
 ## Functions and Google Search
 

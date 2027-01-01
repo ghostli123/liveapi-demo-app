@@ -1633,24 +1633,7 @@ function handleReceiveResponse(messageResponse) {
         }
         case "GO_AWAY":
             console.log("GoAway message received. Time left: ", messageResponse.data);
-            if (goAwayTimer) break; // Already about to resume.
-            switch (AppState.geminiLiveApi.goAwayAction()) {
-                case "resume":
-                    resumeBetweenTurns(messageResponse.data);
-                    break;
-                case "limited":
-                    newErrorMessage(
-                        "The server keeps closing connections, so the session won't be resumed " +
-                        "again; it ends when the server closes this connection."
-                    );
-                    break;
-                default:
-                    newSystemMessage(
-                        "The server will close this connection soon, which ends the session. One can " +
-                        "continue on a new connection only if session resumption was on at Connect and " +
-                        "the server has sent a handle."
-                    );
-            }
+            if (!goAwayTimer) leaveBetweenTurns(messageResponse.data);
             break;
         case "INPUT_TRANSCRIPTION":
             if (messageResponse.data) markUserTurnEnd("speech");
@@ -1743,7 +1726,7 @@ const LatencyState = {
 // How exact each turn end is. A less exact one doesn't move a turn end already
 // recorded: transcripts trail the end of speech, and with manual activity the
 // server echoes ACTIVITY_END ~200 ms after the Done speaking click.
-const TURN_END_RANK = { speech: 0, "end of speech": 1, "end of turn": 2, text: 2 };
+const TURN_END_RANK = { speech: 0, "end of speech": 1, "end of turn": 2, text: 2, "function result": 2 };
 
 /**
  * Records (or moves) the end of the user's turn. Once the model is answering,
@@ -1782,6 +1765,7 @@ function markModelResponse(what = "") {
         speech: "after last transcript",
         "end of speech": "after end of speech",
         "end of turn": "after Done speaking",
+        "function result": "after function result",
     }[LatencyState.source];
     AppUI.setText("response-latency", `${ms.toLocaleString()} ms ${after}${what ? ` (to ${what})` : ""}`);
 }
@@ -1888,23 +1872,46 @@ const TURN_SETTLE_MS = 1000;
 let goAwayTimer = null;
 
 /**
- * Resumes the session on a new connection once no turn is in progress, so that
- * no answer is cut off.
+ * Acts on a GoAway once no turn is in progress, so that no answer is cut off
+ * and the first turn's handle has come.
  * @param {string} timeLeft - Until the server closes this connection, e.g. "60s".
  */
-function resumeBetweenTurns(timeLeft) {
+function leaveBetweenTurns(timeLeft) {
     const deadline = performance.now() + (parseFloat(timeLeft) * 1000 - GO_AWAY_MARGIN_MS);
     let busyAt = -Infinity;
-    const resumeIfQuiet = () => {
+    const leaveIfQuiet = () => {
         const now = performance.now();
         if (isTurnUnfinished() || activeFunctionCalls.size > 0) busyAt = now;
-        if (now < deadline && now - busyAt < TURN_SETTLE_MS) return;
-        newSystemMessage("Connection expiring. Reconnecting for session resumption...");
-        if (isTurnUnfinished()) sayTurnLost();
-        handleSessionResumptionReconnect();
+        const canWait = AppState.geminiLiveApi.enableSessionResumption && now < deadline;
+        if (canWait && now - busyAt < TURN_SETTLE_MS) return;
+        stopGoAwayTimer();
+        leaveConnection();
     };
-    goAwayTimer = setInterval(resumeIfQuiet, 250);
-    resumeIfQuiet();
+    goAwayTimer = setInterval(leaveIfQuiet, 250);
+    leaveIfQuiet();
+}
+
+/** Resumes the session on a new connection, or says why it will end. */
+function leaveConnection() {
+    switch (AppState.geminiLiveApi.goAwayAction()) {
+        case "resume":
+            newSystemMessage("Connection expiring. Reconnecting for session resumption...");
+            if (isTurnUnfinished()) sayTurnLost();
+            handleSessionResumptionReconnect();
+            break;
+        case "limited":
+            newErrorMessage(
+                "The server keeps closing connections, so the session won't be resumed " +
+                "again; it ends when the server closes this connection."
+            );
+            break;
+        default:
+            newSystemMessage(
+                "The server will close this connection soon, which ends the session. One can " +
+                "continue on a new connection only if session resumption was on at Connect and " +
+                "the server has sent a handle."
+            );
+    }
 }
 
 function stopGoAwayTimer() {
@@ -2108,6 +2115,10 @@ async function handleFunctionCallRequest(functionCalls) {
     // The model waited, so what it says now isn't the rest of what it said before the call.
     if (!schedulingVal) closeTranscriptLine("output");
     AppState.geminiLiveApi.sendMessage({ toolResponse: { functionResponses } });
+    // A NON_BLOCKING function's result is answered in a turn of its own. The function's
+    // declaration can ask for that too; then the turn that called it has ended by now.
+    const ownTurn = schedulingVal ? schedulingVal !== "SILENT" : !LatencyState.responding;
+    if (ownTurn && LatencyState.turnEndedAt === null) markUserTurnEnd("function result", { force: true });
 }
 
 // --- Chat Interface Helpers ---

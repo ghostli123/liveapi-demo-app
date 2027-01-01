@@ -1987,10 +1987,9 @@ const scenarios = {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket", modality: "AUDIO" });
-        await say(page, "Hello.");
-        await waitForHandle(page);
         const sessionId = await getSessionId(page);
         // The mock doesn't answer this, so the turn stays open until the next one ends.
+        // It is the first one, so there is no handle yet either.
         await send(page, "/goaway 60");
         await page.waitForTimeout(2000);
         check((await getSessionId(page)) === sessionId, "the page resumed during the turn");

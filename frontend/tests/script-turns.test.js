@@ -278,6 +278,7 @@ test("a GoAway during a turn resumes once it has ended, or shortly before the co
         context.AppState.liveVideoOutputManager.initMediaSource = () => {};
         context.AppState.liveAudioOutputManager.clear = () => {};
         const resumes = [];
+        api.enableSessionResumption = true;
         api.goAwayAction = () => "resume";
         api.resume = async () => resumes.push(clock.now);
         element("hearing").hidden = true;
@@ -294,6 +295,75 @@ test("a GoAway during a turn resumes once it has ended, or shortly before the co
         assert.equal(intervals.size, 0, how);
         assert.equal(lines.some(({ textContent }) => textContent.includes("may be lost")), lost, how);
     }
+});
+
+test("a GoAway during the first turn waits for its handle, unless resumption is off", () => {
+    for (const [enableSessionResumption, resumedAt, endsAt] of [
+        [true, 20750, null],
+        [false, null, 1000],
+    ]) {
+        const intervals = new Map();
+        const session = loadLatencySession({
+            setInterval: (tick) => intervals.set(1, tick).size,
+            clearInterval: (id) => intervals.delete(id),
+        });
+        const { context, element, api, at, clock } = session;
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        element("hearing").hidden = true;
+        let resumed = null;
+        let handle = "";
+        Object.assign(api, {
+            enableSessionResumption,
+            goAwayAction: () => (handle ? "resume" : "unavailable"),
+            resume: async () => (resumed = clock.now),
+        });
+        const { lines } = recordChat(element);
+        const saysItEnds = () => lines.some(({ textContent }) => textContent.includes("ends the session"));
+        at(500, "TEXT", "X is");
+        at(1000, "GO_AWAY", "60s");
+        assert.equal(saysItEnds(), endsAt === 1000);
+        for (let now = 1250; now <= 65000; now += 250) {
+            clock.now = now;
+            if (now === 20000) {
+                at(now, "END_OF_TURN");
+                if (enableSessionResumption) handle = "h-1";
+            }
+            intervals.get(1)?.();
+        }
+        assert.equal(resumed, resumedAt);
+        assert.equal(saysItEnds(), endsAt === 1000);
+    }
+});
+
+test("a function's result is an unfinished turn until the model has answered it, if it will", async () => {
+    const unfinished = async (behavior, scheduling, { before = [], after = [] } = {}) => {
+        const { context, element, api, at, latency } = loadLatencySession();
+        element("hearing").hidden = true;
+        api.webSocket = {};
+        api.toolBehavior = behavior;
+        api.fcScheduling = scheduling;
+        api.sendPostRequest = async () => ({ response: "ok" });
+        api.sendMessage = () => {};
+        for (const type of before) at(500, type, "Let me check.");
+        await context.handleFunctionCallRequest([{ id: "c1", name: "lookup", args: {} }]);
+        for (const type of after) at(1500, type, "Done.");
+        return [context.isTurnUnfinished(), latency()];
+    };
+    const ended = { before: ["TEXT", "END_OF_TURN"] };
+    for (const scheduling of ["WHEN_IDLE", "INTERRUPT"]) {
+        assert.equal((await unfinished("NON_BLOCKING", scheduling, ended))[0], true);
+    }
+    assert.equal((await unfinished("NON_BLOCKING", "SILENT", ended))[0], false);
+    // The file's own `behavior` can say NON_BLOCKING whatever the menu says.
+    assert.equal((await unfinished("BLOCKING", "WHEN_IDLE", ended))[0], true);
+    assert.deepEqual(await unfinished("NON_BLOCKING", "WHEN_IDLE", { ...ended, after: ["TEXT", "END_OF_TURN"] }), [
+        false,
+        "1,000 ms after function result",
+    ]);
+    // It came while the model was speaking: the next turn answers it, or with BLOCKING this one.
+    const speaking = { before: ["TEXT"], after: ["END_OF_TURN"] };
+    assert.equal((await unfinished("NON_BLOCKING", "WHEN_IDLE", speaking))[0], true);
+    assert.equal((await unfinished("BLOCKING", "WHEN_IDLE", speaking))[0], false);
 });
 
 test("the chat names the files that take long to upload, until a reload", () => {
