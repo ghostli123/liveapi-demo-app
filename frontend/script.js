@@ -1756,6 +1756,9 @@ const LatencyState = {
     speechOverModel: false,
     // The response was interrupted, and its END_OF_TURN is still to come.
     interrupted: false,
+    // Whether the user spoke since the last turn ended; null if the server hasn't sent voice activity.
+    /** @type {boolean | null} */
+    spoke: null,
 };
 
 // How exact each turn end is. A less exact one doesn't move a turn end already
@@ -1769,8 +1772,10 @@ const TURN_END_RANK = { speech: 0, "end of speech": 1, "end of turn": 2, text: 2
  * it is answering and are ignored, unless the user spoke again over it.
  * With `force` (a typed message) the turn end is always recorded; over the
  * model's answer it counts for the model's next response, like speech over it.
+ * The rest of a transcript can also come after the whole turn, and starts no new one.
  */
 function markUserTurnEnd(source, { force = false } = {}) {
+    if (source === "speech" && LatencyState.spoke === false) return;
     if (force && LatencyState.responding) LatencyState.speechOverModel = true;
     if (LatencyState.responding && !LatencyState.speechOverModel) return;
     if (!force && LatencyState.turnEndedAt !== null && TURN_END_RANK[source] < TURN_END_RANK[LatencyState.source]) {
@@ -1783,6 +1788,7 @@ function markUserTurnEnd(source, { force = false } = {}) {
 /** The user (re)started speaking, so their turn hasn't ended yet. */
 function markUserSpeechStart() {
     LatencyState.turnEndedAt = null;
+    LatencyState.spoke = true;
     if (LatencyState.responding) LatencyState.speechOverModel = true;
 }
 
@@ -1811,6 +1817,7 @@ function resetLatencyTurn() {
     LatencyState.responding = false;
     LatencyState.speechOverModel = false;
     LatencyState.interrupted = false;
+    LatencyState.spoke = null;
 }
 
 /**
@@ -1821,7 +1828,10 @@ function resetLatencyTurn() {
  */
 function endModelResponse({ interrupted = false } = {}) {
     const answersNext = interrupted || LatencyState.interrupted || LatencyState.speechOverModel;
-    if (!answersNext) LatencyState.turnEndedAt = null;
+    if (!answersNext) {
+        LatencyState.turnEndedAt = null;
+        if (LatencyState.spoke) LatencyState.spoke = false;
+    }
     LatencyState.responding = false;
     LatencyState.speechOverModel = false;
     LatencyState.interrupted = interrupted;

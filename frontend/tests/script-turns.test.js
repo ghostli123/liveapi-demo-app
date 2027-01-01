@@ -130,6 +130,21 @@ test("an answer ended without speech over it leaves no turn end for the next ans
     assert.equal(latency(), "300 ms after end of speech");
 });
 
+test("the rest of a transcript that comes after the whole turn starts no new one", () => {
+    const { context, at, latency } = loadLatencySession();
+    at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(1000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    at(1300, "TEXT", "Hi.");
+    at(1400, "END_OF_TURN");
+    at(1500, "INPUT_TRANSCRIPTION", "lo there");
+    assert.ok(!context.isTurnUnfinished());
+    at(2000, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(2500, "INPUT_TRANSCRIPTION", "Bye");
+    assert.ok(context.isTurnUnfinished());
+    at(2600, "TEXT", "Bye."); // Before its ACTIVITY_END, which may never come.
+    assert.equal(latency(), "100 ms after last transcript");
+});
+
 test("Start speaking over the model counts from Done speaking for the next answer", async () => {
     const { context, element, at, clock, latency } = loadLatencySession();
     element("micBtn").hidden = false; // The mic is already on.
