@@ -298,6 +298,14 @@ function initApplicationManagers() {
         AppState.geminiLiveApi.sendImageMessage(b64Image);
     };
 
+    const isSendingFrame = () => Boolean(AppState.geminiLiveApi.frameInFlight);
+    AppState.liveVideoManager.isSendingFrame = isSendingFrame;
+    AppState.liveScreenManager.isSendingFrame = isSendingFrame;
+    AppState.geminiLiveApi.onFrameReceived = () => {
+        AppState.liveVideoManager.sendDueFrame();
+        AppState.liveScreenManager.sendDueFrame();
+    };
+
     AppState.liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
     AppState.liveAudioInputManager.onMicrophoneFailed = () => microphoneEnded(MIC_FAILED_MESSAGE);
     AppState.geminiLiveApi.webRtcManager.onMicrophoneEnded = () => microphoneEnded();

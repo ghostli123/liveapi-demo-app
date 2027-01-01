@@ -35,6 +35,15 @@ test("the managers exist once the script has loaded, wired to the session", () =
         ["image", "screen-jpeg"],
     ]);
 
+    api.frameInFlight = {};
+    for (const source of [AppState.liveVideoManager, AppState.liveScreenManager]) {
+        assert.equal(source.isSendingFrame(), true);
+        source.sendDueFrame = () => api.sent.push("due");
+    }
+    api.sent = [];
+    api.onFrameReceived();
+    assert.deepEqual(api.sent, ["due", "due"]);
+
     AppState.micLevelMeter.onLevel(0.5);
     assert.equal(element("micLevelBar").style.transform, "scaleY(0.500)");
 

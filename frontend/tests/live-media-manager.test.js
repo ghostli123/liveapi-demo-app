@@ -1316,6 +1316,40 @@ test("a large frame is halved from twice its size, a small one drawn as it is", 
     assert.deepEqual(draws.pop(), [video, 0, 0, 640, 480]);
 });
 
+test("a frame due while the last one is on its way goes out once that has arrived", async () => {
+    const { manager, requests, video } = screenManagerWithPendingPicker();
+    manager.ctx.drawImage = () => {};
+    manager.previewCanvasElement.toDataURL = () => "data:image/jpeg;base64,SlBFRw==";
+    let sending = false;
+    let frames = 0;
+    manager.isSendingFrame = () => sending;
+    manager.onNewFrame = () => frames++;
+    const starting = manager.startCapture({ sendFrames: true });
+    requests[0].pick();
+    await starting;
+    Object.assign(video, { videoWidth: 640, videoHeight: 480 });
+    manager.newFrame();
+    assert.equal(frames, 1);
+    manager.sendDueFrame(); // It arrived before the next interval: nothing is due.
+    assert.equal(frames, 1);
+
+    sending = true;
+    manager.newFrame();
+    manager.newFrame();
+    assert.equal(frames, 1);
+    sending = false;
+    manager.sendDueFrame();
+    manager.sendDueFrame();
+    assert.equal(frames, 2);
+
+    sending = true;
+    manager.newFrame();
+    sending = false;
+    manager.stopCapture();
+    manager.sendDueFrame();
+    assert.equal(frames, 2);
+});
+
 test("a screen picked after stopCapture() is stopped, not shared", async () => {
     const { manager, requests, intervals, video } = screenManagerWithPendingPicker();
     const starting = manager.startCapture({ sendFrames: true });

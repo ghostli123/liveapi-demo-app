@@ -404,6 +404,8 @@ class GeminiLiveAPI {
         // waiting for a setup message with files.
         /** @type {(files: string[]) => void} */
         this.onSlowUpload = () => {};
+        /** Called when the server has all of a camera or screen frame, so the next can go. */
+        this.onFrameReceived = () => {};
         console.log("Created Gemini Live API object: ", this);
     }
 
@@ -1130,7 +1132,10 @@ class GeminiLiveAPI {
         let events;
         try {
             const raw = JSON.parse(messageEvent.data);
-            if (raw?.frame_received) this.frameInFlight = null;
+            if (raw?.frame_received) {
+                this.frameInFlight = null;
+                this.onFrameReceived();
+            }
             if (raw?.frame_progress) this.onFrameProgress(raw.frame_progress);
             if (raw?.heartbeat?.awaiting_setup && this.filesInSetup.length) {
                 this.onSlowUpload(this.filesInSetup);

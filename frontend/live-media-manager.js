@@ -621,6 +621,9 @@ class LiveFrameSource {
         this.intervalMs = 5000;
         /** @type {(b64JpegData: string) => void} */
         this.onNewFrame = () => {};
+        /** Whether the last frame is still on its way to the server. */
+        this.isSendingFrame = () => false;
+        this.frameIsDue = false; // Whether one waits for that.
         /**
          * Called after the source stopped on its own (camera unplugged, access
          * revoked, the browser's "Stop sharing") and was detached.
@@ -712,11 +715,19 @@ class LiveFrameSource {
             .split(",")[1];
     }
 
+    /** Sends a frame, or has sendDueFrame() send one once the last has arrived. */
     newFrame() {
+        this.frameIsDue = this.isSendingFrame();
+        if (this.frameIsDue) return;
         const frameData = this.captureFrameB64();
         if (frameData) {
             this.onNewFrame(frameData);
         }
+    }
+
+    /** To call when a frame has arrived. Waiting for the next interval would halve a slow uplink's frame rate. */
+    sendDueFrame() {
+        if (this.interval && this.frameIsDue) this.newFrame();
     }
 }
 

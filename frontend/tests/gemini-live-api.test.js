@@ -427,8 +427,8 @@ test("a frame goes out in parts as the server gets them, with speech in between"
     const sent = messages.length;
     api.sendImageMessage("AAA=");
     assert.equal(messages.length, sent);
+    api.onFrameReceived = () => api.sendImageMessage("AAA=");
     reply({ frame_received: {} });
-    api.sendImageMessage("AAA=");
     assert.equal(messages.length, sent + 1);
     assert.ok(messages.at(-1).startsWith("frame_end:"));
     // A resume starts over: the lost connection's frame is never acknowledged.
