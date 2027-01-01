@@ -374,12 +374,13 @@ test("a GoAway during the first turn waits for its handle, unless resumption is 
 });
 
 test("a function's result is an unfinished turn until the model has answered it, if it will", async () => {
-    const unfinished = async (behavior, scheduling, { before = [], after = [] } = {}) => {
+    const unfinished = async (behavior, scheduling, { before = [], after = [], inFile } = {}) => {
         const { context, element, api, at, latency } = loadLatencySession();
         element("hearing").hidden = true;
         api.webSocket = {};
         api.toolBehavior = behavior;
         api.fcScheduling = scheduling;
+        api.functionCallDefinition = [{ name: "lookup", ...(inFile && { behavior: inFile }) }];
         api.sendPostRequest = async () => ({ response: "ok" });
         api.sendMessage = () => {};
         for (const type of before) at(500, type, "Let me check.");
@@ -392,7 +393,6 @@ test("a function's result is an unfinished turn until the model has answered it,
         assert.equal((await unfinished("NON_BLOCKING", scheduling, ended))[0], true);
     }
     assert.equal((await unfinished("NON_BLOCKING", "SILENT", ended))[0], false);
-    // The file's own `behavior` can say NON_BLOCKING whatever the menu says.
     assert.equal((await unfinished("BLOCKING", "WHEN_IDLE", ended))[0], true);
     assert.deepEqual(await unfinished("NON_BLOCKING", "WHEN_IDLE", { ...ended, after: ["TEXT", "END_OF_TURN"] }), [
         false,
@@ -402,6 +402,9 @@ test("a function's result is an unfinished turn until the model has answered it,
     const speaking = { before: ["TEXT"], after: ["END_OF_TURN"] };
     assert.equal((await unfinished("NON_BLOCKING", "WHEN_IDLE", speaking))[0], true);
     assert.equal((await unfinished("BLOCKING", "WHEN_IDLE", speaking))[0], false);
+    // The function's own `behavior` in the file counts, whatever the menu says.
+    assert.equal((await unfinished("NON_BLOCKING", "WHEN_IDLE", { ...speaking, inFile: "BLOCKING" }))[0], false);
+    assert.equal((await unfinished("BLOCKING", "SILENT", { ...speaking, inFile: "NON_BLOCKING" }))[0], true);
 });
 
 test("the chat names the files that take long to upload, until a reload", () => {

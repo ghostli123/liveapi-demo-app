@@ -2119,6 +2119,13 @@ function withoutRepeatedCalls(functionCalls) {
     });
 }
 
+/** Whether the model goes on without this function's result: its declaration says so, or else the menu at Connect. */
+function isNonBlocking(name) {
+    const { functionCallDefinition, toolBehavior } = AppState.geminiLiveApi;
+    const declaration = functionCallDefinition?.find((d) => d.name === name);
+    return (declaration?.behavior ?? toolBehavior) === "NON_BLOCKING";
+}
+
 async function handleFunctionCallRequest(requestedCalls) {
     console.log("Function call requested: ", requestedCalls);
     const functionCalls = withoutRepeatedCalls(requestedCalls);
@@ -2128,11 +2135,9 @@ async function handleFunctionCallRequest(requestedCalls) {
     const endCount = endSessionCount;
     const calls = [];
 
-    // Scheduling only applies to NON_BLOCKING functions.
-    const schedulingVal =
-        api.toolBehavior === "NON_BLOCKING"
-            ? api.fcScheduling || "WHEN_IDLE"
-            : null;
+    // Of the Scheduling menu, which applies only to NON_BLOCKING functions. With BLOCKING picked it is
+    // disabled, and the server's default, WHEN_IDLE, goes for those that the file declares NON_BLOCKING.
+    const schedulingVal = api.toolBehavior === "NON_BLOCKING" ? api.fcScheduling || "WHEN_IDLE" : null;
     // Sequential, since the simulator is one chat session per connection.
     const responses = [];
     try {
@@ -2153,8 +2158,9 @@ async function handleFunctionCallRequest(requestedCalls) {
             if (!simulated) continue;
             const item = { id: funcCall.id, name: funcCall.name, response: simulated.response };
             // Beside `response`, whose content is only data for the model.
-            if (schedulingVal) item.scheduling = schedulingVal;
-            responses.push({ call: calls[i], item, text: simulated.text });
+            const nonBlocking = isNonBlocking(funcCall.name);
+            if (nonBlocking && schedulingVal) item.scheduling = schedulingVal;
+            responses.push({ call: calls[i], item, nonBlocking, text: simulated.text });
         }
     } finally {
         for (const [i, call] of calls.entries()) {
@@ -2189,12 +2195,14 @@ async function handleFunctionCallRequest(requestedCalls) {
         newSystemMessage(`Simulated result of ${item.name}: ${shown}`);
     }
     // The model waited, so what it says now isn't the rest of what it said before the call.
-    if (!schedulingVal) closeTranscriptLine("output");
+    if (answered.some(({ nonBlocking }) => !nonBlocking)) closeTranscriptLine("output");
     const functionResponses = answered.map(({ item }) => item);
     AppState.geminiLiveApi.sendMessage({ toolResponse: { functionResponses } });
-    // A NON_BLOCKING function's result is answered in a turn of its own. The function's
-    // declaration can ask for that too; then the turn that called it has ended by now.
-    const ownTurn = schedulingVal ? schedulingVal !== "SILENT" : !LatencyState.responding;
+    // A NON_BLOCKING function's result is answered in a turn of its own, a BLOCKING one's in
+    // the turn that called it, unless that has ended.
+    const ownTurn = answered.some(({ item, nonBlocking }) =>
+        nonBlocking ? item.scheduling !== "SILENT" : !LatencyState.responding
+    );
     if (ownTurn && LatencyState.turnEndedAt === null) markUserTurnEnd("function result", { force: true });
 }
 

@@ -249,6 +249,28 @@ test("an answer that goes on during a NON_BLOCKING call moves below its result a
     ]);
 });
 
+test("scheduling goes with the results of the functions that are NON_BLOCKING, by the file or else by the menu", async () => {
+    const { context, api, posts } = loadFunctionCalls();
+    api.functionCallDefinition = [
+        { name: "book", behavior: "BLOCKING" },
+        { name: "search", behavior: "NON_BLOCKING" },
+        { name: "log" },
+    ];
+    const sentWith = async (toolBehavior) => {
+        Object.assign(api, { toolBehavior, fcScheduling: "INTERRUPT" });
+        posts.length = 0;
+        const done = context.handleFunctionCallRequest(["book", "search", "log"].map((name) => ({ id: name, name })));
+        for (const i of [0, 1, 2]) {
+            posts[i].resolve({ response: "ok" });
+            await settle();
+        }
+        await done;
+        return api.sent.pop().toolResponse.functionResponses.map(({ scheduling }) => scheduling);
+    };
+    assert.deepEqual([...(await sentWith("NON_BLOCKING"))], [undefined, "INTERRUPT", "INTERRUPT"]);
+    assert.deepEqual([...(await sentWith("BLOCKING"))], [undefined, undefined, undefined]); // The menu is disabled.
+});
+
 test("endSession() aborts in-flight function-simulator calls, clears timers, and posts no failure", async () => {
     const { context, api, posts, timers, chat, errors } = loadFunctionCalls();
     const done = context.handleFunctionCallRequest([
@@ -470,6 +492,7 @@ test("fcScheduling is snapshotted at Connect and ignores mid-session select chan
         new Promise((resolve) => {
             posts.push({ name: data.functionName, signal, resolve });
         });
+    api.functionCallDefinition = null;
     api.sendMessage = (message) => api.sent.push(message);
 
     // Connect with NON_BLOCKING + INTERRUPT, then change the selects mid-session.
