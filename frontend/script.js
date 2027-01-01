@@ -1980,14 +1980,14 @@ const FUNCTION_RESPONSE_TIMEOUT_MS = 30000;
 const FUNCTION_RESULT_CHARS = 300;
 
 // Function calls waiting for or running their simulation: keyed by call ID so
-// toolCallCancellation can stop specific calls, plus every active controller
-// (including calls without an ID) so endSession() and resume stop all of them.
+// toolCallCancellation can stop specific calls, plus every active call
+// (including those without an ID) so endSession() and resume stop all of them.
 // Cancellation is tracked on the entry because AbortController.abort() is a
 // no-op once a call has already been aborted by its timeout.
-/** @typedef {{name: string, controller: AbortController, cancelled: boolean}} PendingFunctionCall */
+/** @typedef {{name: string, text: string, controller: AbortController, cancelled: boolean}} PendingFunctionCall */
 /** @type {Map<string, PendingFunctionCall>} */
 const pendingFunctionCalls = new Map();
-/** @type {Set<AbortController>} */
+/** @type {Set<PendingFunctionCall>} */
 const activeFunctionCalls = new Set();
 // Incremented by endSession() so an in-flight batch knows the session ended
 // rather than being replaced by a resume, even if the user reconnects quickly
@@ -1996,7 +1996,7 @@ let endSessionCount = 0;
 
 /** Aborts every in-flight function-simulator request for the current session. */
 function abortPendingFunctionCalls(reason) {
-    for (const controller of activeFunctionCalls) {
+    for (const { controller } of activeFunctionCalls) {
         controller.abort(reason);
     }
     activeFunctionCalls.clear();
@@ -2083,8 +2083,29 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     }
 }
 
-async function handleFunctionCallRequest(functionCalls) {
-    console.log("Function call requested: ", functionCalls);
+/** A function call as the chat shows it. */
+function functionCallText({ name, args }) {
+    return `${name}(${JSON.stringify(args || {})})`;
+}
+
+/**
+ * The calls without those that repeat one from an earlier message whose result the model
+ * doesn't have yet. It does that at times while the conversation goes on (NON_BLOCKING), and
+ * would announce both results. Two equal calls in one message are meant, so both run.
+ */
+function withoutRepeatedCalls(functionCalls) {
+    const running = new Set([...activeFunctionCalls].filter((call) => !call.cancelled).map((call) => call.text));
+    return functionCalls.filter((funcCall) => {
+        const text = functionCallText(funcCall);
+        if (!running.has(text)) return true;
+        newSystemMessage(`Ignored a repeated function call, as the first one is still running: ${text}`);
+        return false;
+    });
+}
+
+async function handleFunctionCallRequest(requestedCalls) {
+    console.log("Function call requested: ", requestedCalls);
+    const functionCalls = withoutRepeatedCalls(requestedCalls);
     const api = AppState.geminiLiveApi;
     const webSocket = api.webSocket;
     const sessionId = api.sessionId;
@@ -2100,10 +2121,11 @@ async function handleFunctionCallRequest(functionCalls) {
     const responses = [];
     try {
         for (const funcCall of functionCalls) {
-            newSystemMessage(`Function call: ${funcCall.name}(${JSON.stringify(funcCall.args || {})})`);
-            const call = { name: funcCall.name, controller: new AbortController(), cancelled: false };
+            const text = functionCallText(funcCall);
+            newSystemMessage(`Function call: ${text}`);
+            const call = { name: funcCall.name, text, controller: new AbortController(), cancelled: false };
             calls.push(call);
-            activeFunctionCalls.add(call.controller);
+            activeFunctionCalls.add(call);
             if (funcCall.id) {
                 pendingFunctionCalls.set(funcCall.id, call);
             }
@@ -2121,7 +2143,7 @@ async function handleFunctionCallRequest(functionCalls) {
     } finally {
         for (const [i, call] of calls.entries()) {
             const { id } = functionCalls[i];
-            activeFunctionCalls.delete(call.controller);
+            activeFunctionCalls.delete(call);
             if (pendingFunctionCalls.get(id) === call) pendingFunctionCalls.delete(id);
         }
     }

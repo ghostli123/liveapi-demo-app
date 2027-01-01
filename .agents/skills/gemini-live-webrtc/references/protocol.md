@@ -152,6 +152,11 @@ speaks or types while the model waits, the server cancels the call: it sends
 `serverContent.interrupted`, then `toolCallCancellation` with the calls' `ids`.
 Don't send a response for those, and undo what the function did if you need to.
 
+While a `NON_BLOCKING` function runs, the model sometimes calls it again with the
+same arguments and a new `id`. If running it twice would do harm, such as a second
+booking, ignore a call that equals one you haven't answered yet. The ignored call
+needs no response.
+
 ## Changing instructions or tools during a session
 
 `gemini-3.8-live` takes a new system instruction, a new tool list, or both, in a

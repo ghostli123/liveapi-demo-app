@@ -1987,6 +1987,44 @@ const scenarios = {
         await endSession(page);
     },
 
+    async "a function call repeated while the first one runs is ignored"(browser, run) {
+        if (!MOCK) skip("needs --mock"); // The real model seldom repeats one.
+        const page = await run.newPage(browser);
+        let simulated = 0;
+        let finish;
+        const finished = new Promise((resolve) => (finish = resolve));
+        await page.route("**/api/post_endpoint", async (route) => {
+            if (route.request().postDataJSON().objective !== "fr_generate") return route.continue();
+            simulated++;
+            await finished;
+            await route.fulfill({ json: { response: '{"appointment_id": "APT-1234"}' } });
+        });
+        await choose(page, "toolBehavior", "NON_BLOCKING");
+        await startSession(page, {
+            transport: "websocket",
+            modality: "AUDIO",
+            before: `AppState.functionCallDefinition = ${JSON.stringify(FC_DEFINITION)};`,
+        });
+        const has = (text) =>
+            page.waitForFunction(
+                (text) => document.getElementById("text-chat").textContent.includes(text),
+                text,
+                { timeout: 15000 }
+            );
+        // The mock calls the function for each text that names it, with the same arguments.
+        await send(page, "Use create_appointment now.");
+        await has("Function call: create_appointment(");
+        await send(page, "Did create_appointment work?");
+        await has("Ignored a repeated function call");
+        finish();
+        await has("create_appointment returned");
+        check(simulated === 1, `the function ran ${simulated} times`);
+        const results = (await chat(page)).filter((l) => l.text.startsWith("Simulated result of"));
+        check(results.length === 1, `${results.length} results in the chat`);
+        checkNoErrors(page);
+        await endSession(page);
+    },
+
     async "?mock in the address is enough to talk to the mock"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);

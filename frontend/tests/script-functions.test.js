@@ -63,6 +63,43 @@ test("calls cancelled before or after their simulation get no response", async (
     assert.equal(api.sent.length, 1);
 });
 
+test("a call repeated while the first is still running is ignored", async () => {
+    const { context, api, posts, chat } = loadFunctionCalls();
+    const book = (id, time) => ({ id, name: "book", args: { time } });
+    const answeredIds = () =>
+        plainJson(api.sent.map((m) => m.toolResponse.functionResponses.map((r) => r.id)));
+
+    const first = context.handleFunctionCallRequest([book("c1", "14:00")]);
+    const repeated = context.handleFunctionCallRequest([book("c2", "14:00")]);
+    assert.equal(posts.length, 1);
+    assert.ok(
+        chat.includes('Ignored a repeated function call, as the first one is still running: book({"time":"14:00"})')
+    );
+    // Other arguments make it another call.
+    const other = context.handleFunctionCallRequest([book("c3", "15:00")]);
+    assert.equal(posts.length, 2);
+    posts[0].resolve({ response: "ok" });
+    posts[1].resolve({ response: "ok" });
+    await Promise.all([first, repeated, other]);
+    assert.deepEqual(answeredIds(), [["c1"], ["c3"]]);
+
+    // The model has the result now, so the same call is a new one, also twice in one message.
+    const twice = context.handleFunctionCallRequest([book("c4", "14:00"), book("c5", "14:00")]);
+    posts[2].resolve({ response: "ok" });
+    await settle();
+    posts[3].resolve({ response: "ok" });
+    await twice;
+    assert.deepEqual(answeredIds().slice(2), [["c4", "c5"]]);
+
+    // A cancelled call gets no result, so the next one has to run.
+    const cancelled = context.handleFunctionCallRequest([book("c6", "14:00")]);
+    context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c6"] });
+    const again = context.handleFunctionCallRequest([book("c7", "14:00")]);
+    posts[5].resolve({ response: "ok" });
+    await Promise.all([cancelled, again]);
+    assert.deepEqual(answeredIds().slice(3), [["c7"]]);
+});
+
 test("a simulator that doesn't answer times out, and the model still gets a response", async () => {
     const { context, api, posts, timers, chat } = loadFunctionCalls();
     const done = context.handleFunctionCallRequest([{ id: "c1", name: "hung" }]);
