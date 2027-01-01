@@ -35,6 +35,13 @@ test("the managers exist once the script has loaded, wired to the session", () =
         ["image", "screen-jpeg"],
     ]);
 
+    const chat = element("text-chat");
+    for (const source of [AppState.liveVideoManager, AppState.liveScreenManager]) {
+        chat.children = [];
+        source.onFramesBlocked();
+        assert.match(chat.children[0].textContent, /^The model can't see your camera or screen yet: .* address bar/);
+    }
+
     api.frameInFlight = {};
     for (const source of [AppState.liveVideoManager, AppState.liveScreenManager]) {
         assert.equal(source.isSendingFrame(), true);

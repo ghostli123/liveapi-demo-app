@@ -432,6 +432,7 @@ test("avatar images over 2 MB are scaled down to 1.2 megapixels; a JPEG stays on
             }
         },
     });
+    context.canReadCanvas = () => true;
     const dialogs = recordDialogs(context);
     const choose = async (name, content, width, height, size = 2_000_001) => {
         const file = imageFile(name, content, { size, width, height });
@@ -458,7 +459,13 @@ test("avatar images over 2 MB are scaled down to 1.2 megapixels; a JPEG stays on
     assert.deepEqual(dialogs, []);
     // A damaged image keeps the avatar chosen before.
     assert.deepEqual(await choose("bad.png", PNG, 0, 0), [WEBP, "image/webp", "Avatar: small.webp"]);
-    assert.deepEqual(dialogs, ['Could not use "bad.png" as the avatar: The source image could not be decoded.']);
+    assert.deepEqual(dialogs.splice(0), [
+        'Could not use "bad.png" as the avatar: The source image could not be decoded.',
+    ]);
+    // Nor does noise from a browser that keeps the page from reading the scaled image replace it.
+    context.canReadCanvas = () => false;
+    assert.deepEqual(await choose("photo.jpg", JPEG, 3024, 4032), [WEBP, "image/webp", "Avatar: small.webp"]);
+    assert.match(dialogs[0], /^Could not use "photo.jpg" as the avatar: images over 2 MB have to be scaled down, and /);
 });
 
 test("the sample avatar is a file in the repo, small enough to send in every setup message on a slow link", async () => {

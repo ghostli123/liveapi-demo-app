@@ -792,12 +792,24 @@ function fakePreviewVideo() {
     };
 }
 
-/** A `document` that creates canvases which record what is drawn on them. */
-function fakeCanvasDocument() {
+/**
+ * A `document` that creates canvases which record what is drawn on them. Each
+ * value read back is off by `noise(i)`.
+ */
+function fakeCanvasDocument(noise = () => 0) {
     return {
         createElement: () => {
             const draws = [];
-            return { draws, getContext: () => ({ drawImage: (...args) => draws.push(args) }) };
+            const context = {
+                drawImage: (...args) => draws.push(args),
+                fillRect: () => {},
+                getImageData(x, y, width, height) {
+                    const color = [...this.fillStyle.match(/\d+/g).map(Number), 255];
+                    const data = Uint8ClampedArray.from({ length: width * height * 4 }, (_, i) => color[i % 4] + noise(i));
+                    return { data };
+                },
+            };
+            return { draws, getContext: () => context };
         },
     };
 }
@@ -1258,7 +1270,7 @@ test("onconnectionstatechange 'failed' keeps 'failed' shown across teardown clos
 
 // A LiveScreenManager whose getDisplayMedia() calls stay pending until the
 // test resolves them, like a screen picker the user hasn't answered yet.
-function screenManagerWithPendingPicker() {
+function screenManagerWithPendingPicker(noise = undefined) {
     const requests = [];
     const intervals = new Set();
     const getDisplayMedia = () =>
@@ -1270,7 +1282,7 @@ function screenManagerWithPendingPicker() {
         });
     const context = loadScript("live-media-manager.js", ["LiveScreenManager"], {
         navigator: { mediaDevices: { getDisplayMedia } },
-        document: fakeCanvasDocument(),
+        document: fakeCanvasDocument(noise),
         setInterval: () => {
             const id = {};
             intervals.add(id);
@@ -1314,6 +1326,34 @@ test("a large frame is halved from twice its size, a small one drawn as it is", 
     manager.captureFrameB64();
     assert.equal(double.draws.length, 1);
     assert.deepEqual(draws.pop(), [video, 0, 0, 640, 480]);
+});
+
+test("frames the browser doesn't let the page read aren't sent, which is said once, until it does", async () => {
+    let noise = (i) => (i * 37) % 200;
+    const { manager, requests, video } = screenManagerWithPendingPicker((i) => noise(i));
+    manager.ctx.drawImage = () => {};
+    manager.previewCanvasElement.toDataURL = () => "data:image/jpeg;base64,SlBFRw==";
+    const calls = [];
+    manager.onNewFrame = () => calls.push("frame");
+    manager.onFramesBlocked = () => calls.push("blocked");
+    const share = async () => {
+        const starting = manager.startCapture({ sendFrames: true });
+        requests.at(-1).pick();
+        await starting;
+        Object.assign(video, { videoWidth: 640, videoHeight: 480 });
+    };
+    await share();
+    manager.newFrame();
+    manager.newFrame();
+    assert.deepEqual(calls.splice(0), ["blocked"]);
+
+    await share(); // Said again for the next share.
+    manager.newFrame();
+    assert.deepEqual(calls.splice(0), ["blocked"]);
+
+    noise = (i) => (i % 3) - 1; // Other browsers' protection: too little to matter.
+    manager.newFrame();
+    assert.deepEqual(calls, ["frame"]);
 });
 
 test("a frame due while the last one is on its way goes out once that has arrived", async () => {

@@ -6,7 +6,7 @@
  */
 
 /* global GeminiLiveAPI, LiveAudioOutputManager, LiveVideoOutputManager, LiveAudioInputManager,
-   MicLevelMeter, LiveVideoManager, LiveScreenManager, getAvatarVideoElement, parseIntervalMs,
+   MicLevelMeter, LiveVideoManager, LiveScreenManager, getAvatarVideoElement, canReadCanvas, parseIntervalMs,
    AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS, errorReason, TRANSLATION_MODEL, NATIVE_AUDIO_MODEL -- from
    gemini-live-api.js and live-media-manager.js, loaded before this script (see index.html) */
 
@@ -300,6 +300,12 @@ function initApplicationManagers() {
     AppState.liveScreenManager.onNewFrame = (b64Image) => {
         AppState.geminiLiveApi.sendImageMessage(b64Image);
     };
+
+    const sayFramesBlocked = () => {
+        newPassingMessage(`The model can't see your camera or screen yet: ${CANVAS_BLOCKED_MESSAGE}`);
+    };
+    AppState.liveVideoManager.onFramesBlocked = sayFramesBlocked;
+    AppState.liveScreenManager.onFramesBlocked = sayFramesBlocked;
 
     const isSendingFrame = () => Boolean(AppState.geminiLiveApi.frameInFlight);
     AppState.liveVideoManager.isSendingFrame = isSendingFrame;
@@ -1353,6 +1359,12 @@ function restoreBrandedVoice() {
  * @param {string} mimeType
  */
 async function scaleAvatarImage(blob, mimeType) {
+    if (!canReadCanvas()) {
+        throw new Error(
+            `images over ${formatMegabytes(MAX_UNSCALED_AVATAR_BYTES)} have to be scaled down, and ` +
+            `${CANVAS_BLOCKED_MESSAGE} Then choose the image again.`
+        );
+    }
     const bitmap = await createImageBitmap(blob);
     const scale = Math.min(1, Math.sqrt(SCALED_AVATAR_PIXELS / (bitmap.width * bitmap.height)));
     const canvas = new OffscreenCanvas(Math.round(bitmap.width * scale), Math.round(bitmap.height * scale));
@@ -2769,6 +2781,9 @@ const MIC_MUTED_MESSAGE =
 const CAMERA_ENDED_MESSAGE =
     "The camera stopped: it was unplugged or the browser's access to it was turned off. " +
     "Turn the camera back on to keep sharing video.";
+const CANVAS_BLOCKED_MESSAGE =
+    "this browser's protection against fingerprinting keeps the page from reading pictures. " +
+    "Click the picture icon in the address bar and allow the use of canvas image data.";
 
 // The microphone's track ended, or its capture worklet failed, without the app
 // stopping it: turn the mic off and say why.

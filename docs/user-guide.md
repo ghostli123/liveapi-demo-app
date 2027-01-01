@@ -56,6 +56,7 @@ The camera button sends your camera, and the screen button shares a screen or wi
 
 - The model gets at most one frame a second.
 - If the camera or microphone stops on its own (unplugged, or its permission withdrawn), the app turns its button off and says so.
+- Firefox with protection against fingerprinting (`privacy.resistFingerprinting`, on in Tor Browser and LibreWolf) keeps the page from reading pictures, so over the WebSocket the model sees nothing. The chat then says so. Click the picture icon in the address bar and allow the use of canvas image data; the frames start at once.
 - **Enable Proactive Video** (before connecting) lets the model comment on what it sees without being asked. It may also ignore speech that isn't meant for it. Every frame can make the model generate, so a session can cost much more, and not every model supports it.
 
 ## The model's answers

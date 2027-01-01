@@ -606,6 +606,23 @@ const MAX_FRAME_DIMENSION = 1024;
 const FRAME_JPEG_QUALITY = 0.8;
 
 /**
+ * Whether pictures drawn on a canvas can be read back. Firefox's
+ * privacy.resistFingerprinting (on in Tor Browser and LibreWolf) returns noise
+ * until the user allows the site to read them.
+ */
+function canReadCanvas() {
+    const canvas = document.createElement("canvas");
+    const context = /** @type {CanvasRenderingContext2D} */ (
+        canvas.getContext("2d", { willReadFrequently: true })
+    );
+    const color = [200, 100, 50, 255];
+    context.fillStyle = "rgb(200, 100, 50)";
+    context.fillRect(0, 0, 4, 4);
+    // Other browsers' protection changes values by a few steps at most, which does no harm.
+    return context.getImageData(0, 0, 4, 4).data.every((value, i) => Math.abs(value - color[i % 4]) <= 16);
+}
+
+/**
  * Base class for a local video source (camera or screen) that previews into a
  * <video> element and, in WebSocket mode, sends periodic JPEG frames.
  */
@@ -624,6 +641,9 @@ class LiveFrameSource {
         /** Whether the last frame is still on its way to the server. */
         this.isSendingFrame = () => false;
         this.frameIsDue = false; // Whether one waits for that.
+        this.framesBlocked = false;
+        /** Called when the browser doesn't let the page read the frames; they are sent once it does. */
+        this.onFramesBlocked = () => {};
         /**
          * Called after the source stopped on its own (camera unplugged, access
          * revoked, the browser's "Stop sharing") and was detached.
@@ -661,6 +681,7 @@ class LiveFrameSource {
      */
     startSendingFrames() {
         if (!this.stream || this.interval) return;
+        this.framesBlocked = false;
         const interval = setInterval(() => this.newFrame(), this.intervalMs);
         this.interval = interval;
         // The preview has no picture before it plays.
@@ -719,6 +740,11 @@ class LiveFrameSource {
     newFrame() {
         this.frameIsDue = this.isSendingFrame();
         if (this.frameIsDue) return;
+        if (!canReadCanvas()) {
+            if (!this.framesBlocked) this.onFramesBlocked();
+            this.framesBlocked = true;
+            return;
+        }
         const frameData = this.captureFrameB64();
         if (frameData) {
             this.onNewFrame(frameData);
