@@ -509,6 +509,7 @@ function settingsReplaced(preferred, conversationEndpoint = null) {
                 : transportSelect.value;
     }
     AppState.conversationEndpoint = conversationEndpoint;
+    pickMockIfAsked();
     syncTranslationModel();
     const restoredEnv = AppUI.getValue("envApiHost");
     if (isWebSocketOnlyEnvironment(restoredEnv)) {
@@ -977,6 +978,19 @@ const COMMON_ONLY_MODELS = new Set([
     "gemini_api_beyond_live_rev23_rc3",
     "gemini_live_rev25",
 ]);
+
+// The server connects this one to its --common_bag_ws_port, where scripts/mock_live_api.py listens.
+const MOCK_ENVIRONMENT = "autopush-common";
+
+/** Picks the mock Live API if the page's address has "?mock". The Environment menu lists it only then. */
+function pickMockIfAsked() {
+    const menu = AppUI.getControl("envApiHost");
+    if (!menu || !new URLSearchParams(window.location.search).has("mock")) return;
+    if (!offersValue(menu, MOCK_ENVIRONMENT)) {
+        menu.append(newSelectOption(MOCK_ENVIRONMENT, "Mock Live API (no login)"));
+    }
+    selectNewOption(menu, MOCK_ENVIRONMENT);
+}
 
 const US_CENTRAL1_REGIONAL_ONLY_MODELS = new Set([
     "gemini-3.5-live-early-exp",

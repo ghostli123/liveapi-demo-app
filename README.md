@@ -47,6 +47,8 @@ Requires Python 3.11 or later and a Google Cloud project with Vertex AI enabled.
 
 1. Open http://localhost:8080, click **Connect**, then turn on the microphone or type a message.
 
+To look around without a Google Cloud project, do step 1 and then [use the mock Live API](docs/development.md#the-mock-live-api), which only repeats what you type.
+
 To change the port, set the `PORT` environment variable. [Running the server](docs/server.md) covers the other options, credentials, access from other machines, and outbound proxies.
 
 ## Deploy to Cloud Run

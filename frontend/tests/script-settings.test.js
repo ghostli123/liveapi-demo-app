@@ -159,6 +159,34 @@ test("leaving a WebSocket-only environment returns to the default or restored tr
     assert.equal(reloaded.element("transportMode").value, "webrtc");
 });
 
+test("?mock in the address picks the mock, whatever was saved; without it the menu has no mock", async () => {
+    const load = async (search, storage) => {
+        const window = { addEventListener() {}, location: { protocol: "http:", host: "localhost:1234", search } };
+        const app = loadApp({ window, localStorage: storage });
+        const menu = Object.assign(app.element("envApiHost"), {
+            value: "prod-us-rep",
+            options: [{ value: "prod-us-rep" }, { value: "prod" }],
+            append: (option) => menu.options.push(option),
+        });
+        await app.context.restoreSettings();
+        return { ...app, menu, listed: () => menu.options.map(({ value }) => value).join() };
+    };
+    const storage = fakeStorage(new Map([[SETTINGS_KEY, JSON.stringify({ envApiHost: "prod" })]]));
+    const mock = await load("?mock", storage);
+    assert.equal(mock.menu.value, "autopush-common");
+    assert.equal(mock.listed(), "prod-us-rep,prod,autopush-common");
+
+    mock.menu.value = "prod-us-rep"; // As "Reset all settings" leaves it.
+    mock.context.settingsReplaced();
+    assert.equal(mock.menu.value, "autopush-common");
+    assert.equal(mock.listed(), "prod-us-rep,prod,autopush-common");
+
+    // The page without "?mock" skips the mock that was saved.
+    const plain = await load("", storage);
+    assert.equal(plain.menu.value, "prod-us-rep");
+    assert.equal(plain.listed(), "prod-us-rep,prod");
+});
+
 test("handleModelChange syncs transportMode to websocket when switching prod-us-rep to prod", async () => {
     const storage = fakeStorage(
         new Map([[SETTINGS_KEY, JSON.stringify({ envApiHost: "prod-us-rep", transportMode: "webrtc" })]])

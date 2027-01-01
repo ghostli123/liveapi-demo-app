@@ -158,8 +158,8 @@ async function newPage(browser, pages) {
 
 // Selects a value, first adding an option for it if the page has none: the
 // select ignores values it has no option for, which would silently run the
-// scenario with the default. The frontend handles the common BAG environments
-// (used with scripts/mock_live_api.py) but doesn't list them.
+// scenario with the default. The page lists the mock's environment only with
+// "?mock" in its address, and no model that doesn't exist.
 async function choose(page, id, value) {
     await page.evaluate(
         ([id, value]) => {
@@ -1915,6 +1915,23 @@ const scenarios = {
         // The mock's reply quotes the function response it got.
         check(!MOCK || /APT-1234/.test(replies.pop().text), "the reply doesn't use the function response");
         await endSession(page);
+    },
+
+    async "?mock in the address is enough to talk to the mock"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        await page.goto(`${SERVER}/?mock`);
+        await page.waitForFunction(() => document.getElementById("envApiHost").displayText === "Mock Live API (no login)");
+        await page.click("#connectBtn");
+        await waitConnected(page);
+        const answer = await reply(page, "Is anyone there?");
+        check(/You said: Is anyone there\?/.test(answer), `the answer was: ${answer || "none"}`);
+        await endSession(page);
+        await page.goto(`${SERVER}/`);
+        await page.waitForFunction(() => AppState.preferredTransport);
+        const environment = await page.evaluate(() => document.getElementById("envApiHost").value);
+        check(environment === "prod-us-rep", `without ?mock the environment is ${environment || "empty"}`);
+        checkNoErrors(page);
     },
 
     async "upstream errors are shown with their reason"(browser, run) {

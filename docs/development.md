@@ -33,17 +33,19 @@ python scripts/mock_live_api.py --port=8765 &
 python backend/main.py --common_bag_ws_port=8765
 ```
 
-The page's **Environment** menu doesn't list `autopush-common`. The browser checks add it when run with `--mock`:
+Open http://localhost:8080/?mock, click **Connect** and type a message. `?mock` adds the mock to the **Environment** menu and picks it; without it, the menu has only the real endpoints. The translation model always connects to a real one.
+
+The browser checks use the mock when run with `--mock`:
 
 ```sh
 npm run e2e -- --server=http://localhost:8080 --mock
 ```
 
-The mock answers each text turn with a short tone, a transcript that repeats the conversation so far, and a resumption handle. It ignores audio, and sends no avatar video and no WebRTC answer. Some turns make it do more:
+The mock answers each text turn with a short tone, a transcript that repeats the conversation so far, and a resumption handle. It ignores audio, and sends no avatar video and no WebRTC answer, so the page uses the WebSocket. Some turns make it do more:
 
 | Turn | What the mock does |
 | --- | --- |
-| names a declared function | Says a few words and calls it |
+| names a declared function | Says a few words and calls it. The result comes from Gemini, not from the mock, so without a login the call fails. |
 | contains "search" | Sends a source and a search query, if Google Search is on |
 | `/goaway [seconds]` | Announces that it will close the connection |
 | `/close <code> [reason]` | Closes the connection |
