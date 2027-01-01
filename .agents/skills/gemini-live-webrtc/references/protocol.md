@@ -138,13 +138,19 @@ ws.send(JSON.stringify({
 Put `status` and `retryable` in every response, and when there is no result, a
 `message` that says why and what to ask the user (`status: "no_results"` or
 `"invalid_argument"`, for example). Without them `gemini-3.8-live` may call the
-function again and again with other arguments before it answers.
+function again and again with other arguments before it answers. Set a limit in
+the system instruction too: "If a tool call returns no results, tell the user
+instead of trying other parameters. Never make more than two tool calls in a row
+without speaking to the user."
 
 A function declared without a `behavior` runs as `NON_BLOCKING`: the
 conversation goes on while your code works, and the model uses the result once
 it is idle. To change that, add `scheduling: "INTERRUPT"` or `"SILENT"` to the
 function response, beside `response`. To make the model wait for the result
-instead, put `"behavior": "BLOCKING"` in the function's declaration.
+instead, put `"behavior": "BLOCKING"` in the function's declaration. If the user
+speaks or types while the model waits, the server cancels the call: it sends
+`serverContent.interrupted`, then `toolCallCancellation` with the calls' `ids`.
+Don't send a response for those, and undo what the function did if you need to.
 
 ## Changing instructions or tools during a session
 
