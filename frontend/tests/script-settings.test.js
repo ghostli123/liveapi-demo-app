@@ -381,6 +381,31 @@ test("menus that depend on a control the browser restored by itself match it", a
     assert.equal(element("s2stTargetLanguage").disabled, false);
 });
 
+test("only the menu whose language the setup uses can be changed", async () => {
+    const { context, element } = await loadWithSettings(fakeStorage());
+    const pickModel = (model) => {
+        element("liveApiModel").value = model;
+        context.handleModelChange();
+    };
+    const translate = (checked) => {
+        element("enableS2ST").checked = checked;
+        context.syncLanguageMenus();
+    };
+    const usable = () => ["voiceLocale", "s2stTargetLanguage"].filter((id) => !element(id).disabled).join();
+    assert.equal(usable(), "voiceLocale");
+    translate(true);
+    assert.equal(usable(), "s2stTargetLanguage");
+    // The translation model has no locale, whatever the checkbox says.
+    pickModel("gemini-4-live-translate");
+    assert.equal(element("voiceLocale").disabled, true);
+    pickModel("gemini-3.8-live");
+    assert.equal(usable(), "s2stTargetLanguage");
+    translate(false);
+    assert.equal(usable(), "voiceLocale");
+    pickModel("gemini-4-live-translate");
+    assert.equal(element("voiceLocale").disabled, true);
+});
+
 test("a right-to-left draft the browser restored by itself keeps its direction", async () => {
     const { context, element } = loadApp();
     element("text-message").value = "\u0645\u0631\u062d\u0628\u0627"; // "Marhaba".

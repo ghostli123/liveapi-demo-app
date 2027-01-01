@@ -751,7 +751,7 @@ function initDOMEventListeners() {
         ["#audioInterval", "change", (event) => showIntervalUsed(event.target, AUDIO_INTERVAL_MS)],
         ["#videoInterval", "change", (event) => showIntervalUsed(event.target, VIDEO_INTERVAL_MS)],
         ["#endPause", "change", (event) => showIntervalUsed(event.target, END_PAUSE_MS)],
-        ["#enableS2ST", "change", toggleTargetLanguageDisable],
+        ["#enableS2ST", "change", syncLanguageMenus],
         ["#resetSettingsBtn", "click", resetSettings],
         ["#dialog", "close", clearAnnouncer],
         ["#dialog", "closed", sayAnnouncedSoon],
@@ -1131,13 +1131,13 @@ function fillVoices() {
 /** Shows the settings that the picked model has, and goes to an endpoint that serves it. */
 function syncWithModel() {
     const picked = isTranslationModelPicked();
-    for (const id of ["voiceName", "voiceLocale"]) AppUI.setSelectDisabled(id, picked);
+    AppUI.setSelectDisabled("voiceName", picked);
     for (const radio of getResponseModalityRadios()) radio.disabled = picked;
     AppUI.setDisabled("enableS2ST", picked);
     AppUI.setHidden("translationModelNote", !picked);
     for (const id of ["translatorLanguage", "translatorVoice", "echoTargetLanguageRow"]) AppUI.setHidden(id, !picked);
     AppUI.setHidden("s2stTargetLanguage", picked);
-    toggleTargetLanguageDisable();
+    syncLanguageMenus();
     syncEndpointWithModel();
 }
 
@@ -3751,8 +3751,11 @@ function toggleSchedulingDisable() {
     AppUI.setSelectDisabled("fcScheduling", AppUI.getValue("toolBehavior") === "BLOCKING");
 }
 
-function toggleTargetLanguageDisable() {
-    AppUI.setSelectDisabled("s2stTargetLanguage", !AppUI.getChecked("enableS2ST"));
+/** The setup has one language: the target language while the model translates, else the voice's locale. */
+function syncLanguageMenus() {
+    const translates = AppUI.getChecked("enableS2ST");
+    AppUI.setSelectDisabled("s2stTargetLanguage", !translates);
+    AppUI.setSelectDisabled("voiceLocale", translates || isTranslationModelPicked());
 }
 
 function toggleAvatarMode() {

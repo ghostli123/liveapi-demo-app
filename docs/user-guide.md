@@ -117,7 +117,7 @@ Pick the model `gemini-4-live-translate` and one of its 78 languages under **Tar
 - It uses only **System Instructions** (e.g. a glossary) and the transcripts besides. There is no avatar, branded voice, typed text, camera, screen, function or search.
 - So far it was tested only against the mock, not the real model.
 
-**Enable Speech-to-Speech Translation** asks the other models to translate instead, into the **S2ST Target Language**.
+**Enable Speech-to-Speech Translation** asks the other models to translate instead, into the **S2ST Target Language**. **Voice Locale** has no effect then and is disabled.
 
 ## Resuming a conversation
 

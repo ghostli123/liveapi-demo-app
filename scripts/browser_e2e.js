@@ -1622,9 +1622,11 @@ const scenarios = {
 
     async "Arabic text runs right to left, and a translation has its language"(browser, run) {
         const page = await run.newPage(browser);
-        await page.evaluate(() => {
-            document.getElementById("enableS2ST").checked = true; // Its default target is Arabic.
-        });
+        await page.click("label[for=enableS2ST]"); // Its default target is Arabic.
+        const usable = await page.evaluate(() =>
+            ["voiceLocale", "s2stTargetLanguage"].filter((id) => !document.getElementById(id).disabled).join()
+        );
+        check(usable === "s2stTargetLanguage", `language menus to pick from while translating: ${usable}`);
         await startSession(page, { transport: "websocket" });
         const text = "\u0645\u0631\u062d\u0628\u0627 \u0628\u0643."; // "Marhaba bik."
         await page.fill("#text-message textarea", text);
