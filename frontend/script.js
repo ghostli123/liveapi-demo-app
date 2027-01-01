@@ -1633,11 +1633,10 @@ function handleReceiveResponse(messageResponse) {
         }
         case "GO_AWAY":
             console.log("GoAway message received. Time left: ", messageResponse.data);
+            if (goAwayTimer) break; // Already about to resume.
             switch (AppState.geminiLiveApi.goAwayAction()) {
                 case "resume":
-                    newSystemMessage("Connection expiring. Reconnecting for session resumption...");
-                    if (isTurnUnfinished()) sayTurnLost();
-                    handleSessionResumptionReconnect();
+                    resumeBetweenTurns(messageResponse.data);
                     break;
                 case "limited":
                     newErrorMessage(
@@ -1869,7 +1868,8 @@ function showUsage(usage) {
  */
 function isTurnUnfinished() {
     const answered = LatencyState.turnEndedAt === null && !LatencyState.responding;
-    return !isTranslating() && !(answered && AppUI.isHidden("hearing"));
+    const speaking = AppState.userTurnActive || !AppUI.isHidden("hearing");
+    return !isTranslating() && (speaking || !answered);
 }
 
 const TURN_LOST_MESSAGE =
@@ -1879,9 +1879,43 @@ function sayTurnLost() {
     newSystemMessage(TURN_LOST_MESSAGE);
 }
 
+// The server announces the end of a connection (GoAway) about a minute ahead.
+// The page leaves it this long before the end, even during a turn.
+const GO_AWAY_MARGIN_MS = 10000;
+// A turn's handle and the last of its sound can arrive just after its end.
+const TURN_SETTLE_MS = 1000;
+/** @type {ReturnType<typeof setInterval> | null} */
+let goAwayTimer = null;
+
+/**
+ * Resumes the session on a new connection once no turn is in progress, so that
+ * no answer is cut off.
+ * @param {string} timeLeft - Until the server closes this connection, e.g. "60s".
+ */
+function resumeBetweenTurns(timeLeft) {
+    const deadline = performance.now() + (parseFloat(timeLeft) * 1000 - GO_AWAY_MARGIN_MS);
+    let busyAt = -Infinity;
+    const resumeIfQuiet = () => {
+        const now = performance.now();
+        if (isTurnUnfinished() || activeFunctionCalls.size > 0) busyAt = now;
+        if (now < deadline && now - busyAt < TURN_SETTLE_MS) return;
+        newSystemMessage("Connection expiring. Reconnecting for session resumption...");
+        if (isTurnUnfinished()) sayTurnLost();
+        handleSessionResumptionReconnect();
+    };
+    goAwayTimer = setInterval(resumeIfQuiet, 250);
+    resumeIfQuiet();
+}
+
+function stopGoAwayTimer() {
+    clearInterval(goAwayTimer);
+    goAwayTimer = null;
+}
+
 /** @param {string} [handle] - "" starts the conversation over. */
 async function handleSessionResumptionReconnect(handle = AppState.geminiLiveApi.latestResumptionHandle) {
     const api = AppState.geminiLiveApi;
+    stopGoAwayTimer();
     try {
         abortPendingFunctionCalls("replaced");
         setAppStatus("connecting");
@@ -3118,6 +3152,7 @@ function setMediaButtonsEnabled(enabled) {
  */
 function endSession() {
     endSessionCount++;
+    stopGoAwayTimer();
     AppState.geminiLiveApi.disconnect();
     abortPendingFunctionCalls("disconnected");
     stopAudioInput();

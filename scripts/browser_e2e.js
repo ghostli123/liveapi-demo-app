@@ -1983,6 +1983,26 @@ const scenarios = {
         check((await wakeLocks()) === "released", `wake locks after Disconnect: ${await wakeLocks()}`);
     },
 
+    async "a GoAway during a turn waits for the answer"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        await say(page, "Hello.");
+        await waitForHandle(page);
+        const sessionId = await getSessionId(page);
+        // The mock doesn't answer this, so the turn stays open until the next one ends.
+        await send(page, "/goaway 60");
+        await page.waitForTimeout(2000);
+        check((await getSessionId(page)) === sessionId, "the page resumed during the turn");
+        const answer = await reply(page, "My favorite fruit is mango.");
+        check(/mango/.test(answer), `reply before the resume: ${answer || "none"}`);
+        await waitForNewSession(page, sessionId);
+        check(/mango/.test(await reply(page, "What is my favorite fruit?")), "the resume lost the last turn");
+        const lost = (await chat(page)).filter((l) => /may be lost/.test(l.text));
+        check(lost.length === 0, "the chat says that the last turn may be lost");
+        await endSession(page);
+    },
+
     async "input during a GoAway resume waits for the new session"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
@@ -2141,7 +2161,8 @@ const scenarios = {
         for (let i = 0; i < 4; i++) {
             sessionIds.push(await getSessionId(page));
             // The last connection isn't resumed, so let the mock close it soon.
-            await send(page, i < 3 ? "/goaway 30" : "/goaway 1");
+            // With over 10 s left, the page would wait for an answer to this turn.
+            await send(page, i < 3 ? "/goaway 10" : "/goaway 1");
             if (i === 3) break;
             await waitForNewSession(page, sessionIds[i]);
         }

@@ -4,9 +4,9 @@ const assert = require("node:assert/strict");
 const { loadApp, loadSession, reconnect, recordChat, sessionWithBufferedAudio } = require("./script-helpers");
 
 /** A session whose clock the test sets, and a way to deliver server events at a time. */
-function loadLatencySession() {
+function loadLatencySession(globals = {}) {
     const clock = { now: 0 };
-    const session = loadSession({ performance: { now: () => clock.now } });
+    const session = loadSession({ performance: { now: () => clock.now }, ...globals });
     session.api.isSetupComplete = true;
     const at = (ms, type, data = "", extra = {}) => {
         clock.now = ms;
@@ -250,6 +250,49 @@ test("a resume says that the turn in progress may be lost, if there is one", () 
             resume(session);
             assert.equal(lines.some(({ textContent }) => textContent.includes("may be lost")), lost, how);
         }
+    }
+});
+
+test("a GoAway during a turn resumes once it has ended, or shortly before the connection does", () => {
+    const type = (session) => typeAt(session, 0, "What about X?");
+    const answer = ({ at }) => at(500, "TEXT", "X is");
+    const startSpeaking = ({ context }) => context.setUserTurnActive(true);
+    const noTurn = () => {};
+    for (const [how, start, end, resumedAt, lost] of [
+        ["no turn", noTurn, null, 1000, false],
+        ["the answer ends", answer, ({ at }) => at(20000, "END_OF_TURN"), 20750, false],
+        ["the user interrupts it", answer, ({ at }) => at(20000, "INTERRUPT"), 20750, false],
+        ["the answer never ends", answer, null, 51000, true],
+        ["the question isn't answered", type, null, 51000, true],
+        ["Done speaking isn't clicked", startSpeaking, null, 51000, true],
+        ["Disconnect", answer, reconnect, null, false],
+        ["the connection drops", answer, ({ api }) => api.onReconnectNeeded(1006), 20000, true],
+    ]) {
+        const intervals = new Map();
+        const session = loadLatencySession({
+            setInterval: (tick) => intervals.set(intervals.size + 1, tick).size,
+            clearInterval: (id) => intervals.delete(id),
+        });
+        const { context, element, api, at, clock } = session;
+        context.initApplicationManagers();
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        context.AppState.liveAudioOutputManager.clear = () => {};
+        const resumes = [];
+        api.goAwayAction = () => "resume";
+        api.resume = async () => resumes.push(clock.now);
+        element("hearing").hidden = true;
+        const { lines } = recordChat(element);
+        start(session);
+        at(1000, "GO_AWAY", "60s");
+        for (let now = 1250; now <= 65000; now += 250) {
+            clock.now = now;
+            if (now === 20000) end?.(session);
+            if (now === 30000 && resumedAt === 51000) at(now, "GO_AWAY", "31s"); // Said twice, resumed once.
+            for (const tick of intervals.values()) tick();
+        }
+        assert.deepEqual(resumes, resumedAt === null ? [] : [resumedAt], how);
+        assert.equal(intervals.size, 0, how);
+        assert.equal(lines.some(({ textContent }) => textContent.includes("may be lost")), lost, how);
     }
 });
 

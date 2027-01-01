@@ -124,7 +124,7 @@ With **Enable session resumption** (on by default), the app reconnects and the c
 - the network drops or changes, or the backend restarts, or
 - an established WebRTC connection fails.
 
-It keeps trying for about 30 seconds. The microphone, camera or screen share stays on. If the model hadn't finished answering what you said last, that may be lost, and the chat asks you to repeat it. After three reconnects within a minute the session ends with an error instead.
+It keeps trying for about 30 seconds. The microphone, camera or screen share stays on. Before a time limit, the app waits up to about 50 seconds for the model to finish its answer. If the answer takes longer, or the connection breaks during it, what you said last may be lost, and the chat asks you to repeat it. After three reconnects within a minute the session ends with an error instead.
 
 After an error or a page reload, click **Connect** to continue the conversation; the chat says so.
 

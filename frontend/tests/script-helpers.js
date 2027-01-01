@@ -288,6 +288,8 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         requestAnimationFrame: () => 0,
         setTimeout: () => 0,
         clearTimeout() {},
+        setInterval: () => 0,
+        clearInterval() {},
         customElements: { whenDefined: () => Promise.resolve() },
         ResizeObserver: class {
             observe() {}
