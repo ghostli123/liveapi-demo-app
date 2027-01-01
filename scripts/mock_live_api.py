@@ -16,9 +16,9 @@ It speaks enough of BidiGenerateContent for the frontend:
   WebRTC transport falls back to WebSocket media, and no avatar video: VIDEO
   sessions get audio only.
 - Each text turn gets a reply of a short tone (audio/pcm;rate=24000) with an
-  output transcript, or a text part in TEXT sessions, then usage metadata and
-  turnComplete. The reply repeats the turn and the conversation's earlier
-  turns, so tests can tell whether resumption kept the conversation.
+  output transcript, then usage metadata and turnComplete. The reply repeats
+  the turn and the conversation's earlier turns, so tests can tell whether
+  resumption kept the conversation.
 - With session_resumption in the setup, a sessionResumptionUpdate follows each
   turn; a later setup with that handle restores the conversation.
 - A turn that names a declared function gets a few words and a toolCall for it.
@@ -26,7 +26,7 @@ It speaks enough of BidiGenerateContent for the frontend:
 - With the googleSearch tool, the reply to a turn that has the word "search" has
   groundingMetadata: a web page and a search query.
 - Models named no-such-* are rejected with close code 1008, like an unknown
-  model.
+  model, and the response modality TEXT with 1007.
 - The turn "/goaway [seconds]" sends goAway, then closes with 1001 once the
   time is up; "/close <code> [reason]" closes with that code; "/drop [seconds]"
   drops the connection without a close, and new ones for that long, like a
@@ -185,6 +185,12 @@ class MockLiveApi:
         if not model or model.startswith("no-such-"):
             await connection.close(1008, f"Publisher model `{model}` was not found")
             return
+        config = _field(setup, "generationConfig", "generation_config") or {}
+        modalities = _field(config, "responseModalities", "response_modalities")
+        if "TEXT" in (modalities or []):
+            # The Live API answers only with audio or video; text is its transcript.
+            await connection.close(1007, "response_modalities doesn't accept TEXT")
+            return
         session = MockSession(self, connection, setup)
         logging.info("Session started: model %s", model)
         try:
@@ -203,9 +209,6 @@ class MockSession:
     def __init__(self, api: MockLiveApi, connection, setup: dict):
         self.api = api
         self.connection = connection
-        config = _field(setup, "generationConfig", "generation_config") or {}
-        modalities = _field(config, "responseModalities", "response_modalities")
-        self.text_only = modalities == ["TEXT"]
         self.transcribe = (
             _field(setup, "outputAudioTranscription", "output_audio_transcription")
             is not None
@@ -297,24 +300,13 @@ class MockSession:
         return reply
 
     async def speak(self, words: str) -> None:
-        if self.text_only:
+        for index in range(REPLY_AUDIO_CHUNKS):
+            inline = {"mimeType": AUDIO_MIME_TYPE, "data": tone_chunk(index)}
             await self.send(
-                {"serverContent": {"modelTurn": {"parts": [{"text": words}]}}}
+                {"serverContent": {"modelTurn": {"parts": [{"inlineData": inline}]}}}
             )
-        else:
-            for index in range(REPLY_AUDIO_CHUNKS):
-                inline = {"mimeType": AUDIO_MIME_TYPE, "data": tone_chunk(index)}
-                await self.send(
-                    {
-                        "serverContent": {
-                            "modelTurn": {"parts": [{"inlineData": inline}]}
-                        }
-                    }
-                )
-            if self.transcribe:
-                await self.send(
-                    {"serverContent": {"outputTranscription": {"text": words}}}
-                )
+        if self.transcribe:
+            await self.send({"serverContent": {"outputTranscription": {"text": words}}})
 
     async def reply(self, user_text: str, reply_text: str) -> None:
         await self.speak(reply_text)

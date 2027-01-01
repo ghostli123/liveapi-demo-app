@@ -2460,6 +2460,29 @@ const scenarios = {
         checkNoErrors(page);
     },
 
+    async "a text answer is shown, also without output transcripts, and not played"(browser, run) {
+        const page = await run.newPage(browser);
+        for (const modality of ["AUDIO", "TEXT"]) {
+            await page.evaluate((modality) => {
+                document.getElementById("outputTranscript").checked = modality === "AUDIO";
+                window.chunksPlayed = 0;
+                const manager = AppState.liveAudioOutputManager;
+                delete manager.playAudioChunk;
+                const play = manager.playAudioChunk;
+                manager.playAudioChunk = (chunk) => {
+                    window.chunksPlayed++;
+                    play.call(manager, chunk);
+                };
+            }, modality);
+            await startSession(page, { transport: "websocket", modality });
+            check((await reply(page, "Say hello in one short sentence.")).length > 0, `${modality}: no answer in the chat`);
+            const played = await page.evaluate(() => window.chunksPlayed);
+            check(played > 0 === (modality === "AUDIO"), `${modality}: played ${played} chunks of sound`);
+            await endSession(page);
+        }
+        checkNoErrors(page);
+    },
+
     async "an idle session ends with a reason"(browser, run) {
         const page = await run.newPage(browser);
         // Shortens the server's --idle_timeout_s (default 15 minutes) to 5 s.

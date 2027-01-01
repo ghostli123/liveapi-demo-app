@@ -141,15 +141,14 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
         )
         await ws.close()
 
-    async def test_text_turn(self):
-        ws = await self.open_session(setup_message(["TEXT"]))
-        await ws.send_json(text_turn("Hi"))
-        messages = await self.receive_turn(ws)
+    async def test_refuses_text_as_the_response_modality(self):
+        ws = await self.connect_websocket()
+        await ws.send_json(setup_message(["TEXT"]))
+        msg = await asyncio.wait_for(ws.receive(), TIMEOUT_S)
+        self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE, msg)
         self.assertEqual(
-            messages[0],
-            {"serverContent": {"modelTurn": {"parts": [{"text": "You said: Hi"}]}}},
+            (msg.data, msg.extra), (1007, "response_modalities doesn't accept TEXT")
         )
-        await ws.close()
 
     async def test_resumption_restores_the_conversation(self):
         ws = await self.open_session(setup_message(session_resumption={}))
@@ -366,7 +365,7 @@ class MockLiveApiDirectTest(unittest.IsolatedAsyncioTestCase):
     async def test_goaway_cancels_prior_task_and_cleans_up_on_disconnect(self):
         async with mock_live_api.MockLiveApi() as api:
             async with websockets.connect(f"ws://127.0.0.1:{api.port}/x") as ws:
-                await ws.send(json.dumps(setup_message(["TEXT"])))
+                await ws.send(json.dumps(setup_message()))
                 self.assertEqual(
                     json.loads(await asyncio.wait_for(ws.recv(), TIMEOUT_S)),
                     {"setupComplete": {}},
@@ -396,7 +395,7 @@ class MockLiveApiDirectTest(unittest.IsolatedAsyncioTestCase):
     async def test_close_command_cancels_pending_goaway_task(self):
         async with mock_live_api.MockLiveApi() as api:
             async with websockets.connect(f"ws://127.0.0.1:{api.port}/x") as ws:
-                await ws.send(json.dumps(setup_message(["TEXT"])))
+                await ws.send(json.dumps(setup_message()))
                 await asyncio.wait_for(ws.recv(), TIMEOUT_S)
                 await ws.send(json.dumps(text_turn("/goaway 10")))
                 await asyncio.wait_for(ws.recv(), TIMEOUT_S)
@@ -416,21 +415,16 @@ class MockLiveApiDirectTest(unittest.IsolatedAsyncioTestCase):
     async def test_malformed_goaway_and_close_commands_reply_without_crashing(self):
         async with mock_live_api.MockLiveApi() as api:
             async with websockets.connect(f"ws://127.0.0.1:{api.port}/x") as ws:
-                await ws.send(json.dumps(setup_message(["TEXT"])))
+                await ws.send(json.dumps(setup_message()))
                 await asyncio.wait_for(ws.recv(), TIMEOUT_S)
 
                 async def receive_text_reply():
                     text = ""
                     while True:
                         msg = json.loads(await asyncio.wait_for(ws.recv(), TIMEOUT_S))
-                        parts = (
-                            msg.get("serverContent", {})
-                            .get("modelTurn", {})
-                            .get("parts", [])
-                        )
-                        for part in parts:
-                            text += part.get("text", "")
-                        if msg.get("serverContent", {}).get("turnComplete"):
+                        content = msg.get("serverContent", {})
+                        text += content.get("outputTranscription", {}).get("text", "")
+                        if content.get("turnComplete"):
                             return text
 
                 for cmd in (
@@ -496,7 +490,7 @@ class MockLiveApiDirectTest(unittest.IsolatedAsyncioTestCase):
             ):
                 with self.subTest(case=label):
                     async with websockets.connect(f"ws://127.0.0.1:{api.port}/x") as ws:
-                        await ws.send(json.dumps(setup_message(["TEXT"])))
+                        await ws.send(json.dumps(setup_message()))
                         await asyncio.wait_for(ws.recv(), TIMEOUT_S)
                         await ws.send(json.dumps(text_turn("/goaway 10")))
                         await asyncio.wait_for(ws.recv(), TIMEOUT_S)

@@ -684,14 +684,14 @@ test("a streamed reply adds each fragment to its chat line once", () => {
 });
 
 test("a screen reader gets a text answer once, when it's complete, and no transcripts of speech", () => {
-    for (const modality of ["AUDIO", "TEXT"]) {
+    for (const textAnswers of [false, true]) {
         const { api, context, element, at } = loadLatencySession();
         recordChat(element);
         context.AppState.liveAudioOutputManager.clear = () => {};
         const announced = [];
         context.announce = (text) => announced.push(text);
-        api.responseModalities = [modality];
-        const answer = modality === "TEXT" ? "TEXT" : "OUTPUT_TRANSCRIPTION";
+        api.textAnswers = textAnswers;
+        const answer = "OUTPUT_TRANSCRIPTION";
         at(0, "INPUT_TRANSCRIPTION", "Tell me about your dog.");
         at(500, answer, "She is ");
         at(600, answer, "three. ");
@@ -701,10 +701,22 @@ test("a screen reader gets a text answer once, when it's complete, and no transc
         at(800, "END_OF_TURN");
         at(900, answer, "And small.");
         at(1000, "INTERRUPT");
-        const said = modality === "TEXT" ? ["She is three. ", "And small.", "And small."] : [];
+        const said = textAnswers ? ["She is three. ", "And small.", "And small."] : [];
         const expected = ["Function f failed.", ...said, "Interrupted."];
-        assert.deepEqual(announced, expected, modality);
+        assert.deepEqual(announced, expected, `textAnswers: ${textAnswers}`);
     }
+});
+
+test("the sound of a text answer isn't played, and its latency ends at the first words", () => {
+    const { api, context, at, latency } = loadLatencySession();
+    const played = [];
+    context.AppState.liveAudioOutputManager.playAudioChunk = (chunk) => played.push(chunk);
+    api.textAnswers = true;
+    at(0, "INPUT_TRANSCRIPTION", "What is two plus two?");
+    at(500, "AUDIO", "AAAA");
+    at(900, "OUTPUT_TRANSCRIPTION", "Four.");
+    assert.equal(latency(), "900 ms after last transcript");
+    assert.deepEqual(played, []);
 });
 
 test("the sources of an answer are listed once after it, as links", () => {

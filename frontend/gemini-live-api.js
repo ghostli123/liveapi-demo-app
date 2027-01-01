@@ -284,6 +284,8 @@ class GeminiLiveAPI {
 
         // Features & Configuration
         this.responseModalities = ["VIDEO"];
+        // The user reads the answers: their sound isn't played.
+        this.textAnswers = false;
         this.systemInstructions = "";
         this.enableInputTranscript = false;
         this.enableOutputTranscript = false;
@@ -1526,6 +1528,7 @@ class GeminiLiveAPI {
             );
             const offerSdp = await this.webRtcManager.initiateSession({
                 wantsVideo,
+                silent: this.textAnswers,
             });
             // ICE gathering takes up to 3 s; the user may have disconnected.
             if (this.webSocket !== webSocket) return;

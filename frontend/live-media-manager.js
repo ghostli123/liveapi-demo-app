@@ -1436,7 +1436,8 @@ class G3RtcWebRtcManager {
         return sdp.replace(/^a=candidate: /gm, "a=candidate:0 ");
     }
 
-    async initiateSession({ wantsVideo = true } = {}) {
+    /** @param {{wantsVideo?: boolean, silent?: boolean}} [options] - silent: don't play the model's sound. */
+    async initiateSession({ wantsVideo = true, silent = false } = {}) {
         // Session resumption renegotiates; keep sending the same mic and camera.
         this.close({ keepLocalMedia: true });
 
@@ -1508,6 +1509,8 @@ class G3RtcWebRtcManager {
         const recvAudioTransceiver = pc.addTransceiver("audio", {
             direction: "recvonly",
         });
+        // Not the player's `muted`, which the user can change from its controls.
+        recvAudioTransceiver.receiver.track.enabled = !silent;
         remoteStream.addTrack(recvAudioTransceiver.receiver.track);
         transceiverToGroupId.set(recvAudioTransceiver, recvGroupId);
 

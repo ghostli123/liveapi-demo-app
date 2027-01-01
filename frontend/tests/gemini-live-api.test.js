@@ -2137,6 +2137,19 @@ test("a session's end resets the speed readouts and counters for the next sessio
     }
 });
 
+test("the WebRTC offer is told whether the answers are heard", async () => {
+    for (const textAnswers of [false, true]) {
+        const api = connectedApi();
+        api.transportMode = "webrtc";
+        api.responseModalities = ["AUDIO"];
+        api.textAnswers = textAnswers;
+        let options;
+        api.webRtcManager = { initiateSession: async (given) => ((options = given), "v=0"), close() {} };
+        await api.webSocket.onopen();
+        assert.deepEqual(plain(options), { wantsVideo: false, silent: textAnswers });
+    }
+});
+
 test("Disconnect during WebRTC ICE gathering neither sends setup nor reports an error", async () => {
     const api = connectedApi();
     api.transportMode = "webrtc";

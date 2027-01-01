@@ -263,9 +263,7 @@ def main() -> None:
     parser.add_argument("--environment", default="prod")
     parser.add_argument("--location", default="us-central1")
     parser.add_argument("--model", default="gemini-live-2.5-flash-native-audio")
-    parser.add_argument(
-        "--modality", default="AUDIO", choices=["AUDIO", "VIDEO", "TEXT"]
-    )
+    parser.add_argument("--modality", default="AUDIO", choices=["AUDIO", "VIDEO"])
     parser.add_argument("--prompt", default="Say hello in one short sentence.")
     parser.add_argument("--timeout", type=float, default=60)
     sys.exit(asyncio.run(run(parser.parse_args())))

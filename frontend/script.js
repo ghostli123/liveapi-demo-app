@@ -1604,9 +1604,9 @@ function handleReceiveResponse(messageResponse) {
             setModelSpeaking(true);
             break;
         case "AUDIO":
-            markModelResponse();
+            if (!AppState.geminiLiveApi.textAnswers) markModelResponse();
             setModelSpeaking(true);
-            if (isWebRtcTransport()) {
+            if (isWebRtcTransport() || AppState.geminiLiveApi.textAnswers) {
                 break;
             }
             AppState.liveAudioOutputManager.playAudioChunk(messageResponse.data);
@@ -2185,9 +2185,9 @@ function clearAnnouncer() {
     AppUI.getElement("announcer")?.replaceChildren();
 }
 
-/** Announces a finished line of the model's answer if it is text. An audio answer is heard. */
+/** Announces a finished line of the model's answer if it isn't heard. */
 function announceAnswer(words) {
-    if (words && AppState.geminiLiveApi.responseModalities.includes("TEXT")) announce(words.textContent);
+    if (words && AppState.geminiLiveApi.textAnswers) announce(words.textContent);
 }
 
 /**
@@ -3262,13 +3262,17 @@ function connectBtnClick() {
             "To save it, pick WebSocket in the Transport menu and reconnect."
         );
     }
-    AppState.geminiLiveApi.responseModalities = [translator ? "AUDIO" : getSelectedResponseModality()];
+    const answerType = translator ? "AUDIO" : getSelectedResponseModality();
+    // The Live API refuses TEXT, so a text answer is the transcript of an audio one.
+    const textAnswers = answerType === "TEXT";
+    AppState.geminiLiveApi.textAnswers = textAnswers;
+    AppState.geminiLiveApi.responseModalities = [textAnswers ? "AUDIO" : answerType];
     AppState.geminiLiveApi.systemInstructions = AppUI.getValue("systemInstructions");
 
     AppState.geminiLiveApi.setModel(AppUI.getValue("liveApiModel"));
     AppState.geminiLiveApi.setTranscript(
         AppUI.getChecked("inputTranscript"),
-        AppUI.getChecked("outputTranscript")
+        AppUI.getChecked("outputTranscript") || textAnswers
     );
     AppState.geminiLiveApi.setResumption(
         AppUI.getChecked("resumption") && !translator,

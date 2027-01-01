@@ -35,6 +35,9 @@ session.
 }
 ```
 
+`response_modalities` takes `AUDIO` or `VIDEO`, not `TEXT`. For text, ask for
+`AUDIO` with `output_audio_transcription` and show the transcript.
+
 The response:
 
 ```json

@@ -29,7 +29,7 @@ def _make_args(server: str, **overrides) -> argparse.Namespace:
         environment="autopush-common",
         location="us-central1",
         model="gemini-3.8-live",
-        modality="TEXT",
+        modality="AUDIO",
         prompt="hi",
         timeout=5.0,
     )

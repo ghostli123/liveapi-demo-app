@@ -124,7 +124,7 @@ jobs:
       - name: Smoke test against the mock Live API
         if: matrix.browser == 'chromium' # No browser; once is enough.
         run: |
-          for modality in AUDIO TEXT VIDEO; do
+          for modality in AUDIO VIDEO; do
             python scripts/smoke_test.py --server=http://localhost:8080 \
               --environment=autopush-common --model=gemini-3.8-live \
               --modality=$modality --timeout=20

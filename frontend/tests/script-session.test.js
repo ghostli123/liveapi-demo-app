@@ -250,6 +250,20 @@ function loadWakeLockSession(wakeLock, globals = {}) {
     return { ...app, connect, setVisibility };
 }
 
+test("Text asks for an audio answer with its transcript, as the Live API refuses TEXT", () => {
+    for (const [picked, modality, transcript] of [["VIDEO", "VIDEO", false], ["AUDIO", "AUDIO", false], ["TEXT", "AUDIO", true]]) {
+        const app = loadWakeLockSession(undefined);
+        app.document.querySelectorAll = (selector) =>
+            selector.startsWith("md-radio") ? [{ value: picked, checked: true }] : [];
+        app.element("outputTranscript").checked = false;
+        app.api.setTranscript = (input, output) => (app.api.enableOutputTranscript = output);
+        app.connect();
+        assert.deepEqual([...app.api.responseModalities], [modality]);
+        assert.equal(app.api.enableOutputTranscript, transcript, picked);
+        assert.equal(app.api.textAnswers, picked === "TEXT");
+    }
+});
+
 test("the screen stays on from Connect to the session's end, also after the page was hidden", async () => {
     const locks = [];
     const app = loadWakeLockSession({

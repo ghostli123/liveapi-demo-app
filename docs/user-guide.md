@@ -60,7 +60,7 @@ The camera button sends your camera, and the screen button shares a screen or wi
 
 ## The model's answers
 
-Under **Model Behavior**, choose whether the model answers with Video (the avatar), Audio, or Text.
+Under **Model Behavior**, choose whether the model answers with Video (the avatar), Audio, or Text. The Live API always answers in speech: with Text, the page shows the transcript and plays no sound.
 
 ### Voice
 

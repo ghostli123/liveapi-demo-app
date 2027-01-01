@@ -3011,6 +3011,18 @@ test("an initiateSession overtaken by a newer one leaves the newer connection al
     assert.equal(recvonly(pcs[1]), 2); // Audio and video, once.
 });
 
+test("a WebRTC session with text answers keeps the model's sound off", async () => {
+    for (const silent of [false, true]) {
+        const { manager, pcs, releaseAll } = webRtcManagerWithHeldReplaceTrack();
+        const offering = manager.initiateSession({ silent });
+        await settle();
+        releaseAll();
+        await offering;
+        const receiving = pcs[0].transceivers.find((t) => t.kind === "audio" && t.direction === "recvonly");
+        assert.equal(receiving.receiver.track.enabled, !silent);
+    }
+});
+
 test("initiateSession caps the camera or screen it sends at 1 fps", async () => {
     const { manager, pcs, releaseAll } = webRtcManagerWithHeldReplaceTrack();
     const offering = manager.initiateSession();
