@@ -3330,11 +3330,15 @@ function connectBtnClick() {
             transportSelect.value = "websocket";
         }
     }
-    if (transportMode === "webrtc" && AppState.webRtcBlocked) {
+    // Firefox has a setting that removes it, which Tor Browser uses.
+    const noWebRtc = typeof RTCPeerConnection === "undefined";
+    if (transportMode === "webrtc" && (noWebRtc || AppState.webRtcBlocked)) {
         transportMode = "websocket";
         newSystemMessage(
-            "WebRTC couldn't connect earlier, so media uses the WebSocket. " +
-            "To try WebRTC again, pick it in the Transport menu and reconnect."
+            noWebRtc
+                ? "WebRTC is turned off in this browser, so media uses the WebSocket."
+                : "WebRTC couldn't connect earlier, so media uses the WebSocket. " +
+                  "To try WebRTC again, pick it in the Transport menu and reconnect."
         );
     }
     AppState.geminiLiveApi.setTransportMode(transportMode);

@@ -273,6 +273,20 @@ test("Connect uses the WebSocket where WebRTC isn't served, though the user pick
     }
 });
 
+test("Connect uses the WebSocket in a browser without WebRTC, and the chat says so", () => {
+    for (const [RTCPeerConnection, transport] of [[undefined, "websocket"], [class {}, "webrtc"]]) {
+        const { context, connect, element, api } = loadWakeLockSession(undefined, { RTCPeerConnection });
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        const chat = recordChat(element);
+        let used;
+        api.setTransportMode = (mode) => (used = mode);
+        element("transportMode").value = "webrtc";
+        connect();
+        assert.equal(used, transport);
+        assert.equal(chat.text().join().includes("WebRTC is turned off in this browser"), transport === "websocket");
+    }
+});
+
 test("Text asks for an audio answer with its transcript, as the Live API refuses TEXT", () => {
     for (const [picked, modality, transcript] of [["VIDEO", "VIDEO", false], ["AUDIO", "AUDIO", false], ["TEXT", "AUDIO", true]]) {
         const app = loadWakeLockSession(undefined);

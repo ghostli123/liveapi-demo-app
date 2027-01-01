@@ -1893,6 +1893,18 @@ const scenarios = {
         await endSession(page);
     },
 
+    async "without WebRTC in the browser, a session uses the WebSocket"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.addInitScript(() => delete window.RTCPeerConnection); // As with Firefox's setting for it.
+        await page.reload();
+        await page.waitForFunction(() => AppState.preferredTransport);
+        await startSession(page, { transport: "webrtc", modality: "AUDIO" });
+        check((await chat(page)).some((l) => /^WebRTC is turned off/.test(l.text)), "the chat doesn't say why");
+        check((await reply(page, "Hello.")).length > 0, "no model reply");
+        await endSession(page);
+        checkNoErrors(page);
+    },
+
     async "text turn over WebRTC"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "webrtc" });

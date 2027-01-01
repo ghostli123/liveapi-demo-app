@@ -295,6 +295,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         ResizeObserver: class {
             observe() {}
         },
+        RTCPeerConnection: class {},
         GeminiLiveAPI: FakeGeminiLiveAPI,
         LiveAudioOutputManager: FakeManager,
         getAvatarVideoElement: () => getElementById("video_player"),
