@@ -197,6 +197,12 @@ const RESUME_QUIET_HEARTBEATS = 1.5;
 const CONTEXT_UPDATE_MODEL = "gemini-3.8-live";
 // The only model documented to take enable_affective_dialog.
 const AFFECTIVE_DIALOG_MODEL = "gemini-live-2.5-flash-native-audio";
+// Characters of a camera or screen frame sent at once; see sendImageMessage().
+const FRAME_PART_CHARS = 8192;
+const MAX_FRAME_PARTS_IN_FLIGHT = 32;
+// More parts go out at once while they wait less than this for each other.
+// The user's speech waits behind them as long.
+const MAX_FRAME_QUEUE_MS = 100;
 // Only translates: audio in, audio out, all the time rather than in turns.
 const TRANSLATION_MODEL = "gemini-4-live-translate";
 // Server events that mean a conversation is going on, for the idle timeout.
@@ -369,10 +375,13 @@ class GeminiLiveAPI {
         this.setupTimer = null;
         // How often the server sends a heartbeat; 0 means it doesn't.
         this.heartbeatMs = 0;
-        // Whether the server says when a video frame got through, and whether
-        // one is still on its way; see sendImageMessage().
-        this.acknowledgesFrames = false;
-        this.frameInFlight = false;
+        // Whether the server takes a video frame in parts and says how much of
+        // it arrived, and the frame on its way; see sendImageMessage().
+        this.takesFrameParts = false;
+        /** @type {{text: string, sent: number, parts: {end: number, sentAt: number}[]} | null} */
+        this.frameInFlight = null;
+        this.framePartLimit = 2; // Parts in flight at once.
+        this.fastestPartMs = Infinity;
         // The files in the setup message on its way, until onSlowUpload() names them.
         /** @type {string[]} */
         this.filesInSetup = [];
@@ -664,7 +673,7 @@ class GeminiLiveAPI {
             }
             this.idleTimeoutMs = Math.max(0, Number(control?.idle_timeout_s) || 0) * 1000;
             this.heartbeatMs = Math.min(Math.max(0, Number(control?.heartbeat_s) || 0) * 1000, MAX_TIMEOUT_MS);
-            this.acknowledgesFrames = control?.acknowledges_frames === true;
+            this.takesFrameParts = control?.frame_parts === true;
 
             console.log("prepare(): Setting up function declarations...");
             await this.setupFuncDeclarationToService(sessionId, signal, resuming ? RESUME_ATTEMPTS : CONNECT_ATTEMPTS);
@@ -920,7 +929,7 @@ class GeminiLiveAPI {
      * @param {AbortSignal} [signal] - Aborts an in-flight request or backoff.
      * @param {boolean} [resuming] - Keeps trying for longer, and words the error for a resume.
      * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s, heartbeat_s,
-     *     acknowledges_frames.
+     *     frame_parts.
      */
     async initBackendService(
         sessionId = this.sessionId,
@@ -1121,7 +1130,8 @@ class GeminiLiveAPI {
         let events;
         try {
             const raw = JSON.parse(messageEvent.data);
-            if (raw?.frame_received) this.frameInFlight = false;
+            if (raw?.frame_received) this.frameInFlight = null;
+            if (raw?.frame_progress) this.onFrameProgress(raw.frame_progress);
             if (raw?.heartbeat?.awaiting_setup && this.filesInSetup.length) {
                 this.onSlowUpload(this.filesInSetup);
                 this.filesInSetup = [];
@@ -1139,7 +1149,9 @@ class GeminiLiveAPI {
             if (!isCurrent()) return;
             if (message.type === "SETUP COMPLETE") {
                 this.isSetupComplete = true;
-                this.frameInFlight = false;
+                this.frameInFlight = null;
+                this.framePartLimit = 2;
+                this.fastestPartMs = Infinity;
                 this.clearSetupTimer();
                 if (this.transportMode === "webrtc" && !message.answerSdp) {
                     // Like onConnectionStarted below: a throw here would skip
@@ -1863,12 +1875,51 @@ class GeminiLiveAPI {
      * on an uplink too slow for them, frames would queue in front of the
      * user's speech and delay it more and more. (bufferedAmount doesn't show
      * this; the operating system's send buffer takes several seconds' worth.)
+     * One frame of a shared screen can take seconds too, so it goes out in
+     * parts, with the speech in between; the backend puts them together.
      * @param {string} base64Image - Base64 encoded image data.
      * @param {string} [mimeType="image/jpeg"] - Image MIME type.
      */
     sendImageMessage(base64Image, mimeType = "image/jpeg") {
-        if (this.acknowledgesFrames && this.frameInFlight) return;
-        this.frameInFlight = this.sendRealtimeInputMessage(base64Image, mimeType, true);
+        if (!this.takesFrameParts) {
+            this.sendRealtimeInputMessage(base64Image, mimeType, true);
+            return;
+        }
+        if (this.frameInFlight || !this.isSetupComplete) return;
+        const video = { mime_type: mimeType, data: base64Image };
+        this.frameInFlight = { text: JSON.stringify({ realtime_input: { video } }), sent: 0, parts: [] };
+        this.sendFrameParts();
+    }
+
+    /** Sends as much of the frame in flight as may be on its way at once. */
+    sendFrameParts() {
+        const frame = this.frameInFlight;
+        if (!frame || this.webSocket?.readyState !== WebSocket.OPEN) return;
+        while (frame.sent < frame.text.length && frame.parts.length < this.framePartLimit) {
+            const end = frame.sent + FRAME_PART_CHARS;
+            const kind = end < frame.text.length ? "frame_part:" : "frame_end:";
+            this.webSocket.send(kind + frame.text.slice(frame.sent, end));
+            frame.parts.push({ end, sentAt: performance.now() });
+            frame.sent = end;
+        }
+    }
+
+    /**
+     * Sends more of the frame in flight, and adapts how many parts may be on
+     * their way to how long the ones that arrived had to wait.
+     * @param {number} chars - How much of the frame the server has.
+     */
+    onFrameProgress(chars) {
+        const parts = this.frameInFlight?.parts ?? [];
+        for (const { sentAt } of parts.splice(0, parts.filter(({ end }) => end <= chars).length)) {
+            const tookMs = performance.now() - sentAt;
+            this.fastestPartMs = Math.min(this.fastestPartMs, tookMs);
+            this.framePartLimit =
+                tookMs - this.fastestPartMs < MAX_FRAME_QUEUE_MS
+                    ? Math.min(this.framePartLimit + 1, MAX_FRAME_PARTS_IN_FLIGHT)
+                    : Math.ceil(this.framePartLimit / 2);
+        }
+        this.sendFrameParts();
     }
 
     /**

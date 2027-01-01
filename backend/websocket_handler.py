@@ -1,6 +1,7 @@
 """Proxies one browser WebSocket to the upstream Live API WebSocket."""
 
 import asyncio
+import io
 import json
 import logging as std_logging
 import ssl
@@ -59,6 +60,13 @@ CREDENTIALS_ERROR_REASON = (
 # How the page's camera and screen frames start (sendImageMessage() in
 # gemini-live-api.js), so they can be told apart without parsing them.
 _VIDEO_FRAME_PREFIX = '{"realtime_input":{"video":'
+# How the messages start that hold a part of such a frame, and its last part.
+# The page splits frames so that the user's speech can go between the parts.
+_FRAME_PART_PREFIX = "frame_part:"
+_FRAME_END_PREFIX = "frame_end:"
+# A longer frame loses its start, so that no client can fill the memory. The
+# page's are far shorter: its largest pictures are 1024 x 1024 pixels.
+MAX_FRAME_CHARS = 8 * 1024 * 1024
 # Sent to the browser for each frame that got through.
 FRAME_RECEIVED_MESSAGE = '{"frame_received": {}}'
 # What send() raises once its connection has closed: websockets raises
@@ -268,8 +276,12 @@ class WebsocketHandler:
         # handshake, which can take up to UPSTREAM_CLOSE_TIMEOUT_S.
         self.on_client_closed = on_client_closed
         self.client_closed = False
-        # Set when a video frame was forwarded; see _acknowledge_frames().
+        # The parts of a video frame that have arrived; see _join_frame().
+        self.frame = io.StringIO()
+        # Set when a video frame was forwarded or a part of one arrived, with
+        # what to tell the browser; see _acknowledge_frames().
         self.frame_received = asyncio.Event()
+        self.frame_reply = FRAME_RECEIVED_MESSAGE
         # How the upstream connection ended, for relaying to the browser.
         self.close_code: int | None = None
         self.close_reason: str = ""
@@ -308,8 +320,27 @@ class WebsocketHandler:
             if not await self._forward(message, target_websocket, service_name):
                 return
 
+    def _join_frame(self, message: str) -> str | None:
+        """Returns the message to forward: a whole frame for its last part, None for others."""
+        if message.startswith(_FRAME_PART_PREFIX):
+            self.frame.write(message[len(_FRAME_PART_PREFIX) :])
+            chars = self.frame.tell()
+            if chars > MAX_FRAME_CHARS:
+                self.frame = io.StringIO()
+            self.frame_reply = json.dumps({"frame_progress": chars})
+            self.frame_received.set()
+            return None
+        if message.startswith(_FRAME_END_PREFIX):
+            message = self.frame.getvalue() + message[len(_FRAME_END_PREFIX) :]
+            self.frame = io.StringIO()
+        return message
+
     async def _forward(self, message, target_websocket, service_name: str) -> bool:
         """Sends one message to target; False if target has closed."""
+        if service_name == "c->s" and isinstance(message, str):
+            message = self._join_frame(message)
+            if message is None:
+                return True
         if service_name == "s->c" and isinstance(message, bytes):
             try:
                 message = message.decode("utf-8")
@@ -343,6 +374,7 @@ class WebsocketHandler:
             and isinstance(message, str)
             and message.startswith(_VIDEO_FRAME_PREFIX)
         ):
+            self.frame_reply = FRAME_RECEIVED_MESSAGE
             self.frame_received.set()
         counts = self.traffic[service_name]
         counts[0] += 1
@@ -350,10 +382,11 @@ class WebsocketHandler:
         return True
 
     async def _acknowledge_frames(self) -> None:
-        """Tells the browser when a video frame got through, until it's gone.
+        """Tells the browser how much of a video frame got through, until it's gone.
 
-        The page holds back frames until then: on a slow uplink they would
-        queue in front of the user's speech, further behind with each one. A
+        The page holds back the rest and the next frame until then: on a slow
+        uplink they would queue in front of the user's speech. Only the latest
+        news counts, so a browser that doesn't read can't pile up replies. A
         task of its own, since a send can wait for a slow downlink, which must
         not hold up speech.
         """
@@ -361,7 +394,7 @@ class WebsocketHandler:
             await self.frame_received.wait()
             self.frame_received.clear()
             try:
-                await self.client_websocket.send(FRAME_RECEIVED_MESSAGE)
+                await self.client_websocket.send(self.frame_reply)
             except _TARGET_CLOSED_ERRORS:
                 return
 

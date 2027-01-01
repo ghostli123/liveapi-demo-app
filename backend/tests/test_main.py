@@ -3466,6 +3466,43 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         # Only the browser hears about it.
         self.assertEqual(upstream.received, [audio, frame])
 
+    async def test_video_frame_in_parts_reaches_upstream_whole(self):
+        frame = '{"realtime_input":{"video":{"mime_type":"image/jpeg","data":"AAA="}}}'
+        audio = '{"realtime_input":{"media_chunks":[{"data":"AAA="}]}}'
+        async with FakeUpstream() as upstream:
+            with flagsaver.flagsaver(
+                common_bag_ws_port=upstream.port, ws_heartbeat_s=0
+            ):
+                _, body = await self.connect_session("s-parts")
+                self.assertIs(body["frame_parts"], True)
+                ws = await self.client.ws_connect("/ws?session_id=s-parts")
+                await ws.send_str("frame_part:" + frame[:30])
+                self.assertEqual(
+                    await ws.receive_json(timeout=5), {"frame_progress": 30}
+                )
+                await ws.send_str(audio)  # Doesn't wait for the rest.
+                self.assertEqual(await ws.receive_json(timeout=5), {"echo": audio})
+                await ws.send_str("frame_end:" + frame[30:])
+                replies = [await ws.receive_json(timeout=5) for _ in range(2)]
+                self.assertCountEqual(
+                    replies, [{"echo": frame}, {"frame_received": {}}]
+                )
+                # The next frame starts afresh.
+                await ws.send_str("frame_end:" + frame)
+                replies = [await ws.receive_json(timeout=5) for _ in range(2)]
+                self.assertCountEqual(
+                    replies, [{"echo": frame}, {"frame_received": {}}]
+                )
+                await ws.close()
+        self.assertEqual(upstream.received, [audio, frame, frame])
+
+    async def test_endless_video_frame_does_not_fill_the_memory(self):
+        handler = websocket_handler.WebsocketHandler("ws://x", "s", mock.Mock())
+        with mock.patch.object(websocket_handler, "MAX_FRAME_CHARS", 100):
+            for _ in range(50):
+                self.assertIsNone(handler._join_frame("frame_part:" + "A" * 30))
+                self.assertLessEqual(len(handler.frame.getvalue()), 100)
+
     async def test_browser_that_stops_answering_pings_is_dropped(self):
         async with FakeUpstream() as upstream:
             with flagsaver.flagsaver(

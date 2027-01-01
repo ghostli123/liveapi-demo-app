@@ -1018,8 +1018,11 @@ def _session_initialized_response() -> web.Response:
             "project_id": project_id(),
             "idle_timeout_s": IDLE_TIMEOUT_S.value,
             "heartbeat_s": _browser_heartbeat_s(),
-            # The page may wait for a frame_received message per video frame.
+            # For a page loaded before frame_parts: it gets a frame_received
+            # message per video frame.
             "acknowledges_frames": True,
+            # The page may send a frame in parts; see _join_frame().
+            "frame_parts": True,
         }
     )
 

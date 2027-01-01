@@ -510,12 +510,19 @@ async function cameraKeepsSending(page, run) {
     // The page sends a frame only once the server has the one before.
     let received = 0;
     let pictures = [];
+    let parts = ""; // Of a frame too long for one message.
+    let inParts = 0;
     page.on("websocket", (webSocket) => {
         webSocket.on("framereceived", ({ payload }) => {
             if (String(payload).includes('"frame_received"')) received++;
         });
         webSocket.on("framesent", ({ payload }) => {
-            if (String(payload).includes('"image/jpeg"')) pictures.push(String(payload));
+            const [, kind, text] = /^(frame_part:|frame_end:)?(.*)$/s.exec(String(payload));
+            if (kind) parts += text;
+            if (kind === "frame_part:") inParts++;
+            if (kind !== "frame_end:") return;
+            pictures.push(parts);
+            parts = "";
         });
     });
     await startSession(page, { transport: "websocket", modality: "AUDIO" });
@@ -523,6 +530,9 @@ async function cameraKeepsSending(page, run) {
     const deadline = Date.now() + 20000;
     while (received < 4 && Date.now() < deadline) await page.waitForTimeout(200);
     check(received >= 4, `the server acknowledged ${received} camera frames in 20 s`);
+    // The stand-in camera in WebKit draws pictures that fit in one part.
+    const longest = Math.max(...pictures.map((picture) => picture.length));
+    check(inParts > 0 || longest <= 8192, `a frame of ${longest} characters went out whole, which holds up speech`);
     // On a phone the settings are below the preview, which is out of view there. The fake camera's picture always moves.
     await page.setViewportSize({ width: 412, height: 915 });
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
