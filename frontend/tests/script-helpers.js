@@ -232,7 +232,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
             (this.listeners[type] ||= []).push(listener);
         },
         querySelector: () => null,
-        querySelectorAll: () => radios,
+        querySelectorAll: (selector) => (selector.includes("responseModality") ? radios : []),
         createElement: () => fakeElement(""),
         createTextNode: () => ({}),
         cookie: "",

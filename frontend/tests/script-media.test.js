@@ -1673,8 +1673,16 @@ test("the Speaker menu switches the audio player and the video element, and foll
     assert.equal(other.element("speaker").hidden, true);
 });
 
-test("Connect says that the avatar video can't be saved over WebRTC", () => {
-    for (const [transport, saved, notes] of [["webrtc", true, 1], ["webrtc", false, 0], ["websocket", true, 0]]) {
+test("Connect says that the avatar video can't be saved over WebRTC, if there is one", () => {
+    const LIVE = "gemini-3.8-live";
+    for (const [transport, saved, answers, model, notes] of [
+        ["webrtc", true, "VIDEO", LIVE, 1],
+        ["webrtc", false, "VIDEO", LIVE, 0],
+        ["websocket", true, "VIDEO", LIVE, 0],
+        ["webrtc", true, "AUDIO", LIVE, 0],
+        ["webrtc", true, "TEXT", LIVE, 0],
+        ["webrtc", true, "VIDEO", "gemini-live-2.5-flash-native-audio", 0],
+    ]) {
         const { context, element } = loadApp({
             getAvatarVideoElement: () => null, // From live-media-manager.js.
             // connectBtnClick configures the session through many setters.
@@ -1684,16 +1692,18 @@ test("Connect says that the avatar video can't be saved over WebRTC", () => {
                     return new Proxy(this, { get: (target, name) => (name in target ? target[name] : () => {}) });
                 }
             },
-        });
+        }, { radios: [{ ...fakeElement("radio"), value: answers, checked: true }] });
         context.AppState.liveAudioOutputManager.resume = () => {};
         context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        element("liveApiModel").value = model;
         element("location").value = "us";
+        element("envApiHost").value = "autopush";
         element("transportMode").value = transport;
         element("saveAvatarVideo").checked = saved;
         const chat = recordChat(element);
         context.connectBtnClick();
         const found = chat.text().filter((text) => /can't be saved over WebRTC/.test(text));
-        assert.equal(found.length, notes, `${transport}, box ticked: ${saved}`);
+        assert.equal(found.length, notes, `${transport}, box ticked: ${saved}, ${answers} from ${model}`);
     }
 });
 

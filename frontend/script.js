@@ -3344,16 +3344,16 @@ function connectBtnClick() {
             "To change the language or the voice, pick it under Translation and reconnect."
         );
     }
-    if (transportMode === "webrtc" && !translator && AppUI.getChecked("saveAvatarVideo")) {
-        newSystemMessage(
-            "The avatar video can't be saved over WebRTC. " +
-            "To save it, pick WebSocket in the Transport menu and reconnect."
-        );
-    }
     let answerType = translator ? "AUDIO" : getSelectedResponseModality();
     if (answerType === "VIDEO" && AppUI.getValue("liveApiModel") === NATIVE_AUDIO_MODEL) {
         answerType = "AUDIO";
         newSystemMessage(`${NATIVE_AUDIO_MODEL} has no avatar, so it answers with audio only.`);
+    }
+    if (transportMode === "webrtc" && answerType === "VIDEO" && AppUI.getChecked("saveAvatarVideo")) {
+        newSystemMessage(
+            "The avatar video can't be saved over WebRTC. " +
+            "To save it, pick WebSocket in the Transport menu and reconnect."
+        );
     }
     // The Live API refuses TEXT, so a text answer is the transcript of an audio one.
     const textAnswers = answerType === "TEXT";
