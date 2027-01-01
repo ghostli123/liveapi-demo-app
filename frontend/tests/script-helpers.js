@@ -253,7 +253,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "PERSISTED_CHECKBOXES",
         "DEVICE_MENUS",
         "handleEnvironmentChange",
-        "handleModelChange",
+        "syncWithModel",
         "newUserMessage",
         "addMessageToChat",
         "saveChat",

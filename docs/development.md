@@ -33,7 +33,7 @@ python scripts/mock_live_api.py --port=8765 &
 python backend/main.py --common_bag_ws_port=8765
 ```
 
-Open http://localhost:8080/?mock, click **Connect** and type a message. `?mock` adds the mock to the **Environment** menu and picks it; without it, the menu has only the real endpoints. The page keeps the mock's settings and conversation apart from your own. The translation model always connects to a real one.
+Open http://localhost:8080/?mock, click **Connect** and type a message. `?mock` adds the mock to the **Environment** menu and picks it; without it, the menu has only the real endpoints. The page keeps the mock's settings and conversation apart from your own.
 
 The browser checks use the mock when run with `--mock`:
 

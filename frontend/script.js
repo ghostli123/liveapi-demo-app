@@ -855,7 +855,7 @@ function initDOMEventListeners() {
 
     const modelSelect = AppUI.getControl("liveApiModel");
     if (modelSelect) {
-        modelSelect.addEventListener("change", handleModelChange);
+        modelSelect.addEventListener("change", syncWithModel);
     }
 
     const transportSelect = AppUI.getControl("transportMode");
@@ -1013,9 +1013,7 @@ function pickMockIfAsked() {
     selectNewOption(menu, MOCK_ENVIRONMENT);
 }
 
-const US_CENTRAL1_REGIONAL_ONLY_MODELS = new Set([
-    "gemini-3.5-live-early-exp",
-]);
+const US_CENTRAL1_MODEL = "gemini-3.5-live-early-exp"; // Served only there.
 
 function isCommonEnvironment(envVal) {
     return (
@@ -1063,7 +1061,7 @@ function handleEnvironmentChange() {
     } else if (isCommon && !COMMON_ONLY_MODELS.has(currentModel)) {
         modelSelect.value = "live_avatar_v2_rev25_rc2";
     } else if (
-        (US_CENTRAL1_REGIONAL_ONLY_MODELS.has(currentModel) || currentModel === NATIVE_AUDIO_MODEL) &&
+        (currentModel === US_CENTRAL1_MODEL || currentModel === NATIVE_AUDIO_MODEL) &&
         (envVal === "autopush-us-rep" || envVal === "staging-us-rep")
     ) {
         modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
@@ -1154,27 +1152,46 @@ function syncWithModel() {
     syncEndpointWithModel();
 }
 
+/** The environment that serves single regions, in place of one for "us" as a whole. */
+function singleRegion(environment) {
+    return environment.replace("-us-rep", "");
+}
+
 /**
- * TRANSLATION_MODEL is served only by the global endpoint of prod, and
- * NATIVE_AUDIO_MODEL only in single regions, not in "us" or "eu" as a whole.
- * Picking one goes to such an endpoint, and leaving it goes back.
+ * The endpoint to use for a model that only some serve, as near as possible to
+ * the one picked now; null for the others, and on the mock, which takes any model.
+ * @param {string} model
+ * @param {{location: string, environment: string}} now
  */
+function endpointForModel(model, { location, environment }) {
+    if (environment === MOCK_ENVIRONMENT) return null;
+    switch (model) {
+        case TRANSLATION_MODEL:
+            return { location: "global", environment: "prod" };
+        case US_CENTRAL1_MODEL:
+            return { location: "us-central1", environment: singleRegion(environment) };
+        case NATIVE_AUDIO_MODEL: {
+            const multiRegion = ["us", "eu", "global"].includes(location);
+            return { location: multiRegion ? "us-central1" : location, environment: singleRegion(environment) };
+        }
+        default:
+            return null;
+    }
+}
+
+/** Goes to an endpoint that serves the picked model, and back once a model without that need is picked. */
 function syncEndpointWithModel() {
     const location = AppUI.getControl("location");
     const environment = AppUI.getControl("envApiHost");
     if (!location || !environment) return;
     const before = AppState.conversationEndpoint;
     const now = { location: location.value, environment: environment.value };
-    const singleRegion = (name) => name.replace("-us-rep", "");
-    if (isTranslationModelPicked()) {
+    const needed = endpointForModel(AppUI.getValue("liveApiModel"), now);
+    if (needed) {
+        if (needed.location === now.location && needed.environment === now.environment) return;
         AppState.conversationEndpoint = before ?? now;
-        location.value = "global";
-        environment.value = "prod";
-    } else if (AppUI.getValue("liveApiModel") === NATIVE_AUDIO_MODEL) {
-        if (["us", "eu", "global"].includes(now.location)) location.value = "us-central1";
-        environment.value = singleRegion(now.environment);
-        if (location.value === now.location && environment.value === now.environment) return;
-        AppState.conversationEndpoint = before ?? now;
+        location.value = needed.location;
+        environment.value = needed.environment;
     } else if (before) {
         AppState.conversationEndpoint = null;
         location.value = before.location;
@@ -1184,32 +1201,6 @@ function syncEndpointWithModel() {
         return;
     }
     syncTransportForEnvironment(environment.value);
-    saveSettings(); // Programmatic changes don't fire change events.
-}
-
-function handleModelChange() {
-    syncWithModel();
-    const selectedModel = AppUI.getValue("liveApiModel");
-    if (!US_CENTRAL1_REGIONAL_ONLY_MODELS.has(selectedModel)) {
-        return;
-    }
-
-    const locationInput = AppUI.getControl("location");
-    if (locationInput && locationInput.value !== "us-central1") {
-        locationInput.value = "us-central1";
-    }
-
-    const envSelect = AppUI.getControl("envApiHost");
-    if (!envSelect) return;
-    const envVal = envSelect.value;
-    if (envVal === "staging-us-rep" || envVal === "staging-common") {
-        envSelect.value = "staging";
-    } else if (envVal === "autopush-us-rep" || isCommonEnvironment(envVal)) {
-        envSelect.value = "autopush";
-    } else if (envVal === "prod-us-rep") {
-        envSelect.value = "prod";
-    }
-    syncTransportForEnvironment(envSelect.value);
     saveSettings(); // Programmatic changes don't fire change events.
 }
 
@@ -3336,7 +3327,11 @@ function connectBtnClick() {
     AppUI.setText("server-session-id", "--");
     resetLatencyTurn();
 
-    handleModelChange();
+    // The backend normalizes the location for the host; use the same value in
+    // the model URI, and to tell whether it serves the model.
+    const locationInput = AppUI.getControl("location");
+    if (locationInput) locationInput.value = locationInput.value.trim().toLowerCase();
+    syncWithModel();
 
     let transportMode = AppUI.getValue("transportMode", "webrtc");
     if (
@@ -3435,10 +3430,6 @@ function connectBtnClick() {
         AppUI.getValue(translator ? "translatorLanguage" : "s2stTargetLanguage"),
         AppUI.getChecked("echoTargetLanguage")
     );
-    // The backend normalizes the location for the host; use the same value in
-    // the model URI.
-    const locationInput = AppUI.getControl("location");
-    if (locationInput) locationInput.value = locationInput.value.trim().toLowerCase();
     AppState.geminiLiveApi.setLocation(AppUI.getValue("location"));
     AppState.geminiLiveApi.setApiHost(AppUI.getValue("envApiHost"));
     AppState.geminiLiveApi.googleSearchEnabled = AppUI.getChecked("enableGoogleSearch");

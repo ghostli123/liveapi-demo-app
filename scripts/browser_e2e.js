@@ -2078,6 +2078,15 @@ const scenarios = {
         const booked = await reply(page, "Use create_appointment now.");
         check(/create_appointment succeeded/.test(booked), `the answer after a function call was: ${booked || "none"}`);
         await endSession(page);
+        // Models that only some real endpoints serve stay on the mock, too.
+        for (const model of ["gemini-3.5-live-early-exp", "gemini-4-live-translate"]) {
+            await page.click("#liveApiModel");
+            await page.click(`#liveApiModel md-select-option[value="${model}"]`);
+            await page.waitForFunction((model) => document.getElementById("liveApiModel").value === model, model);
+            await page.click("#connectBtn");
+            await waitConnected(page);
+            await endSession(page);
+        }
         await page.goto(`${SERVER}/`);
         await page.waitForFunction(() => AppState.preferredTransport);
         const environment = await page.evaluate(() => document.getElementById("envApiHost").value);

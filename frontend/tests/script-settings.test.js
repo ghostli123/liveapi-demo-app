@@ -187,6 +187,17 @@ test("?mock in the address picks the mock, whatever was saved; without it the me
     assert.equal(plain.listed(), "prod-us-rep,prod");
 });
 
+test("on the mock, no model moves to a real endpoint", async () => {
+    const { context, element } = await loadWithSettings(fakeStorage());
+    element("envApiHost").value = "autopush-common";
+    element("location").value = "us";
+    for (const model of ["gemini-3.5-live-early-exp", "gemini-4-live-translate", "gemini-live-2.5-flash-native-audio"]) {
+        element("liveApiModel").value = model;
+        context.syncWithModel();
+        assert.equal(`${element("envApiHost").value},${element("location").value}`, "autopush-common,us", model);
+    }
+});
+
 test("?mock and the normal page don't see each other's conversation", async () => {
     const sessionStorage = fakeStorage();
     const load = async (search) => {
@@ -202,14 +213,14 @@ test("?mock and the normal page don't see each other's conversation", async () =
     assert.ok(!(await load("")).element("handle").value);
 });
 
-test("handleModelChange syncs transportMode to websocket when switching prod-us-rep to prod", async () => {
+test("a model that only us-central1 serves switches prod-us-rep to prod, and so to the WebSocket", async () => {
     const storage = fakeStorage(
         new Map([[SETTINGS_KEY, JSON.stringify({ envApiHost: "prod-us-rep", transportMode: "webrtc" })]])
     );
     const { context, element } = await loadWithSettings(storage);
     element("location").value = "europe-west4";
     element("liveApiModel").value = "gemini-3.5-live-early-exp";
-    context.handleModelChange();
+    context.syncWithModel();
 
     assert.equal(element("location").value, "us-central1");
     assert.equal(element("envApiHost").value, "prod");
@@ -218,6 +229,14 @@ test("handleModelChange syncs transportMode to websocket when switching prod-us-
     assert.equal(saved.envApiHost, "prod");
     assert.equal(saved.transportMode, "websocket");
     assert.equal(saved.preferredTransport, "webrtc");
+
+    // Another model goes back to the endpoint from before.
+    const left = await loadWithSettings(fakeStorage(new Map(storage.items)));
+    left.element("liveApiModel").value = "gemini-3.8-live";
+    left.context.syncWithModel();
+    assert.equal(left.element("location").value, "europe-west4");
+    assert.equal(left.element("envApiHost").value, "prod-us-rep");
+    assert.equal(left.element("transportMode").value, "webrtc");
 
     // Switching back to prod-us-rep (even after a reload) restores webrtc.
     const reloaded = await loadWithSettings(fakeStorage(storage.items));
@@ -232,7 +251,7 @@ test("handleModelChange syncs transportMode to websocket when switching prod-us-
     fresh.element("envApiHost").value = "prod-us-rep";
     fresh.element("transportMode").value = "webrtc";
     fresh.element("liveApiModel").value = "gemini-3.5-live-early-exp";
-    fresh.context.handleModelChange();
+    fresh.context.syncWithModel();
     assert.equal(fresh.element("envApiHost").value, "prod");
     assert.equal(fresh.element("transportMode").value, "websocket");
     assert.equal(fresh.context.AppState.preferredTransport, "webrtc");
@@ -266,7 +285,7 @@ test("the translation model goes to its own endpoint, and leaving it goes back, 
         const { context, element } = app;
         const pick = (id, value) => {
             element(id).value = value;
-            context[id === "liveApiModel" ? "handleModelChange" : "handleEnvironmentChange"]();
+            context[id === "liveApiModel" ? "syncWithModel" : "handleEnvironmentChange"]();
         };
         const endpoint = () => ["envApiHost", "location", "transportMode"].map((id) => element(id).value).join();
         return { ...app, pick, endpoint, items: context.localStorage.items };
@@ -279,7 +298,7 @@ test("the translation model goes to its own endpoint, and leaving it goes back, 
     const translationSettings = ({ element }) => ["s2stTargetLanguage", ...own].filter((id) => !element(id).hidden);
     assert.deepEqual(translationSettings(app), own);
     assert.equal(app.element("voiceName").disabled, true);
-    app.context.handleModelChange(); // As Connect does.
+    app.context.syncWithModel(); // As Connect does.
 
     const reloaded = await load(new Map(app.items));
     assert.equal(reloaded.element("voiceName").disabled, true);
@@ -301,7 +320,7 @@ test("the model that only single regions serve leaves the multi-region endpoint,
         const endpoint = () => ["envApiHost", "location", "transportMode"].map((id) => app.element(id).value).join();
         const pick = (value) => {
             app.element("liveApiModel").value = value;
-            app.context.handleModelChange();
+            app.context.syncWithModel();
             return endpoint();
         };
         return { ...app, endpoint, pick };
@@ -314,13 +333,10 @@ test("the model that only single regions serve leaves the multi-region endpoint,
     // Saved by a page that left the endpoint as it was.
     assert.equal((await load({ ...saved, liveApiModel: model })).endpoint(), "prod,us-central1,websocket");
 
-    // An endpoint that has the model stays, and so does the mock.
+    // An endpoint that has the model stays.
     const europe = await load({ ...saved, envApiHost: "prod", location: "europe-west4" });
     assert.equal(europe.pick(model), "prod,europe-west4,websocket");
     assert.equal(europe.pick("gemini-3.8-live"), "prod,europe-west4,websocket");
-    const mock = await load({ ...saved, location: "us-central1" });
-    mock.element("envApiHost").value = "autopush-common";
-    assert.equal(mock.pick(model), "autopush-common,us-central1,webrtc");
 
     // Another multi-region environment has another model.
     app.pick(model);
@@ -385,7 +401,7 @@ test("only the menu whose language the setup uses can be changed", async () => {
     const { context, element } = await loadWithSettings(fakeStorage());
     const pickModel = (model) => {
         element("liveApiModel").value = model;
-        context.handleModelChange();
+        context.syncWithModel();
     };
     const translate = (checked) => {
         element("enableS2ST").checked = checked;
@@ -430,7 +446,7 @@ test("the preset voice and the bitrates can be changed only while the setup uses
     assert.equal(usable(), "voiceName,audioBitrate,videoBitrate");
     const pickModel = (model) => {
         element("liveApiModel").value = model;
-        context.handleModelChange();
+        context.syncWithModel();
     };
     pickModel("gemini-live-2.5-flash-native-audio"); // It has no avatar.
     assert.equal(usable(), "voiceName");

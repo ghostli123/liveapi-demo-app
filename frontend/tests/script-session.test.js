@@ -250,6 +250,15 @@ function loadWakeLockSession(wakeLock, globals = {}) {
     return { ...app, connect, setVisibility };
 }
 
+test("Connect moves a model from a multi-region location however the user typed it", () => {
+    const { connect, element } = loadWakeLockSession(undefined);
+    element("envApiHost").value = "prod";
+    element("liveApiModel").value = "gemini-live-2.5-flash-native-audio";
+    element("location").value = " US";
+    connect();
+    assert.equal(element("location").value, "us-central1");
+});
+
 test("Text asks for an audio answer with its transcript, as the Live API refuses TEXT", () => {
     for (const [picked, modality, transcript] of [["VIDEO", "VIDEO", false], ["AUDIO", "AUDIO", false], ["TEXT", "AUDIO", true]]) {
         const app = loadWakeLockSession(undefined);
