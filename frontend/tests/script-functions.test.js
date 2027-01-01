@@ -100,6 +100,20 @@ test("a call repeated while the first is still running is ignored", async () => 
     assert.deepEqual(answeredIds().slice(3), [["c7"]]);
 });
 
+test("a repeated call is recognized with its arguments in another order", async () => {
+    const { context, api, posts } = loadFunctionCalls();
+    const book = (id, args) => context.handleFunctionCallRequest([{ id, name: "book", args }]);
+    const calls = [
+        book("c1", { who: "Ann", at: { hour: 14, minute: 30 }, tags: ["a", "b"] }),
+        book("c2", { tags: ["a", "b"], at: { minute: 30, hour: 14 }, who: "Ann" }),
+        book("c3", { who: "Ann", at: { hour: 14, minute: 30 }, tags: ["b", "a"] }), // A list's order counts.
+    ];
+    assert.equal(posts.length, 2);
+    for (const post of posts) post.resolve({ response: "ok" });
+    await Promise.all(calls);
+    assert.deepEqual(plainJson(api.sent.map((m) => m.toolResponse.functionResponses[0].id)), ["c1", "c3"]);
+});
+
 test("a simulator that doesn't answer times out, and the model still gets a response", async () => {
     const { context, api, posts, timers, chat } = loadFunctionCalls();
     const done = context.handleFunctionCallRequest([{ id: "c1", name: "hung" }]);

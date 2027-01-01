@@ -2004,7 +2004,7 @@ const FUNCTION_RESULT_CHARS = 300;
 // (including those without an ID) so endSession() and resume stop all of them.
 // Cancellation is tracked on the entry because AbortController.abort() is a
 // no-op once a call has already been aborted by its timeout.
-/** @typedef {{name: string, text: string, controller: AbortController, cancelled: boolean}} PendingFunctionCall */
+/** @typedef {{name: string, key: string, controller: AbortController, cancelled: boolean}} PendingFunctionCall */
 /** @type {Map<string, PendingFunctionCall>} */
 const pendingFunctionCalls = new Map();
 /** @type {Set<PendingFunctionCall>} */
@@ -2108,17 +2108,27 @@ function functionCallText({ name, args }) {
     return `${name}(${JSON.stringify(args || {})})`;
 }
 
+/** The same for equal calls: `args` is a map, whose fields the API can send in any order. */
+function functionCallKey({ name, args }) {
+    const sorted = (_key, value) =>
+        value && typeof value === "object" && !Array.isArray(value)
+            ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+            : value;
+    return `${name}(${JSON.stringify(args || {}, sorted)})`;
+}
+
 /**
  * The calls without those that repeat one from an earlier message whose result the model
  * doesn't have yet. It does that at times while the conversation goes on (NON_BLOCKING), and
  * would announce both results. Two equal calls in one message are meant, so both run.
  */
 function withoutRepeatedCalls(functionCalls) {
-    const running = new Set([...activeFunctionCalls].filter((call) => !call.cancelled).map((call) => call.text));
+    const running = new Set([...activeFunctionCalls].filter((call) => !call.cancelled).map((call) => call.key));
     return functionCalls.filter((funcCall) => {
-        const text = functionCallText(funcCall);
-        if (!running.has(text)) return true;
-        newSystemMessage(`Ignored a repeated function call, as the first one is still running: ${text}`);
+        if (!running.has(functionCallKey(funcCall))) return true;
+        newSystemMessage(
+            `Ignored a repeated function call, as the first one is still running: ${functionCallText(funcCall)}`
+        );
         return false;
     });
 }
@@ -2146,9 +2156,9 @@ async function handleFunctionCallRequest(requestedCalls) {
     const responses = [];
     try {
         for (const funcCall of functionCalls) {
-            const text = functionCallText(funcCall);
-            newSystemMessage(`Function call: ${text}`);
-            const call = { name: funcCall.name, text, controller: new AbortController(), cancelled: false };
+            newSystemMessage(`Function call: ${functionCallText(funcCall)}`);
+            const key = functionCallKey(funcCall);
+            const call = { name: funcCall.name, key, controller: new AbortController(), cancelled: false };
             calls.push(call);
             activeFunctionCalls.add(call);
             if (funcCall.id) {
