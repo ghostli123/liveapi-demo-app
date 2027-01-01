@@ -83,6 +83,24 @@ test("a simulator that doesn't answer times out, and the model still gets a resp
     assert.ok(chat.includes("Function hung failed: the simulator didn't answer within 30 s"));
 });
 
+test("with ?mock, a call on the mock gets a fixed result without the simulator", async () => {
+    const call = async (search, environment) => {
+        const { context, api, posts, chat } = loadFunctionCalls();
+        context.window.location.search = search;
+        api.environment = environment;
+        const done = context.handleFunctionCallRequest([{ id: "c1", name: "book" }]);
+        posts[0]?.resolve({ response: "simulated" });
+        await done;
+        const [{ response }] = api.sent[0].toolResponse.functionResponses;
+        assert.ok(chat.includes(`Simulated result of book: ${response.result.response}`));
+        return `${posts.length} ${response.result.response}`;
+    };
+    assert.match(await call("?mock", "autopush-common"), /^0 book succeeded/);
+    // A real endpoint picked on that page, and a real gateway on the plain page.
+    assert.equal(await call("?mock", "prod-us-rep"), "1 simulated");
+    assert.equal(await call("", "autopush-common"), "1 simulated");
+});
+
 test("an answered call clears its timeout", async () => {
     const { context, api, posts, timers } = loadFunctionCalls();
     const done = context.handleFunctionCallRequest([{ id: "c1", name: "quick" }]);

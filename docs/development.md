@@ -45,7 +45,7 @@ The mock answers each text turn with a short tone, a transcript that repeats the
 
 | Turn | What the mock does |
 | --- | --- |
-| names a declared function | Says a few words and calls it. The result comes from Gemini, not from the mock, so without a login the call fails. |
+| names a declared function | Says a few words and calls it. With `?mock`, the page answers the call with a fixed result. The browser checks also answer it themselves, because the simulator needs a login. |
 | contains "search" | Sends a source and a search query, if Google Search is on |
 | `/goaway [seconds]` | Announces that it will close the connection |
 | `/close <code> [reason]` | Closes the connection |

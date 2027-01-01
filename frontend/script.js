@@ -982,10 +982,14 @@ const COMMON_ONLY_MODELS = new Set([
 // The server connects this one to its --common_bag_ws_port, where scripts/mock_live_api.py listens.
 const MOCK_ENVIRONMENT = "autopush-common";
 
+function isMockAsked() {
+    return new URLSearchParams(window.location.search).has("mock");
+}
+
 /** Picks the mock Live API if the page's address has "?mock". The Environment menu lists it only then. */
 function pickMockIfAsked() {
     const menu = AppUI.getControl("envApiHost");
-    if (!menu || !new URLSearchParams(window.location.search).has("mock")) return;
+    if (!menu || !isMockAsked()) return;
     if (!offersValue(menu, MOCK_ENVIRONMENT)) {
         menu.append(newSelectOption(MOCK_ENVIRONMENT, "Mock Live API (no login)"));
     }
@@ -1956,6 +1960,10 @@ function cancelFunctionCalls(ids) {
  */
 async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     const { controller } = call;
+    // The simulator needs a login, and the mock is for people without one.
+    if (isMockAsked() && AppState.geminiLiveApi.environment === MOCK_ENVIRONMENT) {
+        return { result: { response: `${funcCall.name} succeeded (the same result for every call on the mock)` } };
+    }
     const timer = setTimeout(() => controller.abort("timeout"), FUNCTION_RESPONSE_TIMEOUT_MS);
     try {
         return {

@@ -1926,6 +1926,12 @@ const scenarios = {
         await waitConnected(page);
         const answer = await reply(page, "Is anyone there?");
         check(/You said: Is anyone there\?/.test(answer), `the answer was: ${answer || "none"}`);
+        await page.setInputFiles("#fcFileInput", path.join(__dirname, "..", "fc_definition.json"));
+        await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 5000 });
+        await page.click("#dialogOkBtn");
+        await page.waitForFunction(() => !document.getElementById("dialog").open, null, { timeout: 5000 });
+        const booked = await reply(page, "Use create_appointment now.");
+        check(/create_appointment succeeded/.test(booked), `the answer after a function call was: ${booked || "none"}`);
         await endSession(page);
         await page.goto(`${SERVER}/`);
         await page.waitForFunction(() => AppState.preferredTransport);
