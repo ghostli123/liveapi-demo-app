@@ -369,9 +369,12 @@ const PERSISTED_CHECKBOXES = [
 // Remembered as AppState.pickedDevices: the browser lists the devices later, and
 // the picked one may be gone by then.
 const DEVICE_MENUS = ["audioSource", "cameraSource", "speaker"];
-const SETTINGS_KEY = "liveapi-demo-settings";
-const HANDLE_KEY = "liveapi-demo-handle";
-const CHAT_KEY = "liveapi-demo-chat";
+// With "?mock" the settings and the conversation are kept apart, so a look at
+// the mock leaves those for the real endpoints as they were.
+const KEY_SUFFIX = isMockAsked() ? "-mock" : "";
+const SETTINGS_KEY = `liveapi-demo-settings${KEY_SUFFIX}`;
+const HANDLE_KEY = `liveapi-demo-handle${KEY_SUFFIX}`;
+const CHAT_KEY = `liveapi-demo-chat${KEY_SUFFIX}`;
 const TOOLS_KEY = "liveapi-demo-tools";
 const AVATAR_KEY = "liveapi-demo-avatar";
 const VOICE_KEY = "liveapi-demo-voice";

@@ -1920,6 +1920,9 @@ const scenarios = {
     async "?mock in the address is enough to talk to the mock"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);
+        await page.waitForFunction(() => AppState.preferredTransport);
+        await choose(page, "envApiHost", "prod");
+        await page.evaluate(() => document.getElementById("envApiHost").dispatchEvent(new Event("change")));
         await page.goto(`${SERVER}/?mock`);
         await page.waitForFunction(() => document.getElementById("envApiHost").displayText === "Mock Live API (no login)");
         await page.click("#connectBtn");
@@ -1936,7 +1939,7 @@ const scenarios = {
         await page.goto(`${SERVER}/`);
         await page.waitForFunction(() => AppState.preferredTransport);
         const environment = await page.evaluate(() => document.getElementById("envApiHost").value);
-        check(environment === "prod-us-rep", `without ?mock the environment is ${environment || "empty"}`);
+        check(environment === "prod", `after ?mock the environment is ${environment || "empty"}, not the one picked before`);
         checkNoErrors(page);
     },
 

@@ -181,10 +181,25 @@ test("?mock in the address picks the mock, whatever was saved; without it the me
     assert.equal(mock.menu.value, "autopush-common");
     assert.equal(mock.listed(), "prod-us-rep,prod,autopush-common");
 
-    // The page without "?mock" skips the mock that was saved.
+    // The page without "?mock" still has its own settings.
     const plain = await load("", storage);
-    assert.equal(plain.menu.value, "prod-us-rep");
+    assert.equal(plain.menu.value, "prod");
     assert.equal(plain.listed(), "prod-us-rep,prod");
+});
+
+test("?mock and the normal page don't see each other's conversation", async () => {
+    const sessionStorage = fakeStorage();
+    const load = async (search) => {
+        const window = { addEventListener() {}, location: { protocol: "http:", host: "localhost:1234", search } };
+        const app = loadApp({ window, sessionStorage });
+        await app.context.restoreSettings();
+        return app;
+    };
+    const mock = await load("?mock");
+    mock.element("handle").value = "from the mock";
+    mock.context.saveHandle();
+    assert.equal((await load("?mock")).element("handle").value, "from the mock");
+    assert.ok(!(await load("")).element("handle").value);
 });
 
 test("handleModelChange syncs transportMode to websocket when switching prod-us-rep to prod", async () => {
