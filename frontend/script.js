@@ -2023,17 +2023,20 @@ function abortPendingFunctionCalls(reason) {
     pendingFunctionCalls.clear();
 }
 
-/** Handles a toolCallCancellation: the calls with these IDs get no response. */
+/**
+ * Handles a toolCallCancellation: the calls with these IDs get no response. The server also names
+ * the repeated calls that were ignored, as they never got one, even after the first one's result.
+ */
 function cancelFunctionCalls(ids) {
-    if (!ids.length) return;
-    const names = ids.map((id) => {
+    const names = [];
+    for (const id of ids) {
         const call = pendingFunctionCalls.get(id);
-        if (!call) return id; // Already answered.
+        if (!call) continue; // Ignored or already answered.
         call.cancelled = true;
         call.controller.abort("cancelled");
-        return call.name;
-    });
-    newSystemMessage("Function calls cancelled: " + names.join(", "));
+        names.push(call.name);
+    }
+    if (names.length) newSystemMessage("Function calls cancelled: " + names.join(", "));
 }
 
 /**

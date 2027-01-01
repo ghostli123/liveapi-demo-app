@@ -100,6 +100,25 @@ test("a call repeated while the first is still running is ignored", async () => 
     assert.deepEqual(answeredIds().slice(3), [["c7"]]);
 });
 
+test("a cancellation names only the calls that were running, not the ignored repeats", async () => {
+    const { context, posts, chat } = loadFunctionCalls();
+    const book = (id) => context.handleFunctionCallRequest([{ id, name: "book", args: {} }]);
+    const cancel = (...data) => context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data });
+    const cancellations = () => plainJson(chat.filter((line) => line.startsWith("Function calls cancelled")));
+
+    const running = [book("c1"), book("c2")];
+    cancel("c1", "c2");
+    await Promise.all(running);
+    assert.deepEqual(cancellations(), ["Function calls cancelled: book"]);
+
+    // The server still waits for the repeated call's result after the first one's.
+    const answered = [book("c3"), book("c4")];
+    posts[1].resolve({ response: "ok" });
+    await Promise.all(answered);
+    cancel("c4");
+    assert.equal(cancellations().length, 1);
+});
+
 test("a repeated call is recognized with its arguments in another order", async () => {
     const { context, api, posts } = loadFunctionCalls();
     const book = (id, args) => context.handleFunctionCallRequest([{ id, name: "book", args }]);
