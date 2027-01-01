@@ -79,7 +79,7 @@ There are two transports:
 - **WebRTC** (the default): media flows over a peer connection between the browser and the Live API, which gives lower latency. The WebSocket carries only setup and control messages.
 - **WebSocket**: audio, camera frames (JPEG), and the model's audio and MP4 video all travel as JSON through the backend. The app switches to it when WebRTC can't connect.
 
-Both are tested in Chrome and Firefox. Safari should work but is untested; the browser checks also run in WebKit, its engine.
+Both are tested in Chrome and Firefox. Firefox needs version 148 or later: older ones refuse the microphone over the WebSocket. Safari should work but is untested; the browser checks also run in WebKit, its engine.
 
 | Path | Contents |
 | --- | --- |
