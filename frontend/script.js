@@ -248,7 +248,7 @@ function initApplicationManagers() {
             4014: "The server lost its connection to the Live API.",
         };
         newSystemMessage(`${causes[closeCode]} Resuming the session...`);
-        if (isTurnUnfinished()) sayTurnLost();
+        sayLostOnResume();
         handleSessionResumptionReconnect();
     };
 
@@ -1902,6 +1902,19 @@ function sayTurnLost() {
     newSystemMessage(TURN_LOST_MESSAGE);
 }
 
+/** Says what a resume loses, if anything: the turn in progress and the results of running function calls. */
+function sayLostOnResume() {
+    const turnLost = isTurnUnfinished();
+    if ([...activeFunctionCalls].some((call) => !call.cancelled)) {
+        newSystemMessage(
+            "Function calls were still running, so the model won't get their results" +
+            `${turnLost ? ", and what you said last may be lost" : ""}. Ask again once you're connected.`
+        );
+    } else if (turnLost) {
+        sayTurnLost();
+    }
+}
+
 // The server announces the end of a connection (GoAway) about a minute ahead.
 // The page leaves it this long before the end, even during a turn.
 const GO_AWAY_MARGIN_MS = 10000;
@@ -1935,7 +1948,7 @@ function leaveConnection() {
     switch (AppState.geminiLiveApi.goAwayAction()) {
         case "resume":
             newSystemMessage("Connection expiring. Reconnecting for session resumption...");
-            if (isTurnUnfinished()) sayTurnLost();
+            sayLostOnResume();
             handleSessionResumptionReconnect();
             break;
         case "limited":
@@ -2008,10 +2021,6 @@ const FUNCTION_RESULT_CHARS = 300;
 const pendingFunctionCalls = new Map();
 /** @type {Set<PendingFunctionCall>} */
 const activeFunctionCalls = new Set();
-// Incremented by endSession() so an in-flight batch knows the session ended
-// rather than being replaced by a resume, even if the user reconnects quickly
-// or a call had already timed out before Disconnect.
-let endSessionCount = 0;
 
 /** Aborts every in-flight function-simulator request for the current session. */
 function abortPendingFunctionCalls(reason) {
@@ -2148,7 +2157,6 @@ async function handleFunctionCallRequest(requestedCalls) {
     const api = AppState.geminiLiveApi;
     const webSocket = api.webSocket;
     const sessionId = api.sessionId;
-    const endCount = endSessionCount;
     const calls = [];
 
     // Of the Scheduling menu, which applies only to NON_BLOCKING functions. With BLOCKING picked it is
@@ -2187,22 +2195,8 @@ async function handleFunctionCallRequest(requestedCalls) {
     }
     // Calls cancelled while a later one ran aren't answered either.
     const answered = responses.filter(({ call }) => !call.cancelled);
-    if (AppState.geminiLiveApi.webSocket !== webSocket) {
-        // The connection that made these calls has closed or been replaced;
-        // the new one doesn't know their IDs.
-        const disconnected = endSessionCount !== endCount;
-        const allCancelled = calls.every((c) => c.cancelled);
-        if (!disconnected && !allCancelled) {
-            console.warn("Dropping responses to calls from a previous connection.");
-            if (AppUI.isHidden("disconnected")) {
-                newSystemMessage(
-                    "The connection was replaced while function calls were running, so their " +
-                    "results weren't sent. Ask again if the model is waiting for them."
-                );
-            }
-        }
-        return;
-    }
+    // The connection that made these calls has closed or been replaced; a new one doesn't know their IDs.
+    if (api.webSocket !== webSocket) return;
     if (!answered.length) return; // All cancelled.
     for (const { item, text } of answered) {
         if (text === undefined) continue; // It failed, and simulateFunctionResponse() has shown that.
@@ -3277,7 +3271,6 @@ function setMediaButtonsEnabled(enabled) {
  * that an error or the idle timeout ended; Disconnect takes it out.
  */
 function endSession() {
-    endSessionCount++;
     stopGoAwayTimer();
     AppState.geminiLiveApi.disconnect();
     abortPendingFunctionCalls("disconnected");

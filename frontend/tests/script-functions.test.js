@@ -321,7 +321,7 @@ test("endSession() aborts in-flight function-simulator calls, clears timers, and
     assert.equal(timers[0].cleared, true);
     assert.deepEqual(api.sent, []);
     assert.deepEqual(
-        chat.filter((line) => /failed:|connection was replaced/i.test(line)),
+        chat.filter((line) => /failed:/i.test(line)),
         []
     );
     assert.deepEqual(errors, []);
@@ -343,13 +343,13 @@ test("a late 404 after endSession() posts no function-failed error, even for cal
 
     assert.deepEqual(api.sent, []);
     assert.deepEqual(
-        chat.filter((line) => /failed:|connection was replaced/i.test(line)),
+        chat.filter((line) => /failed:/i.test(line)),
         []
     );
     assert.deepEqual(errors, []);
 });
 
-test("reconnecting right after endSession() does not post a connection-replaced notice for old calls", async () => {
+test("reconnecting right after endSession() posts nothing about old calls", async () => {
     const { context, element, api, posts, chat, errors } = loadFunctionCalls();
     const done = context.handleFunctionCallRequest([{ id: "c1", name: "slow", args: {} }]);
 
@@ -363,40 +363,60 @@ test("reconnecting right after endSession() does not post a connection-replaced 
     assert.equal(posts[0].signal.aborted, true);
     assert.deepEqual(api.sent, []);
     assert.deepEqual(
-        chat.filter((line) => /failed:|connection was replaced/i.test(line)),
-        []
-    );
-    assert.deepEqual(errors, []);
-});
-
-test("a GoAway resume aborts in-flight simulator calls immediately and posts the connection-replaced notice", async () => {
-    const { context, api, posts, timers, chat, errors } = loadFunctionCalls();
-    const done = context.handleFunctionCallRequest([
-        { id: "c1", name: "slow", args: {} },
-        { id: "c2", name: "next", args: {} },
-    ]);
-    assert.equal(posts.length, 1);
-
-    await context.handleSessionResumptionReconnect();
-    await done;
-
-    assert.equal(posts.length, 1, "subsequent call in batch must not start after resume");
-    assert.equal(posts[0].signal.aborted, true);
-    assert.equal(posts[0].signal.reason, "replaced");
-    assert.equal(timers[0].cleared, true);
-    assert.deepEqual(api.sent, []);
-    assert.deepEqual(
         chat.filter((line) => /failed:/i.test(line)),
         []
     );
-    assert.ok(
-        chat.some((line) => /The connection was replaced while function calls were running/.test(line)),
-        `expected connection-replaced notice, got: ${JSON.stringify(chat)}`
-    );
     assert.deepEqual(errors, []);
 });
 
-test("endSession() after a simulator timeout still suppresses the stale chat error and replaced notice", async () => {
+test("a resume aborts in-flight simulator calls and says once what it loses", async () => {
+    const noResults = "Function calls were still running, so the model won't get their results";
+    const askAgain = "Ask again once you're connected.";
+    const turnLost = "The model hadn't finished answering, so what you said last may be lost. Repeat it once you're connected.";
+    for (const [how, asking, cancelled, expected] of [
+        ["the model waits for them", true, [], `${noResults}, and what you said last may be lost. ${askAgain}`],
+        ["the turn has ended (NON_BLOCKING)", false, [], `${noResults}. ${askAgain}`],
+        ["one is cancelled", false, ["c1"], `${noResults}. ${askAgain}`],
+        ["all are cancelled", true, ["c1", "c2"], turnLost],
+        ["all are cancelled and the turn has ended", false, ["c1", "c2"], undefined],
+    ]) {
+        for (const resume of [
+            ({ context }) => context.handleReceiveResponse({ type: "GO_AWAY", data: "10s" }),
+            ({ api }) => api.onReconnectNeeded(1006),
+        ]) {
+            const app = loadFunctionCalls();
+            const { context, element, api, posts, timers, chat, errors } = app;
+            context.initApplicationManagers();
+            api.goAwayAction = () => "resume";
+            element("hearing").hidden = true;
+            if (asking) context.markUserTurnEnd("text", { force: true });
+            const done = context.handleFunctionCallRequest([
+                { id: "c1", name: "slow", args: {} },
+                { id: "c2", name: "next", args: {} },
+            ]);
+            if (cancelled.length) {
+                context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: cancelled });
+                await settle();
+            }
+            const started = posts.length;
+            const before = chat.length;
+            resume(app);
+            await done;
+            await settle();
+
+            assert.equal(posts.length, started, "a call started after the resume");
+            assert.ok(posts.every(({ signal }) => signal.aborted));
+            if (!cancelled.length) assert.equal(posts[0].signal.reason, "replaced");
+            assert.ok(timers.every(({ cleared }) => cleared));
+            assert.deepEqual(api.sent, []);
+            // The first line says why the page resumes.
+            assert.deepEqual(chat.slice(before + 1), expected ? [expected] : [], how);
+            assert.deepEqual(errors, []);
+        }
+    }
+});
+
+test("endSession() after a simulator timeout still suppresses the stale chat error", async () => {
     const { context, element, api, posts, timers, chat } = loadFunctionCalls({ abortRejects: false });
     const done = context.handleFunctionCallRequest([{ id: "c1", name: "hung", args: {} }]);
 
@@ -413,7 +433,7 @@ test("endSession() after a simulator timeout still suppresses the stale chat err
 
     assert.deepEqual(api.sent, []);
     assert.deepEqual(
-        chat.filter((line) => /failed:|connection was replaced/i.test(line)),
+        chat.filter((line) => /failed:/i.test(line)),
         []
     );
 });
@@ -443,7 +463,7 @@ test("cancelling a timed-out call mid-batch omits it from toolResponse", async (
     );
 });
 
-test("cancelling every call after an earlier call timed out sends no toolResponse and suppresses replaced notice", async () => {
+test("cancelling every call after an earlier call timed out sends no toolResponse", async () => {
     const { context, api, posts, timers, chat } = loadFunctionCalls();
     const done = context.handleFunctionCallRequest([
         { id: "c1", name: "hung", args: {} },
@@ -457,27 +477,6 @@ test("cancelling every call after an earlier call timed out sends no toolRespons
     await done;
     assert.deepEqual(api.sent, []);
 
-    // Also when a GoAway resume replaces the socket after all calls were cancelled.
-    const replaced = loadFunctionCalls({ abortRejects: false });
-    const done2 = replaced.context.handleFunctionCallRequest([
-        { id: "c1", name: "hung", args: {} },
-        { id: "c2", name: "next", args: {} },
-    ]);
-    replaced.timers[0].callback();
-    replaced.posts[0].reject(new Error("aborted"));
-    await settle();
-    assert.equal(replaced.posts.length, 2);
-
-    replaced.context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c1", "c2"] });
-    await replaced.context.handleSessionResumptionReconnect();
-    replaced.posts[1].reject(new Error("aborted"));
-    await done2;
-
-    assert.deepEqual(replaced.api.sent, []);
-    assert.deepEqual(
-        replaced.chat.filter((line) => /connection was replaced/i.test(line)),
-        []
-    );
     assert.ok(chat.includes("Function calls cancelled: hung, next"));
 });
 
