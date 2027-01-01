@@ -792,11 +792,22 @@ function fakePreviewVideo() {
     };
 }
 
+/** A `document` that creates canvases which record what is drawn on them. */
+function fakeCanvasDocument() {
+    return {
+        createElement: () => {
+            const draws = [];
+            return { draws, getContext: () => ({ drawImage: (...args) => draws.push(args) }) };
+        },
+    };
+}
+
 /** A LiveVideoManager whose getUserMedia() calls wait for the test. */
 function cameraManagerWithPendingCamera() {
     const devices = pendingMediaDevices();
     const intervals = new Set();
     const context = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+        document: fakeCanvasDocument(),
         navigator: { mediaDevices: devices.mediaDevices },
         setInterval: () => {
             const id = {};
@@ -1259,6 +1270,7 @@ function screenManagerWithPendingPicker() {
         });
     const context = loadScript("live-media-manager.js", ["LiveScreenManager"], {
         navigator: { mediaDevices: { getDisplayMedia } },
+        document: fakeCanvasDocument(),
         setInterval: () => {
             const id = {};
             intervals.add(id);
@@ -1281,6 +1293,27 @@ test("startCapture shares the picked screen and sends frames", async () => {
     assert.equal(video.srcObject, requests[0].stream);
     assert.equal(video.playing, requests[0].stream); // Not autoplay's: see the camera's test.
     assert.equal(intervals.size, 1);
+});
+
+test("a large frame is halved from twice its size, a small one drawn as it is", async () => {
+    const { manager, requests, video } = screenManagerWithPendingPicker();
+    const draws = [];
+    manager.ctx.drawImage = (source, ...rect) => draws.push([source, ...rect]);
+    manager.previewCanvasElement.toDataURL = () => "data:image/jpeg;base64,SlBFRw==";
+    const starting = manager.startCapture({ sendFrames: false });
+    requests[0].pick();
+    await starting;
+
+    Object.assign(video, { videoWidth: 1920, videoHeight: 1080 });
+    assert.equal(manager.captureFrameB64(), "SlBFRw==");
+    const double = manager.doubleSizeCanvas;
+    assert.deepEqual(double.draws, [[video, 0, 0, 2048, 1152]]);
+    assert.deepEqual(draws.pop(), [double, 0, 0, 1024, 576]);
+
+    Object.assign(video, { videoWidth: 640, videoHeight: 480 });
+    manager.captureFrameB64();
+    assert.equal(double.draws.length, 1);
+    assert.deepEqual(draws.pop(), [video, 0, 0, 640, 480]);
 });
 
 test("a screen picked after stopCapture() is stopped, not shared", async () => {

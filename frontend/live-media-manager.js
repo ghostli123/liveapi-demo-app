@@ -614,6 +614,8 @@ class LiveFrameSource {
         this.previewVideoElement = previewVideoElement;
         this.previewCanvasElement = previewCanvasElement;
         this.ctx = this.previewCanvasElement.getContext("2d");
+        // For scaling down; see captureFrameB64().
+        this.doubleSizeCanvas = document.createElement("canvas");
         this.stream = null;
         this.interval = null;
         this.intervalMs = 5000;
@@ -689,15 +691,22 @@ class LiveFrameSource {
             1,
             MAX_FRAME_DIMENSION / Math.max(video.videoWidth, video.videoHeight)
         );
-        this.previewCanvasElement.width = Math.round(video.videoWidth * scale);
-        this.previewCanvasElement.height = Math.round(video.videoHeight * scale);
-        this.ctx.drawImage(
-            video,
-            0,
-            0,
-            this.previewCanvasElement.width,
-            this.previewCanvasElement.height
-        );
+        const width = Math.round(video.videoWidth * scale);
+        const height = Math.round(video.videoHeight * scale);
+        this.previewCanvasElement.width = width;
+        this.previewCanvasElement.height = height;
+        /** @type {HTMLVideoElement | HTMLCanvasElement} */
+        let source = video;
+        if (scale < 1) {
+            // Browsers scale a video by blending the four nearest pixels and
+            // skip the others, which makes a shared screen's small text hard to
+            // read. Halving leaves none out, so draw it at twice the size first.
+            source = this.doubleSizeCanvas;
+            source.width = width * 2;
+            source.height = height * 2;
+            source.getContext("2d")?.drawImage(video, 0, 0, source.width, source.height);
+        }
+        this.ctx.drawImage(source, 0, 0, width, height);
         return this.previewCanvasElement
             .toDataURL("image/jpeg", FRAME_JPEG_QUALITY)
             .split(",")[1];
