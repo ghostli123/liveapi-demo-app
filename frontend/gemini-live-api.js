@@ -381,7 +381,7 @@ class GeminiLiveAPI {
         /** @type {{text: string, sent: number, parts: {end: number, sentAt: number}[]} | null} */
         this.frameInFlight = null;
         this.framePartLimit = 2; // Parts in flight at once.
-        this.fastestPartMs = Infinity;
+        this.fastestPartMs = Infinity; // Of the frame in flight.
         // The files in the setup message on its way, until onSlowUpload() names them.
         /** @type {string[]} */
         this.filesInSetup = [];
@@ -1151,7 +1151,6 @@ class GeminiLiveAPI {
                 this.isSetupComplete = true;
                 this.frameInFlight = null;
                 this.framePartLimit = 2;
-                this.fastestPartMs = Infinity;
                 this.clearSetupTimer();
                 if (this.transportMode === "webrtc" && !message.answerSdp) {
                     // Like onConnectionStarted below: a throw here would skip
@@ -1888,6 +1887,9 @@ class GeminiLiveAPI {
         if (this.frameInFlight || !this.isSetupComplete) return;
         const video = { mime_type: mimeType, data: base64Image };
         this.frameInFlight = { text: JSON.stringify({ realtime_input: { video } }), sent: 0, parts: [] };
+        // Its first part has none to wait for, so it shows how long the round
+        // trip takes now: that can grow during a session.
+        this.fastestPartMs = Infinity;
         this.sendFrameParts();
     }
 

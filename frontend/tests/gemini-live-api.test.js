@@ -454,6 +454,17 @@ test("more parts go out at once on a fast link, fewer once they wait for each ot
     assert.ok(fast > 8, `${fast} parts in flight`);
     for (let i = 0; i < 15; i++) arrive(200);
     assert.equal(arrive(200), 1);
+
+    // If the round trip itself takes longer now, the next frame isn't held up by it.
+    reply({ frame_received: {} });
+    messages.length = chars = 0;
+    api.sendImageMessage("A".repeat(400000));
+    for (let i = 0; i < 9; i++) {
+        clock.now += 200;
+        const arrived = messages.length; // All that are on their way arrive together.
+        while (chars < arrived * 8192) arrive(0);
+    }
+    assert.ok(messages.at(-1).startsWith("frame_end:"), `only ${messages.length} parts went out`);
 });
 
 test("frames go out whole to a server that doesn't take parts", () => {
