@@ -64,7 +64,9 @@ Under **Model Behavior**, choose whether the model answers with Video (the avata
 
 ### Voice
 
-**Voice Name** has 30 preset voices and **Voice Locale** their language. **Speaker** picks where the voice plays. It appears in Chrome and Edge on a computer once you have allowed the microphone; in other browsers, use the system's sound settings.
+**Voice Name** has 30 preset voices. **Speaker** picks where the voice plays. It appears in Chrome and Edge on a computer once you have allowed the microphone; in other browsers, use the system's sound settings.
+
+**Voice Locale** is the language you expect the model to speak. It is a hint: the model may answer in another language if it hears you speak one. To keep it to one, also say so in **System Instructions**, for example "RESPOND IN FRENCH. YOU MUST RESPOND UNMISTAKABLY IN FRENCH." The languages without a region in their code, such as Swedish (sv), are documented only for `gemini-3.8-live`.
 
 ### Branded voice
 

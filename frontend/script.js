@@ -705,6 +705,7 @@ window.addEventListener("load", () => {
     keepChatAtBottom();
     fillTranslatorLanguages();
     fillVoices();
+    fillVoiceLocales();
     restoreSettings();
     refreshDeviceLists();
     // Not on pagehide: by then Firefox has closed the WebSocket, and the chat
@@ -1077,20 +1078,35 @@ function languageName(code) {
     return new Intl.DisplayNames("en", { type: "language", languageDisplay: "standard" }).of(code) ?? code;
 }
 
-function fillTranslatorLanguages() {
-    const languages = TRANSLATOR_LANGUAGES.map((code) => ({ code, name: languageName(code) }));
+/** @param {string[]} codes */
+function newLanguageOptions(codes) {
+    const languages = codes.map((code) => ({ code, name: languageName(code) }));
     languages.sort((a, b) => a.name.localeCompare(b.name, "en"));
-    const options = languages.map(({ code, name }) => {
-        const option = newSelectOption(code, `${name} (${code})`);
-        // "Reset all settings" goes back to the option with this attribute.
-        if (code === DEFAULT_TRANSLATOR_LANGUAGE) option.setAttribute("selected", "");
-        return option;
-    });
+    return languages.map(({ code, name }) => newSelectOption(code, `${name} (${code})`));
+}
+
+function fillTranslatorLanguages() {
+    const options = newLanguageOptions(TRANSLATOR_LANGUAGES);
+    // "Reset all settings" goes back to the option with this attribute.
+    options.find(({ value }) => value === DEFAULT_TRANSLATOR_LANGUAGE)?.setAttribute("selected", "");
     const menu = AppUI.getControl("translatorLanguage");
     if (!menu) return;
     menu.append(...options);
     // The attribute alone picks nothing if the menu has already rendered without options.
     selectNewOption(menu, DEFAULT_TRANSLATOR_LANGUAGE);
+}
+
+// The languages of the other models' voices, besides the default, en-US, in index.html (the tables in the page on
+// voices in the Vertex docs, and en-AU and en-GB). The codes without a region are listed only for gemini-3.8-live.
+const VOICE_LOCALES = (
+    "ar-EG bn-BD de-DE en-AU en-GB en-IN es-US fr-FR hi-IN id-ID it-IT ja-JP ko-KR mr-IN nl-NL pl-PL pt-BR ro-RO " +
+    "ru-RU ta-IN te-IN th-TH tr-TR uk-UA vi-VN " +
+    "af am az be bg ca ceb cmn cs da el et eu fa fi fil gl gu he hr ht hu hy is jv ka kn kok la lb lo lt lv mai mg mk " +
+    "ml mn ms my nb ne nn or pa ps sd si sk sl sq sr sv sw ur"
+).split(" ");
+
+function fillVoiceLocales() {
+    AppUI.getControl("voiceLocale")?.append(...newLanguageOptions(VOICE_LOCALES));
 }
 
 // The preset voices and their tone (from the Live API's page on voices in the Vertex docs).

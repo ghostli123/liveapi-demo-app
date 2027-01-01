@@ -238,6 +238,27 @@ test("handleModelChange syncs transportMode to websocket when switching prod-us-
     assert.equal(fresh.context.AppState.preferredTransport, "webrtc");
 });
 
+test("the language menus name every language they offer, once", () => {
+    let load = () => {};
+    const { element } = loadApp({
+        window: {
+            location: { protocol: "https:", host: "localhost" },
+            addEventListener: (type, handler) => type === "load" && (load = handler),
+        },
+        navigator: {},
+        requestAnimationFrame: () => 0,
+    });
+    for (const [id, count] of [["voiceLocale", 80], ["translatorLanguage", 78]]) { // en-US is in index.html.
+        element(id).append = (...options) => (element(id).offered = options);
+        load();
+        const offered = element(id).offered.map(({ value, children }) => [value, children[0].textContent]);
+        assert.equal(new Set(offered.map(([code]) => code)).size, count);
+        assert.equal(offered.length, count);
+        // Intl gives an unknown code back as its name.
+        assert.deepEqual(offered.filter(([code, text]) => text === `${code} (${code})`), []);
+    }
+});
+
 test("the translation model goes to its own endpoint, and leaving it goes back, also after a reload", async () => {
     const translator = "gemini-4-live-translate";
     const load = async (items) => {

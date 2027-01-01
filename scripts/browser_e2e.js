@@ -1163,6 +1163,14 @@ const scenarios = {
             voices.displayText === "Puck (upbeat)" && voices.count === 30 && voices.listed === 30,
             `not Puck of 30 voices: ${JSON.stringify(voices)}`
         );
+        const locales = await page.evaluate(() => {
+            const { value, options } = document.getElementById("voiceLocale");
+            return { value, count: new Set(options.map((o) => o.value)).size, listed: options.length };
+        });
+        check(
+            locales.value === "en-US" && locales.count === 81 && locales.listed === 81,
+            `not en-US of 81 languages: ${JSON.stringify(locales)}`
+        );
         const before = await read();
         const saved = () => page.evaluate(() => localStorage.getItem("liveapi-demo-settings"));
         await page.evaluate(() => window.saveSettings()); // newPage() cleared them.
@@ -2226,12 +2234,12 @@ const scenarios = {
         await page.fill("#text-message textarea", "A draft");
         check(!(await press(`${modifier}+d`)), "Ctrl+D also went to the browser");
         check(await isMicOn(), "Ctrl+D in the message box didn't turn the microphone on");
-        // A letter typed on a menu picks an option: D is de-DE here.
+        // A letter typed on a menu picks an option: D is Danish here.
         await page.focus("#voiceLocale");
         await press(`${modifier}+d`);
         check(!(await isMicOn()), "Ctrl+D on a menu didn't turn the microphone off");
         const locale = await page.evaluate(() => document.getElementById("voiceLocale").value);
-        check(locale !== "de-DE", "Ctrl+D on the Voice Locale menu picked de-DE");
+        check(locale === "en-US", `Ctrl+D on the Voice Locale menu picked ${locale}`);
         // A menu that got the key would wait for more letters, and Enter wouldn't open it.
         await page.keyboard.press("Enter");
         await page
