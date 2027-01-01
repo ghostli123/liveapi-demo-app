@@ -4505,7 +4505,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SimulatorProxyTest(unittest.IsolatedAsyncioTestCase):
-    """The function-response simulator honors the README's proxy settings."""
+    """The function-response simulator honors the documented proxy settings."""
 
     def environ(self, **proxies):
         cleared = {key: "" for key in os.environ if key.lower().endswith("_proxy")}

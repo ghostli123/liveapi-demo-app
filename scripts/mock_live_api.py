@@ -2,11 +2,12 @@
 
 The backend connects to the common BAG environments (e.g. autopush-common)
 over plain ws://127.0.0.1:--common_bag_ws_port without a token, so pointing
-that port here and picking autopush-common in the app runs a full session
-locally:
+that port here runs full sessions locally. The app's Environment menu doesn't
+list autopush-common; browser_e2e.js --mock adds it:
 
     python scripts/mock_live_api.py --port=8765
     python backend/main.py --common_bag_ws_port=8765
+    npm run e2e -- --server=http://localhost:8080 --mock
 
 It speaks enough of BidiGenerateContent for the frontend:
 
