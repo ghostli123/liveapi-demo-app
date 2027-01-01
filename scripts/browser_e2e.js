@@ -1732,7 +1732,9 @@ const scenarios = {
         }
         await page.click("#connectBtn");
         await waitConnected(page);
-        if (MOCK) check(requested.join(";") === "aiplatform.googleapis.com,global", `asked for ${requested.join(";")}`);
+        // Without a reply within a second, the page asks again.
+        const asked = [...new Set(requested)].join(";");
+        if (MOCK) check(asked === "aiplatform.googleapis.com,global", `asked for ${asked}`);
         const { model, ...setup } = setups[0];
         check(model.endsWith("/locations/global/publishers/google/models/gemini-4-live-translate"), `model: ${model}`);
         const expected = {
