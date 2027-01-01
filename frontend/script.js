@@ -2617,9 +2617,10 @@ function showScreenState(on) {
  * OverconstrainedError has an empty message; the only exact constraint the app
  * sets is the picked deviceId, so it means that device is gone (e.g. unplugged).
  * Firefox's messages for a blocked or missing device are the specification's
- * ("The object can not be found here."). On an insecure page
- * navigator.mediaDevices is missing, so the error is a TypeError that says
- * nothing useful.
+ * ("The object can not be found here."). A NotReadableError means that a listed
+ * device can't be opened, on Windows usually because another app is using it.
+ * On an insecure page navigator.mediaDevices is missing, so the error is a
+ * TypeError that says nothing useful.
  * @param {*} err
  * @param {"microphone" | "camera"} [device] What getUserMedia() was asked for.
  */
@@ -2627,6 +2628,9 @@ function deviceErrorReason(err, device) {
     if (window.isSecureContext === false) return INSECURE_PAGE_REASON;
     if (err.name === "OverconstrainedError") return "the selected device isn't available";
     if (device && err.name === "NotFoundError") return `no ${device} was found. Connect one and try again.`;
+    if (device && err.name === "NotReadableError") {
+        return `another app or tab may be using the ${device}. Turn it off there, or pick another one, then try again.`;
+    }
     if (device && err.name === "NotAllowedError") {
         return (
             `access to the ${device} is blocked. Allow it in the browser's settings for this site ` +

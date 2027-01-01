@@ -367,12 +367,12 @@ test("a microphone that isn't available says so, though Chrome's error has no me
     element("micBtn").hidden = false;
     element("micOffBtn").hidden = true;
     context.newMicSelected();
-    mic.fails[1](namedError("NotReadableError"));
+    mic.fails[1](namedError("AbortError"));
     await flush();
-    assert.equal(dialogText(), "Could not start the microphone: NotReadableError");
+    assert.equal(dialogText(), "Could not start the microphone: AbortError");
 });
 
-test("a blocked or missing microphone or camera says what to do, whatever the browser's message", async () => {
+test("a blocked, missing or busy microphone or camera says what to do, whatever the browser's message", async () => {
     let cameraError;
     const { context, mic, dialogText } = loadSession({
         LiveVideoManager: class extends FakeFrameSource {
@@ -400,6 +400,13 @@ test("a blocked or missing microphone or camera says what to do, whatever the br
     mic.fails[1](missing);
     await flush();
     assert.equal(dialogText(), "Could not start the microphone: no microphone was found. Connect one and try again.");
+    context.micOffBtnClick();
+    mic.fails[2](namedError("NotReadableError", "Could not start audio source")); // Chrome's message.
+    await flush();
+    assert.equal(
+        dialogText(),
+        "Could not start the microphone: another app or tab may be using the microphone. Turn it off there, or pick another one, then try again."
+    );
 
     cameraError = blocked;
     await context.startCameraCapture();
@@ -407,6 +414,12 @@ test("a blocked or missing microphone or camera says what to do, whatever the br
     cameraError = missing;
     await context.startCameraCapture();
     assert.equal(dialogText(), "Could not start the camera: no camera was found. Connect one and try again.");
+    cameraError = namedError("NotReadableError", "Starting videoinput failed");
+    await context.startCameraCapture();
+    assert.equal(
+        dialogText(),
+        "Could not start the camera: another app or tab may be using the camera. Turn it off there, or pick another one, then try again."
+    );
 });
 
 test("the screen button is hidden where the browser can't share a screen", () => {
@@ -507,9 +520,9 @@ test("camera and screen errors without a message name the error", async () => {
     cameraError = namedError("OverconstrainedError");
     await context.startCameraCapture();
     assert.equal(dialogText(), "Could not start the camera: the selected device isn't available");
-    cameraError = namedError("NotReadableError");
+    cameraError = namedError("AbortError");
     await context.startCameraCapture();
-    assert.equal(dialogText(), "Could not start the camera: NotReadableError");
+    assert.equal(dialogText(), "Could not start the camera: AbortError");
 
     screenError = namedError("NotReadableError");
     await context.startScreenCapture();
