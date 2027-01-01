@@ -106,29 +106,37 @@
         <!-- On phones it's at the right edge, so its menu has to open leftward. -->
         <md-outlined-select id="audioSource" label="Microphone" menu-align="end"></md-outlined-select>
         <span id="micBtn" hidden><md-filled-icon-button
-            aria-label="Turn microphone off" title="Turn microphone off"><md-icon translate="no">mic</md-icon></md-filled-icon-button></span>
+            aria-label="Turn microphone off" title="Turn microphone off"><span class="material-symbols-outlined"
+              translate="no" aria-hidden="true">mic</span></md-filled-icon-button></span>
         <span id="micOffBtn"><md-filled-icon-button soft-disabled
-            aria-label="Turn microphone on" title="Turn microphone on"><md-icon translate="no">mic_off</md-icon></md-filled-icon-button></span>
+            aria-label="Turn microphone on" title="Turn microphone on"><span class="material-symbols-outlined"
+              translate="no" aria-hidden="true">mic_off</span></md-filled-icon-button></span>
         <div id="micLevel" class="mic-level" hidden title="Microphone level"><div id="micLevelBar"></div></div>
         <span id="cameraBtn" hidden><md-filled-icon-button
-            aria-label="Turn camera off" title="Turn camera off"><md-icon translate="no">videocam</md-icon></md-filled-icon-button></span>
+            aria-label="Turn camera off" title="Turn camera off"><span class="material-symbols-outlined"
+              translate="no" aria-hidden="true">videocam</span></md-filled-icon-button></span>
         <span id="cameraOffBtn"><md-filled-icon-button soft-disabled
-            aria-label="Turn camera on" title="Turn camera on"><md-icon translate="no">videocam_off</md-icon></md-filled-icon-button></span>
+            aria-label="Turn camera on" title="Turn camera on"><span class="material-symbols-outlined"
+              translate="no" aria-hidden="true">videocam_off</span></md-filled-icon-button></span>
         <!-- Material buttons ignore the hidden attribute, so hide a wrapper. -->
         <span id="turnBtnWrap" hidden><md-filled-tonal-button id="turnBtn"
           title="Automatic speech detection is off: mark where your turn starts and ends">Start speaking</md-filled-tonal-button></span>
         <span id="stopScreenBtn" hidden><md-filled-icon-button
-            aria-label="Stop sharing" title="Stop sharing"><md-icon translate="no">cancel_presentation</md-icon></md-filled-icon-button></span>
+            aria-label="Stop sharing" title="Stop sharing"><span class="material-symbols-outlined"
+              translate="no" aria-hidden="true">cancel_presentation</span></md-filled-icon-button></span>
         <span id="screenBtn"><md-filled-icon-button soft-disabled
-            aria-label="Share screen" title="Share screen"><md-icon translate="no">present_to_all</md-icon></md-filled-icon-button></span>
+            aria-label="Share screen" title="Share screen"><span class="material-symbols-outlined"
+              translate="no" aria-hidden="true">present_to_all</span></md-filled-icon-button></span>
       </div>
 
       <div id="chat-container" style="margin-top: 18px; flex-grow: 1;">
         <div id="text-chat" role="log" aria-label="Chat messages" aria-live="off" tabindex="0"></div>
         <div class="text-input-area">
           <md-outlined-text-field id="text-message" type="textarea" rows="1" label="Send a text message"></md-outlined-text-field>
-          <md-icon-button id="sendMessageBtn" aria-label="Send message" title="Send message"><md-icon translate="no">send</md-icon></md-icon-button>
-          <md-icon-button id="saveChatBtn" soft-disabled aria-label="Save chat" title="Save chat"><md-icon translate="no">download</md-icon></md-icon-button>
+          <md-icon-button id="sendMessageBtn" aria-label="Send message" title="Send message"><span class="material-symbols-outlined"
+            translate="no" aria-hidden="true">send</span></md-icon-button>
+          <md-icon-button id="saveChatBtn" soft-disabled aria-label="Save chat" title="Save chat"><span class="material-symbols-outlined"
+            translate="no" aria-hidden="true">download</span></md-icon-button>
         </div>
       </div>
 

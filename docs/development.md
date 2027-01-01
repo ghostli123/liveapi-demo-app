@@ -95,7 +95,7 @@ python scripts/smoke_test.py --environment=prod-us-rep --model=gemini-3.8-live -
 The page loads nothing from other sites. Commit the result of these commands; CI fails if it is out of date.
 
 - **After using another Material Web component**: add it to the list in `scripts/build_material_web.js`, then run `npm run build:material`. Do the same after updating `@material/web` or `esbuild`.
-- **After using a new icon**: give it `translate="no"`, or the browser's page translation turns its name into text. Then run `npm run build:fonts`, which downloads Roboto, Material Icons and Material Symbols from Google Fonts again, cut down to the icons the page uses.
+- **After using a new icon**: make it a `<span>` with `translate="no"`, or the browser's page translation turns its name into text (Firefox ignores the attribute on custom elements such as `md-icon`). Then run `npm run build:fonts`, which downloads Roboto, Material Icons and Material Symbols from Google Fonts again, cut down to the icons the page uses.
 
 ## Continuous integration
 

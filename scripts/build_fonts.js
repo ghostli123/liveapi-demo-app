@@ -12,7 +12,6 @@ const FRONTEND_DIR = path.join(__dirname, "../frontend");
 const VENDOR_DIR = path.join(FRONTEND_DIR, "vendor");
 const ICON_FONTS = [
     { family: "Material+Icons", file: "material-icons.woff2" },
-    // md-icon uses this one too.
     { family: "Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0,0", file: "material-symbols-outlined.woff2" },
 ];
 // Google Fonts picks the font format by browser; this one gets woff2.
@@ -29,10 +28,7 @@ function usedIcons() {
             ...names(page, /class="material-icons"[^>]*>(\w+)</g),
             ...names(script, /setButtonWithIcon\("\w+", "(\w+)"/g),
         ],
-        [
-            ...names(page, /class="material-symbols-outlined"[^>]*>(\w+)</g),
-            ...names(page, /<md-icon[^>]*>(\w+)</g),
-        ],
+        names(page, /class="material-symbols-outlined"[^>]*>(\w+)</g),
     ].map((icons) => [...new Set(icons)].sort());
 }
 

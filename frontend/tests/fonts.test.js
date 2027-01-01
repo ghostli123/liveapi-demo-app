@@ -9,15 +9,17 @@ const css = fs.readFileSync(path.join(__dirname, "../vendor/fonts.css"), "utf8")
 test("the icon fonts hold the icons the page uses", () => {
     const [icons, symbols] = usedIcons();
     assert.ok(icons.includes("stop")); // Only in script.js.
-    assert.ok(symbols.includes("mic_off")); // Only in an md-icon.
+    assert.ok(symbols.includes("mic_off")); // Only in index.html.
     const built = [...css.matchAll(/\/\* Icons: (.*) \*\//g)].map((match) => match[1].split(", "));
     assert.deepEqual(built, [icons, symbols], "run npm run build:fonts and commit the result");
 });
 
 // A translated name ("Mikrofon" for "mic") is no icon, and shows as text over the buttons beside it.
+// On a custom element (md-icon) Firefox ignores the attribute.
 test("the browser's page translation leaves the icons alone", () => {
     const page = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
     const icons = page.match(/<[^>]*class="material-[^>]*>|<md-icon\b(?!-)[^>]*>/g);
+    assert.deepEqual(icons.filter((tag) => !tag.startsWith("<span ")), []);
     assert.ok(icons.length > 20);
     assert.deepEqual(icons.filter((tag) => !tag.includes('translate="no"')), []);
 });

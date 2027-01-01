@@ -900,6 +900,7 @@ function initDOMEventListeners() {
     initMetricsDisclosure();
     initShortcuts();
     if (/Firefox\//.test(navigator.userAgent)) document.querySelectorAll("md-outlined-select").forEach(describeByValue);
+    document.querySelectorAll("md-outlined-select[translate=no]").forEach(keepOptionNames);
 }
 
 /** Opens or closes the metrics panel and tells assistive technology which. */
@@ -972,6 +973,13 @@ async function showShortcut(id, label, ariaKeys) {
 async function describeByValue(select) {
     await select.updateComplete;
     select.shadowRoot?.querySelector("#field")?.setAttribute("aria-describedby", "label"); // The shown choice's ID.
+}
+
+/** Firefox's page translation ignores translate="no" on a custom element: what is inside needs it, too. */
+async function keepOptionNames(select) {
+    await select.updateComplete;
+    const shown = select.shadowRoot?.querySelector("#label");
+    for (const name of [shown, ...select.querySelectorAll("[slot=headline]")]) if (name) name.translate = false;
 }
 
 /** On a layout without Latin letters (Russian, Arabic...) the key's place counts, as for the browser's own shortcuts. */

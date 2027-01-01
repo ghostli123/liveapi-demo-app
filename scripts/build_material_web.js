@@ -13,7 +13,6 @@ const COMPONENTS = [
     "button/text-button",
     "checkbox/checkbox",
     "dialog/dialog",
-    "icon/icon",
     "iconbutton/filled-icon-button",
     "iconbutton/icon-button",
     "radio/radio",

@@ -1071,7 +1071,7 @@ const scenarios = {
         ];
         const asText = await page.evaluate(async (listed) => {
             const context = document.createElement("canvas").getContext("2d");
-            const shown = [...document.querySelectorAll(".material-icons, .material-symbols-outlined, md-icon")].map(
+            const shown = [...document.querySelectorAll(".material-icons, .material-symbols-outlined")].map(
                 (icon) => [getComputedStyle(icon).fontFamily, icon.textContent.trim()]
             );
             const asText = [];
@@ -1083,6 +1083,21 @@ const scenarios = {
             return asText;
         }, listed);
         check(asText.length === 0, `drawn as text: ${asText.join(", ")}`);
+    },
+
+    async "page translation leaves the names in the menus alone"(browser, run) {
+        const page = await run.newPage(browser);
+        // Firefox ignores translate="no" on custom elements, so it has to be on the plain ones inside.
+        const open = await page.evaluate(async () => {
+            const menus = [...document.querySelectorAll("md-outlined-select[translate=no]")];
+            await Promise.all(menus.map((menu) => menu.updateComplete));
+            return menus.flatMap((menu) =>
+                [menu.shadowRoot.querySelector("#label"), ...menu.querySelectorAll("md-select-option > *")]
+                    .filter((name) => name.getAttribute("translate") !== "no")
+                    .map((name) => `${menu.id}: ${name.textContent.trim()}`)
+            );
+        });
+        check(open.length === 0, `would be translated: ${open.join(", ")}`);
     },
 
     async "status icons hold still with reduced motion"(browser, run) {
