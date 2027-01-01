@@ -41,6 +41,9 @@ let cameraSender = null;
 let localMedia = null;        // Mic and camera. Kept across reconnects.
 let screenTrack = null;       // Sent instead of the camera while sharing. Also kept.
 let resumptionHandle = null;  // Latest handle from sessionResumptionUpdate.
+let answerDue = false;        // The user spoke or typed, or a tool ran, and no answer has begun.
+let answering = false;        // The model's turn isn't complete.
+let turnEndedAt = 0;
 
 function log(...args) {
   document.getElementById("log").textContent += args.join(" ") + "\n";
@@ -116,6 +119,7 @@ async function connect() {
         return { id: call.id, name: call.name, response: { forecast: "sunny", temperature_c: 21 } };
       });
       socket.send(JSON.stringify({ tool_response: { function_responses: functionResponses } }));
+      answerDue = true;  // In this turn (BLOCKING), or in one of its own.
     }
 
     if (msg.sessionResumptionUpdate?.resumable && msg.sessionResumptionUpdate.newHandle) {
@@ -123,12 +127,21 @@ async function connect() {
     }
     if (msg.goAway) {
       log("[goAway] time left", msg.goAway.timeLeft);
-      reconnect();
+      reconnectBetweenTurns(msg.goAway.timeLeft);
     }
+    if (msg.voiceActivity?.type === "ACTIVITY_START") answerDue = true;
 
     const content = msg.serverContent;
-    if (content?.outputTranscription?.text) log("[model]", content.outputTranscription.text);
-    if (content?.turnComplete) log("[turn complete]");
+    if (content?.outputTranscription?.text) {
+      log("[model]", content.outputTranscription.text);
+      answering = true;
+      answerDue = false;
+    }
+    if (content?.turnComplete) {
+      log("[turn complete]");
+      answering = false;
+      turnEndedAt = Date.now();
+    }
   };
 
   socket.onclose = (event) => {
@@ -145,6 +158,7 @@ function teardown() {
   oldWs?.close();
   pc?.close();
   pc = null;
+  answerDue = answering = false;
   for (const id of ["send", "screen"]) document.getElementById(id).disabled = true;
 }
 
@@ -152,6 +166,19 @@ function teardown() {
 async function reconnect() {
   teardown();
   await connect();
+}
+
+// Reconnects once the model has finished its answer, or 10 seconds before the server
+// closes the connection. Waits a second after a turn, as its handle comes after it.
+function reconnectBetweenTurns(timeLeft) {
+  const socket = ws;
+  const deadline = Date.now() + parseFloat(timeLeft) * 1000 - 10000;
+  const timer = setInterval(() => {
+    const busy = answerDue || answering || Date.now() - turnEndedAt < 1000;
+    if (socket === ws && busy && Date.now() < deadline) return;
+    clearInterval(timer);
+    if (socket === ws) reconnect();  // Else stopped or reconnected meanwhile.
+  }, 250);
 }
 
 // Replaces the camera with the screen. No renegotiation is needed.
@@ -197,6 +224,7 @@ function sendText() {
   ws.send(JSON.stringify({
     client_content: { turns: [{ role: "user", parts: [{ text: input.value }] }], turn_complete: true },
   }));
+  answerDue = true;
   log("[you, text]", input.value);
   input.value = "";
 }

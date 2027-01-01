@@ -169,8 +169,9 @@ ws.send(JSON.stringify({
 1. Send `session_resumption: {}` in the first `setup` to receive handles.
 2. Keep the latest `sessionResumptionUpdate.newHandle` when `resumable` is true.
 3. On `goAway` or a disconnect, close the WebSocket and the peer connection.
-   `goAway` comes about 60 seconds ahead (see its `timeLeft`), so you can first
-   let the model finish its answer and take the handle that follows it.
+   `goAway` comes about 60 seconds ahead (see its `timeLeft`), so first let the
+   model finish its answer and take the handle that follows it, as
+   `reconnectBetweenTurns()` in `examples/avatar-camera-tools.html` does.
 4. Create a new peer connection and offer (step 1), open a new WebSocket, and
    send `setup` with `session_resumption: { handle }` and the new `rtc_setup`.
 

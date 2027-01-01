@@ -20,9 +20,10 @@ function fakeTrack(name) {
 
 /**
  * Loads a page's inline script; `pcs`, `sockets` and `tracks` collect what it creates.
- * `prompt`, if given, is awaited before the screen picker returns a track.
+ * `prompt`, if given, is awaited before the screen picker returns a track;
+ * `globals` adds to what the script sees.
  */
-function loadPage(file, { prompt } = {}) {
+function loadPage(file, { prompt, globals } = {}) {
     const script = fs.readFileSync(path.join(EXAMPLES, file), "utf8").match(/<script>(.*)<\/script>/s)[1];
     const elements = {};
     const pcs = [];
@@ -34,6 +35,7 @@ function loadPage(file, { prompt } = {}) {
     };
     vm.runInNewContext(script, {
         TextDecoder,
+        ...globals,
         document: {
             getElementById: (id) => (elements[id] ??= { textContent: "", async play() {} }),
         },
@@ -215,4 +217,76 @@ test("avatar-camera-tools.html can resume a dropped session until Stop", async (
     assert.equal(sockets[1].sent[0].setup.session_resumption.handle, "h1");
     elements.stop.onclick();
     assert.equal(elements.reconnect.disabled, true);
+});
+
+/** The avatar page in a session, with a clock that `wait` moves and that runs its interval. */
+async function startWithClock() {
+    let now = 1e6;
+    let tick = null;
+    const page = loadPage("avatar-camera-tools.html", {
+        globals: {
+            Date: { now: () => now },
+            setInterval: (callback) => (tick = callback),
+            clearInterval: () => (tick = null),
+        },
+    });
+    await page.elements.start.onclick();
+    const receive = (message) => page.sockets[0].onmessage({ data: JSON.stringify(message) });
+    const wait = async (ms) => {
+        for (const end = now + ms; now < end; ) {
+            now += 250;
+            tick?.();
+        }
+        await new Promise(setImmediate); // A reconnect opens its socket a few promises later.
+    };
+    return { ...page, receive, wait };
+}
+
+const SPEECH_START = { voiceActivity: { type: "ACTIVITY_START" } };
+const TRANSCRIPT = { serverContent: { outputTranscription: { text: "Hi" } } };
+const TURN_COMPLETE = { serverContent: { turnComplete: true } };
+const TOOL_CALL = { toolCall: { functionCalls: [{ id: "1", name: "get_weather", args: {} }] } };
+const goAway = (timeLeft) => ({ goAway: { timeLeft } });
+
+for (const [name, before, after] of [
+    ["an answer", [TRANSCRIPT], [TURN_COMPLETE]],
+    ["the answer to speech", [SPEECH_START], [TRANSCRIPT, TURN_COMPLETE]],
+    ["the answer to a tool's result", [TOOL_CALL, TURN_COMPLETE], [TRANSCRIPT, TURN_COMPLETE]],
+]) {
+    test(`avatar-camera-tools.html finishes ${name} before it reconnects on goAway`, async () => {
+        const { sockets, receive, wait } = await startWithClock();
+        for (const message of [...before, goAway("60s")]) await receive(message);
+        await wait(20000);
+        assert.equal(sockets.length, 1);
+        for (const message of after) await receive(message);
+        await receive({ sessionResumptionUpdate: { resumable: true, newHandle: "h1" } });
+        await wait(1000);
+        assert.equal(sockets.length, 2);
+        sockets[1].onopen();
+        assert.equal(sockets[1].sent[0].setup.session_resumption.handle, "h1");
+    });
+}
+
+test("avatar-camera-tools.html reconnects on goAway at once between turns, and 10 s ahead during one", async () => {
+    const idle = await startWithClock();
+    await idle.receive(goAway("60s"));
+    await idle.wait(250);
+    assert.equal(idle.sockets.length, 2);
+
+    const busy = await startWithClock();
+    await busy.receive(TRANSCRIPT);
+    await busy.receive(goAway("60s"));
+    await busy.wait(49000);
+    assert.equal(busy.sockets.length, 1);
+    await busy.wait(1000);
+    assert.equal(busy.sockets.length, 2);
+});
+
+test("avatar-camera-tools.html doesn't reconnect after Stop while it waits for an answer", async () => {
+    const { elements, sockets, receive, wait } = await startWithClock();
+    await receive(TRANSCRIPT);
+    await receive(goAway("60s"));
+    elements.stop.onclick();
+    await wait(60000);
+    assert.equal(sockets.length, 1);
 });
