@@ -34,6 +34,8 @@ const AppConfig = {
  *     textDirection?: string,
  *     options?: Iterable<{value: string}>,
  *     updateComplete?: Promise<unknown>,
+ *     readOnly?: boolean,
+ *     supportingText?: string,
  *     formResetCallback: () => void,
  * }} FormControl
  */
@@ -625,6 +627,14 @@ function saveUploadsLost() {
 /** Whether the next Connect continues a conversation. */
 function connectContinues() {
     return AppUI.getChecked("resumption") && AppUI.getValue("handle") !== "" && !isTranslationModelPicked();
+}
+
+/** A session that can resume writes its own handles to the field, over anything entered there. */
+function setHandleReadOnly(readOnly) {
+    const input = AppUI.getControl("handle");
+    if (!input) return;
+    input.readOnly = readOnly;
+    input.supportingText = readOnly ? "Set by this session. Disconnect to enter another." : "";
 }
 
 /** Says in the chat that the next Connect continues a conversation, if it does. */
@@ -3191,6 +3201,7 @@ function setAppStatus(status) {
             AppUI.setSoftDisabled("connectBtn", false);
             AppUI.setSoftDisabled("disconnectBtn", true);
             AppUI.setSoftDisabled("resetSettingsBtn", false);
+            setHandleReadOnly(false);
 
             saveAvatarRecordings();
             break;
@@ -3393,6 +3404,7 @@ function connectBtnClick() {
         AppUI.getChecked("resumption") && !translator,
         AppUI.getValue("handle")
     );
+    setHandleReadOnly(AppState.geminiLiveApi.enableSessionResumption);
     AppState.geminiLiveApi.setContextCompression(AppUI.getChecked("contextCompression"));
     saveHandle(); // If it's empty now, a reload mustn't bring back an older one.
     saveUploadsLost();

@@ -132,7 +132,7 @@ It keeps trying for about 30 seconds. The microphone, camera or screen share sta
 After an error or a page reload, click **Connect** to continue the conversation; the chat says so.
 
 - To start a new one instead, clear **Resumption Handle** first.
-- **Disconnect** ends the conversation. The chat then shows its handle; enter that in **Resumption Handle** before connecting to take it up again.
+- **Disconnect** ends the conversation. The chat then shows its handle; enter that in **Resumption Handle** before connecting to take it up again. During a session that can resume, the field is read-only and shows the current handle.
 
 ## Long and idle sessions
 

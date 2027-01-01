@@ -1476,6 +1476,13 @@ const scenarios = {
         await startSession(page, { transport: "websocket", modality: "TEXT" });
         await say(page, "My favorite color is teal.");
         await waitForHandle(page);
+        await page.evaluate(() => (document.getElementById("handle").closest("details").open = true));
+        await page.click("#handle");
+        await page.keyboard.type("another");
+        check(
+            await page.evaluate(() => document.getElementById("handle").value === AppState.geminiLiveApi.latestResumptionHandle),
+            "the field takes another handle during the session, which the next turn overwrites"
+        );
         answer = "accept";
         await page.reload();
         await loaded();

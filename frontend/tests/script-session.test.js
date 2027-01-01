@@ -631,6 +631,21 @@ test("a new handle doesn't turn resumption back on for the next connection", () 
     assert.equal(element("handle").value, "server-handle");
 });
 
+test("the handle can't be edited during a session that writes its own there", () => {
+    for (const resumption of [true, false]) {
+        const app = loadWakeLockSession();
+        const handle = app.element("handle");
+        app.element("resumption").checked = resumption;
+        app.api.setResumption = (enabled) => (app.api.enableSessionResumption = enabled);
+        app.context.connectBtnClick();
+        assert.equal(handle.readOnly, resumption);
+        assert.equal(handle.supportingText !== "", resumption);
+        reconnect(app); // Ends this session first.
+        assert.equal(handle.readOnly, false);
+        assert.equal(handle.supportingText, "");
+    }
+});
+
 test("a pasted handle stays in the field when Connect is cancelled", () => {
     const app = loadSessionWithHandle("pasted-handle");
     Object.assign(app.api, { enableSessionResumption: true, resumptionHandle: "pasted-handle", isSetupComplete: false });
