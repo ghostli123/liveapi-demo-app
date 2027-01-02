@@ -483,7 +483,7 @@ class GetAccessTokenTest(unittest.TestCase):
         request("http://metadata.google.internal", timeout=3)
         self.assertEqual(session.request.call_args.kwargs["timeout"], 3)
 
-    def test_gcloud_token_closes_stdin_and_parses_expiry(self):
+    def test_gcloud_token_parses_expiry(self):
         payload = json.dumps(
             {
                 "token": "gcloud-tok",
@@ -497,17 +497,13 @@ class GetAccessTokenTest(unittest.TestCase):
             mock.patch.object(
                 get_credentials.shutil, "which", return_value="/usr/bin/gcloud"
             ),
-            mock.patch.object(
-                get_credentials.subprocess, "run", return_value=completed
-            ) as run_mock,
+            mock.patch.object(get_credentials, "_run_gcloud", return_value=completed),
         ):
             token = get_credentials._token_from_gcloud()
         self.assertEqual((token.token, token.source), ("gcloud-tok", "gcloud"))
         self.assertEqual(
             token.expiry, datetime.datetime(2030, 1, 1, tzinfo=datetime.timezone.utc)
         )
-        self.assertEqual(run_mock.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
-        self.assertTrue(run_mock.call_args.kwargs.get("capture_output"))
 
     def test_as_utc_normalizes_naive_and_non_utc_datetimes(self):
         class _NullOffsetTz(datetime.tzinfo):
@@ -583,9 +579,7 @@ class GetAccessTokenTest(unittest.TestCase):
             mock.patch.object(
                 get_credentials.shutil, "which", return_value="/usr/bin/gcloud"
             ),
-            mock.patch.object(
-                get_credentials.subprocess, "run", return_value=completed
-            ),
+            mock.patch.object(get_credentials, "_run_gcloud", return_value=completed),
         ):
             self.use_sources(get_credentials._token_from_gcloud)
             with self.assertLogs(level="INFO") as logs:
@@ -628,6 +622,20 @@ class GetAccessTokenTest(unittest.TestCase):
                 token = get_credentials._token_from_gcloud()
         self.assertEqual((token.token, token.source), ("eof-gcloud-tok", "gcloud"))
 
+    def test_gcloud_that_hangs_ends_at_the_time_limit(self):
+        # On Windows the limit used to end only the cmd.exe that runs gcloud.cmd,
+        # and the fetch went on until the real gcloud gave up.
+        with tempfile.TemporaryDirectory() as bin_dir:
+            fake_program(bin_dir, "gcloud", "import time\ntime.sleep(40)\n")
+            with (
+                mock.patch.dict(os.environ, {"PATH": bin_dir}),
+                mock.patch.object(get_credentials, "_GCLOUD_TIMEOUT_S", 2),
+            ):
+                start = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    get_credentials._token_from_gcloud()
+        self.assertLess(time.monotonic() - start, 20)
+
     def test_gcloud_rejects_non_dict_json_and_invalid_tokens(self):
         non_dict_payloads = ("null", "[]", '["tok"]', '"tok"', "123", "true")
         for payload in non_dict_payloads:
@@ -640,7 +648,7 @@ class GetAccessTokenTest(unittest.TestCase):
                         get_credentials.shutil, "which", return_value="/usr/bin/gcloud"
                     ),
                     mock.patch.object(
-                        get_credentials.subprocess, "run", return_value=completed
+                        get_credentials, "_run_gcloud", return_value=completed
                     ),
                 ):
                     with self.assertRaisesRegex(RuntimeError, "unexpected JSON"):
@@ -669,7 +677,7 @@ class GetAccessTokenTest(unittest.TestCase):
                         get_credentials.shutil, "which", return_value="/usr/bin/gcloud"
                     ),
                     mock.patch.object(
-                        get_credentials.subprocess, "run", return_value=completed
+                        get_credentials, "_run_gcloud", return_value=completed
                     ),
                 ):
                     with self.assertRaisesRegex(RuntimeError, "no token") as ctx:
@@ -687,9 +695,7 @@ class GetAccessTokenTest(unittest.TestCase):
             mock.patch.object(
                 get_credentials.shutil, "which", return_value="/usr/bin/gcloud"
             ),
-            mock.patch.object(
-                get_credentials.subprocess, "run", return_value=completed
-            ),
+            mock.patch.object(get_credentials, "_run_gcloud", return_value=completed),
         ):
             token = get_credentials._token_from_gcloud()
         self.assertEqual((token.token, token.source), ("gcloud-tok", "gcloud"))
@@ -717,7 +723,7 @@ class GetAccessTokenTest(unittest.TestCase):
                         get_credentials.shutil, "which", return_value="/usr/bin/gcloud"
                     ),
                     mock.patch.object(
-                        get_credentials.subprocess, "run", return_value=completed
+                        get_credentials, "_run_gcloud", return_value=completed
                     ),
                 ):
                     with self.assertRaisesRegex(RuntimeError, "malformed token") as ctx:
@@ -744,7 +750,7 @@ class GetAccessTokenTest(unittest.TestCase):
                         get_credentials.shutil, "which", return_value="/usr/bin/gcloud"
                     ),
                     mock.patch.object(
-                        get_credentials.subprocess, "run", return_value=completed
+                        get_credentials, "_run_gcloud", return_value=completed
                     ),
                 ):
                     self.use_sources(
@@ -762,7 +768,7 @@ class GetAccessTokenTest(unittest.TestCase):
                         get_credentials.shutil, "which", return_value="/usr/bin/gcloud"
                     ),
                     mock.patch.object(
-                        get_credentials.subprocess, "run", return_value=completed
+                        get_credentials, "_run_gcloud", return_value=completed
                     ),
                 ):
                     self.use_sources(get_credentials._token_from_gcloud)

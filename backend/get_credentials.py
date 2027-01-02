@@ -53,6 +53,8 @@ FETCH_TIMEOUT_S = 15
 # Per HTTP request of an ADC refresh; google-auth's default is 120 s, all of
 # it spent holding _lock while every new session waits.
 ADC_REQUEST_TIMEOUT_S = 10
+# For a whole gcloud run; its own limit is 300 s per HTTP request.
+_GCLOUD_TIMEOUT_S = 30
 
 # Threads for fetch_access_token(). A stuck source holds one for up to 30 s
 # (gcloud) and every waiter one for up to FETCH_TIMEOUT_S; in the default
@@ -157,17 +159,39 @@ def _token_from_adc() -> AccessToken:
     return AccessToken(token, _as_utc(credentials.expiry), "adc")
 
 
+def _run_gcloud(args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Like subprocess.run(), with a time limit that also holds on Windows.
+
+    gcloud is a batch file there. At the limit, run() would end only the cmd.exe
+    that runs it, and then wait for the real gcloud to close the output.
+    """
+    with subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=_GCLOUD_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                    capture_output=True,
+                    check=False,
+                )
+            process.kill()
+            raise
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
 def _token_from_gcloud() -> AccessToken:
     gcloud = shutil.which("gcloud")
     if not gcloud:
         raise RuntimeError("gcloud CLI not found on PATH")
-    result = subprocess.run(
-        [gcloud, "auth", "application-default", "print-access-token", "--format=json"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+    result = _run_gcloud(
+        [gcloud, "auth", "application-default", "print-access-token", "--format=json"]
     )
     if result.returncode != 0:
         stderr = result.stderr.strip().splitlines()
