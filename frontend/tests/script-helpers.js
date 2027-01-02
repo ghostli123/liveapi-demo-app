@@ -291,7 +291,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         clearTimeout() {},
         setInterval: () => 0,
         clearInterval() {},
-        customElements: { whenDefined: () => Promise.resolve() },
+        customElements: { get: () => class {}, whenDefined: () => Promise.resolve() },
         ResizeObserver: class {
             observe() {}
         },

@@ -4,6 +4,40 @@
   display: none !important;
 }
 
+/* Until Material's script has arrived, its elements are plain text: every menu
+   option, the dialog. Show none of it, but keep each control's place. */
+:not(:defined) {
+  display: inline-flex;
+  box-sizing: border-box;
+  vertical-align: top;
+  visibility: hidden;
+}
+
+md-dialog:not(:defined),
+md-select-option:not(:defined) {
+  display: none;
+}
+
+md-outlined-select:not(:defined),
+md-outlined-text-field:not(:defined) {
+  min-width: 210px;
+  height: 56px;
+}
+
+md-filled-button:not(:defined),
+md-outlined-button:not(:defined) {
+  height: 40px;
+  padding: 0 24px;
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+md-filled-icon-button:not(:defined),
+md-icon-button:not(:defined) {
+  width: 40px;
+  height: 40px;
+}
+
 :root {
   --md-sys-color-surface-container: #f3f4f6;
   --md-sys-color-on-surface-variant: #43474e;

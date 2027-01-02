@@ -725,6 +725,11 @@ window.addEventListener("DOMContentLoaded", () => {
         customElements.whenDefined("md-dialog").then(() => AppUI.showModal(INSECURE_PAGE_MESSAGE));
     }
 
+    // By now the script has run or failed; styles.css hides the controls without it.
+    if (!customElements.get("md-filled-button")) {
+        addMessageToChat("The page's controls couldn't be loaded. Reload the page to try again.", "error");
+    }
+
     initDOMEventListeners();
     keepChatAtBottom();
     fillTranslatorLanguages();

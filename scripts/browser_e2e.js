@@ -23,7 +23,7 @@
 // says which.
 
 /* global window, document, requestAnimationFrame, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, MediaDevices, WakeLock, AppState, AppUI, announce, handleSessionResumptionReconnect,
-   addMessageToChat, axe, pendingFunctionCalls -- used in page.evaluate() callbacks, which run in the app page */
+   addMessageToChat, axe, newTranscriptLine, pendingFunctionCalls, saveHandle -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox, webkit } = require("playwright-core");
 const fs = require("fs");
 const path = require("path");
@@ -1069,6 +1069,31 @@ const scenarios = {
         await startSession(page, { transport: "websocket" });
         const state = await page.evaluate(() => document.readyState);
         check(state === "interactive", `the page had loaded ("${state}"), so this checked nothing`);
+    },
+
+    async "a page without Material's script hides the raw controls, says so and keeps the chat"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.waitForFunction(() => AppState.preferredTransport);
+        await page.evaluate(() => {
+            AppUI.getControl("handle").value = "kept-handle";
+            newTranscriptLine("input").append("my old question");
+            saveHandle();
+        });
+        const chatShows = (text) =>
+            page.waitForFunction((text) => document.getElementById("text-chat").innerText.includes(text), text);
+        const script = new Promise((resolve) => page.route("**/material-web.js", resolve));
+        await page.reload({ waitUntil: "commit" });
+        await page.waitForFunction(() => document.getElementById("dialog") && document.styleSheets.length >= 2);
+        const text = await page.evaluate(() => document.body.innerText);
+        check(text.includes("Gemini Live"), "the page shows nothing while the script is on its way");
+        const raw = ["WebSocket (TCP)", "Disconnect", "opened by default"].filter((part) => text.includes(part));
+        check(raw.length === 0, `text of elements that aren't ready: ${raw.join(", ")}`);
+        await (await script).abort();
+        await chatShows("controls couldn't be loaded");
+        await page.unroute("**/material-web.js");
+        await page.reload();
+        await page.waitForFunction(() => AppState.preferredTransport);
+        await chatShows("my old question");
     },
 
     async "every icon is in the app's icon fonts"(browser, run) {
