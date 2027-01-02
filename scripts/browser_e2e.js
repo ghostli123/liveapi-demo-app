@@ -1359,6 +1359,32 @@ const scenarios = {
         check((await unused()) === "", `disabled by default: ${await unused()}`);
     },
 
+    async "the mouse wheel over a number field scrolls and keeps the number"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.evaluate(() => (document.getElementById("resetSettingsBtn").closest("details").open = true));
+        const ids = await page.$$eval('md-outlined-text-field[type="number"]', (fields) => fields.map(({ id }) => id));
+        check(ids.length > 0, "no number fields");
+        for (const id of ids) {
+            const field = page.locator(`#${id}`);
+            await field.click();
+            await page.keyboard.press("ControlOrMeta+a");
+            await page.keyboard.type("500");
+            await field.hover();
+            const { y } = await field.boundingBox();
+            await page.mouse.wheel(0, -100);
+            const state = await page.waitForFunction(
+                ([id, y]) => {
+                    const field = document.getElementById(id);
+                    const scrolled = field.getBoundingClientRect().y !== y;
+                    return (scrolled || field.value !== "500") && { scrolled, value: field.value };
+                },
+                [id, y]
+            );
+            const { scrolled, value } = await state.jsonValue();
+            check(scrolled && value === "500", `${id} after the wheel: ${value}, scrolled: ${scrolled}`);
+        }
+    },
+
     async "a setting changed during a session says when it applies"(browser, run) {
         const page = await run.newPage(browser);
         const notes = async () =>

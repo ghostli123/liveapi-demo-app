@@ -479,16 +479,16 @@
 
             <b class="settings-subtitle">Sampling Rate</b><br />
             <div class="form-grid" style="margin-bottom: 20px;">
-              <md-outlined-text-field id="audioInterval" type="number" label="Audio Interval (ms, WebSocket)"
+              <md-outlined-text-field id="audioInterval" type="number" no-spinner label="Audio Interval (ms, WebSocket)"
                 value="40" min="20" max="1000"></md-outlined-text-field>
-              <md-outlined-text-field id="videoInterval" type="number" label="Video Interval (ms, WebSocket)"
+              <md-outlined-text-field id="videoInterval" type="number" no-spinner label="Video Interval (ms, WebSocket)"
                 value="1000" min="100" max="60000"></md-outlined-text-field>
             </div>
 
             <b class="settings-subtitle">Bitrates</b><br />
             <div class="form-grid" style="margin-bottom: 20px;">
-              <md-outlined-text-field id="audioBitrate" type="number" label="Audio Bitrate (bps)" value=""></md-outlined-text-field>
-              <md-outlined-text-field id="videoBitrate" type="number" label="Video Bitrate (bps)" value=""></md-outlined-text-field>
+              <md-outlined-text-field id="audioBitrate" type="number" no-spinner label="Audio Bitrate (bps)" value=""></md-outlined-text-field>
+              <md-outlined-text-field id="videoBitrate" type="number" no-spinner label="Video Bitrate (bps)" value=""></md-outlined-text-field>
             </div>
 
             <b class="settings-subtitle">Detection Sensitivity</b><br />
@@ -514,7 +514,7 @@
                 <div slot="headline">high</div>
               </md-select-option>
             </md-outlined-select>
-            <md-outlined-text-field id="endPause" type="number" label="Pause That Ends Your Turn (ms)"
+            <md-outlined-text-field id="endPause" type="number" no-spinner label="Pause That Ends Your Turn (ms)"
               supporting-text="Up to 2000. Blank: server default" value="" min="1" max="2000"></md-outlined-text-field>
             <md-outlined-button id="resetSettingsBtn">Reset all settings</md-outlined-button>
           </div>
