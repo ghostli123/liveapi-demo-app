@@ -336,6 +336,13 @@ details .details-content {
     font-size: 0.75rem;
 }
 
+/* Most pages load sooner and never show it. Not `visibility`: Safari's engine
+   then often draws nothing until material-web.js has arrived. */
+#page-loading { animation: appear 4s step-end; }
+@keyframes appear {
+  from { opacity: 0; }
+}
+
 .text-input-area {
     display: flex;
     align-items: center;

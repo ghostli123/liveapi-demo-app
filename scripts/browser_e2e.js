@@ -1096,6 +1096,36 @@ const scenarios = {
         await chatShows("my old question");
     },
 
+    async "a page without one of the app's scripts says so, and a reload keeps the chat"(browser, run) {
+        const loadWithout = async (script) => {
+            const page = await browser.newPage();
+            run.pages.push(page);
+            await page.goto(SERVER);
+            await page.waitForFunction(() => AppState.preferredTransport);
+            check((await page.locator("#page-loading").count()) === 0, "a page that has started still says it's loading");
+            await page.evaluate(() => {
+                AppUI.getControl("handle").value = "kept-handle";
+                newTranscriptLine("input").append("my old question");
+                saveHandle();
+            });
+            await page.route(`**/${script}`, (route) => route.abort());
+            await page.reload();
+            const line = await page.evaluate(() => ({
+                opacity: getComputedStyle(document.getElementById("page-loading")).opacity,
+                ms: performance.now(),
+            }));
+            check(line.opacity === "0" || line.ms > 4000, `the line shows after only ${Math.round(line.ms)} ms`);
+            await page.waitForFunction(() => getComputedStyle(document.getElementById("page-loading")).opacity === "1");
+            await page.unroute(`**/${script}`);
+            await page.reload();
+            await page.waitForFunction(() => AppState.preferredTransport);
+            const chat = await page.locator("#text-chat").innerText();
+            check(chat.includes("my old question"), `the reload without ${script} lost the chat: "${chat}"`);
+            check(!chat.includes("still loading"), "the line came back with the chat");
+        };
+        await Promise.all(["gemini-live-api.js", "live-media-manager.js", "script.js"].map(loadWithout));
+    },
+
     async "every icon is in the app's icon fonts"(browser, run) {
         const page = await run.newPage(browser);
         // An icon is a ligature one em wide. A name its font lacks, or a font
