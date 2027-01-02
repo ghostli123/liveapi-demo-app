@@ -1398,6 +1398,8 @@ test("a control request that fails releases nothing", async () => {
     assert.deepEqual(commands, ["connect"]);
 });
 
+const UNREACHABLE = "the server can't be reached. Check that it is running and that you are online.";
+
 // GeminiLiveAPI whose fetch() answers every POST with `reply(body)`:
 // {status, type, text, redirected}, never if it returns "hang" (until the request is
 // aborted, like a real fetch), or a TypeError (unreachable server) for
@@ -1675,12 +1677,12 @@ test("a resume keeps trying to reach the server for 30 s, a Connect for 6 s", as
     assert.deepEqual(await run(connect, Infinity), {
         waited: 6000,
         opened: 0,
-        errors: ["Could not start the session: Failed to fetch"],
+        errors: [`Could not start the session: ${UNREACHABLE}`],
     });
     assert.deepEqual(await run(resume, Infinity), {
         waited: 30000,
         opened: 0,
-        errors: ["Could not resume the session: Failed to fetch"],
+        errors: [`Could not resume the session: ${UNREACHABLE}`],
     });
     // Back after about 20 s.
     assert.deepEqual(await run(resume, 8), { waited: 21000, opened: 1, errors: [] });
@@ -1795,8 +1797,8 @@ test("a Connect or resume the server never answers ends after 30 s, with a few t
 test("a Connect or resume whose tries hang and then fail is released", async () => {
     // The server may still act on the ones that got no answer.
     for (const [start, error] of [
-        [(api) => api.connect(), "Could not start the session: Failed to fetch"],
-        [(api) => api.resume("h1"), "Could not resume the session: Failed to fetch"],
+        [(api) => api.connect(), `Could not start the session: ${UNREACHABLE}`],
+        [(api) => api.resume("h1"), `Could not resume the session: ${UNREACHABLE}`],
     ]) {
         let connects = 0;
         const { api, posts, timers } = apiWithFetch((body) =>

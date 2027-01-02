@@ -1920,6 +1920,12 @@ class GeminiLiveAPI {
             body: JSON.stringify(data),
             redirect: "manual",
             signal,
+        }).catch((error) => {
+            // Browsers say only "Failed to fetch" and the like. Still a TypeError, for postWithRetry().
+            if (!(error instanceof TypeError)) throw error;
+            throw new TypeError("the server can't be reached. Check that it is running and that you are online.", {
+                cause: error,
+            });
         });
         // Not from the backend: a login proxy such as IAP answers so once its
         // sign-in has expired. Only loading the page leads through its login.
