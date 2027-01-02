@@ -96,6 +96,9 @@ jobs:
               exit 1
             fi
             echo "playwright-core install-deps failed or timed out (attempt $attempt); retrying..."
+            # apt leaves the runner's first mirror only for one that answers
+            # nothing, not for a slow one. The list has Ubuntu's own next.
+            sudo sed -i '/azure\.archive/d' /etc/apt/apt-mirrors.txt || true
             sudo dpkg --configure -a || true
             sleep $((attempt * 5))
           done
