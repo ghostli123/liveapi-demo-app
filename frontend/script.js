@@ -2555,6 +2555,9 @@ function newUserMessage() {
     }
     closeTranscriptLine("input");
     closeTranscriptLine("output");
+    // Show it, and follow the answer, even if the user had scrolled up.
+    const textChat = AppUI.getElement("text-chat");
+    if (textChat) textChat.scrollTop = textChat.scrollHeight;
     appendTranscript("input", val, { fixSpacing: false });
     closeTranscriptLine("input");
     markUserTurnEnd("text", { force: true });

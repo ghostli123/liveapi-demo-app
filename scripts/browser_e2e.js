@@ -693,6 +693,31 @@ const scenarios = {
         check(dragged.hidden < 24, "the newest line went out of view after dragging the chat's handle");
     },
 
+    async "a message sent after scrolling up the chat shows, and so does its answer"(browser, run) {
+        const page = await run.newPage(browser);
+        await startSession(page, { transport: "websocket" });
+        const hidden = (change) =>
+            page.evaluate((change) => {
+                const textChat = document.getElementById("text-chat");
+                if (change === "scroll up") {
+                    for (let i = 0; i < 60; i++) addMessageToChat(`Line ${i}`, "model");
+                    textChat.scrollTop = 0;
+                } else if (change) {
+                    addMessageToChat(change);
+                }
+                return textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight;
+            }, change);
+        const above = await hidden("scroll up");
+        check(above > 200, `the chat scrolled up only ${above} px`);
+        await framesDrawn(page);
+        check((await hidden("A line the user didn't ask for")) > above, "a system line moved the chat the user is reading");
+        await say(page, "Say hello in one short sentence.");
+        await framesDrawn(page);
+        const below = await hidden();
+        check(below < 24, `the message and its answer are ${below} px below the chat's view`);
+        await endSession(page);
+    },
+
     async "the chat stays in view beside a portrait avatar"(browser, run) {
         const page = await run.newPage(browser);
         await showAvatar(page);
