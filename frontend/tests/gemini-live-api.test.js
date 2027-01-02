@@ -2201,6 +2201,9 @@ test("toFunctionDeclarations accepts Gemini and OpenAI-style tool files", () => 
         [decl, [decl]],
         [[{ type: "function", function: decl }], [decl]],
         [{ tools: [{ type: "function", function: decl }] }, [decl]],
+        // OpenAI's own fields, which the Live API refuses: Chat Completions, then Responses.
+        [[{ type: "function", function: { ...decl, strict: true } }], [decl]],
+        [[{ type: "function", ...decl, strict: true }], [decl]],
         [{ functionDeclarations: [decl, decl] }, [decl, decl]],
         [[{ function_declarations: [decl] }], [decl]],
         [{ tools: [{ functionDeclarations: [decl] }, { function_declarations: [decl] }] }, [decl, decl]],
@@ -2208,6 +2211,17 @@ test("toFunctionDeclarations accepts Gemini and OpenAI-style tool files", () => 
     for (const [input, expected] of cases) {
         assert.deepEqual(plain(GeminiLiveAPI.toFunctionDeclarations(input)), expected);
     }
+});
+
+test("an optional parameter in an OpenAI-style tool becomes a nullable one", () => {
+    const withCity = (city) => ({
+        name: "f",
+        parameters: { type: "object", properties: { city, type: { type: "string" } }, required: ["city", "type"] },
+    });
+    const tool = { type: "function", ...withCity({ type: ["string", "null"], description: "d" }) };
+    assert.deepEqual(plain(GeminiLiveAPI.toFunctionDeclarations([tool])), [
+        withCity({ type: "string", description: "d", nullable: true }),
+    ]);
 });
 
 test("realtime input config sends only what the user chose", () => {

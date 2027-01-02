@@ -38,6 +38,8 @@ It speaks enough of BidiGenerateContent for the frontend:
   instruction, from the setup or the last context_update.
 - A context_update replaces the system instruction, the tools, or both. Google
   Search works after one only if the setup declared it too.
+- A function declaration with a field that the API doesn't have closes the
+  session with 1007.
 """
 
 import argparse
@@ -60,6 +62,21 @@ REPLY_AUDIO_CHUNKS = 3
 DEFAULT_GOAWAY_S = 1.0
 # It answers with audio only.
 AUDIO_ONLY_MODEL = "gemini-live-2.5-flash-native-audio"
+# What a FunctionDeclaration can have (google/genai/types.py), in either case.
+DECLARATION_FIELDS = frozenset(
+    {
+        "name",
+        "description",
+        "parameters",
+        "parametersJsonSchema",
+        "parameters_json_schema",
+        "response",
+        "responseJsonSchema",
+        "response_json_schema",
+        "behavior",
+    }
+)
+UNKNOWN_FIELD_REASON = 'Invalid JSON payload received. Unknown name "{}"'
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 # Close codes allowed in RFC 6455 close frames (excluding 1004-1006 and 1015).
 VALID_STANDARD_CLOSE_CODES = frozenset(
@@ -127,6 +144,17 @@ def declared_functions(setup: dict) -> dict[str, bool]:
         for declaration in _field(tool, "functionDeclarations", "function_declarations")
         or []
     }
+
+
+def unknown_declaration_field(setup: dict) -> str | None:
+    """A field of a declared function that the API's FunctionDeclaration lacks."""
+    for tool in setup.get("tools", []):
+        declarations = _field(tool, "functionDeclarations", "function_declarations")
+        for declaration in declarations or []:
+            for name in declaration:
+                if name not in DECLARATION_FIELDS:
+                    return name
+    return None
 
 
 def instruction_text(message: dict) -> str:
@@ -200,6 +228,10 @@ class MockLiveApi:
         if "VIDEO" in (modalities or []) and model == AUDIO_ONLY_MODEL:
             await connection.close(1007, f"{model} doesn't support VIDEO")
             return
+        unknown = unknown_declaration_field(setup)
+        if unknown:
+            await connection.close(1007, UNKNOWN_FIELD_REASON.format(unknown))
+            return
         session = MockSession(self, connection, setup)
         logging.info("Session started: model %s", model)
         try:
@@ -258,6 +290,11 @@ class MockSession:
                 elif tool_response and self.pending_turn is not None:
                     await self.on_tool_response(tool_response)
                 elif update:
+                    unknown = unknown_declaration_field(update.get("tools") or {})
+                    if unknown:
+                        reason = UNKNOWN_FIELD_REASON.format(unknown)
+                        await self.connection.close(1007, reason)
+                        return
                     self.on_context_update(update)
                 # Realtime audio and video are accepted and ignored.
         finally:

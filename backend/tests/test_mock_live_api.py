@@ -159,6 +159,19 @@ class MockLiveApiTest(unittest.IsolatedAsyncioTestCase):
             (msg.data, msg.extra), (1007, f"{model} doesn't support VIDEO")
         )
 
+    async def test_refuses_declaration_fields_the_api_lacks(self):
+        # OpenAI's tools have "strict".
+        tools = [{"function_declarations": [{"name": "book", "strict": True}]}]
+        refused = (1007, 'Invalid JSON payload received. Unknown name "strict"')
+        ws = await self.connect_websocket()
+        await ws.send_json(setup_message(tools=tools))
+        msg = await asyncio.wait_for(ws.receive(), TIMEOUT_S)
+        self.assertEqual((msg.data, msg.extra), refused)
+        ws = await self.open_session(setup_message())
+        await ws.send_json({"context_update": {"tools": {"tools": tools}}})
+        msg = await asyncio.wait_for(ws.receive(), TIMEOUT_S)
+        self.assertEqual((msg.data, msg.extra), refused)
+
     async def test_resumption_restores_the_conversation(self):
         ws = await self.open_session(setup_message(session_resumption={}))
         await ws.send_json(text_turn("My favorite fruit is mango."))

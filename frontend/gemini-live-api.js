@@ -495,8 +495,8 @@ class GeminiLiveAPI {
      * Normalizes an uploaded tools file to a list of Gemini function
      * declarations. Accepts that list itself, a single declaration, Gemini
      * tools ({functionDeclarations: [...]} or {function_declarations: [...]}),
-     * or OpenAI-style tools ({type: "function", function: {...}}). Tools can
-     * be a list, or be under "tools".
+     * or OpenAI-style tools ({type: "function", function: {...}} or
+     * {type: "function", name: ...}). Tools can be a list, or be under "tools".
      * @param {*} json - The parsed file.
      * @returns {Object[]}
      */
@@ -505,7 +505,16 @@ class GeminiLiveAPI {
         return list.flatMap((entry) => {
             const declarations = entry?.functionDeclarations ?? entry?.function_declarations;
             if (Array.isArray(declarations)) return declarations;
-            return entry?.type === "function" && entry.function ? entry.function : [entry];
+            if (entry?.type !== "function") return [entry];
+            // Chat Completions has the declaration under "function", Responses has it beside "type".
+            // The Live API refuses a setup with a field it doesn't know: stringify leaves these out.
+            const declaration = { ...(entry.function ?? entry), type: undefined, strict: undefined };
+            // An optional parameter has the type ["string", "null"]; Gemini's schema takes one type.
+            return JSON.parse(JSON.stringify([declaration]), (_key, value) => {
+                if (!Array.isArray(value?.type)) return value;
+                const types = value.type.filter((name) => name !== "null");
+                return types.length === 1 ? { ...value, type: types[0], nullable: value.type.length > 1 } : value;
+            });
         });
     }
 

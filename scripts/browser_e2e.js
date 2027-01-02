@@ -1445,6 +1445,32 @@ const scenarios = {
         check(/apply from the next connection/.test(later), `the dialog without a session: ${later}`);
     },
 
+    async "function declarations in OpenAI's two formats work"(browser, run) {
+        if (!MOCK) skip("needs --mock");
+        const page = await run.newPage(browser);
+        await page.route("**/api/post_endpoint", (route) => route.fulfill({ json: { response: '{"ok": "APT-1234"}' } }));
+        const parameters = {
+            type: "object",
+            properties: { city: { type: ["string", "null"] } },
+            required: ["city"],
+            additionalProperties: false,
+        };
+        const tools = [
+            { type: "function", function: { name: "get_weather", parameters, strict: true } }, // Chat Completions
+            { type: "function", name: "get_time", parameters, strict: true }, // Responses
+        ];
+        const buffer = Buffer.from(JSON.stringify(tools));
+        await page.setInputFiles("#fcFileInput", { name: "tools.json", mimeType: "application/json", buffer });
+        await page.waitForFunction(() => document.getElementById("dialog").open, null, { timeout: 5000 });
+        check(/^Loaded 2 function/.test(await dialog(page)), `the dialog after the upload: ${await dialog(page)}`);
+        await page.click("#dialogOkBtn");
+        await page.waitForFunction(() => !document.getElementById("dialog").open, null, { timeout: 5000 });
+        await startSession(page, { transport: "websocket", modality: "AUDIO" });
+        for (const name of ["get_weather", "get_time"]) {
+            check(/APT-1234/.test(await reply(page, `Use ${name} now.`)), `${name} wasn't called`);
+        }
+    },
+
     async "the Speaker menu switches where the model plays"(browser, run) {
         const page = await run.newPage(browser);
         await startSession(page, { transport: "websocket", modality: "AUDIO" });

@@ -98,7 +98,7 @@ Hover over, click or tap 📊 for transport, bandwidth, frame rate, packet loss,
 
 ## Functions and Google Search
 
-Upload a JSON list of function declarations (up to 512 KB) with **Upload .json file**; [`fc_definition.json`](../fc_definition.json) is an example. No function really runs: when the model calls one, the backend asks another Gemini model for a plausible result. The chat shows each call and the start of its result.
+Upload a JSON list of function declarations (up to 512 KB) with **Upload .json file**; [`fc_definition.json`](../fc_definition.json) is an example, and OpenAI's tool lists work too. No function really runs: when the model calls one, the backend asks another Gemini model for a plausible result. The chat shows each call and the start of its result.
 
 - **Tool Behavior**: with BLOCKING (the default), the model waits for the result; if you speak or type meanwhile, the Live API cancels the call. With NON_BLOCKING, the conversation goes on meanwhile. If the model then repeats a call that is still running, with the same arguments, the page ignores the second one and the chat says so.
 - **Scheduling** (NON_BLOCKING only): what the model does when the result arrives. It mentions it once it is idle (WHEN_IDLE), interrupts itself (INTERRUPT), or only remembers it (SILENT). By the Live API's documentation, `gemini-3.8-live` treats INTERRUPT as WHEN_IDLE while you are speaking.
