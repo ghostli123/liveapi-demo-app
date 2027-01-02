@@ -494,6 +494,9 @@ async function restoreSettings() {
     showIntervalUsed(AppUI.getControl("endPause"), END_PAUSE_MS);
     settingsReplaced(saved.preferredTransport, saved.conversationEndpoint);
     restoreHandle();
+    // Not before the log is back, or leaving would save an empty one over it. Not on pagehide:
+    // by then Firefox has closed the WebSocket, and the chat says that the server ended the session.
+    window.addEventListener("beforeunload", saveChatLogOnLeaving);
     restoreFunctionDeclarations();
     restoreAvatarImage();
     restoreBrandedVoice();
@@ -729,9 +732,6 @@ window.addEventListener("DOMContentLoaded", () => {
     fillVoiceLocales();
     restoreSettings();
     refreshDeviceLists();
-    // Not on pagehide: by then Firefox has closed the WebSocket, and the chat
-    // says that the server ended the session.
-    window.addEventListener("beforeunload", saveChatLogOnLeaving);
     if (navigator.mediaDevices) {
         navigator.mediaDevices.addEventListener("devicechange", refreshDeviceLists);
         // Phone browsers mostly can't share a screen.
