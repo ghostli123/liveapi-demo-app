@@ -713,7 +713,9 @@ const INSECURE_PAGE_MESSAGE =
     "server's machine (for example through ssh -L 8080:localhost:8080 <server>).";
 
 // --- Page Load Event Initialization ---
-window.addEventListener("load", () => {
+// Not on load, which waits for the fonts: on a slow network the page looks ready
+// long before, and clicks did nothing. Browsers have put form values back by now.
+window.addEventListener("DOMContentLoaded", () => {
     console.log("Hello Gemini Realtime Demo!");
 
     if (window.isSecureContext === false) {

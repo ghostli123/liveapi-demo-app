@@ -262,7 +262,7 @@ test("the language menus name every language they offer, once", () => {
     const { element } = loadApp({
         window: {
             location: { protocol: "https:", host: "localhost" },
-            addEventListener: (type, handler) => type === "load" && (load = handler),
+            addEventListener: (type, handler) => type === "DOMContentLoaded" && (load = handler),
         },
         navigator: {},
         requestAnimationFrame: () => 0,

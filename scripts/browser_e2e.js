@@ -1060,6 +1060,17 @@ const scenarios = {
         check(loaded > 0, "Roboto isn't in the app's fonts");
     },
 
+    async "Connect works before the fonts have loaded"(browser, run) {
+        // The page is complete without them, and a slow network can take seconds.
+        const page = await browser.newPage();
+        run.pages.push(page);
+        await page.route("**/*.woff2", () => {});
+        await page.goto(SERVER, { waitUntil: "domcontentloaded" });
+        await startSession(page, { transport: "websocket" });
+        const state = await page.evaluate(() => document.readyState);
+        check(state === "interactive", `the page had loaded ("${state}"), so this checked nothing`);
+    },
+
     async "every icon is in the app's icon fonts"(browser, run) {
         const page = await run.newPage(browser);
         // An icon is a ligature one em wide. A name its font lacks, or a font

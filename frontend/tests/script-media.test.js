@@ -430,7 +430,7 @@ test("the screen button is hidden where the browser can't share a screen", () =>
                 location: { protocol: "https:", host: "localhost" },
                 isSecureContext: true,
                 addEventListener: (type, handler) => {
-                    if (type === "load") load = handler;
+                    if (type === "DOMContentLoaded") load = handler;
                 },
             },
             navigator: { mediaDevices: { addEventListener() {}, enumerateDevices: async () => [], ...mediaDevices } },
@@ -450,7 +450,7 @@ test("an insecure page says why at load, and why the camera can't start", async 
     const window = {
         location: { protocol: "http:", host: "192.168.1.5:8080" },
         isSecureContext: false,
-        addEventListener: (type, handler) => type === "load" && loadHandlers.push(handler),
+        addEventListener: (type, handler) => type === "DOMContentLoaded" && loadHandlers.push(handler),
     };
     const { context, element } = loadApp({
         window,
