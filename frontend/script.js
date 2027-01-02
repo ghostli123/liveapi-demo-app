@@ -211,9 +211,14 @@ function initApplicationManagers() {
         });
     }
 
-    // The browser drops the wake lock when the page is hidden.
     document.addEventListener("visibilitychange", () => {
-        if (wakeLock && document.visibilityState === "visible") keepScreenOn();
+        if (document.visibilityState === "visible") {
+            if (wakeLock) keepScreenOn(); // The browser dropped it when the page was hidden.
+        } else if (AppUI.isHidden("disconnected")) {
+            // A phone can drop a page in the background without any further event. Only during a session:
+            // when a page is left, this event comes last, and Firefox has ended the session by then.
+            saveChatLogOnLeaving();
+        }
     });
 
     AppState.geminiLiveApi.onReceiveResponse = handleReceiveResponse;
@@ -586,7 +591,8 @@ function saveChatLog(more = []) {
 
 /**
  * For the lines since the last handle. If leaving cuts off a turn, the log also
- * gets a line about it, which only the reloaded page shows: the user can still stay.
+ * gets a line about it, which only the reloaded page shows: the user can still stay,
+ * or come back to a page that was only hidden.
  */
 function saveChatLogOnLeaving() {
     saveChatLog(isTurnUnfinished() && connectContinues() ? [{ kind: "system", text: TURN_LOST_MESSAGE }] : []);

@@ -1674,6 +1674,30 @@ const scenarios = {
         check((await chat(page)).length === 0, "the chat came back after Disconnect");
     },
 
+    async "a page that a phone drops in the background keeps the chat"(browser, run) {
+        const page = await run.newPage(browser);
+        // No "beforeunload" then, nor on an iPhone's reload.
+        await page.addInitScript(() => {
+            window.addEventListener("beforeunload", (event) => event.stopImmediatePropagation(), true);
+        });
+        await page.reload();
+        await startSession(page, { transport: "websocket", modality: "TEXT" });
+        await say(page, "My favorite color is teal.");
+        await waitForHandle(page);
+        await page.evaluate(() => (AppState.geminiLiveApi.onReceiveResponse = () => {})); // No answer.
+        await send(page, "My favorite animal is the otter.");
+        await page.evaluate(() => {
+            Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+            document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await page.reload();
+        await page.waitForFunction(() => document.getElementById("handle").value, null, { timeout: 10000 });
+        const [said, lost, last] = (await chat(page)).slice(-3).map(({ text }) => text);
+        check(said === "You: My favorite animal is the otter.", `the message sent last is gone from the chat: ${said}`);
+        check(/may be lost/.test(lost), `the chat doesn't say that a turn was cut off: ${lost}`);
+        check(last.startsWith("Connect will continue"), `the last line: ${last}`);
+    },
+
     async "Connect continues a session that ended by itself, not one ended with Disconnect"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);

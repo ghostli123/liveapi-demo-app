@@ -625,6 +625,35 @@ test("after a reload during a turn the chat says that it may be lost, but not if
     assert.doesNotMatch(storage.items.get("liveapi-demo-chat"), /may be lost/);
 });
 
+test("a session's chat is kept when the page is hidden, as a phone may drop it there", async () => {
+    const storage = fakeStorage();
+    const { context, document, element, receive } = await loadTab(storage);
+    const setVisibility = (state) => {
+        document.visibilityState = state;
+        for (const listener of document.listeners.visibilitychange) listener();
+    };
+    const kept = () => JSON.parse(storage.items.get("liveapi-demo-chat")).map(({ text }) => text);
+    element("disconnected").hidden = true;
+    receive("RESUMPTION", "handle-1");
+    receive("TEXT", "X is");
+    setVisibility("visible");
+    assert.deepEqual(kept(), []);
+    setVisibility("hidden");
+    assert.equal(kept()[0], "Gemini: X is");
+    assert.match(kept()[1], /may be lost/);
+
+    setVisibility("visible");
+    receive("TEXT", " 4.");
+    receive("END_OF_TURN");
+    receive("RESUMPTION", "handle-2");
+    assert.deepEqual(kept(), ["Gemini: X is 4."]);
+
+    element("disconnected").hidden = false;
+    context.newErrorMessage("The session was closed by the server.");
+    setVisibility("hidden"); // As Firefox does when the page is left.
+    assert.deepEqual(kept(), ["Gemini: X is 4."]);
+});
+
 test("after a reload the chat names the uploads the session used that didn't fit in the tab's storage", async () => {
     const wakeLock = { request: async () => ({ release: async () => {} }) };
     for (const [quota, lost] of [
