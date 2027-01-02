@@ -1151,6 +1151,27 @@ const scenarios = {
         check(asText.length === 0, `drawn as text: ${asText.join(", ")}`);
     },
 
+    async "a page without the icon fonts keeps its layout"(browser, run) {
+        const page = await run.newPage(browser);
+        await page.setViewportSize({ width: 390, height: 844 });
+        let refused = 0;
+        await page.route(/material-(icons|symbols-outlined)\.woff2/, (route) => {
+            refused++;
+            return route.abort();
+        });
+        await page.reload();
+        await page.waitForFunction(() => AppState.preferredTransport);
+        const { spread, sideways } = await page.evaluate(() => ({
+            spread: [...document.querySelectorAll(".material-icons, .material-symbols-outlined")]
+                .filter((icon) => icon.offsetWidth > parseFloat(getComputedStyle(icon).fontSize) + 1)
+                .map((icon) => `${icon.textContent.trim()} (${icon.offsetWidth} px)`),
+            sideways: document.documentElement.scrollWidth - window.innerWidth,
+        }));
+        check(refused > 0, "the page didn't ask for the icon fonts");
+        check(spread.length === 0, `icon names spread out as text: ${spread.join(", ")}`);
+        check(sideways <= 0, `the page is ${sideways} px too wide`);
+    },
+
     async "page translation leaves the names in the menus alone"(browser, run) {
         const page = await run.newPage(browser);
         // Firefox ignores translate="no" on custom elements, so it has to be on the plain ones inside.

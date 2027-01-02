@@ -147,6 +147,17 @@ details .details-content {
     padding-top: 24px; /* Clear of the summary's focus ring. */
 }
 
+/* An icon is one em wide. Until its font arrives, or without it, its name
+   ("present_to_all") is there as text: keep that from spreading over what's
+   beside it. Only sideways, and not "hidden", which would move the baseline. */
+.material-icons,
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  overflow-x: clip;
+  white-space: nowrap;
+}
+
 /* Interaction Column */
 
 #model-state {
