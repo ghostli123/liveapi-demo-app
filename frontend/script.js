@@ -760,6 +760,33 @@ window.addEventListener("DOMContentLoaded", () => {
     AppUI.getElement("page-loading")?.remove();
 });
 
+/** The file inputs behind the upload buttons. @type {Record<string, string>} */
+const UPLOAD_INPUTS = {
+    audioUploadBtn: "audioFileInput",
+    fcUploadBtn: "fcFileInput",
+    avatarUploadBtn: "avatarFileInput",
+};
+
+/**
+ * Lets the user drop a file on an upload button. Files dropped elsewhere are
+ * refused: Firefox would show them in place of the page.
+ * @param {DragEvent} event - "dragover" or "drop".
+ */
+function handleFileDrag(event) {
+    const { dataTransfer } = event;
+    if (!dataTransfer?.types.includes("Files")) return; // Text can go into the message box.
+    event.preventDefault();
+    const inputId = event
+        .composedPath()
+        .map((node) => UPLOAD_INPUTS[/** @type {Element} */ (node).id])
+        .find(Boolean);
+    dataTransfer.dropEffect = inputId ? "copy" : "none";
+    if (event.type !== "drop" || !inputId) return;
+    const input = /** @type {HTMLInputElement} */ (AppUI.getElement(inputId));
+    input.files = dataTransfer.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
 // --- DOM Event Listeners Setup ---
 function initDOMEventListeners() {
     // index.html has no inline on* handlers: the Content-Security-Policy
@@ -825,6 +852,9 @@ function initDOMEventListeners() {
     if (avatarFileInput) {
         avatarFileInput.addEventListener("change", handleAvatarFileInputChange);
     }
+
+    document.addEventListener("dragover", handleFileDrag);
+    document.addEventListener("drop", handleFileDrag);
 
     const createVoiceBtn = AppUI.getElement("createVoiceBtn");
     if (createVoiceBtn) {

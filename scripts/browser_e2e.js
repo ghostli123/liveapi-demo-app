@@ -23,7 +23,7 @@
 // scenario that passes with some of its checks left out prints "PASS*" and
 // says which.
 
-/* global window, document, requestAnimationFrame, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, MediaDevices, WakeLock, AppState, AppUI, announce, handleSessionResumptionReconnect,
+/* global window, document, requestAnimationFrame, RTCPeerConnection, customElements, getComputedStyle, MutationObserver, OffscreenCanvas, createImageBitmap, MediaStream, AudioContext, MediaDevices, DataTransfer, DragEvent, WakeLock, AppState, AppUI, announce, handleSessionResumptionReconnect,
    addMessageToChat, axe, newTranscriptLine, pendingFunctionCalls, saveHandle -- used in page.evaluate() callbacks, which run in the app page */
 const { chromium, firefox, webkit } = require("playwright-core");
 const fs = require("fs");
@@ -1383,6 +1383,36 @@ const scenarios = {
             const { scrolled, value } = await state.jsonValue();
             check(scrolled && value === "500", `${id} after the wheel: ${value}, scrolled: ${scrolled}`);
         }
+    },
+
+    async "a file can be dropped on its upload button, and nowhere else"(browser, run) {
+        const page = await run.newPage(browser);
+        // What the page does with the two events that a browser sends for a drag.
+        const drop = (selector, type, data) =>
+            page.evaluate(
+                ([selector, type, data]) => {
+                    const dataTransfer = new DataTransfer();
+                    if (type === "file") dataTransfer.items.add(new File([data], "dropped.json"));
+                    else dataTransfer.setData("text/plain", data);
+                    const init = { dataTransfer, bubbles: true, cancelable: true, composed: true };
+                    // Left alone, the browser opens the file or puts the text into the field.
+                    return ["dragover", "drop"].map((name) =>
+                        document.querySelector(selector).dispatchEvent(new DragEvent(name, init)) ? "browser" : "page"
+                    );
+                },
+                [selector, type, data]
+            );
+        const declarations = JSON.stringify([{ name: "dropped_function" }]);
+        const note = () => page.textContent("#fcFileName");
+        for (const selector of ["#text-chat", "#text-message", "body"]) {
+            const handled = (await drop(selector, "file", declarations)).join();
+            check(handled === "page,page", `a file on ${selector} is handled by: ${handled}`);
+        }
+        const text = (await drop("#text-message", "text", "some words")).join();
+        check(text === "browser,browser", `text on the message box is handled by: ${text}`);
+        check((await note()) === "", `a file dropped elsewhere was used: ${await note()}`);
+        await drop("#fcUploadBtn", "file", declarations);
+        await page.waitForFunction(() => document.getElementById("fcFileName").textContent.includes("dropped_function"));
     },
 
     async "a setting changed during a session says when it applies"(browser, run) {

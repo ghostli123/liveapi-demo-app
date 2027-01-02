@@ -1,6 +1,6 @@
 # User guide
 
-Controls on the page are in bold. Most are in the settings beside the chat (below it in a small window), many of them under **Advanced Settings** at the end.
+Controls on the page are in bold. Most are in the settings beside the chat (below it in a small window), many of them under **Advanced Settings** at the end. You can also drop a file on the button that uploads it.
 
 - [Start a session](#start-a-session)
 - [Talk and type](#talk-and-type)
