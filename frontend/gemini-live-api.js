@@ -1923,6 +1923,9 @@ class GeminiLiveAPI {
      * @returns {Promise<Object>}
      */
     async fetchJson(url, data, signal, keepalive = false) {
+        // Browsers say only "Failed to fetch" and the like. Still a TypeError, for postWithRetry().
+        const unreachable = (/** @type {Error} */ cause) =>
+            new TypeError("the server can't be reached. Check that it is running and that you are online.", { cause });
         const response = await fetch(url, {
             method: "POST",
             headers: {
@@ -1933,11 +1936,7 @@ class GeminiLiveAPI {
             signal,
             keepalive,
         }).catch((error) => {
-            // Browsers say only "Failed to fetch" and the like. Still a TypeError, for postWithRetry().
-            if (!(error instanceof TypeError)) throw error;
-            throw new TypeError("the server can't be reached. Check that it is running and that you are online.", {
-                cause: error,
-            });
+            throw error instanceof TypeError ? unreachable(error) : error;
         });
         // Not from the backend: a login proxy such as IAP answers so once its
         // sign-in has expired. Only loading the page leads through its login.
@@ -1951,6 +1950,8 @@ class GeminiLiveAPI {
             receivedData = await response.json();
         } catch (error) {
             if (signal?.aborted) throw error;
+            // The connection was lost in the middle of the reply, or the page is being left.
+            if (error.name !== "SyntaxError") throw unreachable(error);
             // Not JSON; fall through to the status check.
         }
         if (!response.ok) {

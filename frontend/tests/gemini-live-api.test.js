@@ -1422,7 +1422,7 @@ function apiWithFetch(reply) {
         if (answer === "network") {
             throw new TypeError("Failed to fetch");
         }
-        const { status = 200, statusText = "", type = null, text = "", redirected = false } = answer;
+        const { status = 200, statusText = "", type = null, text = "", redirected = false, cut = false } = answer;
         if (redirected) {
             // To another site, which a fetch that follows redirects can't read.
             if (init.redirect !== "manual") throw new TypeError("Failed to fetch");
@@ -1433,7 +1433,10 @@ function apiWithFetch(reply) {
             status,
             statusText,
             headers: { get: (name) => (name.toLowerCase() === "content-type" ? type : null) },
-            json: async () => JSON.parse(text),
+            json: async () => {
+                if (cut) throw new TypeError("Failed to fetch"); // The connection was lost after the headers.
+                return JSON.parse(text);
+            },
         };
     };
     const context = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
@@ -1890,6 +1893,19 @@ test("a 200 control reply that isn't JSON fails the connect instead of opening a
     ]);
     // Not retried: the same page would come back.
     assert.deepEqual(plain(posts.map((b) => b.command)), ["connect"]);
+});
+
+test("a connection lost in the middle of a reply is retried, not taken for a proxy's page", async () => {
+    const replies = [{ type: "application/json", cut: true }, { type: "application/json", text: "{}" }];
+    const { api, posts, timers } = apiWithFetch(() => replies.shift());
+    const errors = [];
+    api.onErrorMessage = (message) => errors.push(message);
+    const prepared = api.prepare();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(errors, []);
+    await fireNextTimer(timers); // The wait before the second try.
+    assert.equal(await prepared, true);
+    assert.deepEqual(plain(posts.map((b) => b.command)), ["connect", "connect"]);
 });
 
 test("an expired sign-in at a login proxy is named, and not retried", async () => {
