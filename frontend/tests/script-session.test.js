@@ -266,10 +266,11 @@ test("Connect moves a model from a multi-region location however the user typed 
     assert.equal(element("location").value, "us-central1");
 });
 
-test("Connect uses the WebSocket where WebRTC isn't served, though the user picked WebRTC", () => {
+test("Connect uses the WebSocket where WebRTC isn't served, though the user picked WebRTC, and the chat says so", () => {
     for (const [environment, transport] of [["prod", "websocket"], ["prod-us-rep", "webrtc"]]) {
         const { context, connect, element, api } = loadWakeLockSession(undefined);
         context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        const chat = recordChat(element);
         let used;
         api.setTransportMode = (mode) => (used = mode);
         element("envApiHost").value = environment;
@@ -277,6 +278,7 @@ test("Connect uses the WebSocket where WebRTC isn't served, though the user pick
         connect();
         assert.equal(used, transport, environment);
         assert.equal(element("transportMode").value, transport, environment);
+        assert.equal(chat.text().join().includes("doesn't support WebRTC"), transport === "websocket", environment);
     }
 });
 

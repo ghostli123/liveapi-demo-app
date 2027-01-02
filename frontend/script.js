@@ -3385,6 +3385,7 @@ function connectBtnClick() {
         if (transportSelect) {
             transportSelect.value = "websocket";
         }
+        newSystemMessage("The prod environment doesn't support WebRTC, so media uses the WebSocket.");
     }
     // Firefox has a setting that removes it, which Tor Browser uses.
     const noWebRtc = typeof RTCPeerConnection === "undefined";

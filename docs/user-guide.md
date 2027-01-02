@@ -18,7 +18,7 @@ Controls on the page are in bold. Most are in the settings beside the chat (belo
 
 Click **Connect**. By default that is `gemini-3.8-live` over WebRTC, answering with avatar video.
 
-- **Transport**: WebRTC has lower latency, but not every environment supports it. If it can't connect within 15 seconds, e.g. because the network blocks UDP, the app goes on over the WebSocket and says so in the chat. Later connections then use the WebSocket until you pick WebRTC again, reload the page, or the computer goes offline and back online. If WebRTC is turned off in the browser, every connection uses the WebSocket.
+- **Transport**: WebRTC has lower latency, but not every environment supports it; `prod` always uses the WebSocket. If it can't connect within 15 seconds, e.g. because the network blocks UDP, the app goes on over the WebSocket and says so in the chat. Later connections then use the WebSocket until you pick WebRTC again, reload the page, or the computer goes offline and back online. If WebRTC is turned off in the browser, every connection uses the WebSocket.
 - **Location**, **Environment** (the endpoint) and **Model**: changing the environment also picks a model it serves, and picking a model that only some endpoints serve, such as `gemini-live-2.5-flash-native-audio`, goes to one of those until you pick another model. Some environments and models need access your project may not have; the app then shows the Live API's reason.
 
 A session keeps the settings it was connected with. If you change one meanwhile, the chat says that it applies from the next connection. These apply sooner:

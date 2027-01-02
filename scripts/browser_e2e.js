@@ -1917,8 +1917,18 @@ const scenarios = {
         if (MOCK) check(asked === "aiplatform.googleapis.com,us-central1", `asked for ${asked}`);
         const lines = (await chat(page)).map(({ text }) => text).join("\n");
         check(lines.includes(`${model} has no avatar`), `the chat doesn't say why there is no avatar: ${lines}`);
+        check(!lines.includes("doesn't support WebRTC"), "the chat is about WebRTC, which nobody picked");
         await say(page, "Say hello in one short sentence.");
         check((await modelLines(page)).length > 0, "no answer");
+        await endSession(page);
+
+        await page.click("#transportMode");
+        await page.click('#transportMode md-select-option[value="webrtc"]');
+        await page.waitForFunction(() => document.getElementById("transportMode").value === "webrtc", null, { timeout: 5000 });
+        await page.click("#connectBtn");
+        await waitConnected(page);
+        const said = (await chat(page)).some(({ text }) => text.includes("doesn't support WebRTC"));
+        check(said, "the chat doesn't say why the WebRTC just picked isn't used");
         await endSession(page);
     },
 
