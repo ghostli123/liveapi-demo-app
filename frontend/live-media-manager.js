@@ -1034,6 +1034,15 @@ class LiveVideoOutputManager {
         // After a pause (or blocked autoplay) the playhead is behind the
         // stream; jump to the live edge instead of playing stale video.
         video.addEventListener('play', () => this.skipToLive(VIDEO_MAX_LAG_S));
+        // The player's controls go back to the start of the stream, but
+        // trimBuffer() has removed the older video, so playback would wait
+        // there for good. Play the oldest that is left.
+        video.addEventListener('seeking', () => {
+            const buffered = video.buffered;
+            if (buffered.length === 0 || video.currentTime >= buffered.start(0)) return;
+            // Not the exact start, which the browser may round to just before it.
+            video.currentTime = buffered.start(0) + 0.1;
+        });
     }
 
     /** Skips the speech that hasn't played yet when the model is interrupted. */

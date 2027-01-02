@@ -63,6 +63,8 @@ The camera button sends your camera, and the screen button shares a screen or wi
 
 Under **Model Behavior**, choose whether the model answers with Video (the avatar), Audio, or Text. The Live API always answers in speech: with Text, the page shows the transcript and plays no sound. `gemini-live-2.5-flash-native-audio` has no avatar, so Video gives you audio there.
 
+To hear something again over the WebSocket, go back in the avatar's player, for example with the left arrow key. It keeps at least the last 10 seconds, and then plays a little faster until it has caught up. Video over WebRTC can't go back.
+
 ### Voice
 
 **Voice Name** has 30 preset voices. **Speaker** picks where the voice plays. It appears in Chrome and Edge on a computer once you have allowed the microphone; in other browsers, use the system's sound settings.

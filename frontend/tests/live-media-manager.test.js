@@ -1845,6 +1845,20 @@ test("playback that falls behind plays faster until it is close to the newest vi
     assert.equal(rateAt(1, 4), 1.25);
 });
 
+test("going back to video that was trimmed plays the oldest that is left", () => {
+    const { manager, video } = videoOutputWithFakeMediaSource();
+    manager.initMediaSource();
+    const positionAfterSeek = (currentTime, ranges) => {
+        video.buffered = { length: ranges.length, start: (i) => ranges[i][0], end: (i) => ranges[i][1] };
+        video.currentTime = currentTime;
+        video.emit("seeking");
+        return video.currentTime;
+    };
+    assert.equal(positionAfterSeek(0, [[22, 38]]), 22.1); // Home, or the left arrow a few times.
+    assert.equal(positionAfterSeek(25, [[22, 38]]), 25);
+    assert.equal(positionAfterSeek(0, []), 0); // WebRTC, or nothing has arrived yet.
+});
+
 test("playing after a pause is back at normal speed before it jumps to the newest video", () => {
     const { manager, fake, video } = videoOutputWithFakeMediaSource();
     manager.initMediaSource();
