@@ -10,6 +10,7 @@ import time
 import unittest
 from unittest import mock
 
+from fake_program import fake_program
 import get_credentials
 
 
@@ -615,17 +616,14 @@ class GetAccessTokenTest(unittest.TestCase):
         # A real child that reads stdin gets EOF immediately instead of waiting
         # for the 30 s timeout when stdin is wired to DEVNULL.
         with tempfile.TemporaryDirectory() as bin_dir:
-            gcloud = os.path.join(bin_dir, "gcloud")
-            with open(gcloud, "w") as f:
-                f.write(
-                    "#!/bin/sh\n"
-                    "if read -r _line; then\n"
-                    "  echo 'unexpected stdin' >&2\n"
-                    "  exit 1\n"
-                    "fi\n"
-                    'printf \'{"token": "eof-gcloud-tok"}\'\n'
-                )
-            os.chmod(gcloud, 0o755)
+            fake_program(
+                bin_dir,
+                "gcloud",
+                "import sys\n"
+                "if sys.stdin.readline():\n"
+                "    sys.exit('unexpected stdin')\n"
+                """print('{"token": "eof-gcloud-tok"}')\n""",
+            )
             with mock.patch.dict(os.environ, {"PATH": bin_dir}):
                 token = get_credentials._token_from_gcloud()
         self.assertEqual((token.token, token.source), ("eof-gcloud-tok", "gcloud"))
@@ -774,40 +772,37 @@ class GetAccessTokenTest(unittest.TestCase):
 
     def test_loas_token_closes_stdin_and_captures_stderr_on_failure(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            helper = os.path.join(tmpdir, "common_bag_ws_proxy.par")
-            with open(helper, "w") as f:
-                f.write(
-                    "#!/bin/sh\n"
-                    "if read -r _line; then\n"
-                    "  echo 'unexpected stdin' >&2\n"
-                    "  exit 1\n"
-                    "fi\n"
-                    "echo 'noisy banner'\n"
-                    "echo 'loas-tok'\n"
-                )
-            os.chmod(helper, 0o755)
+            helper = fake_program(
+                tmpdir,
+                "common_bag_ws_proxy.par",
+                "import sys\n"
+                "if sys.stdin.readline():\n"
+                "    sys.exit('unexpected stdin')\n"
+                "print('noisy banner')\n"
+                "print('loas-tok')\n",
+            )
             with mock.patch.object(get_credentials, "_PROXY_PAR", helper):
                 token = get_credentials._token_from_loas()
             self.assertEqual((token.token, token.source), ("loas-tok", "loas"))
 
             # On failure, stderr is captured into the RuntimeError instead of
             # leaking directly to the server's terminal.
-            with open(helper, "w") as f:
-                f.write(
-                    "#!/bin/sh\n"
-                    "echo 'first warning' >&2\n"
-                    "echo 'gcert required' >&2\n"
-                    "exit 2\n"
-                )
-            os.chmod(helper, 0o755)
+            helper = fake_program(
+                tmpdir,
+                "common_bag_ws_proxy.par",
+                "import sys\n"
+                "print('first warning', file=sys.stderr)\n"
+                "print('gcert required', file=sys.stderr)\n"
+                "sys.exit(2)\n",
+            )
             with mock.patch.object(get_credentials, "_PROXY_PAR", helper):
                 with self.assertRaisesRegex(RuntimeError, "^gcert required$"):
                     get_credentials._token_from_loas()
 
             # Non-zero exit with empty stderr falls back to the exit code.
-            with open(helper, "w") as f:
-                f.write("#!/bin/sh\nexit 3\n")
-            os.chmod(helper, 0o755)
+            helper = fake_program(
+                tmpdir, "common_bag_ws_proxy.par", "raise SystemExit(3)\n"
+            )
             with mock.patch.object(get_credentials, "_PROXY_PAR", helper):
                 with self.assertRaisesRegex(RuntimeError, "^exit code 3$"):
                     get_credentials._token_from_loas()

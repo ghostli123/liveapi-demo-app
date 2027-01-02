@@ -52,9 +52,10 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
             "numpy": numpy,
         }
         names = {}
-        with tempfile.NamedTemporaryFile(suffix=".wav") as sample:
-            sample.write(b"RIFF voice")
-            sample.flush()
+        with tempfile.TemporaryDirectory() as directory:
+            sample = os.path.join(directory, "sample.wav")
+            with open(sample, "wb") as f:
+                f.write(b"RIFF voice")
             with mock.patch.dict(sys.modules, modules):
                 for cell in code_cells():
                     source = "".join(cell["source"])
@@ -76,7 +77,7 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
                         )
                         names["SERVICE_URL"] = f"ws://127.0.0.1:{api.port}"
                     if "VOICE_SAMPLE =" in source:
-                        names["VOICE_SAMPLE"] = sample.name
+                        names["VOICE_SAMPLE"] = sample
 
         (setup,) = api.setups
         self.assertRegex(

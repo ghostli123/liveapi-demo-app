@@ -1,6 +1,5 @@
 import json
 import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -22,6 +21,7 @@ def _server_log(**env: str) -> list[str]:
             env={
                 "HOME": home,
                 "PATH": home,  # No gcloud.
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),  # For Windows' sockets.
                 "NO_GCE_CHECK": "true",
                 "PORT": "0",
                 **env,
@@ -38,7 +38,7 @@ def _server_log(**env: str) -> list[str]:
             for line in proc.stderr:
                 lines.append(line)
                 if "Token prefetch failed" in line:
-                    proc.send_signal(signal.SIGTERM)
+                    proc.terminate()
             proc.wait()
         finally:
             watchdog.cancel()

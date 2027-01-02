@@ -28,6 +28,7 @@ from absl.testing import flagsaver
 import google.oauth2.credentials
 import websockets
 
+from fake_program import fake_program
 import get_credentials
 import main
 import session_management
@@ -491,14 +492,12 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         # handler died before closing and the browser saw 1006, no reason.
         # The error's text (gcloud's stderr, file paths) used to be the reason.
         with tempfile.TemporaryDirectory() as bin_dir:
-            gcloud = os.path.join(bin_dir, "gcloud")
-            with open(gcloud, "w") as f:
-                f.write(
-                    "#!/bin/sh\n"
-                    "echo 'ERROR: (gcloud) cannot read /home/u/.config/gcloud/adc.json' >&2\n"
-                    "exit 1\n"
-                )
-            os.chmod(gcloud, 0o755)
+            fake_program(
+                bin_dir,
+                "gcloud",
+                "raise SystemExit('ERROR: (gcloud) cannot read "
+                "/home/u/.config/gcloud/adc.json')\n",
+            )
             self.enterContext(mock.patch.dict(os.environ, {"PATH": bin_dir}))
             self.enterContext(
                 mock.patch.object(
@@ -4474,7 +4473,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                     return "'self'" in sources
                 return f"{parts.scheme}://{parts.netloc}" in sources
 
-        with open(os.path.join(main.FRONTEND_DIR, "index.html")) as f:
+        with open(os.path.join(main.FRONTEND_DIR, "index.html"), encoding="utf-8") as f:
             collector = Collector()
             collector.feed(f.read())
         self.assertEqual(collector.problems, [])
@@ -4603,9 +4602,15 @@ class SimulatorProxyTest(unittest.IsolatedAsyncioTestCase):
 
 
 class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
-    """main_async with a fake Common BAG gateway subprocess."""
+    """main_async with a fake Common BAG gateway subprocess.
+
+    The signals come from raise_signal(), as os.kill() on Windows is a kill.
+    """
 
     def setUp(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            # main_async leaves its own handlers there on Windows.
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
         gateway = tempfile.NamedTemporaryFile(suffix=".par")
         self.addCleanup(gateway.close)
         self.gateway = mock.Mock(spec=subprocess.Popen)
@@ -4671,7 +4676,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.fail("server didn't start")
             self.gateway.terminate.assert_not_called()
-            os.kill(os.getpid(), signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
             await asyncio.wait_for(server, timeout=10)
         self.gateway.terminate.assert_called_once()
         self.gateway.wait.assert_called_once_with(
@@ -4681,8 +4686,6 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_runs_and_stops_where_asyncio_has_no_signal_handlers(self):
         # As on Windows, where the server used to fail at startup.
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
         serving = asyncio.Event()
         with (
             mock.patch.object(
@@ -4702,7 +4705,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
             )
             waiter.cancel()
             self.assertFalse(server.done(), "the server didn't start")
-            signal.raise_signal(signal.SIGINT)  # os.kill() on Windows is a kill.
+            signal.raise_signal(signal.SIGINT)
             await asyncio.wait_for(server, timeout=10)
         self.gateway.terminate.assert_called_once()
 
@@ -4732,7 +4735,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.05)
                 else:
                     self.fail("server didn't start")
-            os.kill(os.getpid(), signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
             await asyncio.wait_for(server, timeout=10)
         self.gateway.terminate.assert_called_once()
         self.gateway.kill.assert_called_once()
@@ -4759,7 +4762,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.05)
                 else:
                     self.fail("server didn't start")
-            os.kill(os.getpid(), signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
             await asyncio.wait_for(server, timeout=10)
         self.gateway.terminate.assert_not_called()
         self.gateway.wait.assert_not_called()
@@ -4769,7 +4772,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
         orig_setup = web.AppRunner.setup
 
         async def setup_with_sigterm(runner_self):
-            os.kill(os.getpid(), signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
             await asyncio.sleep(0.02)
             return await orig_setup(runner_self)
 
@@ -4815,7 +4818,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
                         self.fail("server didn't start")
             finally:
                 if not server.done():
-                    os.kill(os.getpid(), signal.SIGTERM)
+                    signal.raise_signal(signal.SIGTERM)
                 await asyncio.wait_for(server, timeout=10)
         return logs.output
 
@@ -4893,7 +4896,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 if not server.done():
-                    os.kill(os.getpid(), signal.SIGTERM)
+                    signal.raise_signal(signal.SIGTERM)
                 await asyncio.wait_for(server, timeout=10)
 
     async def test_main_async_cancels_prefetch_on_shutdown(self):
@@ -4924,7 +4927,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
             server = asyncio.create_task(main.main_async())
             try:
                 await asyncio.wait_for(started.wait(), timeout=5)
-                os.kill(os.getpid(), signal.SIGTERM)
+                signal.raise_signal(signal.SIGTERM)
                 await asyncio.wait_for(server, timeout=10)
                 leaked = [
                     t for t in (set(asyncio.all_tasks()) - before_tasks) if not t.done()
@@ -4933,7 +4936,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(cancelled)
             finally:
                 if not server.done():
-                    os.kill(os.getpid(), signal.SIGTERM)
+                    signal.raise_signal(signal.SIGTERM)
                     await asyncio.wait_for(server, timeout=10)
 
     async def _bound_addresses(self, k_service=None):
@@ -4974,7 +4977,7 @@ class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
                 # A server that already failed (e.g. its port was taken) has no
                 # signal handler left, so the signal would kill pytest.
                 if not server.done():
-                    os.kill(os.getpid(), signal.SIGTERM)
+                    signal.raise_signal(signal.SIGTERM)
                 await asyncio.wait_for(server, timeout=10)
         return addresses, port, reachable
 
@@ -5434,6 +5437,7 @@ def _accepts_connections(address, port):
         return False
 
 
+@unittest.skipIf(os.name == "nt", "Windows can't send SIGTERM to another process")
 class ShutdownTest(unittest.TestCase):
     def test_sigterm_exits_while_a_token_fetch_hangs(self):
         # Threads can't be cancelled, so asyncio.run used to wait for the

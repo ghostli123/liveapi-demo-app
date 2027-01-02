@@ -104,7 +104,7 @@ On every push, GitHub Actions runs:
 
 - `CI`: lint, type checks and unit tests; the browser checks in Chrome, Firefox and WebKit and the smoke test, all against the mock; the smoke test with the server on Windows; and a container build.
 - `macOS`: the smoke test, the browser checks in WebKit and the backend's unit tests on Apple silicon and Intel Macs. It fails without having run anything when GitHub has no Mac free, so read its annotations before looking for a bug.
-- `Windows`: the browser checks in Chrome, Edge and Firefox on Windows.
+- `Windows`: the browser checks in Chrome, Edge and Firefox and the backend's unit tests on Windows.
 
 A failed browser scenario and the server's last warnings also appear as annotations on the run, which anyone can read, unlike the job log. The checks against a real endpoint run only locally.
 
