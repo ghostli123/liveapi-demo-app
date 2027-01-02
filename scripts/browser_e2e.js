@@ -1698,6 +1698,18 @@ const scenarios = {
         check(last.startsWith("Connect will continue"), `the last line: ${last}`);
     },
 
+    async "a page that is left while it connects frees its place on the server"(browser, run) {
+        const page = await run.newPage(browser);
+        // No WebSocket yet, as with a large function file on a slow network.
+        await page.evaluate(() => (AppState.geminiLiveApi.setupFuncDeclarationToService = () => new Promise(() => {})));
+        const [registered] = await Promise.all([page.waitForResponse("**/api/control"), page.click("#connectBtn")]);
+        const { session_id } = registered.request().postDataJSON();
+        await page.reload();
+        await page.waitForTimeout(1000);
+        const reply = await page.request.post(`${SERVER}/api/control`, { data: { command: "disconnect", session_id } });
+        check((await reply.json()).removed === false, "the server still holds the session of the page before the reload");
+    },
+
     async "Connect continues a session that ended by itself, not one ended with Disconnect"(browser, run) {
         if (!MOCK) skip("needs --mock");
         const page = await run.newPage(browser);

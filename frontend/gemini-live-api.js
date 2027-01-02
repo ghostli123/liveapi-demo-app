@@ -686,14 +686,14 @@ class GeminiLiveAPI {
     /**
      * Tells the backend that a session it set up will never open its
      * WebSocket, so the session doesn't count against the server's session
-     * limit until it expires.
+     * limit until it expires. Also works while the page is being left.
      * @param {string} sessionId
      */
     abandonSession(sessionId) {
         this.sendPostRequest(
             this.controlUrl,
             { command: "disconnect", session_id: sessionId },
-            { timeoutMs: CONTROL_TIMEOUT_MS }
+            { timeoutMs: CONTROL_TIMEOUT_MS, keepalive: true }
         )
             .catch((error) => console.warn(`Could not release session ${sessionId}:`, error));
     }
@@ -1874,15 +1874,16 @@ class GeminiLiveAPI {
      * Executes an HTTP POST request and parses the JSON response.
      * @param {string} url - Target HTTP URL.
      * @param {Object} data - JSON payload to post.
-     * @param {{signal?: AbortSignal, timeoutMs?: number}} [options] - `signal`
-     *     aborts the request; `timeoutMs` (if > 0) fails it with an Error whose
-     *     `timeout` is true when the reply hasn't fully arrived by then.
+     * @param {{signal?: AbortSignal, timeoutMs?: number, keepalive?: boolean}} [options] -
+     *     `signal` aborts the request; `timeoutMs` (if > 0) fails it with an Error whose
+     *     `timeout` is true when the reply hasn't fully arrived by then; `keepalive` lets
+     *     it outlive the page (64 KB at most).
      * @returns {Promise<Object>} Parsed JSON response; rejects on an HTTP error
      *     or a reply that isn't a JSON object.
      */
-    async sendPostRequest(url, data, { signal, timeoutMs = 0 } = {}) {
+    async sendPostRequest(url, data, { signal, timeoutMs = 0, keepalive = false } = {}) {
         if (!(timeoutMs > 0)) {
-            return this.fetchJson(url, data, signal);
+            return this.fetchJson(url, data, signal, keepalive);
         }
         // AbortSignal.any() and AbortSignal.timeout() would do this, but
         // any() needs Safari 17.4 and Firefox 124.
@@ -1899,7 +1900,7 @@ class GeminiLiveAPI {
             controller.abort();
         }, timeoutMs);
         try {
-            return await this.fetchJson(url, data, controller.signal);
+            return await this.fetchJson(url, data, controller.signal, keepalive);
         } catch (error) {
             if (timedOut) {
                 throw Object.assign(new Error(`the server didn't answer within ${timeoutMs / 1000} s`), {
@@ -1918,9 +1919,10 @@ class GeminiLiveAPI {
      * @param {string} url
      * @param {Object} data
      * @param {AbortSignal} [signal]
+     * @param {boolean} [keepalive]
      * @returns {Promise<Object>}
      */
-    async fetchJson(url, data, signal) {
+    async fetchJson(url, data, signal, keepalive = false) {
         const response = await fetch(url, {
             method: "POST",
             headers: {
@@ -1929,6 +1931,7 @@ class GeminiLiveAPI {
             body: JSON.stringify(data),
             redirect: "manual",
             signal,
+            keepalive,
         }).catch((error) => {
             // Browsers say only "Failed to fetch" and the like. Still a TypeError, for postWithRetry().
             if (!(error instanceof TypeError)) throw error;

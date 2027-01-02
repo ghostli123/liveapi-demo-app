@@ -221,6 +221,14 @@ function initApplicationManagers() {
         }
     });
 
+    // Until the WebSocket is open, nothing else tells the server that the page has gone.
+    window.addEventListener("pagehide", () => {
+        if (AppUI.isHidden("connecting")) return;
+        saveChatLogOnLeaving(); // An iPhone has sent no event yet, and its "visibilitychange" finds no session.
+        AppState.geminiLiveApi.abandonSession(AppState.geminiLiveApi.sessionId);
+        endSession(); // The browser can show this page again, on Back.
+    });
+
     AppState.geminiLiveApi.onReceiveResponse = handleReceiveResponse;
     AppState.geminiLiveApi.onTransportFallback = (reconnectFrom) => {
         AppUI.setText("active-transport", "WebSocket");

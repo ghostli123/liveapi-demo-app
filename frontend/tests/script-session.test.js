@@ -387,6 +387,28 @@ test("a session runs without a wake lock where the browser refuses it or has non
     }
 });
 
+test("a page that is left while it connects gives its session up", () => {
+    const app = loadWakeLockSession();
+    reconnect(app);
+    const calls = [];
+    app.api.sessionId = "s-1";
+    app.api.abandonSession = (sessionId) => calls.push(sessionId);
+    app.api.disconnect = () => calls.push("disconnect");
+    const leave = () => app.context.window.dispatchEvent(new Event("pagehide"));
+
+    leave();
+    assert.deepEqual(calls, []);
+    app.context.connectBtnClick();
+    leave();
+    assert.deepEqual(calls, ["s-1", "disconnect"]);
+    assert.equal(app.element("disconnected").hidden, false); // For a page that comes back.
+
+    app.context.connectBtnClick();
+    app.api.onConnectionStarted();
+    leave(); // The closing WebSocket tells the server.
+    assert.equal(calls.length, 2);
+});
+
 test("the browser asks before the page is left only during a session", () => {
     const app = loadWakeLockSession();
     const asks = () => !app.context.window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
