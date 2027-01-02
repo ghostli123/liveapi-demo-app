@@ -743,6 +743,7 @@ window.addEventListener("DOMContentLoaded", () => {
         AppUI.setHidden("screenBtn", !navigator.mediaDevices.getDisplayMedia);
     }
     toggleAvatarMode();
+    AppUI.getElement("page-loading")?.remove();
 });
 
 // --- DOM Event Listeners Setup ---
