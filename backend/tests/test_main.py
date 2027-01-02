@@ -3429,8 +3429,11 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
     async def test_ping_gets_a_heartbeat_at_once(self):
         ping = '{"ping":{}}'
         async with FakeUpstream() as upstream:
-            with flagsaver.flagsaver(
-                common_bag_ws_port=upstream.port, ws_heartbeat_s=600
+            with (
+                flagsaver.flagsaver(
+                    common_bag_ws_port=upstream.port, ws_heartbeat_s=600
+                ),
+                mock.patch.object(websocket_handler, "UPSTREAM_CHECK_TIMEOUT_S", 1),
             ):
                 await self.connect_session("s-ping")
                 ws = await self.client.ws_connect("/ws?session_id=s-ping")
@@ -3441,9 +3444,13 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(
                         await ws.receive_json(timeout=5), {"heartbeat": {}}
                     )
+                # An upstream that answers the check keeps the session.
+                await asyncio.sleep(1.2)
+                await ws.send_str("more")
+                self.assertEqual(await ws.receive_json(timeout=5), {"echo": "more"})
                 await ws.close()
-        # Only the proxy hears about it.
-        self.assertEqual(upstream.received, ["setup"])
+        # Only the proxy hears about the pings.
+        self.assertEqual(upstream.received, ["setup", "more"])
 
     async def test_video_frames_are_acknowledged(self):
         frame = '{"realtime_input":{"video":{"mime_type":"image/jpeg","data":"AAA="}}}'
@@ -3535,6 +3542,31 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
         self.assertEqual(msg.data, 4014)
         await self.wait_for_session_end("s18")
+
+    async def test_ping_finds_a_dead_upstream(self):
+        # With the server on the user's computer, a network change kills its own
+        # connection, and the regular pings notice only much later.
+        async with UnresponsiveUpstream() as upstream:
+            with (
+                flagsaver.flagsaver(
+                    common_bag_ws_port=upstream.port, ws_heartbeat_s=600
+                ),
+                mock.patch.object(websocket_handler, "UPSTREAM_CHECK_TIMEOUT_S", 0.5),
+            ):
+                await self.connect_session("s-dead")
+                ws = await self.client.ws_connect("/ws?session_id=s-dead")
+                async with asyncio.timeout(5):
+                    record = await main.SESSION_MANAGER.search_item("s-dead")
+                    assert record is not None and record.websocket_handler is not None
+                    while not record.websocket_handler.server_websocket:
+                        await asyncio.sleep(0.02)
+                await ws.send_str('{"ping":{}}')
+                # The browser's own connection works, so it is told so at once.
+                reply = await ws.receive_json(timeout=5)
+                self.assertIn("heartbeat", reply)
+                msg = await ws.receive(timeout=5)
+        self.assertEqual((msg.type, msg.data), (aiohttp.WSMsgType.CLOSE, 4014))
+        await self.wait_for_session_end("s-dead")
 
     async def test_heartbeat_can_be_disabled(self):
         # Watching for pings alone can't tell "disabled" from a default

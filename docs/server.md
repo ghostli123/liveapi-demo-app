@@ -68,7 +68,7 @@ The page's Content-Security-Policy (`CONTENT_SECURITY_POLICY` in `backend/main.p
 
 **`--idle_timeout_s`** keeps an abandoned tab from holding its connection and slot. The page enforces it, because the server can't tell: WebRTC media bypasses it, and an open microphone streams while nobody is there.
 
-**`--ws_heartbeat_s`** keeps proxies from closing quiet sessions, and ends a session whose browser or upstream has gone away without a word. The server also sends the page a message every half interval. When none arrives for 20-30 seconds (at the default), the page treats the connection as lost and resumes the session.
+**`--ws_heartbeat_s`** keeps proxies from closing quiet sessions, and ends a session whose browser or upstream has gone away without a word. The server also sends the page a message every half interval. When none arrives for 20-30 seconds (at the default), the page treats the connection as lost and resumes the session. After a network change that the browser notices, both connections are checked at once, and a dead one is replaced within about 5 seconds.
 
 **Connecting**: the browser sends the connect request again every second until it is answered, for up to 30 seconds, and tries up to four times if the server is unreachable or answers 502-504. The session then has 30 seconds to be set up, plus time to upload a voice sample or avatar image on a slow connection.
 

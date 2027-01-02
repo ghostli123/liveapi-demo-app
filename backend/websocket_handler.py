@@ -33,6 +33,9 @@ DEFAULT_KEEPALIVE_S = 20
 # after a missed pong. A dead upstream is detected within
 # 2 * keepalive + this many seconds.
 UPSTREAM_CLOSE_TIMEOUT_S = 10
+# How long check_upstream() waits for a pong, as long as the page waits for the
+# answer to the ping that asks for the check (SHORT_TRY_MS in gemini-live-api.js).
+UPSTREAM_CHECK_TIMEOUT_S = 4
 # How long the upstream WebSocket handshake may take (websockets' default too).
 UPSTREAM_OPEN_TIMEOUT_S = 10
 # Close codes that must not appear in a close frame (RFC 6455, section 7.4.1).
@@ -397,6 +400,30 @@ class WebsocketHandler:
                 await self.client_websocket.send(self.frame_reply)
             except _TARGET_CLOSED_ERRORS:
                 return
+
+    async def check_upstream(self) -> None:
+        """Ends the session if the Live API doesn't answer a ping soon.
+
+        For when the browser says that the network came back. If this server runs
+        on the same computer, its own connection may be dead too, which the
+        regular pings take up to 2 * keepalive_s to notice.
+        """
+        upstream = self.server_websocket
+        if upstream is None:
+            return
+        try:
+            async with asyncio.timeout(UPSTREAM_CHECK_TIMEOUT_S):
+                await (await upstream.ping())
+        except TimeoutError:
+            logging.warning(
+                "No answer from the Live API since the network came back; ending "
+                "session %s",
+                self.session_id,
+            )
+            # Not close(), which would wait for an answer again.
+            _abort_websocket(upstream)
+        except websockets.exceptions.ConnectionClosed:
+            pass  # create_proxy deals with it.
 
     def _connect_upstream(self, token: str | None):
         options = {

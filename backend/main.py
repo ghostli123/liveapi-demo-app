@@ -12,7 +12,7 @@ import socket
 import subprocess
 import sys
 import threading
-from typing import Any, TypeGuard
+from typing import Any, Callable, Coroutine, TypeGuard
 import urllib.parse
 
 from aiohttp import encode_basic_auth, web
@@ -547,20 +547,29 @@ def _browser_heartbeat_s() -> float:
 
 
 async def _send_heartbeats(
-    client: AiohttpToWebsocketsAdapter, interval_s: float
+    client: AiohttpToWebsocketsAdapter,
+    interval_s: float,
+    check_upstream: Callable[[], Coroutine[Any, Any, None]],
 ) -> None:
     """Sends the browser a small message every interval_s, or sooner if it asks.
 
     Page scripts can't see WebSocket pings, so without these a connection that
     died without a close (a VPN or Wi-Fi loss) looks like a quiet session. Nor
     can they see how far an upload is, so these say while the setup message, the
-    first one the page sends, hasn't arrived in full.
+    first one the page sends, hasn't arrived in full. When the page asks, the
+    other half of its connection, to the Live API, is checked as well.
     """
+    checks = set()
     while True:
         try:
             await asyncio.wait_for(client.pinged.wait(), interval_s)
         except TimeoutError:
             pass
+        if client.pinged.is_set():
+            # A task, so that the browser gets its answer at once.
+            check = asyncio.create_task(check_upstream())
+            checks.add(check)
+            check.add_done_callback(checks.discard)
         client.pinged.clear()
         try:
             await client.send(
@@ -653,7 +662,9 @@ async def aiohttp_websocket_handler(request: web.Request) -> web.StreamResponse:
         return ws
 
     heartbeats = (
-        asyncio.create_task(_send_heartbeats(client, _browser_heartbeat_s()))
+        asyncio.create_task(
+            _send_heartbeats(client, _browser_heartbeat_s(), wb_handler.check_upstream)
+        )
         if heartbeat_s
         else None
     )
