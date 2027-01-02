@@ -3328,6 +3328,7 @@ function endSession() {
     AppUI.setText("connection-age", "--");
     AppUI.setHidden("turnBtnWrap", true);
     setUserTurnActive(false); // stopAudioInput() already cancelled any pending turn start.
+    resetLatencyTurn(); // Or a later reload says again that the turn was cut off.
     closeTranscriptLine("input");
     closeTranscriptLine("output");
     AppState.liveAudioOutputManager.close();
@@ -3359,7 +3360,6 @@ function connectBtnClick() {
     AppUI.setText("usage-tokens", "--");
     AppUI.setText("response-latency", "--");
     AppUI.setText("server-session-id", "--");
-    resetLatencyTurn();
 
     // The backend normalizes the location for the host; use the same value in
     // the model URI, and to tell whether it serves the model.

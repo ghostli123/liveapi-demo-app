@@ -625,6 +625,16 @@ test("after a reload during a turn the chat says that it may be lost, but not if
     assert.doesNotMatch(storage.items.get("liveapi-demo-chat"), /may be lost/);
 });
 
+test("a reload after the session ended doesn't say that it cut off a turn", async () => {
+    const storage = fakeStorage();
+    const app = await loadTab(storage);
+    app.receive("RESUMPTION", "handle-1");
+    app.receive("TEXT", "X is");
+    reconnect(app); // It says so itself when an error ends the session.
+    app.context.saveChatLogOnLeaving();
+    assert.deepEqual(JSON.parse(storage.items.get("liveapi-demo-chat")).map(({ text }) => text), ["Gemini: X is"]);
+});
+
 test("a session's chat is kept when the page is hidden, as a phone may drop it there", async () => {
     const storage = fakeStorage();
     const { context, document, element, receive } = await loadTab(storage);
