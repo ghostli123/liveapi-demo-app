@@ -334,7 +334,7 @@ function initApplicationManagers() {
     AppState.liveVideoManager.onEnded = (track) => {
         stopSendingVideoTrack(track);
         showCameraState(false);
-        AppUI.showModal(CAMERA_ENDED_MESSAGE);
+        showDeviceEnded(CAMERA_ENDED_MESSAGE, MIC_ENDED_MESSAGE);
     };
     // The user ended the share with the browser's "Stop sharing" button.
     AppState.liveScreenManager.onEnded = (track) => {
@@ -2853,6 +2853,9 @@ const MIC_MUTED_MESSAGE =
 const CAMERA_ENDED_MESSAGE =
     "The camera stopped: it was unplugged or the browser's access to it was turned off. " +
     "Turn the camera back on to keep sharing video.";
+const MIC_AND_CAMERA_ENDED_MESSAGE =
+    "The microphone and the camera stopped: they were unplugged or the browser's access to them was turned off. " +
+    "Turn them back on to keep talking and sharing video.";
 const CANVAS_BLOCKED_MESSAGE =
     "this browser's protection against fingerprinting keeps the page from reading pictures. " +
     "Click the picture icon in the address bar and allow the use of canvas image data.";
@@ -2862,7 +2865,15 @@ const CANVAS_BLOCKED_MESSAGE =
 function microphoneEnded(message = MIC_ENDED_MESSAGE) {
     if (!isMicOn()) return;
     micBtnClick();
-    AppUI.showModal(message);
+    showDeviceEnded(message, CAMERA_ENDED_MESSAGE);
+}
+
+// Unplugging a webcam that has a microphone stops both: if the other device's
+// message is still open, name both, or the user would only see the second.
+function showDeviceEnded(message, otherMessage) {
+    const dialog = /** @type {(HTMLElement & {open?: boolean}) | null} */ (AppUI.getElement("dialog"));
+    const otherShown = dialog?.open && AppUI.getElement("dialogMessage")?.textContent === otherMessage;
+    AppUI.showModal(otherShown ? MIC_AND_CAMERA_ENDED_MESSAGE : message);
 }
 
 // With automatic activity detection disabled, the server only knows where a

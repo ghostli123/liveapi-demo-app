@@ -810,6 +810,26 @@ test("a WebRTC microphone that stops on its own is turned off; a mic already off
     assert.match(dialogText(), /^The microphone stopped/);
 });
 
+test("a microphone and a camera that stop together are both named, unless the first message was closed", () => {
+    for (const first of ["microphone", "camera"]) {
+        for (const open of [true, false]) {
+            const { context, element, webRtc, dialogText } = loadWithWebRtcManager();
+            const end = {
+                microphone: () => webRtc.onMicrophoneEnded(),
+                camera: () => context.AppState.liveVideoManager.onEnded({ kind: "video" }),
+            };
+            const second = first === "camera" ? "microphone" : "camera";
+            element("micBtn").hidden = false;
+            element("cameraBtn").hidden = false;
+            end[first]();
+            assert.match(dialogText(), new RegExp(`^The ${first} stopped`));
+            element("dialog").open = open;
+            end[second]();
+            assert.match(dialogText(), open ? /^The microphone and the camera stopped/ : new RegExp(`^The ${second} stopped`));
+        }
+    }
+});
+
 test("a camera that stops on its own stops the WebRTC video and says why; Stop sharing doesn't ask", () => {
     const { context, element, webRtc, dialogText } = loadWithWebRtcManager();
     const camera = { kind: "video" };
