@@ -67,7 +67,7 @@ npm run e2e -- --server=http://localhost:8080 --speech=sample.wav
 | Flag | Effect |
 | --- | --- |
 | `--browser=firefox`, `--browser=webkit` | Another browser than Chrome. Install it once with `npx playwright-core install firefox` or `npx playwright-core install --with-deps webkit`. |
-| `--chrome=...` | The path of Chrome, if it isn't installed in its usual place. |
+| `--chrome=...` | The path of Chrome, if it isn't installed in its usual place, or of another Chromium browser such as Edge. |
 | `--speech=file.wav` | Adds spoken turns through Chrome's fake microphone. Needs a real endpoint. |
 | `--environment=...`, `--model=...` | What to connect to. The default is `prod-us-rep` and the page's model. |
 | `--mock` | Uses the mock, and adds scenarios for lost connections, GoAway and failing WebRTC. |
@@ -104,6 +104,7 @@ On every push, GitHub Actions runs:
 
 - `CI`: lint, type checks and unit tests; the browser checks in Chrome, Firefox and WebKit and the smoke test, all against the mock; the smoke test with the server on Windows; and a container build.
 - `macOS`: the smoke test, the browser checks in WebKit and the backend's unit tests on Apple silicon and Intel Macs. It fails without having run anything when GitHub has no Mac free, so read its annotations before looking for a bug.
+- `Windows`: the browser checks in Chrome, Edge and Firefox on Windows.
 
 A failed browser scenario and the server's last warnings also appear as annotations on the run, which anyone can read, unlike the job log. The checks against a real endpoint run only locally.
 
