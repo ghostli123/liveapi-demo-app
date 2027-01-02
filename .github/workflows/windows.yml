@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   windows-e2e:
+    name: windows-e2e (${{ matrix.browser }})
     # The app in the browsers that people use on Windows. The runner image ships
     # Chrome and Edge; Firefox is Playwright's build.
     runs-on: windows-latest
