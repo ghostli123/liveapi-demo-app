@@ -67,6 +67,7 @@ npm run e2e -- --server=http://localhost:8080 --speech=sample.wav
 | Flag | Effect |
 | --- | --- |
 | `--browser=firefox`, `--browser=webkit` | Another browser than Chrome. Install it once with `npx playwright-core install firefox` or `npx playwright-core install --with-deps webkit`. |
+| `--chrome=...` | The path of Chrome, if it isn't installed in its usual place. |
 | `--speech=file.wav` | Adds spoken turns through Chrome's fake microphone. Needs a real endpoint. |
 | `--environment=...`, `--model=...` | What to connect to. The default is `prod-us-rep` and the page's model. |
 | `--mock` | Uses the mock, and adds scenarios for lost connections, GoAway and failing WebRTC. |

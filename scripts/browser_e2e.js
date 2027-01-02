@@ -4,12 +4,13 @@
 //
 //   node scripts/browser_e2e.js [--server=http://localhost:8080]
 //       [--environment=prod-us-rep] [--model=gemini-3.8-live]
-//       [--browser=chromium|firefox|webkit] [--chrome=/usr/bin/google-chrome]
+//       [--browser=chromium|firefox|webkit] [--chrome=/path/to/chrome]
 //       [--speech=sample.wav] [--mock]
 //
+// The default is the installed Chrome, or the one at --chrome or $CHROME_PATH.
 // --browser=firefox runs Playwright's Firefox build (`npx playwright-core
-// install firefox`) instead of the Chrome at --chrome, and --browser=webkit its
-// WebKit build, the engine of Safari, or the one at $WEBKIT_PATH.
+// install firefox`) instead, and --browser=webkit its WebKit build, the engine
+// of Safari, or the one at $WEBKIT_PATH.
 // --speech feeds a WAV file to Chrome's fake microphone to test voice turns.
 // --mock runs against scripts/mock_live_api.py instead, which needs no
 // credentials: start the server with --common_bag_ws_port set to the mock's
@@ -49,7 +50,7 @@ const SERVER = (args.server || "http://localhost:8080").replace(/\/$/, "");
 const MOCK = "mock" in args;
 const ENVIRONMENT = args.environment || (MOCK ? "autopush-common" : "prod-us-rep");
 const MODEL = args.model || "gemini-3.8-live";
-const CHROME = args.chrome || process.env.CHROME_PATH || "/usr/bin/google-chrome";
+const CHROME = args.chrome || process.env.CHROME_PATH;
 const BROWSER = args.browser || "chromium";
 if (!["chromium", "firefox", "webkit"].includes(BROWSER)) {
     console.error(`unknown --browser=${BROWSER}; use chromium, firefox or webkit`);
@@ -415,7 +416,8 @@ function launch(chromeArgs = []) {
     }
     if (BROWSER === "webkit") return webkit.launch({ executablePath: process.env.WEBKIT_PATH });
     return chromium.launch({
-        executablePath: CHROME,
+        // Playwright knows where Chrome is installed on each system.
+        ...(CHROME ? { executablePath: CHROME } : { channel: "chrome" }),
         args: [
             "--use-fake-ui-for-media-stream",
             "--use-fake-device-for-media-stream",
